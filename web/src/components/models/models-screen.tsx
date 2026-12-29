@@ -1,4 +1,4 @@
-import { useUiText, type UiTranslator, translateUi } from "../../i18n/draft"
+import { sharedUiText, useUiText, type UiTranslator, translateUi } from "../../i18n/draft"
 import { useState, type ReactNode } from "react"
 import { Option } from "effect"
 import { Result, useAtomSet } from "@effect-atom/atom-react"
@@ -80,7 +80,7 @@ export function modelRowAction(
   }
   if (state._tag === "InstallFailed" || state._tag === "UpdateFailed") {
     return <span className="flex items-center gap-2">
-      <Status tone="failed" title={modelDownloadFailureMessage(state.failure)}>{trUi("Download failed")}</Status>
+      <Status tone="failed" title={modelDownloadFailureMessage(state.failure, sharedUiText(trUi))}>{trUi("Download failed")}</Status>
       <Button size="sm" variant="outline" onClick={onRetryInstall}>{trUi("Retry")}</Button>
     </span>
   }
@@ -129,7 +129,7 @@ export function modelRowAction(
   }
   if (loadPending) return <Status busy>{trUi("Loading…")}</Status>
   if (residency?._tag === "Failed" || view.failure !== null) {
-    const label = view.failure?.label ?? (residency?._tag === "Failed" ? modelFailureLabel(residency.failure) : trUi("Couldn’t load"))
+    const label = view.failure?.label ?? (residency?._tag === "Failed" ? modelFailureLabel(residency.failure, sharedUiText(trUi)) : trUi("Couldn’t load"))
     return <span className="flex items-center gap-2"><Status tone={view.failure?.severity === "info" ? "muted" : "failed"} title={view.failure?.summary}>{label}</Status>{view.quant.measuring ? <Status busy>{fitLabel(view.quant)}</Status> : load}</span>
   }
   // Standing hardware measurements block engine loads with 409 prices_pending; keep Load out of reach until settled.
@@ -190,8 +190,8 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   const onComputer = models.value.models.filter(model => Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled")
   const hiddenSource = models.value.hidden
   const byId = new Map<string, LocalModel>([...onComputer, ...hiddenSource].map(model => [model.modelId, model]))
-  const owned = onComputer.map(model => ownedModel(model, memory, commandStatuses.get(model.modelId)))
-  const hidden = hiddenSource.map(model => ownedModel(model, memory, commandStatuses.get(model.modelId), "hidden"))
+  const owned = onComputer.map(model => ownedModel(model, memory, commandStatuses.get(model.modelId), "visible", trUi))
+  const hidden = hiddenSource.map(model => ownedModel(model, memory, commandStatuses.get(model.modelId), "hidden", trUi))
   const action = (view: OwnedModel) => {
     const model = byId.get(view.modelId)
     if (!model) return null

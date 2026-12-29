@@ -1,3 +1,4 @@
+import { sharedUiText, translateUi, type UiTranslator } from "../../i18n/draft"
 import { Option } from "effect"
 import { comparisonTokensPerSecond, localModelResidency, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
 import { describeModelLoadFailure, drafterCandidateSelectable, drafterWithheldNote, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
@@ -199,22 +200,22 @@ const isActiveResidency = (residency: ModelResidency | undefined) =>
   residency?._tag === "Requested" || residency?._tag === "Loading" || residency?._tag === "Ready" || residency?._tag === "Stopping"
 
 /** How the model last failed, from a rejected Load click or residency failure, with any diagnostic report kept for Details. */
-const failureOf = (model: LocalModel, commandStatus?: LocalModelCommandStatus): OwnedModel["failure"] => {
+const failureOf = (model: LocalModel, commandStatus: LocalModelCommandStatus | undefined, trUi: UiTranslator): OwnedModel["failure"] => {
   const residency = Option.getOrUndefined(localModelResidency(model))
   if (isActiveResidency(residency)) return null
   const loadFailure = commandStatus?.failures.find(failure => failure.operation === "load")
   if (loadFailure) {
-    const notice = modelCommandNotice(loadFailure)
+    const notice = modelCommandNotice(loadFailure, trUi)
     const severity = notice.severity ?? "error"
     return {
-      label: severity === "info" ? notice.title : "Couldn’t load",
+      label: severity === "info" ? notice.title : trUi("Couldn’t load"),
       summary: notice.description ? `${notice.title}. ${notice.description}` : notice.title,
       detail: Option.match(loadFailure.rejection, { onNone: () => null, onSome: rejection => rejection.message || null }),
       severity,
     }
   }
   return residency?._tag === "Failed"
-    ? { label: modelFailureLabel(residency.failure), summary: describeModelLoadFailure(residency.failure), detail: residency.failure.message || null, severity: "error" }
+    ? { label: modelFailureLabel(residency.failure, sharedUiText(trUi)), summary: describeModelLoadFailure(residency.failure, sharedUiText(trUi)), detail: residency.failure.message || null, severity: "error" }
     : null
 }
 
@@ -247,6 +248,7 @@ export const ownedModel = (
   memory: ServingMemory,
   commandStatus?: LocalModelCommandStatus,
   section: "visible" | "hidden" = "visible",
+  trUi: UiTranslator = (source, params) => translateUi("en", source, params),
 ): OwnedModel => {
   const developer = Option.getOrNull(developerOf(model))
   const assessment = assessmentOf(model)
@@ -262,9 +264,9 @@ export const ownedModel = (
   const removalFailure = commandStatus?.failures.find(({ operation }) => operation === "remove")
   const visibilityFailure = commandStatus?.failures.find(({ operation }) => operation === visibilityOperation)
   const removalNotice = removalPending ? undefined
-    : acquisition._tag === "RemoveFailed" ? modelRemovalNotice(acquisition.failure)
-    : removalFailure ? modelCommandNotice(removalFailure) : undefined
-  const visibilityNotice = visibilityFailure ? modelCommandNotice(visibilityFailure) : undefined
+    : acquisition._tag === "RemoveFailed" ? modelRemovalNotice(acquisition.failure, trUi)
+    : removalFailure ? modelCommandNotice(removalFailure, trUi) : undefined
+  const visibilityNotice = visibilityFailure ? modelCommandNotice(visibilityFailure, trUi) : undefined
   const managementNotices = [removalNotice, visibilityNotice].filter(notice => notice !== undefined)
   return {
     modelId: model.modelId,
@@ -285,10 +287,10 @@ export const ownedModel = (
     searchText: `${model.presentation.displayName} ${quant.repository ?? ""} ${quant.name}`,
     unsupported: unsupportedOf(assessment),
     assessmentFailure: model.servingState._tag === "Failed" ? (model.servingState.failure.message || "Couldn’t check how this model runs") : null,
-    failure: failureOf(model, commandStatus),
+    failure: failureOf(model, commandStatus, trUi),
     managementPending,
     managementNotices,
-    downloadFailure: model.acquisitionState._tag === "InstallFailed" || model.acquisitionState._tag === "UpdateFailed" ? modelDownloadFailureMessage(model.acquisitionState.failure) : null,
+    downloadFailure: model.acquisitionState._tag === "InstallFailed" || model.acquisitionState._tag === "UpdateFailed" ? modelDownloadFailureMessage(model.acquisitionState.failure, sharedUiText(trUi)) : null,
     activeDevices: activeDevicesLabel(model),
   }
 }

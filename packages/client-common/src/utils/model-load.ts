@@ -1,3 +1,4 @@
+import { englishPresentation, type PresentationText } from "./presentation-text"
 import type {
   LocalInferenceHardware,
   LocalModelAcquisitionState,
@@ -17,28 +18,28 @@ import { formatMemorySize } from "./format-bytes"
 export const MEMORY_SHORTAGE_TITLE = "Not enough memory right now"
 
 /** Title naming the memory domain that ran short when known. */
-export const memoryShortageTitle = (shortage: MemoryShortage): string => {
+export const memoryShortageTitle = (shortage: MemoryShortage, text: PresentationText = englishPresentation): string => {
   switch (shortage.domain) {
-    case "gpu_memory": return "Not enough GPU memory right now"
-    case "system_memory": return "Not enough system memory right now"
-    case "storage": return "Not enough storage right now"
-    default: return MEMORY_SHORTAGE_TITLE
+    case "gpu_memory": return text("Not enough GPU memory right now")
+    case "system_memory": return text("Not enough system memory right now")
+    case "storage": return text("Not enough storage right now")
+    default: return text(MEMORY_SHORTAGE_TITLE)
   }
 }
 
 /** What a memory shortage means for the user and what they can do about it. */
-export const describeMemoryShortage = (shortage: MemoryShortage): string => {
+export const describeMemoryShortage = (shortage: MemoryShortage, text: PresentationText = englishPresentation): string => {
   const required = formatMemorySize(shortage.requiredBytes, { rounding: "up" })
   const available = formatMemorySize(shortage.availableBytes)
   switch (shortage.domain) {
     case "gpu_memory":
-      return `This model needs ${required} of GPU memory (VRAM) and ${available} is available. Close other apps or services using the GPU, or choose a smaller model.`
+      return text("This model needs {required} of GPU memory (VRAM) and {available} is available. Close other apps or services using the GPU, or choose a smaller model.", { required, available })
     case "system_memory":
-      return `This model needs ${required} of system memory and ${available} is available. Quit apps you aren’t using, or choose a smaller model.`
+      return text("This model needs {required} of system memory and {available} is available. Quit apps you aren’t using, or choose a smaller model.", { required, available })
     case "storage":
-      return `This model needs ${required} of storage and ${available} is available. Free up disk space, or choose a smaller model.`
+      return text("This model needs {required} of storage and {available} is available. Free up disk space, or choose a smaller model.", { required, available })
     default:
-      return `This model needs ${required} and ${available} is available. Quit apps you aren’t using, or choose a smaller model.`
+      return text("This model needs {required} and {available} is available. Quit apps you aren’t using, or choose a smaller model.", { required, available })
   }
 }
 
@@ -54,13 +55,13 @@ const LOAD_ONLY_FAILURES: ReadonlySet<string> = new Set([
  * one a loaded model can also meet while answering (its engine exiting, the device lost) carries no phase, so it is
  * said without claiming one.
  */
-export const modelFailureLabel = (failure: ModelInstanceFailure): string =>
-  "_tag" in failure || LOAD_ONLY_FAILURES.has(failure.code) ? "Couldn’t load" : "Stopped unexpectedly"
+export const modelFailureLabel = (failure: ModelInstanceFailure, text: PresentationText = englishPresentation): string =>
+  text("_tag" in failure || LOAD_ONLY_FAILURES.has(failure.code) ? "Couldn’t load" : "Stopped unexpectedly")
 
 /** A load failure in the user's terms: a shortage is described, anything else in a sentence from its code; the service's message is diagnostic text for reports. */
-export const describeModelLoadFailure = (failure: ModelInstanceFailure): string =>
+export const describeModelLoadFailure = (failure: ModelInstanceFailure, text: PresentationText = englishPresentation): string =>
   "_tag" in failure
-    ? `${memoryShortageTitle(failure.shortage)}. ${describeMemoryShortage(failure.shortage)}`
+    ? `${memoryShortageTitle(failure.shortage, text)}. ${describeMemoryShortage(failure.shortage, text)}`
     : engineFailureSentence(failure.code)
 
 /** Whether the model was loaded and the machine running low on memory stopped it. */

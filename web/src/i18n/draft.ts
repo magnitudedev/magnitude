@@ -101,3 +101,7 @@ export function useUiText(): UiTranslator {
 export function UiText({ source, params }: { source: UiMessage; params?: MessageParams }): string {
   return useUiText()(source, params)
 }
+
+/** Adapt trusted first-party shared presentation templates; unknown text stays unchanged. */
+export const sharedUiText = (trUi: UiTranslator) => (source: string, params?: MessageParams): string =>
+  Object.hasOwn(uiKo, source) ? trUi(source as UiMessage, params) : source.replace(/\{(\w+)\}/g, (placeholder, name: string) => params?.[name] === undefined ? placeholder : String(params[name]))

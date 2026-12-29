@@ -474,7 +474,7 @@ function DownloadButton({ quant, size, disabled, start }: { quant: QuantView; si
   const status = useLocalModelDownloadStatus(quant.key, quant.repository, quant.name)
   if (status._tag === "Starting") return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{trUi("Starting…")}</Button>
   const contents = downloadContents({ drafter: null }, quant)
-  const notice = status._tag === "InstallFailed" ? { ...modelCommandNotice(status.failure), retryable: true }
+  const notice = status._tag === "InstallFailed" ? { ...modelCommandNotice(status.failure, trUi), retryable: true }
     : status._tag === "AddFailed" ? candidateErrorNotice(status.error, trUi) : undefined
   return <div className="space-y-2">
     {notice && <CandidateErrorNotice notice={notice} />}
