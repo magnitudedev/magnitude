@@ -106,6 +106,7 @@ const storedFileLabel = (file: StoredFile): string =>
  * them back in place, read from the saved blob when the output was too long to keep.
  */
 function CommandTextBlock({ block, sessionId }: { block: Extract<ContentBlock, { _tag: "text" }>; sessionId: SessionId }) {
+  const trUi = useUiText()
   const [full, setFull] = useState(false)
   const savedFile = Option.getOrUndefined(block.saved)
   const savedTruncated = savedFile !== undefined && Option.exists(savedFile.truncated, Boolean)
@@ -122,8 +123,8 @@ function CommandTextBlock({ block, sessionId }: { block: Extract<ContentBlock, {
   const collapsed = lines.length - tail.length
   const showExpand = collapsed > 0 || savedFile !== undefined
   const expandLabel = savedFile !== undefined
-    ? (savedTruncated ? "[Output truncated — show saved partial output]" : "[Output truncated — show full saved output]")
-    : `[… ${collapsed.toLocaleString()} ${collapsed === 1 ? "line" : "lines"} collapsed, show all]`
+    ? (savedTruncated ? trUi("[Output truncated — show saved partial output]") : trUi("[Output truncated — show full saved output]"))
+    : trUi(collapsed === 1 ? "[… {count} line collapsed, show all]" : "[… {count} lines collapsed, show all]", { count: collapsed.toLocaleString() })
   return (
     <pre className="chat-tool-output chat-tool-output-whole">
       {showExpand && (
@@ -132,7 +133,7 @@ function CommandTextBlock({ block, sessionId }: { block: Extract<ContentBlock, {
         </button>
       )}
       {tail.join("\n")}
-      {!showExpand && truncated && "\n[Output truncated]"}
+      {!showExpand && truncated && "\n" + trUi("[Output truncated]")}
     </pre>
   )
 }

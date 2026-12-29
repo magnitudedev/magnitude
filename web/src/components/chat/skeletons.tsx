@@ -37,7 +37,7 @@ export function ModelPickerSkeleton() {
  */
 export function ChatSkeleton({ startingService = false, stoppingService = false, existing = false }: { startingService?: boolean; stoppingService?: boolean; existing?: boolean }) {
   const trUi = useUiText()
-  const label = stoppingService ? "Stopping Magnitude…" : startingService ? "Starting Magnitude…" : "Loading chat…"
+  const label = stoppingService ? trUi("Stopping Magnitude…") : startingService ? trUi("Starting Magnitude…") : trUi("Loading chat…")
   const composer = (
     <div className="chat-column mx-auto w-full shrink-0 pb-4 pt-3">
       <div className="chat-composer rounded-xl border border-slate-300 bg-white p-3 dark:border-slate-700 dark:bg-slate-850">

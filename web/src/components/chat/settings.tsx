@@ -59,7 +59,7 @@ function Setting({
           {error ? (
             <>
               <ActionTooltip defaultOpen label={error.message} trigger={
-                <span role="img" tabIndex={0} aria-label={`Invalid ${title}`} aria-describedby={error.id}
+                <span role="img" tabIndex={0} aria-label={trUi("Invalid {title}", { title })} aria-describedby={error.id}
                   className="inline-flex size-5 cursor-help items-center justify-center rounded text-red-600 dark:text-red-400">
                   <WarningCircleIcon aria-hidden="true" className="size-4" />
                 </span>
@@ -118,7 +118,7 @@ export function ChatSettingsFields({
   const temperature = value(s.temperature) ?? defaults.temperature
   const stopError = invalid.has("stop") ? {
     id: prefix + "-stop",
-    message: s.stop.length > 16 ? "Use at most 16 sequences." : "Limit each sequence to 1,024 characters.",
+    message: s.stop.length > 16 ? trUi("Use at most 16 sequences.") : trUi("Limit each sequence to 1,024 characters."),
   } : undefined
   const numeric = (
     label: string,
@@ -138,7 +138,7 @@ export function ChatSettingsFields({
     const error = invalid.has(key) ? {
       id: prefix + "-" + key,
       message: key === "repetitionPenalty"
-        ? "Enter a value greater than 0 and at most 100."
+        ? trUi("Enter a value greater than 0 and at most 100.")
         : `Enter ${step === 1 ? "a whole number" : "a value"} from ${number(min)} to ${number(max)}.`,
     } : undefined
     return (

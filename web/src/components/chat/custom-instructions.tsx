@@ -139,7 +139,7 @@ export function CustomInstructionsRowView({
               className="inline-flex items-center gap-1 text-xs font-normal text-slate-500 dark:text-slate-400"
             >
               {status === "Saved" && <CheckIcon aria-hidden="true" className="size-3.5" />}
-              {status}
+              {trUi(status)}
             </span>
           )}
         </span>
@@ -194,6 +194,7 @@ export function CustomInstructionsRowView({
 }
 
 export function CustomInstructionsRow() {
+  const trUi = useUiText()
   const client = useAgentClient()
   const settings = useAtomValue(client.Configuration.GetChatInstructions({})).result
   const save = useAtomSet(client.Configuration.SetChatInstructions)
@@ -204,8 +205,8 @@ export function CustomInstructionsRow() {
       onSome: (error) =>
         error instanceof ServerSettingsFailed
           ? error.message
-          : "Your previous custom instructions are still in use.",
-      onNone: () => "Your previous custom instructions are still in use.",
+          : trUi("Your previous custom instructions are still in use."),
+      onNone: () => trUi("Your previous custom instructions are still in use."),
     })
     : undefined
 

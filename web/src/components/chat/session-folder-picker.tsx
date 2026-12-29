@@ -32,7 +32,7 @@ export function SessionFolderPicker({
   const folders = recentFoldersOf(recentSessions, cwd, homeDirectory, platform)
   const browse = choosePath(
     native,
-    { title: "Choose working folder", defaultPath: Option.some(cwd) },
+    { title: trUi("Choose working folder"), defaultPath: Option.some(cwd) },
     onChoose,
     () => setBrowsing(true),
   )
@@ -44,7 +44,7 @@ export function SessionFolderPicker({
           type="button"
           className="workspace-welcome-folder"
           title={fullPath}
-          aria-label={`Working folder: ${label}`}
+          aria-label={trUi("Working folder: {label}", { label })}
         >
           {label}
         </Popover.Trigger>

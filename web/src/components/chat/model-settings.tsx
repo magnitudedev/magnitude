@@ -102,7 +102,7 @@ function PerModelSettings({ onOpenModels, initialModel }: ChatSettingsProps) {
       name: nameOf(entry),
       context: contextFor(entry),
       loaded: found !== undefined && Option.exists(localModelResidency(found), (residency) => residency._tag === "Ready"),
-      note: ServingModelId.make(entry.id) in saved ? "Custom settings" : null,
+      note: ServingModelId.make(entry.id) in saved ? trUi("Custom settings") : null,
     }
   }))
   const targeted = initialModel === undefined ? undefined : models.find(entry => localFor(entry.id)?.modelId === initialModel)?.id
@@ -194,7 +194,7 @@ function ModelSettings({ model, saved, picker }: { model: InferenceModel; saved:
         {trUi("Model defaults")}
         <span role="status" className="inline-flex items-center gap-1 text-xs font-normal text-slate-500 dark:text-slate-400">
           {status === "Saved" && <CheckIcon aria-hidden="true" className="size-3.5" />}
-          {status}
+          {trUi(status)}
         </span>
       </span>}
       hint={trUi("Sampling defaults apply to Chat, the local API, and connected agents when a client doesn’t specify a value.")}

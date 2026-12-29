@@ -26,7 +26,7 @@ export function ModelSettingsPicker({ models, model, onModel }: {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") stepModelRows(event, list.current)
   }
   return <Popover.Root open={open} onOpenChange={next => { setOpen(next); if (!next) setSearch("") }}>
-    <Popover.Trigger aria-label={`Edit defaults for: ${model?.name ?? "none chosen"}`} className="model-settings-trigger">
+    <Popover.Trigger aria-label={trUi("Edit defaults for: {name}", { name: model?.name ?? trUi("none chosen") })} className="model-settings-trigger">
       {model && <NamedLogo name={model.model.name} lab={labForName(model.model.name)} className="size-3 shrink-0" />}
       <span className="min-w-0 flex-1 truncate text-left">{model?.name ?? trUi("Choose a model")}</span>
       <CaretDownIcon aria-hidden="true" className="size-4 shrink-0 text-slate-500 dark:text-slate-400" />

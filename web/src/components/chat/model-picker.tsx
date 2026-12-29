@@ -1,4 +1,4 @@
-import { useUiText } from "../../i18n/draft"
+import { useUiText, translateUi, sharedUiText, type UiTranslator } from "../../i18n/draft"
 import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react"
 import { Option } from "effect"
 import { Popover } from "@base-ui/react/popover"
@@ -64,12 +64,12 @@ export function ModelSearch({ inputRef, value, onChange, onPickFirst }: {
 }
 
 /** What the trigger says after the model's name: its thinking level, or nothing for a model without thinking. */
-export const thinkingSuffix = (model: InferenceModel | undefined, selected: Option.Option<ResponseReasoningEffort>) => {
+export const thinkingSuffix = (model: InferenceModel | undefined, selected: Option.Option<ResponseReasoningEffort>, trUi: UiTranslator = (source, params) => translateUi("en", source, params)) => {
   const levels = reasoningLevels(model)
   if (levels.length === 0) return null
   const effort = Option.getOrUndefined(reasoningEffortFor(model, selected))
   const label = levels.find(level => level.value === effort)?.label ?? levels[0]!.label
-  return label === "Off" ? "Thinking off" : label
+  return label === "Off" ? trUi("Thinking off") : sharedUiText(trUi)(label)
 }
 
 /** One model row inside the picker's listbox. */
@@ -138,7 +138,7 @@ export function ModelPicker({ models, model, name, disabled, selected, onModel, 
   }, [open, order])
   const levels = reasoningLevels(model)
   const effort = Option.getOrUndefined(reasoningEffortFor(model, selected))
-  const suffix = thinkingSuffix(model, selected)
+  const suffix = thinkingSuffix(model, selected, trUi)
   const step = (by: number) => {
     const index = levels.findIndex(level => level.value === effort)
     const next = levels[Math.min(levels.length - 1, Math.max(0, index + by))]
@@ -162,7 +162,7 @@ export function ModelPicker({ models, model, name, disabled, selected, onModel, 
     if (event.key === "ArrowDown" || event.key === "ArrowUp") stepModelRows(event, list.current)
   }
   return <Popover.Root open={open} onOpenChange={next => { setOpen(next); if (!next) setSearch("") }}>
-    <Popover.Trigger disabled={disabled || models.length === 0} aria-label={`Model and thinking: ${name}${suffix ? `, ${suffix}` : ""}`}
+    <Popover.Trigger disabled={disabled || models.length === 0} aria-label={trUi("Model and thinking: {name}{suffix}", { name, suffix: suffix ? ", " + suffix : "" })}
       className="model-picker-trigger">
       {model && <NamedLogo name={model.name} lab={labForName(model.name)} className="size-3 shrink-0" />}
       <span className="truncate">{name}</span>
@@ -175,7 +175,7 @@ export function ModelPicker({ models, model, name, disabled, selected, onModel, 
             <span>{trUi("Thinking")}</span>
             <div role="radiogroup" aria-label={trUi("Thinking level")} className="model-picker-levels">
               {levels.map(level => <button key={level.value} type="button" role="radio" disabled={disabled} aria-checked={level.value === effort}
-                onClick={() => { if (level.value !== effort) onEffort(level.value) }}>{level.label}</button>)}
+                onClick={() => { if (level.value !== effort) onEffort(level.value) }}>{sharedUiText(trUi)(level.label)}</button>)}
             </div>
           </div>}
           <ModelSearch inputRef={searchBox} value={search} onChange={setSearch} onPickFirst={() => { if (shown[0]) pick(shown[0].model) }} />

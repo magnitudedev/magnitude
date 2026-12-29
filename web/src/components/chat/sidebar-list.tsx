@@ -110,7 +110,7 @@ function Row({ session, hidden, current, reading, open }: { session: RecentChat;
       )}
       {editing === null && (
         <Popover.Root open={menu} onOpenChange={setMenu}>
-          <Popover.Trigger aria-label={`Options for ${session.title}`} className="chat-list-more">
+          <Popover.Trigger aria-label={trUi("Options for {title}", { title: session.title })} className="chat-list-more">
             <DotsThreeIcon weight="bold" />
           </Popover.Trigger>
           <Popover.Portal>
@@ -131,7 +131,7 @@ function Row({ session, hidden, current, reading, open }: { session: RecentChat;
         open={confirming}
         onOpenChange={setConfirming}
         title={trUi("Delete this chat?")}
-        description={`“${session.title}” and its messages will be deleted. Files the agent changed stay as they are.`}
+        description={trUi("“{title}” and its messages will be deleted. Files the agent changed stay as they are.", { title: session.title })}
         confirmLabel={trUi("Delete")}
         destructive
         onConfirm={() => {
@@ -170,7 +170,7 @@ function ChatList({ page, navigate, onNavigate, covered }: { page: MainPage; cov
     if (query || value?.trim()) list.current?.scrollTo(0, 0)
   }
   const searching = search !== null
-  const label = searching ? "Close search" : "Search recent chats"
+  const label = searching ? trUi("Close search") : trUi("Search recent chats")
   const header = (
     <div className="workspace-caption">
       {searching ? (
@@ -355,11 +355,11 @@ function GroupedChatList({ header, sessions, query, active, focused, hasMore, lo
                   <CircleNotchIcon role="img" aria-label={trUi("In progress")} size={13} weight="bold" className="shrink-0 text-[var(--quiet)] motion-safe:animate-spin" />
                 )}
               </button>
-              <ActionTooltip label={`New chat in ${group.label}`} side="right" trigger={
+              <ActionTooltip label={trUi("New chat in {group}", { group: group.label })} side="right" trigger={
                 <button
                   type="button"
                   className="chat-folder-new"
-                  aria-label={`New chat in ${group.label}`}
+                  aria-label={trUi("New chat in {group}", { group: group.label })}
                   onClick={() => startInFolder(group.cwd)}
                 >
                   <PlusIcon size={13} weight="bold" />
