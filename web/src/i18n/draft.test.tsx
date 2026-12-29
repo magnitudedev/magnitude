@@ -114,3 +114,14 @@ describe("Korean presentation catalog", () => {
     }
   })
 })
+
+it("localizes upload limits without changing user filenames or acceptance rules", async () => {
+  const { i18n } = await setup(["ko-KR"])
+  const { uploadProblem } = await import("@magnitudedev/client-common")
+  const { Option } = await import("effect")
+  const tr = i18n.sharedUiText((source, params) => i18n.translateUi("ko", source, params))
+  const name = "huge {literal}.png"
+  expect(uploadProblem([], { name, size: 9 * 1024 * 1024, image: true }, tr))
+    .toEqual(Option.some(name + "의 크기가 이미지 최대 용량인 8 MB를 초과하여 첨부하지 않았습니다."))
+  expect(uploadProblem([], { name, size: 10, image: true }, tr)).toEqual(Option.none())
+})

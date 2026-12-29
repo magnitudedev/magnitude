@@ -292,7 +292,7 @@ function ChatView({
   const canSend = draftSendable(draft) && request !== null && !visionBlocked && !submitting && !sendState.waiting && (!id || !!view)
   const submit = async () => {
     if (visionBlocked) {
-      setNotice("This model cannot view images. Choose a vision model or remove the attached image.")
+      setNotice(trUi("This model cannot view images. Choose a vision model or remove the attached image."))
       return
     }
     if (!canSend || !request) return
@@ -318,7 +318,7 @@ function ChatView({
           clearLastFolder()
           invalidFolder = true
         }
-        throw new Error(errorText(Result.fromExit(exit)) ?? "Could not send message.")
+        throw new Error(errorText(Result.fromExit(exit)) ?? trUi("Could not send message."))
       }
       if (!id) {
         setDraft(latest => ({ ...latest, settings: emptyDraft.settings }))
@@ -414,7 +414,7 @@ function ChatView({
     const note = [
       view && Option.isSome(view.model) && view.model.value !== m.id && view.transcript.entries.length > 0 ? `Re-reads ${number(view.context.used)} tokens` : null,
       view !== null && m.context_length > 0 && view.context.used > m.context_length * 0.85 ? "will compact" : null,
-      m.id in saved ? "Custom settings" : null,
+      m.id in saved ? trUi("Custom settings") : null,
     ].filter(Boolean).join(" · ") || null
     return {
       model: m,
@@ -524,7 +524,7 @@ function ChatView({
                   disabled={changing}
                   models={pickerModels}
                   model={model}
-                  name={model ? nameOf(model) : modelId ? "Model unavailable" : "Select model"}
+                  name={model ? nameOf(model) : modelId ? trUi("Model unavailable") : trUi("Select model")}
                   selected={selected}
                   onModel={(m) => patch({ field: "model", model: ServingModelId.make(m.id), reasoningEffort: chatStartingSettings(m, saved).reasoningEffort })}
                   onEffort={(next) => patch({ field: "reasoningEffort", reasoningEffort: next })}

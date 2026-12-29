@@ -51,6 +51,7 @@ export const userPartLabel = (part: Exclude<UserPart, { _tag: "text" }>): string
 }
 
 export function SavedFileChip({ file, onOpen, onRemove }: { file: StoredFile; onOpen?: () => void; onRemove?: () => void }) {
+  const trUi = useUiText()
   const Icon = file.mediaType.startsWith("image/") ? ImageIcon : FileIcon
   const label = storedFileLabel(file)
   return (
@@ -59,7 +60,7 @@ export function SavedFileChip({ file, onOpen, onRemove }: { file: StoredFile; on
         <Icon aria-hidden="true" />
         <span className="truncate">{label}</span>
       </button>
-      {onRemove && <button type="button" aria-label={`Remove ${label}`} className="chat-chip-remove" onClick={onRemove}>×</button>}
+      {onRemove && <button type="button" aria-label={trUi("Remove {name}", { name: label })} className="chat-chip-remove" onClick={onRemove}>×</button>}
     </span>
   )
 }
@@ -130,7 +131,7 @@ function ThoughtRow({ thought, active }: { thought: Extract<BlockItem, { _tag: "
 }
 
 /** Measure the whole interval, including gaps between calls, without counting parallel work twice. */
-function workedFor(items: readonly BlockItem[]) {
+function workedFor(items: readonly BlockItem[], trUi: UiTranslator) {
   let start = Infinity
   let end = -Infinity
   for (const item of items) {
@@ -139,7 +140,7 @@ function workedFor(items: readonly BlockItem[]) {
     if (from !== undefined) start = Math.min(start, from)
     if (to !== undefined) end = Math.max(end, to)
   }
-  return start > end ? "Activity" : "Worked for " + (end - start < 1000 ? "<1s" : duration(end - start))
+  return start > end ? trUi("Activity") : trUi("Worked for {duration}", { duration: end - start < 1000 ? "<1s" : duration(end - start) })
 }
 
 /** Keep one disclosure mounted as the latest step changes. Commands and output live inside it. */
@@ -156,6 +157,7 @@ export function ActivityRow({
   actions: TranscriptActions
   initialOpen?: boolean
 }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(initialOpen)
   const tailFor = (callId: string) => Option.match(live.toolOutput, { onNone: () => undefined, onSome: (output) => output.callId === callId ? output.tail : undefined })
   const single = item.items.length === 1 ? item.items[0] : undefined
@@ -180,10 +182,10 @@ export function ActivityRow({
   const stopped = item.calls.some((call) => Option.isSome(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted"))
   const status = running
     ? latest._tag === "thought" ? <ThinkingFor started={latest.started} />
-      : latestLine?.tone === "error" ? "Working"
-      : latestLine?.kind === "shell" ? "Running command"
+      : latestLine?.tone === "error" ? trUi("Working")
+      : latestLine?.kind === "shell" ? trUi("Running command")
       : [latestLine?.label, latestLine && Option.getOrUndefined(latestLine.target)].filter(Boolean).join(" ")
-    : item.calls.length === 0 ? activitySummary(item) : workedFor(item.items)
+    : item.calls.length === 0 ? activitySummary(item) : workedFor(item.items, trUi)
   return (
     <div className="workspace-activity">
       <div className="workspace-activity-row" data-tone={running ? "running" : stopped ? "stopped" : "done"}>

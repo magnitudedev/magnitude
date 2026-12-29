@@ -1,4 +1,4 @@
-import { useUiText } from "../../i18n/draft"
+import { useUiText, sharedUiText } from "../../i18n/draft"
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { Option } from "effect"
@@ -75,18 +75,19 @@ const mentionAt = (text: string, caret: number, taken: ReadonlyArray<RawMentionO
 }
 
 export function ContextRing({ context, compacting }: { context: ContextUsage; compacting: boolean }) {
+  const trUi = useUiText()
   const limit = Option.getOrUndefined(context.limit)
   const fraction = limit ? Math.min(1, context.used / limit) : 0
   const radius = 7
   const circumference = 2 * Math.PI * radius
   const label = limit
-    ? `${contextLabel(context.used)} of ${contextLabel(limit)}${compacting ? " · compacting" : ""}`
+    ? trUi("{used} of {limit}{detail}", { used: contextLabel(context.used), limit: contextLabel(limit), detail: compacting ? trUi(" · compacting") : "" })
     : contextLabel(context.used)
   return (
     <ActionTooltip
       label={label}
       trigger={
-        <span role="img" aria-label={`Context used: ${label}`} className="chat-context-ring" data-compacting={compacting}>
+        <span role="img" aria-label={trUi("Context used: {label}", { label })} className="chat-context-ring" data-compacting={compacting}>
           <svg viewBox="0 0 18 18" width="18" height="18">
             <circle cx="9" cy="9" r={radius} className="chat-context-track" />
             <circle
@@ -120,7 +121,7 @@ function PendingRow({
   const acting = state === "withdrawing" || (state === "sending" && running)
   const rawText = userPartsText(message.parts)
   const fileCount = message.parts.filter((part) => part._tag === "file").length
-  const text = rawText.length > 0 ? rawText : fileCount > 0 ? `${fileCount} attachment${fileCount === 1 ? "" : "s"}` : ""
+  const text = rawText.length > 0 ? rawText : fileCount > 0 ? trUi(fileCount === 1 ? "{count} attachment" : "{count} attachments", { count: fileCount }) : ""
   return (
     <div className="chat-pending-row">
       <span className="chat-pending-text" title={rawText}>{text.replace(/\s+/g, " ")}</span>
@@ -224,14 +225,14 @@ export function Composer({
   const addFiles = async (list: FileList | ReadonlyArray<File>, pasted = false) => {
     const added: Array<PendingUpload> = []
     for (const file of [...list]) {
-      const problem = uploadProblem([...latest.current.uploads, ...added], { name: pasted ? "The pasted image" : file.name, size: file.size, image: isViewableImageMediaType(file.type) })
+      const problem = uploadProblem([...latest.current.uploads, ...added], { name: pasted ? trUi("The pasted image") : file.name, size: file.size, image: isViewableImageMediaType(file.type) }, sharedUiText(trUi))
       if (Option.isSome(problem)) {
         notify(problem.value)
         continue
       }
       // A dropped folder arrives as a File that cannot be read; the files beside it are still added.
       const upload = await fileToUpload(file, pasted).catch(() => undefined)
-      if (upload === undefined) notify(`${file.name} could not be added. To include a folder, use + and choose it.`)
+      if (upload === undefined) notify(trUi("{name} could not be added. To include a folder, use + and choose it.", { name: file.name }))
       else added.push(upload)
     }
     if (added.length > 0) setDraft({ ...latest.current, uploads: [...latest.current.uploads, ...added] })
@@ -378,9 +379,9 @@ export function Composer({
                     onNone: () => <FileIcon aria-hidden="true" />,
                     onSome: (url) => <img src={url} alt="" className="chat-chip-thumb" />,
                   })}
-                  <span className="truncate">{upload.name}</span>
+                  <span className="truncate">{upload.upload.type === "raw_image_clipboard" ? trUi("Pasted image") : upload.name}</span>
                 </span>
-                <button type="button" aria-label={`Remove ${upload.name}`} className="chat-chip-remove" onClick={() => setDraft({ ...draft, uploads: draft.uploads.filter((item) => item.key !== upload.key) })}>×</button>
+                <button type="button" aria-label={trUi("Remove {name}", { name: upload.upload.type === "raw_image_clipboard" ? trUi("Pasted image") : upload.name })} className="chat-chip-remove" onClick={() => setDraft({ ...draft, uploads: draft.uploads.filter((item) => item.key !== upload.key) })}>×</button>
               </span>
             ))}
           </div>
@@ -458,7 +459,7 @@ export function Composer({
               const replaced = event.currentTarget.selectionEnd - event.currentTarget.selectionStart
               if (draft.text.length - replaced + pasted.length > MESSAGE_CHARS) {
                 event.preventDefault()
-                notify("That text is too long to paste into a message. Save it to a file and attach the file instead.")
+                notify(trUi("That text is too long to paste into a message. Save it to a file and attach the file instead."))
                 return
               }
               if (pasted.length > 0) return
@@ -589,7 +590,7 @@ function AddMenu({ cwd, onSkill, onFiles, onFolder, onUpload, input }: { cwd: st
     changeOpen(false)
     onUpload()
   }
-  const browseFolder = choosePath(native, { title: "Add a folder", defaultPath: Option.some(cwd) }, onFolder, () => setBrowsing(true))
+  const browseFolder = choosePath(native, { title: trUi("Add a folder"), defaultPath: Option.some(cwd) }, onFolder, () => setBrowsing(true))
   const chooseFolder = () => {
     changeOpen(false)
     browseFolder()

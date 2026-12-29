@@ -1,3 +1,4 @@
+import { englishPresentation, type PresentationText } from "../utils/presentation-text"
 import { Atom } from "@effect-atom/atom-react"
 import { Effect, Option, Schema } from "effect"
 import {
@@ -41,12 +42,13 @@ const uploadBytes = (pending: PendingUpload) => Math.floor((pending.upload.data.
 export const uploadProblem = (
   current: ReadonlyArray<PendingUpload>,
   file: { readonly name: string; readonly size: number; readonly image: boolean },
+  text: PresentationText = englishPresentation,
 ): Option.Option<string> => {
-  if (current.length >= MAX_MESSAGE_UPLOAD_COUNT) return Option.some(`A message can carry up to ${MAX_MESSAGE_UPLOAD_COUNT} files, so ${file.name} was not attached.`)
+  if (current.length >= MAX_MESSAGE_UPLOAD_COUNT) return Option.some(text("A message can carry up to {count} files, so {name} was not attached.", { count: MAX_MESSAGE_UPLOAD_COUNT, name: file.name }))
   const limit = file.image ? MAX_IMAGE_FILE_UPLOAD_BYTES : MAX_FILE_UPLOAD_BYTES
-  if (file.size > limit) return Option.some(`${file.name} is larger than ${megabytes(limit)}, the most ${file.image ? "an image" : "a file"} can be, so it was not attached.`)
+  if (file.size > limit) return Option.some(text(file.image ? "{name} is larger than {limit}, the most an image can be, so it was not attached." : "{name} is larger than {limit}, the most a file can be, so it was not attached.", { name: file.name, limit: megabytes(limit) }))
   if (current.reduce((sum, pending) => sum + uploadBytes(pending), 0) + file.size > MAX_MESSAGE_UPLOAD_BYTES) {
-    return Option.some(`Attachments to one message can total up to ${megabytes(MAX_MESSAGE_UPLOAD_BYTES)}, so ${file.name} was not attached.`)
+    return Option.some(text("Attachments to one message can total up to {limit}, so {name} was not attached.", { limit: megabytes(MAX_MESSAGE_UPLOAD_BYTES), name: file.name }))
   }
   return Option.none()
 }
