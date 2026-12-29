@@ -235,6 +235,20 @@ impl MongrelKvConfig {
                 "MongrelKV startup policy strings must not contain NUL bytes".into(),
             ));
         }
+        for dir in &self.allowed_page_dirs {
+            let meta = std::fs::symlink_metadata(dir).map_err(|e| {
+                MongrelKvError::Security(format!(
+                    "--enable-mongrel-kv-dir '{}' is unavailable: {e}",
+                    dir.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(MongrelKvError::Security(format!(
+                    "--enable-mongrel-kv-dir '{}' must be a real non-symlink directory",
+                    dir.display()
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -500,6 +514,11 @@ pub fn load_and_verify_page(
                 )));
             }
             let page = Qwen4StatePage::decode(&page_bytes)?;
+            if page.header.enable_thinking != 0 {
+                return Err(MongrelKvError::Security(
+                    "MHSP header enable_thinking != 0 is forbidden (fail-closed)".into(),
+                ));
+            }
             let n = page.envelope.n_pos;
             (n, FORMAT_TAG_MHSP, None, Some(page.envelope))
         }
@@ -1584,6 +1603,11 @@ fn stage_mhsp_hydration(
         ));
     }
     let page = Qwen4StatePage::decode(&payload.page_bytes)?;
+    if page.header.enable_thinking != 0 {
+        return Err(MongrelKvError::Security(
+            "MHSP header enable_thinking != 0 is forbidden (fail-closed)".into(),
+        ));
+    }
     let n_pos = page.envelope.n_pos as usize;
     if page.envelope.n_pos != payload.n_tokens {
         return Err(MongrelKvError::Security(format!(
@@ -1623,6 +1647,7 @@ fn stage_mhsp_hydration(
     let mut plane_writes = Vec::new();
     let mut hydrated_layers = Vec::new();
     let mut seen_layer_ids = BTreeSet::new();
+    let mut seen_mtp = false;
 
     // Stage QSA attention KV and optional indexer state, tracking per-domain Token coverage.
     let mut qsa_covered_by_domain: Vec<BTreeSet<LayerRef>> =
@@ -1837,6 +1862,12 @@ fn stage_mhsp_hydration(
                 hydrated_layers.push(row.layer_id);
             }
             MHSP_LAYER_TYPE_MTP => {
+                if seen_mtp {
+                    return Err(MongrelKvError::Validation(
+                        "duplicate MTP layer row in MHSP page".into(),
+                    ));
+                }
+                seen_mtp = true;
                 // MTP layer row validated by decode; target store holds decoder layers only.
             }
             other => {

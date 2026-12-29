@@ -1753,6 +1753,54 @@ fn security_filesystem_confinement_symlinks_fifo_and_cache_salt_isolation() {
         "policy flags without --enable-mongrel-kv-dir or --allow-mongrel-kv-inline must fail closed"
     );
 
+    #[cfg(unix)]
+    {
+        let dir_link = root.join("allowed_dir_link");
+        std::os::unix::fs::symlink(&allowed, &dir_link).unwrap();
+        let mut sym_cfg = MongrelKvConfig::disabled();
+        sym_cfg.allowed_page_dirs.push(dir_link);
+        assert!(
+            matches!(
+                sym_cfg.validate_startup_policy(),
+                Err(MongrelKvError::Security(_))
+            ),
+            "symlink --enable-mongrel-kv-dir root must fail closed at startup"
+        );
+    }
+
+    // MHSP binary header enable_thinking != 0 must fail closed.
+    {
+        let mut mhsp_bytes = std::fs::read(dir.join("positive/mhsp_v1.mhsp")).unwrap();
+        mhsp_bytes[226] = 1;
+        let mut inline_cfg = MongrelKvConfig::disabled();
+        inline_cfg.allow_inline_pages = true;
+        let res = load_and_verify_page(
+            &inline_cfg,
+            &PageLoadRequest {
+                source: PageSourceInput::InlineBytes {
+                    page_bytes: &mhsp_bytes,
+                    manifest_json: None,
+                    raw_bytes: None,
+                },
+                tenant_id: "mhsp-think",
+                pos_offset: 0,
+                captured_token_origin: None,
+                expected_crc32: None,
+                expected_sha256: None,
+                request_system_prompt_sha256: None,
+                request_base_fingerprint: None,
+                enable_thinking: false,
+            },
+        );
+        assert!(
+            matches!(
+                res,
+                Err(MongrelKvError::Security(_) | MongrelKvError::Validation(_))
+            ),
+            "MHSP header enable_thinking=1 must fail closed, got {res:?}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&root);
 }
 

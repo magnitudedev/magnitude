@@ -2182,27 +2182,34 @@ impl<F: ProgramFamily> Service<F> {
                 "only a fresh generation can be admitted".into(),
             ));
         }
-        let (reuse, mut cache_points, user_branch) = match retention {
-            PrefixRetention::Transient => (PrefixReuse::Transient, Vec::new(), None),
-            PrefixRetention::Retain {
-                cache_points,
-                user_branch,
-                partition,
-            } => {
-                // Defense-in-depth (spec/SECURITY.md §5): escape any standard request's
-                // partition starting with "mongrelkv:", while MongrelKV requests pin their
-                // unforgeable cryptographic isolation salt.
-                let safe_partition = match &mongrel_kv {
-                    Some(payload) => Some(payload.isolation_salt.clone()),
-                    None => magnitude_state::mongrelkv::sanitize_standard_cache_salt(partition),
-                };
-                (
-                    PrefixReuse::Reusable {
-                        partition: safe_partition.map(Arc::from),
-                    },
+        let (reuse, mut cache_points, user_branch) = if mongrel_kv.is_some() {
+            // Hydrated MongrelKV sequences shift logical positions by `n_tokens`,
+            // which cannot be indexed by unshifted `PrefixPath` retention without
+            // failing `exact_boundary`; keep them strictly transient and isolated
+            // (`spec/SECURITY.md` §5) while still permitting exact `pos_offset > 0`
+            // warmed system-prompt reuse inside `make_resident`.
+            (PrefixReuse::Transient, Vec::new(), None)
+        } else {
+            match retention {
+                PrefixRetention::Transient => (PrefixReuse::Transient, Vec::new(), None),
+                PrefixRetention::Retain {
                     cache_points,
                     user_branch,
-                )
+                    partition,
+                } => {
+                    // Defense-in-depth (spec/SECURITY.md §5): escape any standard request's
+                    // partition starting with "mongrelkv:" so untrusted callers cannot
+                    // collide with reserved MongrelKV namespaces.
+                    let safe_partition =
+                        magnitude_state::mongrelkv::sanitize_standard_cache_salt(partition);
+                    (
+                        PrefixReuse::Reusable {
+                            partition: safe_partition.map(Arc::from),
+                        },
+                        cache_points,
+                        user_branch,
+                    )
+                }
             }
         };
         let prefix_cache = matches!(reuse, PrefixReuse::Reusable { .. });
@@ -3966,55 +3973,43 @@ impl<F: ProgramFamily> Service<F> {
                         }),
                     false => None,
                 };
-                // Determine whether MongrelKV hydration is needed or already satisfied by an
-                // isolated prefix-cache hit covering `[0, pos_offset + n_tokens)`.
+                // Hydrated MongrelKV requests always inject the verified page atomically.
+                // When `pos_offset == 0`, start fresh (never reusing text prefix cache).
+                // When `pos_offset > 0`, `[0, pos_offset)` may reuse a standard warmed
+                // system-prompt prefix before appending the isolated MongrelKV page
+                // (`spec/SECURITY.md` §5).
                 let mut inject_payload: Option<&magnitude_state::mongrelkv::VerifiedMongrelKvPayload> =
                     None;
                 if let Some(ref payload) = mongrel_kv {
-                    let target_end = (payload.pos_offset as usize)
-                        .saturating_add(payload.n_tokens as usize);
-                    let already_covered = matched
-                        .as_ref()
-                        .is_some_and(|(opened, _)| opened.position >= target_end);
-                    if !already_covered {
-                        // When `pos_offset > 0`, `[0, pos_offset)` may reuse a standard warmed
-                        // system-prompt prefix before appending the isolated MongrelKV page
-                        // (spec/SECURITY.md §5).
-                        if payload.pos_offset > 0
-                            && matched
-                                .as_ref()
-                                .is_none_or(|(opened, _)| opened.position != payload.pos_offset as usize)
-                        {
-                            let std_path = PrefixPath::new(
-                                None,
-                                generation.prompt(),
-                                generation.generated(),
-                                generation.layout(),
-                                generation.coordinates(),
-                                generation.method_choice(),
-                            );
-                            let warmed = this
-                                .prefix_cache
-                                .borrow_mut()
-                                .lookup(std_path, (payload.pos_offset as usize).saturating_add(1))
-                                .map_err(invariant("prefix cache"))?
-                                .filter(|hit| hit.position() == payload.pos_offset as usize)
-                                .map(|hit| {
-                                    (
-                                        OpenedPrefix {
-                                            id: hit.id(),
-                                            position: hit.position(),
-                                            method: hit.method().clone(),
-                                        },
-                                        std::rc::Rc::clone(hit.state()),
-                                    )
-                                });
-                            matched = warmed;
-                        } else if payload.pos_offset == 0 {
-                            matched = None;
-                        }
-                        inject_payload = Some(payload);
+                    if payload.pos_offset > 0 {
+                        let std_path = PrefixPath::new(
+                            None,
+                            generation.prompt(),
+                            generation.generated(),
+                            generation.layout(),
+                            generation.coordinates(),
+                            generation.method_choice(),
+                        );
+                        matched = this
+                            .prefix_cache
+                            .borrow_mut()
+                            .lookup(std_path, (payload.pos_offset as usize).saturating_add(1))
+                            .map_err(invariant("prefix cache"))?
+                            .filter(|hit| hit.position() == payload.pos_offset as usize)
+                            .map(|hit| {
+                                (
+                                    OpenedPrefix {
+                                        id: hit.id(),
+                                        position: hit.position(),
+                                        method: hit.method().clone(),
+                                    },
+                                    std::rc::Rc::clone(hit.state()),
+                                )
+                            });
+                    } else {
+                        matched = None;
                     }
+                    inject_payload = Some(payload);
                 }
                 this.sync_pinned_prefixes(None);
                 {

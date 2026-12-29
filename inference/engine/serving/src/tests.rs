@@ -5313,6 +5313,60 @@ mod issue_520_qwen_vision_http {
                         "messages": [{"role": "user", "content": "q"}]
                     }),
                 ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "reasoning": {},
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/responses",
+                    json!({
+                        "model": "test-model",
+                        "input": "q",
+                        "reasoning": {},
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "clear_thinking": false },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "reasoning": {} },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "effort_name": "high" },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "reasoning_budget_tokens": 128 },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
             ];
             for (idx, (endpoint, body)) in thinking_bypasses.into_iter().enumerate() {
                 let r = send(make_inline_app(), endpoint, &[], body).await;

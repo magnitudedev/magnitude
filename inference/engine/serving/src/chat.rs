@@ -1180,6 +1180,10 @@ pub(crate) fn finalize_request_with_config(
     mongrel_kv_config: &magnitude_engine::mongrelkv::MongrelKvConfig,
 ) -> Result<PreparedGenerationRequest, ApiError> {
     let explicit_thinking = validated.enable_thinking == Some(true);
+    let raw_empty_reasoning = validated
+        .reasoning
+        .as_ref()
+        .is_some_and(|r| r.effort.is_none() && r.enabled.is_none() && r.max_tokens.is_none());
     let raw_has_budget = validated.thinking_budget_tokens.is_some()
         || validated
             .reasoning
@@ -1196,6 +1200,7 @@ pub(crate) fn finalize_request_with_config(
         &mut validated.template_args,
     )?;
     let thinking_enabled = explicit_thinking
+        || raw_empty_reasoning
         || raw_has_budget
         || raw_template_enables
         || budget.is_some()

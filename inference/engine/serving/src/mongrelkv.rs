@@ -105,15 +105,23 @@ pub(crate) fn template_args_enable_thinking(
             "enable_thinking" | "thinking" => match value {
                 Value::Bool(false) | Value::Null => {}
                 Value::Object(map) => {
-                    let is_disabled = map
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| t.eq_ignore_ascii_case("disabled"))
+                    let only_known_keys = map
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "type" | "budget_tokens"));
+                    let is_disabled = only_known_keys
+                        && map
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("disabled"))
                         && map.get("budget_tokens").is_none_or(Value::is_null);
                     if !is_disabled {
                         return true;
                     }
                 }
+                _ => return true,
+            },
+            "clear_thinking" => match value {
+                Value::Bool(true) | Value::Null => {}
                 _ => return true,
             },
             "thinking_mode" => match value {
@@ -125,7 +133,7 @@ pub(crate) fn template_args_enable_thinking(
                     ) => {}
                 _ => return true,
             },
-            "reasoning_effort" | "effort" => match value {
+            "reasoning_effort" | "effort" | "effort_name" => match value {
                 Value::Null => {}
                 Value::String(s)
                     if matches!(
@@ -136,8 +144,11 @@ pub(crate) fn template_args_enable_thinking(
             },
             "thinking_budget"
             | "thinking_budget_tokens"
+            | "thinking_token_budget"
             | "max_thinking_tokens"
             | "reasoning_budget"
+            | "reasoning_budget_tokens"
+            | "reasoning_max_tokens"
             | "budget_tokens" => {
                 if !value.is_null() {
                     return true;
@@ -173,6 +184,17 @@ pub(crate) fn template_args_enable_thinking(
             "reasoning" => match value {
                 Value::Bool(false) | Value::Null => {}
                 Value::Object(map) => {
+                    if map.is_empty() {
+                        return true;
+                    }
+                    if !map.keys().all(|k| {
+                        matches!(
+                            k.as_str(),
+                            "effort" | "enabled" | "max_tokens" | "budget_tokens" | "summary"
+                        )
+                    }) {
+                        return true;
+                    }
                     if map.get("max_tokens").is_some_and(|v| !v.is_null())
                         || map.get("budget_tokens").is_some_and(|v| !v.is_null())
                         || map.get("summary").is_some_and(|v| !v.is_null())
