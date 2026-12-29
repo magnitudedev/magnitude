@@ -727,19 +727,67 @@ fn is_sharded_state_pressure_error(err: &str) -> bool {
         || err.contains("allocate sharded")
 }
 
+/// Returns `true` when an unrecovered sharded error indicates a per-request
+/// KV/recurrent/drafter state capacity refusal (distinct from transient
+/// workspace/staging/admission VRAM pressure).
+fn is_sharded_kv_state_capacity_error(err: &str) -> bool {
+    err.contains("mesh KV provision:")
+        || err.contains("mesh tail relocation provision:")
+        || err.contains("state capacity requires")
+        || err.contains("provision sharded drafter head state")
+}
+
+/// Returns `true` when a non-OOM sharded error came from a GPU driver,
+/// collective transport, or device execution fault rather than bad client input.
+fn is_sharded_device_execution_error(err: &str) -> bool {
+    err.contains("CUDA ")
+        || err.contains("CUDA_ERROR_")
+        || err.contains("cuda:")
+        || err.contains("cuMemcpy")
+        || err.contains("cuStream")
+        || err.contains("cuEvent")
+        || err.contains("cuGraph")
+        || err.contains("cuLaunch")
+        || err.contains("cuModule")
+        || err.contains("cuMem")
+        || err.contains("Vulkan ")
+        || err.contains("VK_ERROR_")
+        || err.contains("driver error")
+        || err.contains("device lost")
+        || err.contains("GPU fault")
+        || err.contains("collective ")
+}
+
 /// Map an unrecovered sharded execution error to the typed scheduler
-/// [`RequestError`] variant so VRAM / state capacity exhaustion surfaces as a
-/// retryable 503 (`InsufficientMemory` / `Overloaded`) rather than a client
-/// `400 invalid_request_error`.
-fn classify_sharded_request_error(err: String) -> RequestError {
+/// [`RequestError`] variant:
+/// - Solo exhausted KV/state capacity refusal with `required > 0` maps to
+///   [`RequestError::ContextExceedsMemory`] (non-retryable);
+/// - VRAM / allocation / state pressure refusals map to
+///   [`RequestError::Capacity`] on [`ResourceKind::DeviceMemory`] (which
+///   always surfaces as `InsufficientMemory`, never `Overloaded`);
+/// - Non-OOM CUDA / driver / GPU / collective execution faults map to
+///   [`RequestError::Device`];
+/// - True request-input validation failures map to [`RequestError::Input`].
+fn classify_sharded_request_error(err: String, solo_exhausted: bool) -> RequestError {
     if is_sharded_state_pressure_error(&err) {
         let required =
             magnitude_executor::mesh::sharded::extract_refused_allocation_bytes(&err).unwrap_or(0);
+        let available =
+            magnitude_executor::mesh::sharded::extract_refused_allocation_available_bytes(&err)
+                .unwrap_or(0);
+        if solo_exhausted && required > 0 && is_sharded_kv_state_capacity_error(&err) {
+            return RequestError::ContextExceedsMemory {
+                required,
+                available,
+            };
+        }
         RequestError::Capacity(ServiceCapacityError {
             resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
             required,
-            available: 0,
+            available,
         })
+    } else if is_sharded_device_execution_error(&err) {
+        RequestError::Device(magnitude_executor::DeviceError::Execution(err))
     } else {
         RequestError::Input(err)
     }
@@ -2048,7 +2096,16 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         if self.is_executor_quarantined() {
             return Err(self.quarantine_unload(Some(req), err));
         }
-        req.sender.fail(classify_sharded_request_error(err));
+        tracing::warn!(
+            request = req.id.0,
+            active_others = self.active.len(),
+            prefix_cache_entries = self.prefix_cache.len(),
+            error = %err,
+            "sharded active request failed"
+        );
+        let solo_exhausted = self.active.is_empty() && self.prefix_cache.len() == 0;
+        req.sender
+            .fail(classify_sharded_request_error(err, solo_exhausted));
         retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
         if self.active.is_empty() && self.prefix_cache.len() == 0 {
             if let Some(executor) = self.executor.as_mut() {
@@ -2532,8 +2589,14 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                             let cause = self.quarantine_unload(None, err);
                             return Ok(WorkerReply::AdmissionRefused(unloaded(&cause)));
                         }
+                        tracing::warn!(
+                            active = self.active.len(),
+                            prefix_cache_entries = self.prefix_cache.len(),
+                            error = %err,
+                            "sharded request admission failed during sequence/prefix creation"
+                        );
                         return Ok(WorkerReply::AdmissionRefused(AdmissionError::Refused(
-                            classify_sharded_request_error(err),
+                            classify_sharded_request_error(err, false),
                         )));
                     }
                 };
@@ -2578,8 +2641,14 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                                 let cause = self.quarantine_unload(None, err);
                                 return Ok(WorkerReply::AdmissionRefused(unloaded(&cause)));
                             }
+                            tracing::warn!(
+                                active = self.active.len(),
+                                prefix_cache_entries = self.prefix_cache.len(),
+                                error = %err,
+                                "sharded request admission failed during drafter head sequence creation"
+                            );
                             return Ok(WorkerReply::AdmissionRefused(AdmissionError::Refused(
-                                classify_sharded_request_error(err),
+                                classify_sharded_request_error(err, false),
                             )));
                         }
                     }
@@ -7500,23 +7569,74 @@ mod tests {
     fn classify_sharded_request_error_maps_vram_refusal_to_retryable_capacity() {
         let oom_err = "allocate output slot: the driver refused an allocation of 20971520 bytes: the device has 3997696 of its 25351356416 bytes free";
         assert_eq!(
-            classify_sharded_request_error(oom_err.into()),
+            classify_sharded_request_error(oom_err.into(), false),
             RequestError::Capacity(ServiceCapacityError {
                 resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
                 required: 20_971_520,
-                available: 0,
+                available: 3_997_696,
             })
         );
+        // General VRAM/staging refusal stays `Capacity(DeviceMemory)` even when solo,
+        // mapping to `InsufficientMemory` rather than `Overloaded`.
         assert_eq!(
-            classify_sharded_request_error("provision sharded drafter head state: allocation failed: out of space".into()),
+            classify_sharded_request_error(oom_err.into(), true),
+            RequestError::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
+                required: 20_971_520,
+                available: 3_997_696,
+            })
+        );
+        // Enriched CUDA peer allocation OOM carries both requested & available bytes.
+        let peer_oom = "CUDA driver error: CUDA peer device allocation: the driver refused an allocation of 41943040 bytes on cuda:1: the device has 12582912 of its 25769803776 bytes free (out of memory) (2)";
+        assert_eq!(
+            classify_sharded_request_error(peer_oom.into(), true),
+            RequestError::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
+                required: 41_943_040,
+                available: 12_582_912,
+            })
+        );
+        // Solo exhausted KV/state refusal with `required > 0` maps to `ContextExceedsMemory`;
+        // non-solo maps to retryable `Capacity(DeviceMemory)`.
+        let kv_oom = "mesh KV provision: the driver refused an allocation of 209715200 bytes: the device has 35323904 of its 25296044032 bytes free";
+        assert_eq!(
+            classify_sharded_request_error(kv_oom.into(), true),
+            RequestError::ContextExceedsMemory {
+                required: 209_715_200,
+                available: 35_323_904,
+            }
+        );
+        assert_eq!(
+            classify_sharded_request_error(kv_oom.into(), false),
+            RequestError::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
+                required: 209_715_200,
+                available: 35_323_904,
+            })
+        );
+        // Unsized state/VRAM refusal (`required == 0`) stays `Capacity(DeviceMemory)`
+        // (maps to `InsufficientMemory`, never `ContextExceedsMemory` or `Overloaded`).
+        assert_eq!(
+            classify_sharded_request_error(
+                "provision sharded drafter head state: allocation failed: out of space".into(),
+                true,
+            ),
             RequestError::Capacity(ServiceCapacityError {
                 resource: CapacityResource::Execution(ResourceKind::DeviceMemory),
                 required: 0,
                 available: 0,
             })
         );
+        // Non-OOM CUDA/driver/GPU fault maps to `Device(Execution)`, never `Input`.
+        let cuda_fault = "CUDA peer kernel launch: an illegal memory access was encountered (700)";
         assert_eq!(
-            classify_sharded_request_error("deferred prefill priming".into()),
+            classify_sharded_request_error(cuda_fault.into(), true),
+            RequestError::Device(magnitude_executor::DeviceError::Execution(
+                cuda_fault.into()
+            ))
+        );
+        assert_eq!(
+            classify_sharded_request_error("deferred prefill priming".into(), false),
             RequestError::Input("deferred prefill priming".into()),
         );
     }

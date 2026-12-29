@@ -17099,9 +17099,38 @@ impl ShardedMeshExecutor {
         } else {
             0
         };
+        // Reserve headroom for lazily allocated ping-pong CUDA prefill
+        // collective receive buffers (`2 * (P - 1) * align_up(chunk_rows * hidden * 4, 4096)`)
+        // while `stream_prefill` slots are not yet allocated, capped cleanly so
+        // small GPUs aren't starved (zero-VRAM `HostMapped` fallback is guaranteed).
+        let prefill_staging_reserve = if self.ranks.len() >= 2
+            && self.device_group.collectives().as_cuda().is_some()
+        {
+            let unallocated_slots = 2usize
+                .saturating_sub(self.device_group.collectives().allocated_stream_prefill_slots())
+                as u64;
+            let chunk_bytes = (self.chunk_rows as u64)
+                .saturating_mul(self.hidden)
+                .saturating_mul(4);
+            if unallocated_slots == 0
+                || chunk_bytes <= seismic_collectives::LOW_LATENCY_THRESHOLD_BYTES as u64
+            {
+                0
+            } else {
+                let aligned = chunk_bytes.saturating_add(4095) & !4095u64;
+                let peers = (self.ranks.len() - 1) as u64;
+                unallocated_slots
+                    .saturating_mul(peers)
+                    .saturating_mul(aligned)
+                    .min(128 << 20)
+            }
+        } else {
+            0
+        };
         reserve
             .saturating_add(unallocated_startup.max(tail_cushion))
             .saturating_add(head_state_cushion)
+            .saturating_add(prefill_staging_reserve)
     }
 
     #[cfg(test)]
@@ -17269,6 +17298,13 @@ impl ShardedMeshExecutor {
                     freed = freed.saturating_add(removed.arena_bytes().max(1));
                 }
             }
+        }
+        if rank_scope.is_none() {
+            freed = freed.saturating_add(
+                self.device_group
+                    .collectives_mut()
+                    .reclaim_quiescent_prefill_staging(),
+            );
         }
         freed.saturating_add(self.reclaim_state_pools())
     }
@@ -23539,6 +23575,7 @@ impl ShardedMeshExecutor {
         if !self.has_any_streamed_bank
             || self.ranks.iter().any(|r| r.bar.is_some())
             || self.ngram_max_context > 0
+            || self.supports_drafter()
         {
             return std::num::NonZeroUsize::MIN;
         }
@@ -23575,6 +23612,7 @@ impl ShardedMeshExecutor {
         if !self.has_any_streamed_bank
             || self.ranks.iter().any(|r| r.bar.is_some())
             || self.ngram_max_context > 0
+            || self.supports_drafter()
         {
             return std::num::NonZeroUsize::MIN;
         }
@@ -23602,6 +23640,12 @@ impl ShardedMeshExecutor {
                     let _ = bank.hold_places(crate::experts::Places::floor());
                 }
             }
+        }
+        if !self.quarantined {
+            let _ = self
+                .device_group
+                .collectives_mut()
+                .reclaim_quiescent_prefill_staging();
         }
     }
 
@@ -26764,12 +26808,14 @@ fn escalated_vram_reclaim_need(err: &str, min_reclaim_bytes: u64, attempt: usize
 /// Extract the exact byte demand from a device allocation refusal, ledger
 /// admission refusal, or capacity error message
 /// (`"the driver refused an allocation of <N> bytes"`,
-/// `"the ledger admits <avail> of <N> bytes"`, or
-/// `"allocation requires <N> bytes"`), or `None` when the error carries none.
+/// `"the ledger admits <avail> of <N> bytes"`,
+/// `"allocation requires <N> bytes"`, or
+/// `"state capacity requires <N> bytes"`), or `None` when the error carries none.
 pub fn extract_refused_allocation_bytes(err: &str) -> Option<u64> {
     for marker in [
         "the driver refused an allocation of ",
         "allocation requires ",
+        "state capacity requires ",
     ] {
         if let Some((_, after)) = err.split_once(marker) {
             let digits_end = after
@@ -26786,6 +26832,30 @@ pub fn extract_refused_allocation_bytes(err: &str) -> Option<u64> {
                 .find(|c: char| !c.is_ascii_digit())
                 .unwrap_or(after_of.len());
             if let Ok(bytes) = after_of[..digits_end].parse::<u64>() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+/// Extract the reported available byte headroom from a device allocation
+/// refusal, ledger admission refusal, or state capacity error message
+/// (`"the device has <avail> of"`, `"the ledger admits <avail> of"`, or
+/// `" bytes but <avail> bytes are available"`), or `None` when absent.
+pub fn extract_refused_allocation_available_bytes(err: &str) -> Option<u64> {
+    for marker in ["the device has ", "the ledger admits "] {
+        if let Some((_, after)) = err.split_once(marker) {
+            if let Some((before_of, _)) = after.split_once(" of") {
+                if let Ok(bytes) = before_of.trim().parse::<u64>() {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    if let Some((_, after_but)) = err.split_once(" bytes but ") {
+        if let Some((before_avail, _)) = after_but.split_once(" bytes are available") {
+            if let Ok(bytes) = before_avail.trim().parse::<u64>() {
                 return Some(bytes);
             }
         }
@@ -38661,7 +38731,25 @@ mod tests {
         assert_eq!(escalated_vram_reclaim_need("unrelated error", 256 << 20, 0), None);
 
         assert_eq!(extract_refused_allocation_bytes("unrelated error"), None);
+        assert_eq!(extract_refused_allocation_available_bytes("unrelated error"), None);
         assert_eq!(streamed_reclaim_need_for_error("unrelated error"), None);
+
+        assert_eq!(extract_refused_allocation_available_bytes(tail_err), Some(35_323_904));
+        assert_eq!(extract_refused_allocation_available_bytes(split_err), Some(1_769_472));
+        assert_eq!(extract_refused_allocation_available_bytes(output_slot_err), Some(12_713_984));
+        assert_eq!(extract_refused_allocation_available_bytes(drafter_err), Some(10_616_832));
+
+        let peer_err = "CUDA driver error: CUDA peer device allocation: the driver refused an allocation of 41943040 bytes on cuda:1: the device has 12582912 of its 25769803776 bytes free (out of memory) (2)";
+        assert_eq!(extract_refused_allocation_bytes(peer_err), Some(41_943_040));
+        assert_eq!(extract_refused_allocation_available_bytes(peer_err), Some(12_582_912));
+
+        let ledger_err = "create mesh sequence: the ledger admits 1048576 of 134217728 bytes";
+        assert_eq!(extract_refused_allocation_bytes(ledger_err), Some(134_217_728));
+        assert_eq!(extract_refused_allocation_available_bytes(ledger_err), Some(1_048_576));
+
+        let state_err = "mesh KV provision: state capacity requires 67108864 bytes but 8388608 bytes are available";
+        assert_eq!(extract_refused_allocation_bytes(state_err), Some(67_108_864));
+        assert_eq!(extract_refused_allocation_available_bytes(state_err), Some(8_388_608));
     }
 
     #[test]

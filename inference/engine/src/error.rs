@@ -538,28 +538,18 @@ impl From<magnitude_scheduler::publication::RequestError> for RequestError {
             Scheduled::State(magnitude_state::Error::Capacity {
                 required,
                 available_bytes,
-            }) => {
-                if required == 0 {
-                    Self::Overloaded
-                } else {
-                    Self::InsufficientMemory(InsufficientMemory {
-                        required,
-                        available: available_bytes,
-                    })
-                }
-            }
+            }) => Self::InsufficientMemory(InsufficientMemory {
+                required,
+                available: available_bytes,
+            }),
             Scheduled::State(error) => Self::internal(error.to_string()),
             Scheduled::Capacity(capacity) => match capacity.resource {
                 CapacityResource::Execution(resource) => match resource.measure() {
                     magnitude_executor::ResourceMeasure::Bytes => {
-                        if capacity.required == 0 {
-                            Self::Overloaded
-                        } else {
-                            Self::InsufficientMemory(InsufficientMemory {
-                                required: capacity.required,
-                                available: capacity.available,
-                            })
-                        }
+                        Self::InsufficientMemory(InsufficientMemory {
+                            required: capacity.required,
+                            available: capacity.available,
+                        })
                     }
                     magnitude_executor::ResourceMeasure::Count { .. } => Self::Overloaded,
                 },
@@ -1190,8 +1180,9 @@ mod tests {
             );
         }
 
-        // Unsized driver memory pressure refusals (`required == 0`) must map to
-        // retryable `Overloaded`, never `"0 bytes are required but 0 are available"`.
+        // Unsized byte-measured memory refusals (`required == 0`) must still
+        // map to `InsufficientMemory` (formatting as `"insufficient memory"`,
+        // never `"0 bytes"` and never `"request capacity is exhausted"` / `Overloaded`).
         for resource in [
             ResourceKind::DeviceMemory,
             ResourceKind::HostStaging,
@@ -1205,13 +1196,31 @@ mod tests {
             let error = RequestError::from(unsized_cap);
             assert_eq!(
                 error,
-                RequestError::Overloaded,
-                "unsized {resource:?} refusal must map to Overloaded, not InsufficientMemory (got: {error})"
+                RequestError::InsufficientMemory(InsufficientMemory {
+                    required: 0,
+                    available: 0,
+                }),
+                "unsized {resource:?} refusal must map to InsufficientMemory, not Overloaded (got: {error})"
             );
-            assert!(
-                !error.to_string().contains("0 bytes"),
-                "unsized {resource:?} display must never claim 0 bytes: {error}"
-            );
+            assert_eq!(error.to_string(), "insufficient memory");
+            assert!(error.retryable());
         }
+
+        // Unsized state memory capacity refusal (`required == 0`) also maps to
+        // `InsufficientMemory`, never `Overloaded`.
+        let unsized_state = Scheduled::State(magnitude_state::Error::Capacity {
+            required: 0,
+            available_bytes: 0,
+        });
+        let state_err = RequestError::from(unsized_state);
+        assert_eq!(
+            state_err,
+            RequestError::InsufficientMemory(InsufficientMemory {
+                required: 0,
+                available: 0,
+            })
+        );
+        assert_eq!(state_err.to_string(), "insufficient memory");
+        assert!(state_err.retryable());
     }
 }
