@@ -5101,7 +5101,23 @@ enum StepInternalOutput {
     Verify(MeshVerifyAdvance, MeshVerifyOutput),
 }
 
+/// Host-side snapshot around synchronous speculative work. Count starts
+/// monotonically across ranks, and readers separately to catch finishes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshLaunchEpoch {
+    changes: u64,
+    readers: usize,
+}
+
+impl MeshLaunchEpoch {
+    pub fn covering(self) -> bool {
+        self.readers > 0
+    }
+}
+
 pub struct ShardedMeshExecutor {
+    /// Cold work outside Seismic graph recording, including internal retries.
+    preparations: u64,
     device_group: std::mem::ManuallyDrop<DeviceGroup>,
     shard_plan: MeshShardPlan,
     mesh_state: std::mem::ManuallyDrop<MeshStateStore>,
@@ -12885,17 +12901,18 @@ impl ShardedRank {
 
     /// Lazily build the multi-row verify readout graph (`O = rows`) for
     /// `class_key` on demand (zero cost for plain decode/prefill).
-    fn ensure_verify_readout(&mut self, class_key: ShardedClassKey) -> Result<(), String> {
+    /// Returns whether this call paid for a new readout.
+    fn ensure_verify_readout(&mut self, class_key: ShardedClassKey) -> Result<bool, String> {
         let rows = class_key.rows;
         if rows <= 1 || self.vocab_len == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if self
             .graphs
             .get(&class_key)
             .is_some_and(|g| g.verify_readout.is_some())
         {
-            return Ok(());
+            return Ok(false);
         }
         let (graph_charges, workspace_arena) = {
             let g = self
@@ -12959,7 +12976,7 @@ impl ShardedRank {
             .ok_or("ensure_verify_readout called before ensure_graphs")?;
         g.verify_readout = verify_readout;
         g.verify_out_row_buf = Some(out_row_buf);
-        Ok(())
+        Ok(true)
     }
 
     fn ensure_f32_copy_kernel(&mut self) -> Result<(), String> {
@@ -16781,6 +16798,7 @@ impl ShardedMeshExecutor {
             shard_plan,
             mesh_state: std::mem::ManuallyDrop::new(mesh_state),
             ranks: std::mem::ManuallyDrop::new(ranks),
+            preparations: 0,
             has_any_streamed_bank,
             streamed_grouped_steps: 0,
             streamed_chain_steps: 0,
@@ -17329,6 +17347,7 @@ impl ShardedMeshExecutor {
         let Some(need) = escalated_vram_reclaim_need(err, scope.min_reclaim_bytes, attempt) else {
             return 0;
         };
+        self.preparations += 1;
         let freed_idle = self.reclaim_idle_caches_in_scope(scope.rank, scope.keep_class);
         let (freed_bank, any_bank_at_floor) = if self.has_any_streamed_bank {
             match scope.rank {
@@ -18200,6 +18219,22 @@ impl ShardedMeshExecutor {
             .collect()
     }
 
+    /// Read the timing epoch without a device synchronization or allocation.
+    pub fn launch_epoch(&self) -> MeshLaunchEpoch {
+        let mut changes = self.preparations;
+        let mut readers = 0;
+        for rank in self.ranks.iter() {
+            changes += rank.device.graph_replays().recorded;
+            if let Some(bank) = &rank.bank {
+                let (regime, cover) = bank.launch_epoch();
+                changes += regime + cover.begun;
+                // One rank can finish its cover while another is still reading.
+                readers += usize::from(cover.reading);
+            }
+        }
+        MeshLaunchEpoch { changes, readers }
+    }
+
     /// Per-rank `(recorded, updated)` CUDA graph replay counts so far.
     pub fn rank_graph_replays(&self) -> Vec<(u64, u64)> {
         self.ranks
@@ -18476,6 +18511,7 @@ impl ShardedMeshExecutor {
         if !needs_bind {
             return Ok(());
         }
+        self.preparations += 1;
         let (drafter_res, _, upload) = Self::rank_unbound_optional_component_bytes(&self.ranks[0]);
         let scope = VramReclaimScope {
             rank: Some(0),
@@ -19133,6 +19169,9 @@ impl ShardedMeshExecutor {
                 .ranks
                 .iter()
                 .all(|r| r.graphs.contains_key(&class_key));
+            if !all_ranks_have_class {
+                this.preparations += 1;
+            }
             admit_row_class(
                 &mut *this.ranks,
                 class_key,
@@ -19167,7 +19206,7 @@ impl ShardedMeshExecutor {
             };
             if let Err(e) = self.retry_with_vram_reclaim(verify_scope, |this| {
                 for rank in this.ranks.iter_mut() {
-                    rank.ensure_verify_readout(class_key)?;
+                    this.preparations += u64::from(rank.ensure_verify_readout(class_key)?);
                 }
                 Ok(())
             }) {

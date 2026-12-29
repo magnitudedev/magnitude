@@ -9,9 +9,10 @@ use magnitude_executor::{
     Operation, ProgramFamily, RequestId, ResourceDomainId, ResourceKind, Sampling, SelectSpec,
     ShardedMeshExecutor, TokenId,
 };
+use magnitude_executor::mesh::sharded::MeshLaunchEpoch;
 use magnitude_generation::{
     FinishReason, FrontGrant, Generation, Method, MethodCheckpoint, MethodChoice, MethodEffects,
-    OutputToken, PrefixReuse, RoundStart, StartedRound,
+    OutputToken, PrefixReuse, RoundStart, StartedRound, TimedLaunch,
 };
 use magnitude_scheduler::{
     owner::{AdmissionError, Owner, Ran, Status},
@@ -537,6 +538,42 @@ fn try_relieve_sharded_pressure<E: ShardedExecutorOps>(
     false
 }
 
+/// Mesh calls are synchronous, one request at a time. Include sharded
+/// readout and host selection, which are both on the verification path.
+/// A retry still advances the controller but gives it no price.
+struct ShardedLaunch {
+    epoch: MeshLaunchEpoch,
+    start: Instant,
+    retried: bool,
+}
+
+impl ShardedLaunch {
+    fn begin(executor: &impl ShardedExecutorOps) -> Self {
+        Self {
+            epoch: executor.launch_epoch(),
+            start: Instant::now(),
+            retried: false,
+        }
+    }
+
+    fn target(
+        executor: &impl ShardedExecutorOps,
+        started: &StartedRound,
+        work: magnitude_executor::LaunchWork,
+    ) -> Option<Self> {
+        (work == magnitude_executor::LaunchWork::Generation && started.generation().is_adaptive_draft())
+            .then(|| Self::begin(executor))
+    }
+
+    fn duration(self, executor: &impl ShardedExecutorOps) -> Option<magnitude_executor::LaunchDuration> {
+        let duration = self.start.elapsed();
+        (!self.retried && self.epoch == executor.launch_epoch()).then_some(magnitude_executor::LaunchDuration {
+            duration,
+            covering: self.epoch.covering(),
+        })
+    }
+}
+
 /// Execute a batch of `Operation::Head` drafter transactions on rank 0 against
 /// `head_seq` and reconcile each outcome into `generation`, retrying with
 /// prefix-cache eviction and progressive VRAM reclaim on recoverable
@@ -557,6 +594,13 @@ fn run_sharded_head_operations<E: ShardedExecutorOps>(
             .take()
             .ok_or_else(|| "sharded drafter operation requires active head sequence".to_owned())?;
         let mut pressure_reclaims = 0usize;
+        let mut timing = match &op {
+            Operation::Head { phase, proposals, .. } if generation.is_adaptive_draft() => {
+                magnitude_scheduler::owner::head_timed_launch(*phase, proposals.is_empty())
+                    .map(|launch| (launch, ShardedLaunch::begin(executor)))
+            }
+            _ => None,
+        };
         let (next_head_seq, outcome) = loop {
             match executor.step_drafter(cur_head_seq, &op) {
                 Ok(ok) => break ok,
@@ -572,6 +616,9 @@ fn run_sharded_head_operations<E: ShardedExecutorOps>(
                             &mut pressure_reclaims,
                         )
                     {
+                        if let Some((_, timer)) = &mut timing {
+                            timer.retried = true;
+                        }
                         cur_head_seq = seq_back;
                         continue;
                     }
@@ -584,6 +631,9 @@ fn run_sharded_head_operations<E: ShardedExecutorOps>(
                 }
             }
         };
+        if let Some((launch, timer)) = timing {
+            generation.timed(launch, timer.duration(executor), 1, op.row_count());
+        }
         if let magnitude_executor::Outcome::Head { proposals, .. } = &outcome {
             let drafted: Vec<TokenId> = proposals
                 .iter()
@@ -1480,6 +1530,9 @@ pub(crate) fn select_token_from_spec_owned(
 /// Execution surface driven by [`ShardedExecutionOwner`]. Implemented on
 /// [`ShardedMeshExecutor`] and thin test wrappers simulating executor faults.
 pub(crate) trait ShardedExecutorOps {
+    fn launch_epoch(&self) -> MeshLaunchEpoch {
+        MeshLaunchEpoch::default()
+    }
     fn is_quarantined(&self) -> bool;
     fn hidden(&self) -> u64;
     fn supports_vision(&self) -> bool;
@@ -1593,6 +1646,10 @@ pub(crate) trait ShardedExecutorOps {
 }
 
 impl ShardedExecutorOps for ShardedMeshExecutor {
+    fn launch_epoch(&self) -> MeshLaunchEpoch {
+        ShardedMeshExecutor::launch_epoch(self)
+    }
+
     fn is_quarantined(&self) -> bool {
         ShardedMeshExecutor::is_quarantined(self)
     }
@@ -2127,7 +2184,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         prefix_cache: &mut PrefixCache<MeshCheckpoint>,
         active: &VecDeque<Box<ShardedRequest>>,
         req_id: RequestId,
-        started: StartedRound,
+        mut started: StartedRound,
         seq: MeshSequenceState,
         tokens_i32: &[i32],
         row_coords: &[[i32; 3]],
@@ -2143,6 +2200,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         req_held_ids: &BTreeSet<u64>,
     ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
         let verify_res = {
+            let mut timing = ShardedLaunch::target(executor, &started, launch_work);
             let mut cur_seq = seq;
             let mut pressure_reclaims = 0usize;
             loop {
@@ -2158,7 +2216,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                     capture_features,
                     launch_work,
                 ) {
-                    Ok(ok) => break Ok(ok),
+                    Ok(ok) => break Ok((ok, timing)),
                     Err((seq_back, err)) => {
                         if !executor.is_quarantined()
                             && is_sharded_state_pressure_error(&err)
@@ -2171,6 +2229,9 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                                 &mut pressure_reclaims,
                             )
                         {
+                            if let Some(timer) = &mut timing {
+                                timer.retried = true;
+                            }
                             cur_seq = seq_back;
                             continue;
                         }
@@ -2179,7 +2240,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 }
             }
         };
-        let (advance, verify_out) = match verify_res {
+        let ((advance, verify_out), timing) = match verify_res {
             Ok(ok) => ok,
             Err((seq_back, err)) => {
                 drop(seq_back);
@@ -2229,6 +2290,9 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             None => (None, None),
         };
         let mut reader = HostFeatureReader::new(verify_out.features.as_ref(), boundary_ref);
+        if let Some(timer) = timing {
+            started.timed(TimedLaunch::Target, timer.duration(executor), 1, tokens_i32.len());
+        }
         let transition = match started.prepare_round_transition(
             req_id,
             &samples,
@@ -2259,7 +2323,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         prefix_cache: &mut PrefixCache<MeshCheckpoint>,
         active: &VecDeque<Box<ShardedRequest>>,
         req_id: RequestId,
-        started: StartedRound,
+        mut started: StartedRound,
         seq: MeshSequenceState,
         tokens_i32: &[i32],
         row_coords: &[[i32; 3]],
@@ -2271,6 +2335,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         req_held_ids: &BTreeSet<u64>,
     ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
         let step_res = {
+            let mut timing = ShardedLaunch::target(executor, &started, launch_work);
             let mut cur_seq = seq;
             let mut pressure_reclaims = 0usize;
             loop {
@@ -2282,7 +2347,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                     needs_logits,
                     launch_work,
                 ) {
-                    Ok(ok) => break Ok(ok),
+                    Ok(ok) => break Ok((ok, timing)),
                     Err((seq_back, err)) => {
                         if !executor.is_quarantined()
                             && is_sharded_state_pressure_error(&err)
@@ -2295,6 +2360,9 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                                 &mut pressure_reclaims,
                             )
                         {
+                            if let Some(timer) = &mut timing {
+                                timer.retried = true;
+                            }
                             cur_seq = seq_back;
                             continue;
                         }
@@ -2303,7 +2371,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 }
             }
         };
-        let (seq_after, step_out) = match step_res {
+        let ((seq_after, step_out), timing) = match step_res {
             Ok(ok) => ok,
             Err((seq_back, err)) => {
                 drop(seq_back);
@@ -2328,6 +2396,9 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         };
 
         let mut reader = HostFeatureReader::empty();
+        if let Some(timer) = timing {
+            started.timed(TimedLaunch::Target, timer.duration(executor), 1, tokens_i32.len());
+        }
         let transition = match started.prepare_round_transition(
             req_id,
             &samples,
@@ -2994,6 +3065,11 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
             return Err(UnloadCause::Shutdown);
         };
+        if req.generation.is_adaptive_draft()
+            && req.generation.resident_position() >= req.generation.prompt().len()
+        {
+            req.generation.observe_cover_reading(executor.launch_epoch().covering());
+        }
         let started = match req
             .generation
             .start_round(req.id, allowance, FrontGrant::Plain)
@@ -5110,6 +5186,29 @@ mod tests {
     }
 
     #[test]
+    fn sharded_launch_prices_reuse_but_not_row_class_or_verify_preparation() {
+        let fixture = TestShardedMmFixture::new();
+        let mut executor = fixture.build_executor(false, 256);
+        let tokens = [1, 2];
+        let seq = executor.create_sequence().unwrap();
+        let timer = ShardedLaunch::begin(&*executor);
+        executor.step_tokens(seq, &tokens, false).unwrap();
+        assert!(timer.duration(&*executor).is_none());
+
+        // Prefill prepared the same two-row class but only its last-row
+        // readout. First verification still needs the multi-row readout.
+        let mut seq = executor.create_sequence().unwrap();
+        for warm in [false, true] {
+            let timer = ShardedLaunch::begin(&*executor);
+            let (advance, _) = executor
+                .step_verify(seq, &tokens, None, 1, 1, false, false)
+                .unwrap_or_else(|(_, err)| panic!("{err}"));
+            assert_eq!(timer.duration(&*executor).is_some(), warm);
+            seq = executor.abort_verify(advance);
+        }
+    }
+
+    #[test]
     fn sharded_execution_owner_accepts_multimodal_when_vision_enabled_and_rejects_otherwise() {
         use magnitude_artifacts::{BoundaryRule, InputLayout, InputSpan};
         use magnitude_family_contracts::{PreparedModelInput, TokenPlan};
@@ -7044,6 +7143,7 @@ mod tests {
         let method = Arc::new(
             Mtp::new("test-mtp-pressure", 2)
                 .unwrap()
+                .adaptive()
                 .with_deferred_prefill_priming(32),
         );
         let service = ServiceLimits {
@@ -7066,7 +7166,7 @@ mod tests {
         let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
         let opts = Options {
             vocabulary: 32,
-            max_tokens: 4,
+            max_tokens: 16,
             context_limit: 256,
             output_capacity: 32,
             sampling: Sampling::Greedy,
@@ -7101,7 +7201,7 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         let mut emitted = Vec::new();
         let mut finished = None;
-        for tick in 0..32 {
+        for tick in 0..64 {
             owner.run(tick).unwrap();
             while let Poll::Ready(Some(item)) = receiver.poll_next(&mut cx) {
                 match item {
@@ -7115,13 +7215,19 @@ mod tests {
             }
         }
         assert_eq!(finished, Some(FinishReason::Length));
-        assert_eq!(emitted.len(), 4);
+        assert_eq!(emitted.len(), 16);
         let exec = owner.executor.as_ref().unwrap();
         assert_eq!(
             exec.reclaim_pressure_calls, 4,
             "must recover across 2 output-slot refusals + 2 drafter head-state refusals"
         );
         assert!(exec.drafter_steps >= 1, "drafter must run after recovery");
+
+        // A rate needs both a neural draft and its target verification, and
+        // a plain price needs a separate one-row target observation.
+        let stats = owner.method.draft_runtime_stats().unwrap();
+        assert!(stats.draft_tps.is_some(), "missing draft rate: {stats:?}");
+        assert!(stats.plain_seconds.is_some(), "missing plain price: {stats:?}");
     }
 
     #[test]
