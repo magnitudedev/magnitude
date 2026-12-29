@@ -28,7 +28,7 @@ export function SidePanel({ platform, sidebarHidden }: { platform: string | unde
   const canDock = layout.space >= MIN_CHAT_WIDTH + min
   const expanded = layout.full || !canDock
   const width = expanded ? layout.space : panelWidth(kind, layout.space, preferred, treeWidth, min)
-  const label = state.open ? "Close right panel" : "Open right panel"
+  const label = state.open ? trUi("Close right panel") : trUi("Open right panel")
 
   // Use the sidebar's inner width, not the animated viewport. Freeze the geometry during exit.
   useLayoutEffect(() => {

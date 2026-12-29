@@ -107,7 +107,7 @@ export default function OfficeViewer({ kind, data, name }: { kind: OfficeKind; d
     console.error(`The ${kind} viewer could not open ${name}`, error)
     setFailed(true)
   }
-  if (failed) return <Note>{`This ${kind === "word" ? "document" : kind === "excel" ? "workbook" : "presentation"} could not be opened.`}</Note>
+  if (failed) return <Note>{trUi(kind === "word" ? "This document could not be opened." : kind === "excel" ? "This workbook could not be opened." : "This presentation could not be opened.")}</Note>
   switch (kind) {
     case "word":
       return <WordDocument data={data} name={name} onFailed={onFailed} />

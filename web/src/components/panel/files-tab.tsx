@@ -1,4 +1,4 @@
-import { useUiText } from "../../i18n/draft"
+import { useUiText, type UiMessage } from "../../i18n/draft"
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { Atom, Result, useAtom, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Effect, Exit, Option } from "effect"
@@ -28,9 +28,9 @@ export const fileEdits = Atom.keepAlive(Atom.make<Readonly<Record<string, Editin
 export const unsavedOf = (edits: Readonly<Record<string, Editing>>): ReadonlyArray<string> =>
   Object.entries(edits).filter(([, edit]) => edit.draft !== edit.base).map(([id]) => id)
 
-const revealLabel = (platform: string | undefined) => platform === "darwin" ? "Show in Finder" : platform === "win32" ? "Show in Explorer" : "Show in folder"
+const revealLabel = (platform: string | undefined): UiMessage => platform === "darwin" ? "Show in Finder" : platform === "win32" ? "Show in Explorer" : "Show in folder"
 
-type SaveProblem = { readonly _tag: "changed" } | { readonly _tag: "failed"; readonly message: string }
+type SaveProblem = { readonly _tag: "changed" } | { readonly _tag: "failed"; readonly message: UiMessage }
 
 /** A file shares the tab strip with the other tabs. Only its edit action floats over the document. */
 export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelClose, close }: {
@@ -136,7 +136,7 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
 
   const chooseFallbackRoot = choosePath(
     native,
-    { title: "Show a folder", defaultPath: Option.none() },
+    { title: trUi("Show a folder"), defaultPath: Option.none() },
     (folder) => update((state) => setRoot(state, tab.id, folder)),
     () => setBrowsingRoot(true),
   )
@@ -166,7 +166,7 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
                 {file && <>
                   <Menu.Separator />
                   <Menu.Item onClick={() => openPath({path: file})}><ArrowSquareOutIcon />{trUi("Open in default app")}</Menu.Item>
-                  <Menu.Item onClick={() => revealPath({path: file})}><FolderOpenIcon />{revealLabel(platform)}</Menu.Item>
+                  <Menu.Item onClick={() => revealPath({path: file})}><FolderOpenIcon />{trUi(revealLabel(platform))}</Menu.Item>
                   <Menu.Item onClick={() => Effect.runFork(Effect.ignore(writeClipboardText(file)))}><CopyIcon />{trUi("Copy path")}</Menu.Item>
                 </>}
               </Menu.Popup>
@@ -195,7 +195,7 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
               <button type="button" onClick={finish}>{trUi("Reload")}</button>
               <button type="button" onClick={() => Option.match(loaded, { onNone: () => {}, onSome: (latest) => void save(latest) })}>{trUi("Overwrite")}</button>
             </>
-            : <span>{problem.message}</span>}
+            : <span>{trUi(problem.message)}</span>}
         </div>
       )}
       <div className="panel-files">

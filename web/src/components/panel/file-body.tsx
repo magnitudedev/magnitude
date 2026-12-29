@@ -116,12 +116,13 @@ function PdfBody({ data }: { data: Uint8Array }) {
 }
 
 function SheetTable({ rows }: { rows: ReadonlyArray<ReadonlyArray<unknown>> }) {
+  const trUi = useUiText()
   const [header = [], ...body] = rows.slice(0, MAX_ROWS)
   const columns = Math.max(0, ...rows.slice(0, MAX_ROWS).map((row) => row.length))
   const cells = (row: ReadonlyArray<unknown>) => Array.from({ length: columns }, (_, index) => String(row[index] ?? ""))
   return (
     <>
-      {rows.length > MAX_ROWS && <Note>{`Showing the first ${MAX_ROWS.toLocaleString()} rows.`}</Note>}
+      {rows.length > MAX_ROWS && <Note>{trUi("Showing the first {count} rows.", { count: MAX_ROWS.toLocaleString() })}</Note>}
       <div className="chat-viewer-sheet">
         <table>
           <thead>
@@ -164,12 +165,13 @@ function TextBody({ text, name, view, onOpen, onEdit, editKey, truncated }: {
   editKey?: string
   truncated?: boolean
 }) {
+  const trUi = useUiText()
   const ext = extension(name)
   if (!view.source && !view.edit && MARKDOWN.has(ext)) return <div className="panel-markdown"><ChatMarkdown content={text} notify={() => {}} openFile={onOpen} /></div>
   if (!view.source && !view.edit && ext === "csv") return <CsvBody text={text} />
   return (
     <>
-      {truncated && <Note>{`Showing the first ${formatSize(MAX_TEXT_BYTES)} of this file.`}</Note>}
+      {truncated && <Note>{trUi("Showing the first {size} of this file.", { size: formatSize(MAX_TEXT_BYTES) })}</Note>}
       <CodeView name={name} text={text} edit={view.edit && !truncated} editKey={editKey} onEdit={onEdit} />
     </>
   )

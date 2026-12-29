@@ -146,7 +146,7 @@ function TreeHeader({ rootPath, onRoot, onClose }: { rootPath: string; onRoot: (
   const trUi = useUiText()
   const native = useNativeOpenPath()
   const [browsing, setBrowsing] = useState(false)
-  const choose = choosePath(native, { title: "Show a folder", defaultPath: Option.some(rootPath) }, onRoot, () => setBrowsing(true))
+  const choose = choosePath(native, { title: trUi("Show a folder"), defaultPath: Option.some(rootPath) }, onRoot, () => setBrowsing(true))
   return (
     <div className="panel-tree-head">
       <FolderIcon aria-hidden="true" className="shrink-0" />

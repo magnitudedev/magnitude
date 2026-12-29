@@ -1087,5 +1087,17 @@
   "You have {name}": "{name} 모델이 이미 있음",
   "Fits this computer; its speed can’t be measured here": "이 컴퓨터에서 실행 가능하지만 여기서 속도를 측정할 수 없음",
   "Fastest on this computer": "이 컴퓨터에서 가장 빠름",
-  "Smartest that runs well here": "이 컴퓨터에서 잘 실행되는 모델 중 가장 우수함"
+  "Smartest that runs well here": "이 컴퓨터에서 잘 실행되는 모델 중 가장 우수함",
+  "Showing the first {count} rows.": "처음 {count}개 행을 표시합니다.",
+  "Showing the first {size} of this file.": "이 파일의 처음 {size}만 표시합니다.",
+  "Show in Finder": "Finder에서 보기",
+  "Show in Explorer": "파일 탐색기에서 보기",
+  "This file isn’t UTF-8 text, so it can’t be saved from here.": "이 파일은 UTF-8 텍스트가 아니므로 여기에서 저장할 수 없습니다.",
+  "Magnitude doesn’t have permission to save this file.": "Magnitude에 이 파일을 저장할 권한이 없습니다.",
+  "This file couldn’t be saved.": "이 파일을 저장할 수 없습니다.",
+  "This document could not be opened.": "이 문서를 열 수 없습니다.",
+  "This workbook could not be opened.": "이 통합 문서를 열 수 없습니다.",
+  "This presentation could not be opened.": "이 프레젠테이션을 열 수 없습니다.",
+  "Close right panel": "오른쪽 패널 닫기",
+  "Open right panel": "오른쪽 패널 열기"
 }
