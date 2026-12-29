@@ -1336,10 +1336,11 @@ fn vulkan_discrete_grant_keeps_physical_heap_capacity_with_live_budget_source() 
     );
 }
 
-/// Non-CPU Vulkan executors with an OS adapter LUID (`deviceLUIDValid`) run
-/// under Windows WDDM (`Executor::is_wddm() == true`), matching CUDA parity;
-/// Linux Vulkan (`luid: None`) and software CPU Vulkan (`ExecutorKind::Cpu`)
-/// report `is_wddm() == false`.
+/// Non-CPU Vulkan executors whose adapter LUID (`deviceLUIDValid`) matches a
+/// Windows DXGI adapter in `Reports::adapters` run under Windows WDDM
+/// (`Executor::is_wddm() == true`), matching CUDA parity; Linux Vulkan
+/// (`luid: None`), unmatched LUIDs (e.g. WSL2 with no DXGI adapters), and
+/// software CPU Vulkan (`ExecutorKind::Cpu`) report `is_wddm() == false`.
 #[test]
 fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
     let luid = [0x9a, 0x6d, 0, 0, 0, 0, 0, 0];
@@ -1348,6 +1349,11 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
     let mut discrete_vk = rtx3090_vulkan(uuid);
     discrete_vk.memory.luid = Some(luid);
     reports.vulkan.push(discrete_vk);
+    reports.adapters.push(crate::reports::AdapterReport {
+        luid,
+        dedicated: RTX3090_VULKAN_HEAP,
+        shared: 32 * GB,
+    });
 
     let mut cpu_vk = rtx3090_vulkan([0xee; 16]);
     cpu_vk.kind = crate::ExecutorKind::Cpu;
@@ -1359,7 +1365,7 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
     let discrete = executor(&topo, BackendName::Vulkan, &PhysicalIdentity::Uuid(uuid));
     assert!(
         discrete.is_wddm(),
-        "discrete Windows Vulkan GPU with valid adapter LUID must report is_wddm()"
+        "discrete Windows Vulkan GPU with DXGI-matched adapter LUID must report is_wddm()"
     );
     let sw_vk = topo
         .executors()
@@ -1379,7 +1385,7 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
         .expect("Windows integrated Vulkan executor");
     assert!(
         integrated_win.is_wddm(),
-        "integrated Windows Vulkan GPU with valid adapter LUID must report is_wddm()"
+        "integrated Windows Vulkan GPU with DXGI-matched adapter LUID must report is_wddm()"
     );
 
     let linux_rtx = crate::fixtures::recorded::rtx3090();
@@ -1392,6 +1398,49 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
         !linux_vk.is_wddm(),
         "Linux Vulkan GPU without adapter LUID must report is_wddm() == false"
     );
+}
+
+/// Issue #986: On WSL2, NVIDIA's `libcuda.so` passthrough can return a
+/// non-zero Windows host LUID from `cuDeviceGetLuid` while Linux discovery
+/// leaves `Reports::adapters` empty (no Windows DXGI). Because WDDM requires
+/// a matched DXGI adapter in `Reports::adapters`, WSL2 CUDA must report
+/// `is_wddm() == false` and attach no `DxgiLocalBudget` `grant_source()`.
+#[test]
+fn wsl2_cuda_with_luid_and_no_dxgi_adapters_is_not_wddm() {
+    let mut reports = rtx3090_host();
+    let uuid = rtx3090_uuid();
+    let luid = [0x50, 0x70, 0x74, 0x69, 0, 0, 0, 0];
+    let mut cuda_report = rtx3090_cuda(uuid);
+    cuda_report.luid = Some(luid);
+    cuda_report.total = 17_066_360_832;
+    cuda_report.max_allocation = 17_066_360_832;
+    cuda_report.memory = crate::reports::CudaMemory::Own {
+        usable: Ok(17_066_360_832),
+    };
+    reports.cuda.push(cuda_report);
+    assert!(
+        reports.adapters.is_empty(),
+        "Linux / WSL2 reports no Windows DXGI adapters"
+    );
+
+    let topo = topology(&reports);
+    assert_consistent(&topo);
+    let cuda = executor(&topo, BackendName::Cuda, &PhysicalIdentity::Uuid(uuid));
+    assert!(
+        !cuda.is_wddm(),
+        "WSL2 CUDA with LUID and empty DXGI adapters must not be classified as WDDM"
+    );
+    let device_path = topo
+        .access_path(cuda.paths(Contract::DeviceOnly)[0])
+        .expect("CUDA DeviceOnly path exists");
+    assert_eq!(
+        device_path.grant_source(),
+        None,
+        "WSL2 CUDA with no matched DXGI adapter must not attach DxgiLocalBudget"
+    );
+    let grant = device_path.grant().expect("discrete CUDA path is granted");
+    assert_eq!(grant.bytes.value, 17_066_360_832);
+    assert_eq!(grant.bytes.by, ReportedBy::CudaUsableMemory);
 }
 
 /// Unified Vulkan devices retain the physical sum of their heaps on static

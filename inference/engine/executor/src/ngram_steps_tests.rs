@@ -3546,6 +3546,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
                     recurrent,
                     records: Some(records.clone()),
                     host: Some(records),
+                    sharded_growing_state: false,
                 }
             }
             None => crate::LoadPools::open(&device, &ledgers, &execution).unwrap(),

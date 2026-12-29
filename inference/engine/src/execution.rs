@@ -19,7 +19,7 @@ use magnitude_executor::{
     CatalogError, CatalogFailure, ResourcePlan, ResourcePlanner, StateResourcePlan, SEARCH_VERSION, StateBindings,
     TokenId, TracedWork, TunedEntry, TuningCacheKey, TuningContext, TuningEvent, TuningObserver,
     TuningOrigin, TuningSettings, TuningTrace, UnpreparedUnits, WorkKind,
-    memory::{ClaimDemand, ledger::{Claim, CommittedKind, DeviceLedgers, DeviceReading, Held, Ledgers, LoadShape, OpenChange, OpenPoolError, Recorded, Short}},
+    memory::{ClaimDemand, ledger::{Claim, CommittedKind, DeviceLedgers, DeviceReading, Held, Ledgers, LoadShape, OpenChange, OpenPoolError, Recorded, Sample, Short}},
     platform::{self, DeviceRequest, OpenedPlatform, PlatformConfig, PlatformError},
 };
 use magnitude_family_contracts::{HeadHistory, InputLayout, PreparedModelInput, TokenPlan};
@@ -285,6 +285,28 @@ where
 ///
 /// Persists measured link records under `manifest.kernel_cache` when present
 /// (`mesh_links.json`) so subsequent loads reuse cached measurements in <1 ms.
+/// Open a sharded mesh device embedded in [`Ledgers::process()`] (matching
+/// [`platform::open_selected`]) so `device.memory.embedded == true` and any
+/// unledgered [`seismic::Charges::tally`] bypass panics immediately by
+/// construction.
+fn open_sharded_device(
+    catalog: &Devices,
+    sel: &platform::SelectedDevice,
+) -> Result<seismic::Device, LoadError> {
+    let id = sel.info.id();
+    let stores = Ledgers::process().stores(catalog.reached_stores(id));
+    catalog
+        .open_in(
+            id,
+            seismic::DeviceOptions {
+                artifacts: None,
+                graph_cost: Some(sel.graph_cost.cost()),
+            },
+            stores,
+        )
+        .map_err(|e| platform_error(PlatformError::Open(e)))
+}
+
 pub fn discover_and_measure_group_links(
     catalog: &Devices,
     manifest: &ExecutionManifest,
@@ -328,7 +350,7 @@ pub fn discover_and_measure_group_links(
             .iter()
             .all(|s| s.info.backend() == seismic::BackendName::Cuda)
         {
-            return measure_host_staged_group_link_curve(&sub_opened);
+            return measure_host_staged_group_link_curve(catalog, &sub_opened);
         }
 
         // Discover peer interconnect class from topology transfer paths where BOTH
@@ -496,6 +518,7 @@ fn classify_probe_collective_error(
 /// or collective, `Err(LoadError)` on D2H/reduce/H2D/allocation/fit failure,
 /// and never fabricates a fallback curve on failure.
 fn measure_host_staged_group_link_curve(
+    catalog: &Devices,
     opened_devices: &[seismic::Device],
 ) -> Result<Option<magnitude_cost_model::LinkCurve>, LoadError> {
     use seismic_collectives::{CollectiveDType, ReduceWriteMode};
@@ -506,10 +529,15 @@ fn measure_host_staged_group_link_curve(
     let mut group = magnitude_executor::DeviceGroup::from_devices(opened_devices.to_vec())
         .map_err(|e| internal(format!("construct host-staged collective group: {e}")))?;
 
-    let charges: Vec<seismic::Charges> = opened_devices
-        .iter()
-        .map(seismic::Charges::tally)
-        .collect();
+    let mut charges: Vec<seismic::Charges> = Vec::with_capacity(opened_devices.len());
+    for dev in opened_devices {
+        let unread = DeviceLedgers::open(dev, Arc::new(LoadShape { stores: Vec::new() }));
+        let sample = Sample::settled(unread.changes(), dev, Instant::now, || {
+            catalog.device_status(dev)
+        });
+        let (ledgers, _reading) = unread.read(dev, &sample);
+        charges.push(ledgers.growing_charges(dev, CommittedKind::Measurement));
+    }
 
     measure_host_staged_samples_with(PROBE_BYTES, |payload_bytes| {
         let count = payload_bytes / 4;
@@ -1282,7 +1310,7 @@ pub(crate) fn search_sharded_mesh_in(
         let _ledger_owner = ledgers.changes().own();
         let room =
             magnitude_executor::LoadRoom::new(&reading, &ledgers, reader.release_rate());
-        let charges = seismic::Charges::tally(&device);
+        let charges = ledgers.growing_charges(&device, CommittedKind::Arena);
         let observer = CountingTuningObserver::new();
         // Never pass a pre-census `Instant` cutoff to Rank 0: mandatory NVRTC
         // canonical compilation (`census`) must not starve optional challenger
@@ -1511,11 +1539,22 @@ fn load_sharded_rank(
             .map_err(|e| plan_load_error(e, selected))?,
     );
 
-    let charges = seismic::Charges::tally(&device);
+    let reader = DeviceReader::open(
+        Rc::new(MachineReading::new(Rc::clone(catalog))),
+        manifest.release,
+        Rc::new(device.clone()),
+    )
+    .map_err(|e| platform_error(PlatformError::Memory(e)))?;
+    let (ledgers, mut reading) = reader.read_opened(DeviceLedgers::open_for_rank(
+        &device,
+        Arc::new(LoadShape { stores: Vec::new() }),
+        rank as u32,
+    ));
+    let prepare_charges = ledgers.growing_charges(&device, CommittedKind::Arena);
     let observer = CountingTuningObserver::new();
     let mut attested = match AttestedPrograms::prepare_draft(
         &draft,
-        &charges,
+        &prepare_charges,
         TuningContext {
             definition: &sharded_def,
             weights: package.as_ref(),
@@ -1538,6 +1577,7 @@ fn load_sharded_rank(
         }
         Err(error) => return Err(catalog_load_error(&device, error)),
     };
+    drop(prepare_charges);
     let vision_enabled = rank == 0 && sharded_def.vision.is_some();
     let drafter_enabled = rank == 0
         && draft.policy().selection().head
@@ -1577,17 +1617,6 @@ fn load_sharded_rank(
     let mut execution_plan = draft.admit(resources).map_err(|e| plan_load_error(e, selected))?;
 
     let attested_rc = Rc::new(attested);
-    let reader = DeviceReader::open(
-        Rc::new(MachineReading::new(Rc::clone(catalog))),
-        manifest.release,
-        Rc::new(device.clone()),
-    )
-    .map_err(|e| platform_error(PlatformError::Memory(e)))?;
-    let (ledgers, mut reading) = reader.read_opened(DeviceLedgers::open_for_rank(
-        &device,
-        Arc::new(LoadShape { stores: Vec::new() }),
-        rank as u32,
-    ));
     // Measure `TierCopyCosts` BEFORE acquiring `ledgers.changes().own()` and
     // before opening pools / filling VRAM with the expert bank (matching
     // `load_native_domain`): `measure_in_process` allocates and releases
@@ -1606,7 +1635,7 @@ fn load_sharded_rank(
         adopt_volumes(root, &device, package.target(), execution_plan.load().expert_bank())
             .map_err(internal)?;
     }
-    let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)
+    let pools = LoadPools::open_sharded_at(&device, &ledgers, Some(&reading), &execution_plan)
         .map_err(|error| open_pool_error(error, &ledgers))?;
     let domain_id = ResourceDomainId::new(format!("sharded-rank-{rank}")).map_err(internal)?;
     let vision = if vision_enabled {
@@ -1834,6 +1863,23 @@ fn load_sharded_rank(
             .map_err(|e| import_refused(&e, &device, &ledgers))?;
         (target, store)
     } else {
+        let live_reading = reader.settled_read(&ledgers);
+        let weight_demand = execution_plan
+            .load()
+            .target_weight_demand()
+            .map_err(internal)?;
+        let mut weights = ledgers
+            .changes()
+            .back(|claiming| {
+                ledgers.claim_at(
+                    &claiming,
+                    &live_reading,
+                    &device,
+                    CommittedKind::Component,
+                    weight_demand,
+                )
+            })
+            .map_err(|short| refused("sharded target weights", short, &ledgers))?;
         let mut store = ResidencyStore::for_target_without_bank(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
@@ -1846,15 +1892,17 @@ fn load_sharded_rank(
         if let Some(cache) = &manifest.kernel_cache {
             store.keep_table_rows(cache.join("table-rows"));
         }
-        let target = store
-            .load_target_without_bank_for_owned_experts(
-                &charges,
-                &sharded_def,
-                package,
-                &host_tables,
-                Box::new(|_, _| {}),
-                owned_experts,
-            )
+        let target = weights
+            .allocate(&device, |target_charges| {
+                store.load_target_without_bank_for_owned_experts(
+                    target_charges,
+                    &sharded_def,
+                    package,
+                    &host_tables,
+                    Box::new(|_, _| {}),
+                    owned_experts,
+                )
+            })
             .map_err(|e| import_refused(&e, &device, &ledgers))?;
         (target, store)
     };
@@ -1998,10 +2046,7 @@ pub(crate) fn load_mesh_domain_in(
     } else if selected.len() >= 2 && group_links.is_empty() {
         let mut opened = Vec::with_capacity(selected.len());
         for sel in &selected {
-            let dev = catalog
-                .open(sel.info.id())
-                .map_err(|e| platform_error(PlatformError::Open(e)))?;
-            opened.push(dev);
+            opened.push(open_sharded_device(catalog, sel)?);
         }
         group_links =
             discover_and_measure_group_links(catalog, manifest, &selected, &opened)?;
@@ -2103,10 +2148,7 @@ pub(crate) fn load_mesh_domain_in(
     } else {
         let mut opened = Vec::with_capacity(mesh_plan.devices.len());
         for sel in &mesh_plan.devices {
-            let dev = catalog
-                .open(sel.info.id())
-                .map_err(|e| platform_error(PlatformError::Open(e)))?;
-            opened.push(dev);
+            opened.push(open_sharded_device(catalog, sel)?);
         }
         opened
     };
@@ -2479,11 +2521,7 @@ fn resolve_search_target(
         } else {
             let mut opened = Vec::with_capacity(selected.len());
             for sel in &selected {
-                opened.push(
-                    catalog
-                        .open(sel.info.id())
-                        .map_err(|e| platform_error(PlatformError::Open(e)))?,
-                );
+                opened.push(open_sharded_device(catalog, sel)?);
             }
             let group_links =
                 discover_and_measure_group_links(catalog, manifest, &selected, &opened)?;
@@ -6937,7 +6975,7 @@ mod tests {
         let catalog = Devices::discover(&[]).unwrap();
         let cpu_id = catalog.resolve(ExecutorSelector::HostCpu).unwrap();
         let opened = vec![catalog.open(cpu_id).unwrap(), catalog.open(cpu_id).unwrap()];
-        let cpu_curve = measure_host_staged_group_link_curve(&opened)
+        let cpu_curve = measure_host_staged_group_link_curve(&catalog, &opened)
             .unwrap()
             .expect("CPU pair supports host-staged probe");
         assert!(cpu_curve.decode_regime.latency_seconds.is_finite());

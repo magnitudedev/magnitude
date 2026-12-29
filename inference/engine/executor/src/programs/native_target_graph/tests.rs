@@ -4553,3 +4553,562 @@ fn cpu_routed_to_external_rht_mixer_omits_operand_carry() {
         );
     }
 }
+
+/// Regression tests for GitHub Issue #985: `GatheredTable` must register its
+/// second-level scale port lazily so readers with no scale operand
+/// (`stored_rows` for PLE/Engram `NGramTable`, `draft_rows` for `native_head`)
+/// never declare an orphaned `[0] f32` absent-scale constant port when every
+/// matrix projection in the graph carries a real scale and packing bound
+/// (e.g. Metal single-bank `Elastic2`).
+mod issue_985_table_scale_port_tests {
+    use super::*;
+    use crate::planning::{HostTier, Parking, fixtures};
+    use crate::{
+        ComponentSelection, DraftWidths, ExecutionPath, PlannedMethod, ResourceCapacity,
+        ResourceLimits, ResourcePlanner, resident_layout,
+    };
+    use magnitude_artifacts::gguf::{Encoding, TensorDescriptor};
+    use magnitude_family_contracts::{
+        FeedForwardUp, HistoryRows, ImportTransform, InputBasis, Operator, OutputProjection,
+        ProjectedRows, QueryProjection, RowProducer, ScaledActivations, SublayerIndex,
+        ValueSource, WeightDescriptor, WeightKind, WeightRole, WeightScope,
+    };
+    use magnitude_state::KvCodec;
+    use std::num::NonZeroUsize;
+
+    fn attach_tensor_scale(descriptor: &mut WeightDescriptor) {
+        descriptor.transforms.push(ImportTransform::ScaleByTensor {
+            tensor: format!("{}.scale", descriptor.name),
+            activations: ScaledActivations::Rounded,
+        });
+    }
+
+    fn scale_elastic2_tensors(
+        manifest: &mut magnitude_artifacts::PackageManifest,
+        names: &[&str],
+    ) {
+        let mut offset = 0u64;
+        for tensor in &mut manifest.target.tensors {
+            if names.contains(&tensor.name.as_str()) {
+                tensor.encoding = Encoding::Elastic2;
+                let elements: u64 = tensor.shape.iter().product();
+                assert_eq!(
+                    elements % 256,
+                    0,
+                    "Elastic2 tensor {} elements ({elements}) must be a multiple of 256",
+                    tensor.name
+                );
+                tensor.nbytes = (elements / 256) * u64::from(Encoding::Elastic2.block_bytes());
+            }
+            tensor.offset = offset;
+            offset += tensor.nbytes;
+        }
+        for &name in names {
+            manifest.target.tensors.push(TensorDescriptor {
+                name: format!("{name}.scale"),
+                shape: vec![1],
+                encoding: Encoding::F32,
+                offset,
+                nbytes: 4,
+            });
+            offset += 4;
+        }
+        manifest.target.files[0].size = offset;
+    }
+
+    fn multi_chain_limits() -> ResourceLimits {
+        ResourceLimits {
+            chain_capacity: NonZeroUsize::new(2).unwrap(),
+            ..fixtures::LIMITS
+        }
+    }
+
+    fn assert_block0_stages(
+        certified: &super::super::certify::TargetFamilyCertificate<NativeGraphLayout>,
+        label: &str,
+    ) {
+        let stages = &certified.blocks[0];
+        assert!(
+            stages
+                .keys()
+                .any(|&(_, _, _, stage, _)| stage == Stage::Run(RunStage::Combine)),
+            "{label}: block 0 must certify RunStage::Combine"
+        );
+        assert!(
+            stages
+                .keys()
+                .any(|&(_, _, _, stage, _)| stage == Stage::Run(RunStage::Whole)),
+            "{label}: block 0 must certify RunStage::Whole"
+        );
+    }
+
+    /// Primary #985 regression: synthetic `qwen4exp` (`ple.layers = [1]` on
+    /// block 0, unscaled `IQ4_NL` `NGramTable`, `Rht256`, scaled single-bank
+    /// `Elastic2` shared experts + `ple_key`/`ple_value`) certifying Block 0
+    /// `RunStage::Combine` and `RunStage::Whole` across all 4 backends for
+    /// both resident multi-chain (`split = true`) and streamed expert bank.
+    #[test]
+    fn qwen4exp_scaled_elastic2_ngram_certifies_combine_and_whole_all_backends() {
+        let mut definition = fixtures::qwen4exp_fixture_definition_of(1, 32);
+        let hidden = definition.decoder.hidden;
+        let wide = 4 * hidden;
+        definition.decoder.input_basis = Some(InputBasis::Rht256 {
+            seed: magnitude_kernels::constants::RHT_FIXED_SEED,
+        });
+
+        let mut elastic2_names = Vec::new();
+        for sublayer in &mut definition.decoder.blocks[0].sublayers {
+            match &mut sublayer.op {
+                Operator::RoutedFfn(routed) => {
+                    let shared = routed.shared.as_mut().expect("block 0 shared expert");
+                    shared.intermediate = 256;
+                    shared.input_basis = Some(InputBasis::Rht256 {
+                        seed: magnitude_kernels::constants::RHT_FIXED_SEED,
+                    });
+                    if let FeedForwardUp::Gated { gate, up, .. } = &mut shared.up {
+                        gate.shape = vec![256, hidden];
+                        up.shape = vec![256, hidden];
+                        attach_tensor_scale(gate);
+                        attach_tensor_scale(up);
+                        elastic2_names.push(gate.name.clone());
+                        elastic2_names.push(up.name.clone());
+                    }
+                    shared.down.shape = vec![hidden, 256];
+                    attach_tensor_scale(&mut shared.down);
+                    elastic2_names.push(shared.down.name.clone());
+                }
+                Operator::NGramInput(ngram) => {
+                    // 4 heads * 64 width = 256 K-width (valid for Elastic2 + Rht256).
+                    ngram.width = 64;
+                    ngram.table.shape = vec![64, 64];
+                    ngram.key.shape = vec![wide, 256];
+                    ngram.value.shape = vec![hidden, 256];
+                    attach_tensor_scale(&mut ngram.key);
+                    attach_tensor_scale(&mut ngram.value);
+                    elastic2_names.push(ngram.key.name.clone());
+                    elastic2_names.push(ngram.value.name.clone());
+                }
+                _ => {}
+            }
+        }
+        definition
+            .validate()
+            .expect("valid qwen4exp scaled Elastic2 PLE fixture");
+
+        let mut manifest = fixtures::streamed_experts_manifest(&definition);
+        let elastic2_refs: Vec<&str> = elastic2_names.iter().map(String::as_str).collect();
+        scale_elastic2_tensors(&mut manifest, &elastic2_refs);
+
+        let limits = multi_chain_limits();
+        let codec = KvCodec::Dense;
+        let selection = ComponentSelection { head: false, vision: false };
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+
+        for backend in [
+            BackendName::Metal,
+            BackendName::Cuda,
+            BackendName::Vulkan,
+            BackendName::Cpu,
+        ] {
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let resident = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                selection,
+                layout,
+                PlannedMethod::Plain,
+                limits,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: derive resident load failed: {e}"));
+
+            // Verify Metal exercises the exact zero-absent-constant condition:
+            // scaled single-bank Elastic2 projections carry both `scale` and `bound`,
+            // while `NGramTable` (IQ4_NL) is unscaled.
+            if backend == BackendName::Metal {
+                let ngram_scope = WeightScope::TargetSublayer(SublayerIndex { block: 0, sublayer: 2 });
+                let ffn_scope = WeightScope::TargetSublayer(SublayerIndex { block: 0, sublayer: 1 });
+                let table_view = resident
+                    .weight(WeightRole { scope: ngram_scope, kind: WeightKind::NGramTable })
+                    .expect("NGramTable weight plan");
+                assert!(table_view.scale.is_none(), "Metal IQ4_NL NGramTable must be unscaled");
+                for (scope, kind) in [
+                    (ngram_scope, WeightKind::NGramKey),
+                    (ngram_scope, WeightKind::NGramValue),
+                    (ffn_scope, WeightKind::SharedGate),
+                    (ffn_scope, WeightKind::SharedUp),
+                    (ffn_scope, WeightKind::SharedDown),
+                ] {
+                    let view = resident
+                        .weight(WeightRole { scope, kind })
+                        .unwrap_or_else(|e| panic!("Metal {kind:?} missing: {e}"));
+                    assert!(view.scale.is_some(), "Metal {kind:?} must carry second-level scale");
+                    assert!(view.bound.is_some(), "Metal {kind:?} must carry packing bound");
+                }
+            }
+
+            // 1. Resident multi-chain (`split = true`): Combine + Whole.
+            let state = ResourcePlanner::state_plan(
+                &definition,
+                &resident,
+                PlannedMethod::Plain,
+                codec,
+                limits,
+                capacity,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?} resident: state plan failed: {e}"));
+            let plan = resident
+                .program_plan(&definition, codec)
+                .unwrap_or_else(|e| panic!("{backend:?} resident: program plan failed: {e}"));
+            let certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                &resident,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| {
+                panic!("{backend:?} resident multi-chain: certification failed: {e}")
+            });
+            assert_block0_stages(&certified, &format!("{backend:?} resident multi-chain"));
+
+            // 2. Streamed expert bank (`split = true`): Combine + Whole
+            // (CPU has no expert-streaming entries and serves experts resident).
+            if backend == BackendName::Cpu {
+                continue;
+            }
+            let host = match backend {
+                BackendName::Metal => HostTier::Unified(Parking::InKernels),
+                BackendName::Cuda | BackendName::Vulkan => HostTier::Linked,
+                BackendName::Cpu => unreachable!(),
+            };
+            let substrate = crate::planning::bank_substrate(
+                backend,
+                seismic::NativeAllocations::EXACT,
+                Some(host),
+                backend.fills_beside_compute(),
+                false,
+                &definition,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?} streamed: bank_substrate failed: {e}"));
+            let streamed = resident
+                .with_expert_bank_at_floor(&definition, substrate)
+                .unwrap_or_else(|e| panic!("{backend:?} streamed: expert bank failed: {e}"));
+            let streamed_state = ResourcePlanner::state_plan(
+                &definition,
+                &streamed,
+                PlannedMethod::Plain,
+                codec,
+                limits,
+                capacity,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?} streamed: state plan failed: {e}"));
+            let streamed_plan = streamed
+                .program_plan(&definition, codec)
+                .unwrap_or_else(|e| panic!("{backend:?} streamed: program plan failed: {e}"));
+            let streamed_certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                &streamed,
+                &definition.decoder,
+                &streamed_state,
+                streamed_plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?} streamed bank: certification failed: {e}"));
+            assert_block0_stages(&streamed_certified, &format!("{backend:?} streamed bank"));
+        }
+    }
+
+    /// Sibling #985 regression: DeepSeek V4.1-shaped Engram decoder on Metal
+    /// with unscaled `IQ4_NL` `NGramTable` and scaled single-bank `Elastic2`
+    /// `engram_k`/`engram_v` certifies split `RunStage::Combine` and `Whole`
+    /// with zero unbound ports.
+    #[test]
+    fn deepseek41_engram_metal_split_combine_certifies_without_unbound_ports() {
+        let mut definition = fixtures::engram_fixture_definition();
+        let hidden = definition.decoder.hidden;
+        let wide = 4 * hidden;
+        definition.decoder.input_basis = Some(InputBasis::Rht256 {
+            seed: magnitude_kernels::constants::RHT_FIXED_SEED,
+        });
+
+        let ngram_sublayer = definition.decoder.blocks[0]
+            .sublayers
+            .iter_mut()
+            .find(|sublayer| matches!(sublayer.op, Operator::NGramInput(_)))
+            .expect("block 0 Engram sublayer");
+        let Operator::NGramInput(ngram) = &mut ngram_sublayer.op else {
+            unreachable!();
+        };
+        // 4 orders * 2 heads/order = 8 heads, width 32 => 256 K-width (Elastic2 + Rht256).
+        ngram.hash.context = 4;
+        ngram.hash.heads_per_order = 2;
+        ngram.hash.multipliers = vec![(1 << 40) + 3, 1_000_003, (1 << 41) + 17, 999_983, 1_000_033];
+        ngram.hash.sizes = vec![16; 8];
+        ngram.hash.offsets = (0..8).map(|head| head * 16).collect();
+        ngram.width = 32;
+        ngram.table.shape = vec![128, 32];
+        ngram.key.shape = vec![wide, 256];
+        ngram.value.shape = vec![hidden, 256];
+        attach_tensor_scale(&mut ngram.key);
+        attach_tensor_scale(&mut ngram.value);
+        let key_name = ngram.key.name.clone();
+        let value_name = ngram.value.name.clone();
+        definition
+            .validate()
+            .expect("valid deepseek41 scaled Elastic2 Engram fixture");
+
+        let mut manifest = fixtures::stored_table_manifest(&definition);
+        scale_elastic2_tensors(&mut manifest, &[&key_name, &value_name]);
+
+        let backend = BackendName::Metal;
+        let limits = multi_chain_limits();
+        let codec = KvCodec::Dense;
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            resident_layout(ExecutionPath::Native, backend),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .expect("derive Metal deepseek41 Engram load");
+
+        let ngram_scope = WeightScope::TargetSublayer(SublayerIndex { block: 0, sublayer: 2 });
+        assert!(
+            load.weight(WeightRole { scope: ngram_scope, kind: WeightKind::NGramTable })
+                .expect("NGramTable")
+                .scale
+                .is_none()
+        );
+        for kind in [WeightKind::NGramKey, WeightKind::NGramValue] {
+            let view = load
+                .weight(WeightRole { scope: ngram_scope, kind })
+                .expect("Engram projection");
+            assert!(view.scale.is_some(), "Metal {kind:?} must carry second-level scale");
+            assert!(view.bound.is_some(), "Metal {kind:?} must carry packing bound");
+        }
+
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            PlannedMethod::Plain,
+            codec,
+            limits,
+            ResourceCapacity {
+                domain_bytes: 1 << 30,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .expect("state plan");
+        let plan = load.program_plan(&definition, codec).expect("program plan");
+        let certified = certify_target_family::<NativeGraphLayout>(
+            backend,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .unwrap_or_else(|e| panic!("Metal deepseek41 Engram split Combine failed: {e}"));
+        assert_block0_stages(&certified, "Metal deepseek41 Engram split");
+    }
+
+    /// Sibling #985 regression: `native_head.rs` (`draft_rows`) on Metal with
+    /// an unscaled `token_embd` and scaled single-bank `Elastic2` head
+    /// projections (attention Q/K/V/O, FFN gate/up/down, and shared readout
+    /// `output`) must certify every head graph class with zero
+    /// `NativePortUnbound`.
+    #[test]
+    fn native_head_metal_unscaled_embedding_with_scaled_elastic2_projections_certifies_without_unbound_ports() {
+        let mut definition = fixtures::with_mtp_head(fixtures::fixture_definition_of(256));
+        definition.decoder.input_basis = Some(InputBasis::Rht256 {
+            seed: magnitude_kernels::constants::RHT_FIXED_SEED,
+        });
+
+        // Widen attention to 4 heads * 64 = 256 and dense FFN intermediate to 256
+        // on both target and head blocks so every matrix K-dimension is a multiple of 256.
+        let widen_block = |block: &mut magnitude_family_contracts::Block, scale: bool, names: &mut Vec<String>| {
+            for sublayer in &mut block.sublayers {
+                match &mut sublayer.op {
+                    Operator::Attention(attention) => {
+                        attention.heads = 4;
+                        if let QueryProjection::Full(q) = &mut attention.query {
+                            q.shape = vec![2 * 4 * attention.width, 256];
+                            if scale {
+                                attach_tensor_scale(q);
+                                names.push(q.name.clone());
+                            }
+                        }
+                        if let HistoryRows::Own(RowProducer::Projected(ProjectedRows {
+                            key,
+                            value: ValueSource::Projected(value),
+                            ..
+                        })) = &mut attention.history[0].rows
+                        {
+                            if scale {
+                                attach_tensor_scale(key);
+                                attach_tensor_scale(value);
+                                names.push(key.name.clone());
+                                names.push(value.name.clone());
+                            }
+                        }
+                        if let OutputProjection::Full(o) = &mut attention.output {
+                            o.shape = vec![256, 4 * attention.width];
+                            if scale {
+                                attach_tensor_scale(o);
+                                names.push(o.name.clone());
+                            }
+                        }
+                    }
+                    Operator::DenseFfn(dense) => {
+                        dense.intermediate = 256;
+                        if let FeedForwardUp::Gated { gate, up, .. } = &mut dense.up {
+                            gate.shape = vec![256, 256];
+                            up.shape = vec![256, 256];
+                            if scale {
+                                attach_tensor_scale(gate);
+                                attach_tensor_scale(up);
+                                names.push(gate.name.clone());
+                                names.push(up.name.clone());
+                            }
+                        }
+                        dense.down.shape = vec![256, 256];
+                        if scale {
+                            attach_tensor_scale(&mut dense.down);
+                            names.push(dense.down.name.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let mut elastic2_names = Vec::new();
+        widen_block(&mut definition.decoder.blocks[0], false, &mut elastic2_names);
+        {
+            let head_block = &mut definition.head.as_mut().unwrap().blocks[0].blocks[0];
+            widen_block(head_block, true, &mut elastic2_names);
+        }
+        // Also scale the shared target vocabulary projection (`output`) so drafting
+        // readout graphs declare no absent-scale constant either.
+        attach_tensor_scale(&mut definition.decoder.exit.output);
+        elastic2_names.push(definition.decoder.exit.output.name.clone());
+        definition
+            .validate()
+            .expect("valid native_head scaled Elastic2 fixture");
+
+        let mut manifest = fixtures::fixture_manifest(&definition);
+        let elastic2_refs: Vec<&str> = elastic2_names.iter().map(String::as_str).collect();
+        scale_elastic2_tensors(&mut manifest, &elastic2_refs);
+
+        let backend = BackendName::Metal;
+        let method = PlannedMethod::Mtp {
+            greedy_proposals: 2,
+            sampled_proposals: 2,
+            widths: DraftWidths::Adaptive,
+        };
+        let limits = ResourceLimits {
+            max_launch_rows: 16,
+            max_prefill_rows: 16,
+            max_launch_slots: 4,
+            max_selected_rows: 4,
+            max_drafting_slots: 4,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: true,
+            chain_capacity: NonZeroUsize::MIN,
+            conversations: NonZeroUsize::MIN,
+        };
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: true, vision: false },
+            resident_layout(ExecutionPath::Native, backend),
+            method,
+            limits,
+        )
+        .expect("derive Metal MTP head load");
+
+        // Verify the exact zero-absent-constant condition: unscaled token table,
+        // scaled+bounded head projections and readout.
+        assert!(
+            load.weight(TARGET_TABLE).expect("token_embd").scale.is_none(),
+            "token_embd must be unscaled"
+        );
+        let head_attn = WeightScope::HeadSublayer(SublayerIndex { block: 0, sublayer: 0 });
+        let head_ffn = WeightScope::HeadSublayer(SublayerIndex { block: 0, sublayer: 1 });
+        for (scope, kind) in [
+            (head_attn, WeightKind::QueryGate),
+            (head_attn, WeightKind::Key),
+            (head_attn, WeightKind::Value),
+            (head_attn, WeightKind::AttentionOutput),
+            (head_ffn, WeightKind::DenseGate),
+            (head_ffn, WeightKind::DenseUp),
+            (head_ffn, WeightKind::DenseDown),
+            (WeightScope::Target, WeightKind::Output),
+        ] {
+            let view = load
+                .weight(WeightRole { scope, kind })
+                .unwrap_or_else(|e| panic!("Metal head {kind:?} missing: {e}"));
+            assert!(view.scale.is_some(), "Metal head {kind:?} must carry second-level scale");
+            assert!(view.bound.is_some(), "Metal head {kind:?} must carry packing bound");
+        }
+
+        let codec = KvCodec::Dense;
+        let plan = load.program_plan(&definition, codec).expect("program plan");
+        let binding = plan.head().expect("head program plan").blocks()[0];
+        let head = definition.head.as_ref().expect("head definition");
+        let head_block = crate::operators::CausalHeadBlock::of(head, &head.blocks[0])
+            .expect("causal head block");
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            method,
+            codec,
+            limits,
+            ResourceCapacity {
+                domain_bytes: 512 * 1024 * 1024,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .expect("state plan");
+        let geometry = state
+            .head_state()
+            .expect("head state")
+            .head_geometry()
+            .expect("head geometry");
+        let classes = crate::programs::native_head::head_graph_classes(
+            limits,
+            geometry,
+            method.draft_rows(),
+            load.chains_front(),
+            false,
+        )
+        .expect("head graph classes");
+        assert!(!classes.is_empty(), "must certify at least one head class");
+
+        let (_, layouts) = crate::programs::native_head::certify_head_family::<NativeGraphLayout>(
+            backend,
+            &load,
+            &definition.decoder,
+            head_block,
+            binding,
+            &classes,
+        )
+        .unwrap_or_else(|e| {
+            panic!("Metal native_head with unscaled token_embd + scaled Elastic2 failed: {e}")
+        });
+        assert_eq!(layouts.len(), classes.len());
+    }
+}

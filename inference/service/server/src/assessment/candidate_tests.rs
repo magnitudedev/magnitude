@@ -3046,7 +3046,7 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
             &plain.profile,
             None,
             &crate::assessment::inspection_progress::InspectionProgress::silent(),
-            crate::assessment::assessor::AssessmentPriority::Interactive,
+            crate::assessment::assessor::AssessmentAdmission::Interactive,
         )
         .await
         .expect("drafters next to the model");
@@ -5425,7 +5425,7 @@ async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
             ContextChoice::Auto,
             &dflash_ref,
             &[],
-            crate::assessment::assessor::AssessmentPriority::Interactive,
+            crate::assessment::assessor::AssessmentAdmission::Interactive,
         )
         .await
         .expect("chosen_candidate must assess explicit HF drafter against ReleaseBundleHeaders");
@@ -5518,7 +5518,7 @@ async fn explicit_local_drafter_reports_does_not_fit_when_tight_and_none_when_ro
                 ContextChoice::Auto,
                 &local_ref,
                 &[],
-                crate::assessment::assessor::AssessmentPriority::Interactive,
+                crate::assessment::assessor::AssessmentAdmission::Interactive,
             )
             .await
             .expect("chosen_candidate must assess explicit local drafter");
@@ -8371,17 +8371,23 @@ async fn background_host_assessment_blocked_by_residency_never_deadlocks_interac
         let bg_env = Arc::clone(&env);
         let bg_model_id = model_id.clone();
         let bg_task = tokio::spawn(async move {
+            let permit = bg_candidates
+                .assessor
+                .acquire_background_permit(
+                    crate::assessment::assessor::BackgroundPriority::BackgroundCatalog,
+                )
+                .await;
             bg_candidates
                 .enrich_model_in(
                     &bg_env,
                     &bg_model_id,
                     super::Reach::Local,
-                    crate::assessment::assessor::AssessmentPriority::BackgroundCatalog,
+                    crate::assessment::assessor::AssessmentAdmission::Background(&permit),
                 )
                 .await
         });
 
-        // Give the background task time to reach `HostDevice::share(BackgroundCatalog)`.
+        // Give the background task time to reach `HostDevice::share(Background)`.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(
             !bg_task.is_finished(),
@@ -8396,7 +8402,7 @@ async fn background_host_assessment_blocked_by_residency_never_deadlocks_interac
                 &env,
                 &model_id,
                 super::Reach::Local,
-                crate::assessment::assessor::AssessmentPriority::Interactive,
+                crate::assessment::assessor::AssessmentAdmission::Interactive,
             ),
         )
         .await
@@ -8469,4 +8475,322 @@ async fn candidate_target_resolves_shared_shard_split_when_caller_passes_naive_s
         .await
         .expect("shared-shard candidate drafters must resolve real ngram shard");
     let _ = response;
+}
+
+/// Regression test 1 (Class A lock-order unification): Warm CPU `IdleDrip` already holding a
+/// `HostDevice` share (`L1`) when `ForegroundLoadGuard` (`L0`) starts must drain cleanly through
+/// the non-pausable `preparation_scheduler` (`L3`) so `DeviceLock::quiet_for_tuning()` never
+/// deadlocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_cpu_idle_drip_foreground_load_guard_quiet_for_tuning_never_deadlocks() {
+    use crate::assessment::HostDevice;
+    use crate::assessment::assessor::{AssessmentAdmission, BackgroundPriority};
+
+    let fixture = fixture(Vec::new()).await;
+    let assessor = Arc::clone(&fixture.assessor);
+    let device = crate::device_lock::DeviceLock::default();
+    let host = HostDevice::new(&device, true);
+
+    let has_share = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+
+    let drip_assessor = Arc::clone(&assessor);
+    let drip_host = host.clone();
+    let drip_has_share = Arc::clone(&has_share);
+    let drip_proceed = Arc::clone(&proceed);
+    let drip = tokio::spawn(async move {
+        let permit = drip_assessor
+            .acquire_background_permit(BackgroundPriority::IdleDrip)
+            .await;
+        let _share = drip_host
+            .share(AssessmentAdmission::Background(&permit))
+            .await
+            .expect("host CPU share");
+        drip_has_share.notify_one();
+        drip_proceed.notified().await;
+        drip_assessor
+            .run_preparation_with_admission(AssessmentAdmission::Background(&permit), || 42usize)
+            .await
+    });
+
+    has_share.notified().await;
+    let load_guard = assessor.pause_background_for_load();
+    proceed.notify_one();
+
+    let quiet = tokio::time::timeout(std::time::Duration::from_secs(2), device.quiet_for_tuning())
+        .await
+        .expect("quiet_for_tuning deadlocked against IdleDrip under ForegroundLoadGuard");
+    let value = tokio::time::timeout(std::time::Duration::from_secs(2), drip)
+        .await
+        .expect("IdleDrip preparation did not drain under ForegroundLoadGuard")
+        .expect("IdleDrip join");
+    assert_eq!(value, 42);
+    drop(quiet);
+    drop(load_guard);
+}
+
+/// Regression test 2 (Class A lock-order unification): Cold CPU `IdleDrip` × `ForegroundLoadGuard`
+/// × `demand_measurement()` / `device.try_job()` must drain the in-flight `IdleDrip` share and
+/// keep queued `IdleDrip` paused at `background_scheduler` (`L0'`) so the measurement job acquires
+/// the device promptly.
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_cpu_idle_drip_foreground_load_guard_demand_measurement_never_deadlocks() {
+    use crate::assessment::HostDevice;
+    use crate::assessment::assessor::{AssessmentAdmission, BackgroundPriority};
+
+    let fixture = fixture(Vec::new()).await;
+    let assessor = Arc::clone(&fixture.assessor);
+    let device = crate::device_lock::DeviceLock::default();
+    let host = HostDevice::new(&device, true);
+
+    let has_share = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+
+    let drip1_assessor = Arc::clone(&assessor);
+    let drip1_host = host.clone();
+    let drip1_has_share = Arc::clone(&has_share);
+    let drip1_proceed = Arc::clone(&proceed);
+    let drip1 = tokio::spawn(async move {
+        let permit = drip1_assessor
+            .acquire_background_permit(BackgroundPriority::IdleDrip)
+            .await;
+        let _share = drip1_host
+            .share(AssessmentAdmission::Background(&permit))
+            .await
+            .expect("host CPU share");
+        drip1_has_share.notify_one();
+        drip1_proceed.notified().await;
+        drip1_assessor
+            .run_preparation_with_admission(AssessmentAdmission::Background(&permit), || 7usize)
+            .await
+    });
+
+    has_share.notified().await;
+    let load_guard = assessor.pause_background_for_load();
+    let demand = device.demand_measurement();
+
+    // A second IdleDrip arriving under ForegroundLoadGuard must stay paused at L0'.
+    let drip2_assessor = Arc::clone(&assessor);
+    let drip2_host = host.clone();
+    let drip2 = tokio::spawn(async move {
+        let permit = drip2_assessor
+            .acquire_background_permit(BackgroundPriority::IdleDrip)
+            .await;
+        let _share = drip2_host
+            .share(AssessmentAdmission::Background(&permit))
+            .await;
+    });
+
+    proceed.notify_one();
+
+    // Measurement job waits for the in-flight IdleDrip share to drop and takes the device.
+    let mut changes = device.changes();
+    let job = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Some(job) = device.try_job() {
+                return job;
+            }
+            changes.changed().await;
+        }
+    })
+    .await
+    .expect("measurement job deadlocked waiting for IdleDrip under ForegroundLoadGuard");
+
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), drip1)
+            .await
+            .expect("in-flight IdleDrip did not finish")
+            .expect("drip1 join"),
+        7
+    );
+    assert!(
+        !drip2.is_finished(),
+        "queued IdleDrip must remain paused at background_scheduler while ForegroundLoadGuard is held"
+    );
+
+    drop(job);
+    drop(demand);
+    drop(load_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(2), drip2)
+        .await
+        .expect("queued IdleDrip did not resume after ForegroundLoadGuard dropped")
+        .expect("drip2 join");
+}
+
+/// Regression test 3 (Class A lock-order unification): On GPU (`host == false`), an `IdleDrip`
+/// task holding a shared evidence gate and preparation `OnceCell` (`L2`) when
+/// `ForegroundLoadGuard` starts must drain through `preparation_scheduler` (`L3`) so an
+/// `Interactive` request waiting on the same gate/`OnceCell` never deadlocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn gpu_idle_drip_foreground_load_guard_interactive_same_evidence_never_deadlocks() {
+    use crate::assessment::{HostDevice, KeyedGate};
+    use crate::assessment::assessor::{AssessmentAdmission, BackgroundPriority};
+
+    let fixture = fixture(Vec::new()).await;
+    let assessor = Arc::clone(&fixture.assessor);
+    let device = crate::device_lock::DeviceLock::default();
+    let host = HostDevice::new(&device, false);
+    let gates = Arc::new(KeyedGate::<String>::new());
+    let cell = Arc::new(tokio::sync::OnceCell::<usize>::new());
+
+    let in_cell = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+
+    let drip_assessor = Arc::clone(&assessor);
+    let drip_host = host.clone();
+    let drip_gates = Arc::clone(&gates);
+    let drip_cell = Arc::clone(&cell);
+    let drip_in_cell = Arc::clone(&in_cell);
+    let drip_proceed = Arc::clone(&proceed);
+    let drip = tokio::spawn(async move {
+        let permit = drip_assessor
+            .acquire_background_permit(BackgroundPriority::IdleDrip)
+            .await;
+        assert!(
+            drip_host
+                .share(AssessmentAdmission::Background(&permit))
+                .await
+                .is_none()
+        );
+        let _gate = drip_gates.lock("same-evidence".to_owned()).await;
+        let value = drip_cell
+            .get_or_try_init(|| async {
+                drip_in_cell.notify_one();
+                drip_proceed.notified().await;
+                Ok::<usize, ()>(
+                    drip_assessor
+                        .run_preparation_with_admission(
+                            AssessmentAdmission::Background(&permit),
+                            || 99usize,
+                        )
+                        .await,
+                )
+            })
+            .await
+            .copied()
+            .expect("cell init");
+        value
+    });
+
+    in_cell.notified().await;
+    let load_guard = assessor.pause_background_for_load();
+
+    let inter_assessor = Arc::clone(&assessor);
+    let inter_gates = Arc::clone(&gates);
+    let inter_cell = Arc::clone(&cell);
+    let interactive = tokio::spawn(async move {
+        let _gate = inter_gates.lock("same-evidence".to_owned()).await;
+        inter_cell
+            .get_or_try_init(|| async {
+                Ok::<usize, ()>(
+                    inter_assessor
+                        .run_preparation_with_admission(AssessmentAdmission::Interactive, || 0usize)
+                        .await,
+                )
+            })
+            .await
+            .copied()
+            .expect("interactive cell read")
+    });
+
+    proceed.notify_one();
+
+    let (drip_val, inter_val) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let d = drip.await.expect("drip join");
+        let i = interactive.await.expect("interactive join");
+        (d, i)
+    })
+    .await
+    .expect("GPU Interactive deadlocked on same-evidence gate/OnceCell held by IdleDrip");
+    assert_eq!(drip_val, 99);
+    assert_eq!(inter_val, 99);
+    drop(load_guard);
+}
+
+/// Regression test 4 (Class A lock-order unification): `ForegroundLoadGuard` pauses
+/// `background_scheduler` (`IdleDrip` queued at `L0'`) while already-admitted background work on
+/// the non-pausable `preparation_scheduler` (`L3`) drains unpaused.
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_load_guard_pauses_background_scheduler_while_preparation_scheduler_drains_unpaused() {
+    use crate::assessment::assessor::{AssessmentAdmission, BackgroundPriority};
+
+    let fixture = fixture(Vec::new()).await;
+    let assessor = Arc::clone(&fixture.assessor);
+
+    let prep_started = Arc::new(tokio::sync::Notify::new());
+    let release_prep = Arc::new(std::sync::Barrier::new(2));
+
+    let pre_permit = assessor
+        .acquire_background_permit(BackgroundPriority::IdleDrip)
+        .await;
+    let in_flight_assessor = Arc::clone(&assessor);
+    let in_flight_started = Arc::clone(&prep_started);
+    let in_flight_release = Arc::clone(&release_prep);
+    let in_flight = tokio::spawn(async move {
+        let val = in_flight_assessor
+            .run_preparation_with_admission(
+                AssessmentAdmission::Background(&pre_permit),
+                move || {
+                    in_flight_started.notify_one();
+                    in_flight_release.wait();
+                    123usize
+                },
+            )
+            .await;
+        // A second leaf preparation under the already-admitted permit must ALSO run unpaused
+        // while `ForegroundLoadGuard` is active.
+        let val2 = in_flight_assessor
+            .run_preparation_with_admission(AssessmentAdmission::Background(&pre_permit), || 456usize)
+            .await;
+        (val, val2)
+    });
+
+    prep_started.notified().await;
+
+    let quiesce_assessor = Arc::clone(&assessor);
+    let quiesce = tokio::spawn(async move {
+        quiesce_assessor.quiesce_and_release_caches_for_load().await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(
+        !quiesce.is_finished(),
+        "quiesce must wait for the in-flight preparation closure to drain"
+    );
+
+    // New IdleDrip work must pause at background_scheduler (L0').
+    let queued_assessor = Arc::clone(&assessor);
+    let queued_drip = tokio::spawn(async move {
+        let _permit = queued_assessor
+            .acquire_background_permit(BackgroundPriority::IdleDrip)
+            .await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(
+        !queued_drip.is_finished(),
+        "IdleDrip must pause at background_scheduler while ForegroundLoadGuard is active"
+    );
+
+    // Unblock the in-flight preparation closure: both preparations drain unpaused and quiesce returns.
+    release_prep.wait();
+    let (v1, v2) = tokio::time::timeout(std::time::Duration::from_secs(2), in_flight)
+        .await
+        .expect("already-admitted IdleDrip did not drain unpaused through preparation_scheduler")
+        .expect("in_flight join");
+    assert_eq!((v1, v2), (123, 456));
+
+    let load_guard = tokio::time::timeout(std::time::Duration::from_secs(2), quiesce)
+        .await
+        .expect("quiesce_and_release_caches_for_load timed out")
+        .expect("quiesce join");
+    assert_eq!(assessor.preparation_active_counts(), (0, 0, 0));
+    assert!(
+        !queued_drip.is_finished(),
+        "queued IdleDrip must remain paused until ForegroundLoadGuard drops"
+    );
+
+    drop(load_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(2), queued_drip)
+        .await
+        .expect("queued IdleDrip did not wake after ForegroundLoadGuard dropped")
+        .expect("queued_drip join");
 }

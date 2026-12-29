@@ -227,19 +227,17 @@ export const hermesProviderConfig = (
 })
 
 export const hermesReasoningOverrides = (models: HarnessConnectionSpec["models"]) => Object.fromEntries(
-  models.map((model) => [
-    hermesLocalModelId(model.id),
-    model.capabilities.reasoning.supported ? model.capabilities.reasoning.defaultEffort : "none",
-  ]),
+  models
+    .filter((model) => !model.capabilities.reasoning.supported)
+    .map((model) => [hermesLocalModelId(model.id), "none"] as const),
 )
 
-const ownedReasoningOverrides = (models: HarnessConnectionSpec["models"]) => models.flatMap((model) => {
-  const effort = model.capabilities.reasoning.supported ? model.capabilities.reasoning.defaultEffort : "none"
-  return [
-    [["agent", "reasoning_overrides", hermesLocalModelId(model.id)], effort] as const,
-    [["agent", "reasoning_overrides", model.id], effort] as const,
-  ]
-})
+const ownedReasoningOverrides = (models: HarnessConnectionSpec["models"]) => models
+  .filter((model) => !model.capabilities.reasoning.supported)
+  .flatMap((model) => [
+    [["agent", "reasoning_overrides", hermesLocalModelId(model.id)], "none"] as const,
+    [["agent", "reasoning_overrides", model.id], "none"] as const,
+  ])
 
 export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HERMES_PROXY_BASE_URL) => defineConnector({
   id: "hermes",
@@ -290,9 +288,9 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HER
     if (spec.models.length === 0) {
       const existingOverrides = valueAt(current, ["agent", "reasoning_overrides"])
       if (existingOverrides !== null && typeof existingOverrides === "object" && !Array.isArray(existingOverrides)) {
-        const managedKeys = Object.keys(existingOverrides as Record<string, unknown>)
-          .filter((key) => key.startsWith(LOCAL_HERMES_MODEL_PREFIX))
-          .map((key) => ["agent", "reasoning_overrides", key] as const)
+        const managedKeys = Object.entries(existingOverrides as Record<string, unknown>)
+          .filter(([key, value]) => key.startsWith(LOCAL_HERMES_MODEL_PREFIX) && value === "none")
+          .map(([key]) => ["agent", "reasoning_overrides", key] as const)
         if (managedKeys.length > 0) {
           withoutOverrides = removeYamlPaths(withoutOverrides, managedKeys)
         }

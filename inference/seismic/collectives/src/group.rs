@@ -1606,6 +1606,187 @@ impl CollectiveGroup {
             Self::Local | Self::HostStagedCrossBackend(_) => 0,
         }
     }
+
+    /// Number of currently allocated ping-pong `stream_prefill` staging slots
+    /// (`0..=2` on `P >= 2` CUDA, `0` otherwise).
+    pub fn allocated_stream_prefill_slots(&self) -> usize {
+        match self {
+            Self::Cuda(g) => g.allocated_stream_prefill_slots(),
+            Self::Local | Self::HostStagedCrossBackend(_) => 0,
+        }
+    }
+
+    /// Reclaim idle, unquarantined prefill collective staging (`prefill`,
+    /// `stream_prefill`, `pipelined_prefill`) and return total freed GPU VRAM
+    /// bytes.
+    pub fn reclaim_quiescent_prefill_staging(&mut self) -> u64 {
+        match self {
+            Self::Cuda(g) => g.reclaim_quiescent_prefill_staging(),
+            Self::Local | Self::HostStagedCrossBackend(_) => 0,
+        }
+    }
+}
+
+/// Minimum free VRAM headroom (bytes) required on every rank *after*
+/// allocating `(ranks - 1) * cap` prefill receive buffers before selecting
+/// [`PrefillRecvBacking::Device`]; otherwise [`PrefillStaging`] falls back
+/// cleanly to zero-VRAM [`PrefillRecvBacking::HostMapped`].
+const PREFILL_STAGING_VRAM_HEADROOM_BYTES: usize = 64 << 20;
+
+/// Map `(rank, peer)` (`peer != rank`) into `0..(ranks - 1)` in ascending peer
+/// order so per-rank peer arrays never allocate an unused `peer == rank` slot.
+#[inline]
+fn peer_slot_index(rank: usize, peer: usize) -> usize {
+    debug_assert!(
+        peer != rank,
+        "peer_slot_index called with self-rank peer == rank ({rank})"
+    );
+    if peer < rank { peer } else { peer - 1 }
+}
+
+/// Backing storage for peers' received prefill payloads on every rank.
+///
+/// Correct by construction:
+/// - [`Device`](Self::Device) holds strictly `ranks - 1` device receive
+///   buffers per rank (`peer != rank` indexed via [`peer_slot_index`]), never
+///   allocating a wasted self-slot.
+/// - [`HostMapped`](Self::HostMapped) allocates **zero** device VRAM and reads
+///   each peer's `host_stage[peer]` directly via its mapped device pointer on
+///   `contexts[rank]`.
+enum PrefillRecvBacking {
+    Device { dev_recv: Vec<Vec<PeerDeviceBuffer>> },
+    HostMapped { host_dev_ptrs: Vec<Vec<u64>> },
+}
+
+impl PrefillRecvBacking {
+    #[inline]
+    fn is_host_mapped(&self) -> bool {
+        matches!(self, Self::HostMapped { .. })
+    }
+
+    #[inline]
+    fn peer_dev_ptr(&self, rank: usize, peer: usize) -> u64 {
+        let slot = peer_slot_index(rank, peer);
+        match self {
+            Self::Device { dev_recv } => dev_recv[rank][slot].device_ptr(),
+            Self::HostMapped { host_dev_ptrs } => host_dev_ptrs[rank][slot],
+        }
+    }
+
+    #[inline]
+    fn peer_device_recv_ptr(&self, rank: usize, peer: usize) -> Result<u64, CollectiveError> {
+        let slot = peer_slot_index(rank, peer);
+        match self {
+            Self::Device { dev_recv } => Ok(dev_recv[rank][slot].device_ptr()),
+            Self::HostMapped { .. } => Err(CollectiveError::Backend(
+                "device receive copy requested on zero-VRAM HostMapped prefill staging".into(),
+            )),
+        }
+    }
+
+    fn device_bytes(&self) -> u64 {
+        match self {
+            Self::Device { dev_recv } => dev_recv
+                .iter()
+                .flat_map(|per_peer| per_peer.iter())
+                .map(|buf| buf.bytes() as u64)
+                .sum(),
+            Self::HostMapped { .. } => 0,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AllocatedRecvBacking<D> {
+    Device(Vec<Vec<D>>),
+    HostMapped(Vec<Vec<u64>>),
+}
+
+/// Pure-Rust single-owner prefill staging growth & backing-selection helper
+/// shared by both `ensure_prefill_staging` and `ensure_stream_prefill_staging`:
+///
+/// 1. Drops any existing staging in `slot` **before** checking free VRAM or
+///    allocating new buffers (zero old+new VRAM overlap).
+/// 2. Allocates per-rank `host_stage` (`ranks` buffers of size `cap`).
+/// 3. Attempts `Device` (`ranks - 1` peer buffers per rank) **only** when
+///    every rank reports `free >= (ranks - 1) * cap + 64 MiB`.
+/// 4. If headroom is insufficient or any device allocation fails, immediately
+///    rolls back partial device buffers and falls back cleanly to zero-VRAM
+///    `HostMapped` (`host_dev_ptr(rank, &host_stage[peer])`).
+#[allow(clippy::too_many_arguments)]
+fn grow_prefill_staging_buffers<S, H, D, E>(
+    slot: &mut Option<S>,
+    ranks: usize,
+    cap: usize,
+    mut alloc_host: impl FnMut(usize, usize) -> Result<H, E>,
+    mut free_vram_bytes: impl FnMut(usize) -> Option<usize>,
+    mut alloc_device: impl FnMut(usize, usize) -> Result<D, E>,
+    mut host_dev_ptr: impl FnMut(usize, &H) -> Result<u64, E>,
+    build: impl FnOnce(usize, Vec<H>, AllocatedRecvBacking<D>) -> Result<S, E>,
+) -> Result<(), E> {
+    // 1. Release old staging BEFORE inspecting free VRAM or allocating new.
+    drop(slot.take());
+
+    // 2. Allocate per-rank pinned mapped host staging.
+    let mut host_stage = Vec::with_capacity(ranks);
+    for rank in 0..ranks {
+        host_stage.push(alloc_host(rank, cap)?);
+    }
+
+    // 3. Headroom-aware free-VRAM check for `(ranks - 1) * cap + 64 MiB`.
+    let peer_count = ranks.saturating_sub(1);
+    let needed_per_rank = peer_count
+        .checked_mul(cap)
+        .and_then(|v| v.checked_add(PREFILL_STAGING_VRAM_HEADROOM_BYTES));
+    let headroom_ok = needed_per_rank.is_some_and(|need| {
+        (0..ranks).all(|rank| free_vram_bytes(rank).is_some_and(|free| free >= need))
+    });
+
+    let mut device_backing = None;
+    if headroom_ok {
+        let mut dev_recv: Vec<Vec<D>> = Vec::with_capacity(ranks);
+        let mut all_ok = true;
+        'alloc_dev: for rank in 0..ranks {
+            let mut per_peer = Vec::with_capacity(peer_count);
+            for _ in 0..peer_count {
+                match alloc_device(rank, cap) {
+                    Ok(buf) => per_peer.push(buf),
+                    Err(_) => {
+                        all_ok = false;
+                        break 'alloc_dev;
+                    }
+                }
+            }
+            dev_recv.push(per_peer);
+        }
+        if all_ok {
+            device_backing = Some(dev_recv);
+        } else {
+            // Roll back partial device allocations BEFORE host-mapped fallback.
+            drop(dev_recv);
+        }
+    }
+
+    let backing = match device_backing {
+        Some(dev_recv) => AllocatedRecvBacking::Device(dev_recv),
+        None => {
+            let mut host_dev_ptrs = Vec::with_capacity(ranks);
+            for rank in 0..ranks {
+                let mut per_peer = Vec::with_capacity(peer_count);
+                for (peer, stage) in host_stage.iter().enumerate() {
+                    if peer == rank {
+                        continue;
+                    }
+                    per_peer.push(host_dev_ptr(rank, stage)?);
+                }
+                host_dev_ptrs.push(per_peer);
+            }
+            AllocatedRecvBacking::HostMapped(host_dev_ptrs)
+        }
+    };
+
+    *slot = Some(build(cap, host_stage, backing)?);
+    Ok(())
 }
 
 /// Lazily allocated high-bandwidth staging for `payload > 128 KB` prefill.
@@ -1615,16 +1796,17 @@ struct PrefillStaging {
     /// rank, allocated on `contexts[r]` so each rank's `DtoH` writes to its
     /// local NUMA node instead of crossing UPI to rank 0).
     host_stage: Vec<PortableMapped>,
-    /// Per-rank device receive buffers for peers (`[rank][peer_idx]`).
-    dev_recv: Vec<Vec<PeerDeviceBuffer>>,
+    /// Per-rank peer receive backing (`ranks - 1` peer device buffers when
+    /// headroom permits, or zero-VRAM mapped `host_stage[peer]` pointers).
+    recv_backing: PrefillRecvBacking,
     /// Per-rank DtoH / peer-ready events.
     ready_events: Vec<PeerEvent>,
-    /// Per-(reader, owner) completion events recorded after `reader` finishes
-    /// its outbound `cuMemcpyPeerAsync(..., src: owner_buf)` so `owner` waits
-    /// before overwriting `owner_buf` in place (WAR hazard protection).
+    /// Per-(reader, peer_slot) completion events recorded after `reader`
+    /// finishes its outbound `cuMemcpyPeerAsync(..., src: owner_buf)` so
+    /// `owner` waits before overwriting `owner_buf` in place (WAR protection).
     p2p_read_done_events: Vec<Vec<PeerEvent>>,
     /// Per-rank immutable peer pointer table in portable mapped memory
-    /// (`P * (P - 1) * 8` bytes, holding ONLY the `P - 1` peer `dev_recv`
+    /// (`P * (P - 1) * 8` bytes, holding ONLY the `P - 1` peer receive
     /// pointers; local `src_ptrs[rank]` is passed directly via `p_local_src`).
     _ptr_tables: PortableMapped,
     /// Device pointers of `ptr_tables` per rank.
@@ -1667,7 +1849,11 @@ fn write_peer_table_row(
 }
 
 impl PrefillStaging {
-    fn allocate(contexts: &[PeerContext], bytes: usize) -> Result<Self, CollectiveError> {
+    fn allocate_into(
+        slot: &mut Option<Self>,
+        contexts: &[PeerContext],
+        bytes: usize,
+    ) -> Result<(), CollectiveError> {
         let ranks = contexts.len();
         if ranks < 2 {
             return Err(CollectiveError::InvalidShape(format!(
@@ -1681,58 +1867,100 @@ impl PrefillStaging {
                 "PrefillStaging capacity {min_bytes} overflows 4096-byte alignment"
             ))
         })?;
-        let mut host_stage = Vec::with_capacity(ranks);
-        let mut dev_recv = Vec::with_capacity(ranks);
-        let mut ready_events = Vec::with_capacity(ranks);
-        let mut p2p_read_done_events = Vec::with_capacity(ranks);
-        for ctx in contexts {
-            host_stage.push(ctx.alloc_portable_mapped(cap)?);
-            let mut per_peer = Vec::with_capacity(ranks);
-            let mut per_owner_read_done = Vec::with_capacity(ranks);
-            for _ in 0..ranks {
-                per_peer.push(ctx.alloc_device(cap)?);
-                per_owner_read_done.push(ctx.create_event(false)?);
-            }
-            dev_recv.push(per_peer);
-            ready_events.push(ctx.create_event(false)?);
-            p2p_read_done_events.push(per_owner_read_done);
-        }
-        let table_entries = ranks.checked_mul(peer_count).ok_or_else(|| {
-            CollectiveError::InvalidShape(format!(
-                "PrefillStaging peer table entries overflow for {ranks} ranks"
-            ))
-        })?;
-        let table_bytes = table_entries.checked_mul(8).ok_or_else(|| {
-            CollectiveError::InvalidShape(format!(
-                "PrefillStaging peer table bytes overflow for {ranks} ranks"
-            ))
-        })?;
-        let ptr_tables = contexts[0].alloc_portable_mapped(table_bytes)?;
-        let mut ptr_table_dev_ptrs = Vec::with_capacity(ranks);
-        for ctx in contexts {
-            ptr_table_dev_ptrs.push(ptr_tables.device_pointer_for(ctx)?);
-        }
-        // Populate the immutable P - 1 peer staging pointers ONCE at allocation
-        // time; CPU never mutates `ptr_tables` on launch.
-        let table_slice = unsafe {
-            std::slice::from_raw_parts_mut(
-                ptr_tables.host_ptr().cast::<u64>(),
-                table_entries,
-            )
-        };
-        for (rank, row) in table_slice.chunks_exact_mut(peer_count).enumerate() {
-            write_peer_table_row(row, rank, ranks, |peer| dev_recv[rank][peer].device_ptr())?;
-        }
-        Ok(Self {
-            capacity_bytes: cap,
-            host_stage,
-            dev_recv,
-            ready_events,
-            p2p_read_done_events,
-            _ptr_tables: ptr_tables,
-            ptr_table_dev_ptrs,
-            active_flight: None,
-        })
+        grow_prefill_staging_buffers(
+            slot,
+            ranks,
+            cap,
+            |rank, cap| {
+                contexts[rank]
+                    .alloc_portable_mapped(cap)
+                    .map_err(CollectiveError::from)
+            },
+            |rank| contexts[rank].free_memory_bytes().ok(),
+            |rank, cap| {
+                contexts[rank]
+                    .alloc_device(cap)
+                    .map_err(CollectiveError::from)
+            },
+            |rank, stage| {
+                stage
+                    .device_pointer_for(&contexts[rank])
+                    .map_err(CollectiveError::from)
+            },
+            |cap, host_stage, allocated_backing| {
+                let recv_backing = match allocated_backing {
+                    AllocatedRecvBacking::Device(dev_recv) => {
+                        PrefillRecvBacking::Device { dev_recv }
+                    }
+                    AllocatedRecvBacking::HostMapped(host_dev_ptrs) => {
+                        PrefillRecvBacking::HostMapped { host_dev_ptrs }
+                    }
+                };
+                let mut ready_events = Vec::with_capacity(ranks);
+                let mut p2p_read_done_events = Vec::with_capacity(ranks);
+                for ctx in contexts {
+                    let mut per_peer_read_done = Vec::with_capacity(peer_count);
+                    for _ in 0..peer_count {
+                        per_peer_read_done.push(ctx.create_event(false)?);
+                    }
+                    ready_events.push(ctx.create_event(false)?);
+                    p2p_read_done_events.push(per_peer_read_done);
+                }
+                let table_entries = ranks.checked_mul(peer_count).ok_or_else(|| {
+                    CollectiveError::InvalidShape(format!(
+                        "PrefillStaging peer table entries overflow for {ranks} ranks"
+                    ))
+                })?;
+                let table_bytes = table_entries.checked_mul(8).ok_or_else(|| {
+                    CollectiveError::InvalidShape(format!(
+                        "PrefillStaging peer table bytes overflow for {ranks} ranks"
+                    ))
+                })?;
+                let ptr_tables = contexts[0].alloc_portable_mapped(table_bytes)?;
+                let mut ptr_table_dev_ptrs = Vec::with_capacity(ranks);
+                for ctx in contexts {
+                    ptr_table_dev_ptrs.push(ptr_tables.device_pointer_for(ctx)?);
+                }
+                // Populate the immutable P - 1 peer staging pointers ONCE at
+                // allocation time; CPU never mutates `ptr_tables` on launch.
+                let table_slice = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        ptr_tables.host_ptr().cast::<u64>(),
+                        table_entries,
+                    )
+                };
+                for (rank, row) in table_slice.chunks_exact_mut(peer_count).enumerate() {
+                    write_peer_table_row(row, rank, ranks, |peer| {
+                        recv_backing.peer_dev_ptr(rank, peer)
+                    })?;
+                }
+                Ok(Self {
+                    capacity_bytes: cap,
+                    host_stage,
+                    recv_backing,
+                    ready_events,
+                    p2p_read_done_events,
+                    _ptr_tables: ptr_tables,
+                    ptr_table_dev_ptrs,
+                    active_flight: None,
+                })
+            },
+        )
+    }
+
+    #[inline]
+    fn is_host_mapped(&self) -> bool {
+        self.recv_backing.is_host_mapped()
+    }
+
+    #[inline]
+    fn peer_recv_ptr(&self, rank: usize, peer: usize) -> u64 {
+        self.recv_backing.peer_dev_ptr(rank, peer)
+    }
+
+    #[inline]
+    fn device_bytes(&self) -> u64 {
+        self.recv_backing.device_bytes()
     }
 
     /// Device pointer to `rank`'s immutable `P - 1` peer staging table.
@@ -1853,6 +2081,30 @@ fn launch_prefill_reduce_with_driver<D: PrefillReduceDriver>(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefillExchangeMode {
+    /// `DirectP2p`: peer-to-peer copy into per-rank `dev_recv` VRAM.
+    DirectP2p,
+    /// `HostStaged` with device receive buffers: `DtoH -> Ready -> Wait -> HtoD`.
+    HostStagedDevice,
+    /// Zero-VRAM host-mapped fallback: `DtoH -> Ready -> Wait` (skip `HtoD`);
+    /// reduction kernels read `host_stage[peer]` directly via mapped device pointers.
+    HostMappedDirect,
+}
+
+impl PrefillExchangeMode {
+    #[inline]
+    fn select(is_p2p: bool, is_host_mapped: bool) -> Self {
+        if is_host_mapped {
+            Self::HostMappedDirect
+        } else if is_p2p {
+            Self::DirectP2p
+        } else {
+            Self::HostStagedDevice
+        }
+    }
+}
+
 /// Execute one zero-host-sync async high-bandwidth prefill AllReduce enqueue on
 /// ping-pong sub-slot `sub` through `driver`.
 #[allow(clippy::too_many_arguments)]
@@ -1861,7 +2113,7 @@ fn execute_stream_prefill_collective<D: StreamPrefillDriver>(
     ranks: usize,
     sub: usize,
     reusing_sub: bool,
-    is_p2p: bool,
+    exchange_mode: PrefillExchangeMode,
     dtype: CollectiveDType,
     count_u32: u32,
     payload_bytes: usize,
@@ -1876,7 +2128,7 @@ fn execute_stream_prefill_collective<D: StreamPrefillDriver>(
             }
         }
     }
-    execute_prefill_exchange(driver, ranks, is_p2p, payload_bytes)?;
+    execute_prefill_exchange(driver, ranks, exchange_mode, payload_bytes)?;
     launch_prefill_reduce_with_driver(
         driver,
         ranks,
@@ -1892,8 +2144,9 @@ fn execute_stream_prefill_collective<D: StreamPrefillDriver>(
     Ok(())
 }
 
-/// Execute the cross-rank prefill staging exchange (`DirectP2p` peer reads or
-/// `HostStaged` DtoH/HtoD) through one single owner.
+/// Execute the cross-rank prefill staging exchange (`DirectP2p` peer reads,
+/// `HostStagedDevice` DtoH+HtoD, or zero-VRAM `HostMappedDirect` DtoH-only)
+/// through one single owner.
 ///
 /// In `DirectP2p`, every reader records `P2pReadDone { reader, owner }` after
 /// its `cuMemcpyPeerAsync(..., src: src_ptrs[owner])`, and every `owner` waits
@@ -1903,44 +2156,64 @@ fn execute_stream_prefill_collective<D: StreamPrefillDriver>(
 fn execute_prefill_exchange<D: PrefillExchangeDriver>(
     driver: &mut D,
     ranks: usize,
-    is_p2p: bool,
+    exchange_mode: PrefillExchangeMode,
     payload_bytes: usize,
 ) -> Result<(), CollectiveError> {
-    if is_p2p {
-        for rank in 0..ranks {
-            driver.record_event(rank, PrefillEventId::Ready(rank))?;
-        }
-        for reader in 0..ranks {
-            for owner in 0..ranks {
-                if owner == reader {
-                    continue;
-                }
-                driver.wait_event(reader, PrefillEventId::Ready(owner))?;
-                driver.copy_peer(reader, owner, payload_bytes)?;
-                driver.record_event(reader, PrefillEventId::P2pReadDone { reader, owner })?;
+    match exchange_mode {
+        PrefillExchangeMode::DirectP2p => {
+            for rank in 0..ranks {
+                driver.record_event(rank, PrefillEventId::Ready(rank))?;
             }
-        }
-        for owner in 0..ranks {
             for reader in 0..ranks {
-                if reader == owner {
-                    continue;
+                for owner in 0..ranks {
+                    if owner == reader {
+                        continue;
+                    }
+                    driver.wait_event(reader, PrefillEventId::Ready(owner))?;
+                    driver.copy_peer(reader, owner, payload_bytes)?;
+                    driver.record_event(reader, PrefillEventId::P2pReadDone { reader, owner })?;
                 }
-                driver.wait_event(owner, PrefillEventId::P2pReadDone { reader, owner })?;
+            }
+            for owner in 0..ranks {
+                for reader in 0..ranks {
+                    if reader == owner {
+                        continue;
+                    }
+                    driver.wait_event(owner, PrefillEventId::P2pReadDone { reader, owner })?;
+                }
             }
         }
-    } else {
-        // HostStaged async DMA: DtoH -> EventRecord -> StreamWaitEvent -> HtoD.
-        for rank in 0..ranks {
-            driver.copy_dtoh(rank, payload_bytes)?;
-            driver.record_event(rank, PrefillEventId::Ready(rank))?;
-        }
-        for rank in 0..ranks {
-            for peer in 0..ranks {
-                if peer == rank {
-                    continue;
+        PrefillExchangeMode::HostStagedDevice => {
+            // HostStaged async DMA: DtoH -> EventRecord -> StreamWaitEvent -> HtoD.
+            for rank in 0..ranks {
+                driver.copy_dtoh(rank, payload_bytes)?;
+                driver.record_event(rank, PrefillEventId::Ready(rank))?;
+            }
+            for rank in 0..ranks {
+                for peer in 0..ranks {
+                    if peer == rank {
+                        continue;
+                    }
+                    driver.wait_event(rank, PrefillEventId::Ready(peer))?;
+                    driver.copy_htod(rank, peer, payload_bytes)?;
                 }
-                driver.wait_event(rank, PrefillEventId::Ready(peer))?;
-                driver.copy_htod(rank, peer, payload_bytes)?;
+            }
+        }
+        PrefillExchangeMode::HostMappedDirect => {
+            // Zero-VRAM HostMapped fallback: DtoH -> EventRecord(Ready) ->
+            // StreamWaitEvent(Ready); skip HtoD so reduction reads peer's
+            // mapped `host_stage[peer]` device pointer directly.
+            for rank in 0..ranks {
+                driver.copy_dtoh(rank, payload_bytes)?;
+                driver.record_event(rank, PrefillEventId::Ready(rank))?;
+            }
+            for rank in 0..ranks {
+                for peer in 0..ranks {
+                    if peer == rank {
+                        continue;
+                    }
+                    driver.wait_event(rank, PrefillEventId::Ready(peer))?;
+                }
             }
         }
     }
@@ -1961,7 +2234,7 @@ impl CudaPrefillExchangeDriver<'_> {
         match event {
             PrefillEventId::Ready(rank) => &self.prefill.ready_events[rank],
             PrefillEventId::P2pReadDone { reader, owner } => {
-                &self.prefill.p2p_read_done_events[reader][owner]
+                &self.prefill.p2p_read_done_events[reader][peer_slot_index(reader, owner)]
             }
         }
     }
@@ -1984,8 +2257,9 @@ impl PrefillExchangeDriver for CudaPrefillExchangeDriver<'_> {
         owner: usize,
         payload_bytes: usize,
     ) -> Result<(), CollectiveError> {
+        let dst_ptr = self.prefill.recv_backing.peer_device_recv_ptr(reader, owner)?;
         self.contexts[reader].memcpy_peer_async(
-            self.prefill.dev_recv[reader][owner].device_ptr(),
+            dst_ptr,
             &self.contexts[reader],
             self.src_ptrs[owner],
             &self.contexts[owner],
@@ -2015,9 +2289,10 @@ impl PrefillExchangeDriver for CudaPrefillExchangeDriver<'_> {
         payload_bytes: usize,
     ) -> Result<(), CollectiveError> {
         let src_host = self.prefill.host_slice_ptr(peer)?;
+        let dst_ptr = self.prefill.recv_backing.peer_device_recv_ptr(rank, peer)?;
         unsafe {
             self.contexts[rank].memcpy_htod_async(
-                self.prefill.dev_recv[rank][peer].device_ptr(),
+                dst_ptr,
                 src_host,
                 payload_bytes,
                 self.streams[rank],
@@ -2029,7 +2304,7 @@ impl PrefillExchangeDriver for CudaPrefillExchangeDriver<'_> {
 
 impl PrefillReduceDriver for CudaPrefillExchangeDriver<'_> {
     fn peer_recv_ptr(&self, rank: usize, peer: usize) -> u64 {
-        self.prefill.dev_recv[rank][peer].device_ptr()
+        self.prefill.peer_recv_ptr(rank, peer)
     }
 
     fn peer_table_ptr(&self, rank: usize) -> u64 {
@@ -3142,7 +3417,8 @@ struct PipelinedPrefillState {
     /// single shared comm stream).
     tx_streams: Vec<PeerStream>,
     rx_streams: Vec<PeerStream>,
-    local_bf16: Vec<[PeerDeviceBuffer; PING_PONG_SUBSLOTS]>,
+    /// Optional local BF16 pack scratch (`Some` ONLY when `wire_precision == LossyBf16`).
+    local_bf16: Option<Vec<[PeerDeviceBuffer; PING_PONG_SUBSLOTS]>>,
     peer_vram: Vec<[PeerDeviceBuffer; PING_PONG_SUBSLOTS]>,
     ev_compute_done: Vec<[PeerEvent; PING_PONG_SUBSLOTS]>,
     ev_dtoh_chunk: Vec<[[PeerEvent; PREFILL_PIPE_CHUNKS]; PING_PONG_SUBSLOTS]>,
@@ -3152,6 +3428,22 @@ struct PipelinedPrefillState {
 }
 
 impl PipelinedPrefillState {
+    fn device_bytes(&self) -> u64 {
+        let peer_bytes: u64 = self
+            .peer_vram
+            .iter()
+            .flat_map(|pair| pair.iter())
+            .map(|b| b.bytes() as u64)
+            .sum();
+        let bf16_bytes: u64 = self
+            .local_bf16
+            .iter()
+            .flat_map(|ranks| ranks.iter())
+            .flat_map(|pair| pair.iter())
+            .map(|b| b.bytes() as u64)
+            .sum();
+        peer_bytes.saturating_add(bf16_bytes)
+    }
     /// Pointer to rank `src_rank`'s TX staging slice for ping-pong subslot `sub`.
     #[inline]
     fn host_slice_ptr(&self, src_rank: usize, sub: usize) -> Result<*mut u8, CollectiveError> {
@@ -3714,19 +4006,111 @@ impl CudaCollectiveGroup {
         }
     }
 
+    /// Number of currently allocated ping-pong `stream_prefill` staging slots (`0..=2`).
+    pub fn allocated_stream_prefill_slots(&self) -> usize {
+        self.stream_prefill.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// Reclaim idle, unquarantined prefill collective staging (`prefill`,
+    /// `stream_prefill`, `pipelined_prefill`) and return total freed GPU VRAM
+    /// bytes (`0` for `HostMapped` or when nothing quiescent was allocated).
+    pub fn reclaim_quiescent_prefill_staging(&mut self) -> u64 {
+        if self.poisoned {
+            return 0;
+        }
+        let ranks = self.ranks();
+        let mut freed = 0u64;
+
+        // 1. Non-stream prefill staging (only when no active flight holds it).
+        if self
+            .prefill
+            .as_ref()
+            .is_some_and(|p| p.active_flight.is_none())
+        {
+            if let Some(prefill) = self.prefill.take() {
+                freed = freed.saturating_add(prefill.device_bytes());
+                drop(prefill);
+            }
+        }
+
+        // 2. Ping-pong stream prefill staging: synchronize each used sub-slot
+        //    before dropping; quarantine without dropping if sync fails.
+        for sub in 0..PING_PONG_SUBSLOTS {
+            if self.stream_slots.is_quarantined(sub) || self.stream_prefill[sub].is_none() {
+                continue;
+            }
+            if self.stream_prefill_used[sub] {
+                let mut sync_ok = true;
+                for rank in 0..ranks {
+                    if self.contexts[rank]
+                        .event_synchronize(&self.stream_prefill_done[rank][sub])
+                        .is_err()
+                    {
+                        sync_ok = false;
+                        break;
+                    }
+                }
+                if !sync_ok {
+                    self.stream_slots.quarantine(sub);
+                    continue;
+                }
+                self.stream_prefill_used[sub] = false;
+            }
+            if let Some(staging) = self.stream_prefill[sub].take() {
+                freed = freed.saturating_add(staging.device_bytes());
+                drop(staging);
+            }
+        }
+
+        // 3. Copy-Engine pipelined prefill staging: only when completely idle
+        //    and unquarantined across both pipelined and whole-step lifecycles.
+        if !self.pipelined_prefill_lifecycle.is_quarantined()
+            && !self.pipelined_prefill_lifecycle.has_active_sub()
+            && !self.whole_step.controller.is_quarantined()
+            && self.whole_step.controller.active_num_barriers().is_none()
+            && self.whole_step.pipelined_active.is_none()
+        {
+            if let Some(existing) = self.pipelined_prefill.as_ref() {
+                let mut sync_ok = true;
+                for r in 0..ranks {
+                    if self.contexts[r]
+                        .stream_synchronize(&existing.tx_streams[r])
+                        .is_err()
+                        || self.contexts[r]
+                            .stream_synchronize(&existing.rx_streams[r])
+                            .is_err()
+                    {
+                        sync_ok = false;
+                        break;
+                    }
+                }
+                if !sync_ok {
+                    self.pipelined_prefill_lifecycle.quarantine();
+                } else {
+                    self.bump_pipelined_prefill_generation();
+                    if let Some(st) = self.pipelined_prefill.take() {
+                        freed = freed.saturating_add(st.device_bytes());
+                        drop(st);
+                    }
+                }
+            }
+        }
+
+        freed
+    }
+
     fn ensure_prefill_staging(&mut self, bytes: usize) -> Result<(), CollectiveError> {
-        let need_alloc = match &self.prefill {
-            Some(p) => p.capacity_bytes < bytes,
-            None => true,
-        };
         if let Some(active) = self.prefill.as_ref().and_then(|p| p.active_flight) {
             self.drain(active)?;
         }
+        let need_alloc = self
+            .prefill
+            .as_ref()
+            .is_none_or(|p| p.capacity_bytes < bytes);
         if !need_alloc {
             return Ok(());
         }
-        self.prefill = Some(PrefillStaging::allocate(&self.contexts, bytes)?);
-        Ok(())
+        PrefillStaging::allocate_into(&mut self.prefill, &self.contexts, bytes)
     }
 
     unsafe fn launch_prefill_reduce_on_streams(
@@ -3774,6 +4158,7 @@ impl CudaCollectiveGroup {
         let stream_refs: Vec<PeerStreamRef> = self.streams.iter().map(PeerStreamRef::from).collect();
         self.prefill.as_mut().expect("prefill staging allocated").active_flight = Some(flight);
         let prefill = self.prefill.as_ref().expect("prefill staging allocated");
+        let exchange_mode = PrefillExchangeMode::select(is_p2p, prefill.is_host_mapped());
 
         let mut driver = CudaPrefillExchangeDriver {
             contexts: &self.contexts,
@@ -3783,7 +4168,7 @@ impl CudaCollectiveGroup {
             streams: &stream_refs,
             stream_prefill_done: None,
         };
-        execute_prefill_exchange(&mut driver, ranks, is_p2p, payload_bytes)?;
+        execute_prefill_exchange(&mut driver, ranks, exchange_mode, payload_bytes)?;
 
         // Local deterministic FP32 rank-order 0..P-1 reduction.
         unsafe {
@@ -3941,8 +4326,7 @@ impl CudaCollectiveGroup {
             }
             self.stream_prefill_used[sub] = false;
         }
-        self.stream_prefill[sub] = Some(PrefillStaging::allocate(&self.contexts, bytes)?);
-        Ok(())
+        PrefillStaging::allocate_into(&mut self.stream_prefill[sub], &self.contexts, bytes)
     }
 
     /// Enqueue fused `residual[r] += sum_{k=0..P-1} partial[k]` directly onto
@@ -4502,6 +4886,7 @@ impl CudaCollectiveGroup {
         let prefill = self.stream_prefill[sub]
             .as_ref()
             .expect("stream prefill staging allocated");
+        let exchange_mode = PrefillExchangeMode::select(is_p2p, prefill.is_host_mapped());
 
         let mut driver = CudaPrefillExchangeDriver {
             contexts: &self.contexts,
@@ -4516,7 +4901,7 @@ impl CudaCollectiveGroup {
             ranks,
             sub,
             reusing_sub,
-            is_p2p,
+            exchange_mode,
             dtype,
             count_u32,
             payload_bytes,
@@ -5019,6 +5404,18 @@ impl CudaCollectiveGroup {
             st.host_stage[0].host_ptr() as usize,
             st.host_stage[1].host_ptr() as usize,
         ];
+        let local_bf16_dev_ptr = match self.wire_precision {
+            CollectiveWirePrecision::ExactF32 => 0,
+            CollectiveWirePrecision::LossyBf16 => st
+                .local_bf16
+                .as_ref()
+                .ok_or_else(|| {
+                    CollectiveError::Backend(
+                        "pipelined_prefill local_bf16 not allocated for LossyBf16".into(),
+                    )
+                })?[rank][sub]
+                .device_ptr(),
+        };
         let plan = plan_pipelined_all_reduce_dag(
             rank,
             ranks,
@@ -5032,7 +5429,7 @@ impl CudaCollectiveGroup {
             dst_ptr,
             host_stage_ptrs,
             st.stride_bytes,
-            st.local_bf16[rank][sub].device_ptr(),
+            local_bf16_dev_ptr,
             st.peer_vram[rank][sub].device_ptr(),
             pflags.dev_ptrs[rank],
             num_chunks,
@@ -5737,7 +6134,12 @@ impl CudaCollectiveGroup {
                 "pipelined prefill requires P == 2".into(),
             ));
         }
-        let current_stride = self.pipelined_prefill.as_ref().map(|st| st.stride_bytes);
+        let need_local_bf16 = self.wire_precision == CollectiveWirePrecision::LossyBf16;
+        let current_stride = self
+            .pipelined_prefill
+            .as_ref()
+            .filter(|st| !need_local_bf16 || st.local_bf16.is_some())
+            .map(|st| st.stride_bytes);
         let contexts = &self.contexts;
         let mut generation = self.pipelined_prefill_generation;
         let allocated = grow_pipelined_prefill_state(
@@ -5770,7 +6172,7 @@ impl CudaCollectiveGroup {
                 let mut host_stage = Vec::with_capacity(ranks);
                 let mut tx_streams = Vec::with_capacity(ranks);
                 let mut rx_streams = Vec::with_capacity(ranks);
-                let mut local_bf16 = Vec::with_capacity(ranks);
+                let mut local_bf16 = need_local_bf16.then(|| Vec::with_capacity(ranks));
                 let mut peer_vram = Vec::with_capacity(ranks);
                 let mut ev_compute_done = Vec::with_capacity(ranks);
                 let mut ev_dtoh_chunk = Vec::with_capacity(ranks);
@@ -5782,10 +6184,12 @@ impl CudaCollectiveGroup {
                     host_stage.push(ctx.alloc_portable_mapped(per_rank_host_bytes)?);
                     tx_streams.push(ctx.create_stream()?);
                     rx_streams.push(ctx.create_stream()?);
-                    local_bf16.push([
-                        ctx.alloc_device(need_stride)?,
-                        ctx.alloc_device(need_stride)?,
-                    ]);
+                    if let Some(bf16_vec) = &mut local_bf16 {
+                        bf16_vec.push([
+                            ctx.alloc_device(need_stride)?,
+                            ctx.alloc_device(need_stride)?,
+                        ]);
+                    }
                     peer_vram.push([
                         ctx.alloc_device(need_stride)?,
                         ctx.alloc_device(need_stride)?,
@@ -5875,7 +6279,15 @@ impl CudaCollectiveGroup {
                         // reading `local_bf16[r][sub]` before overwriting it.
                         self.contexts[r].stream_wait_event(compute, &st.ev_dtoh_done[r][sub])?;
                     }
-                    let dst_bf16 = st.local_bf16[r][sub].device_ptr();
+                    let dst_bf16 = st
+                        .local_bf16
+                        .as_ref()
+                        .ok_or_else(|| {
+                            CollectiveError::Backend(
+                                "pipelined_prefill local_bf16 not allocated for LossyBf16".into(),
+                            )
+                        })?[r][sub]
+                        .device_ptr();
                     if elem_count.is_multiple_of(4) && partial_ptrs[r].is_multiple_of(16) {
                         let mut p_dst = dst_bf16;
                         let mut p_src = partial_ptrs[r];
@@ -9210,7 +9622,13 @@ mod tests {
                 queues: &mut sim.queues,
                 events_seen: HashMap::new(),
             };
-            execute_prefill_exchange(&mut driver, 2, true, 256 * 1024).unwrap();
+            execute_prefill_exchange(
+                &mut driver,
+                2,
+                PrefillExchangeMode::DirectP2p,
+                256 * 1024,
+            )
+            .unwrap();
         }
         for rank in 0..2 {
             sim.queues[rank].push_back(StreamOp::ReduceInPlace { rank });
@@ -9251,7 +9669,13 @@ mod tests {
                 queues: &mut sim4.queues,
                 events_seen: HashMap::new(),
             };
-            execute_prefill_exchange(&mut driver, 4, true, 256 * 1024).unwrap();
+            execute_prefill_exchange(
+                &mut driver,
+                4,
+                PrefillExchangeMode::DirectP2p,
+                256 * 1024,
+            )
+            .unwrap();
         }
         for rank in 0..4 {
             sim4.queues[rank].push_back(StreamOp::ReduceInPlace { rank });
@@ -9723,12 +10147,17 @@ mod tests {
                     src_ptrs: &partial_ptrs[launch_idx],
                     is_p2p,
                 };
+                let exchange_mode = if is_p2p {
+                    PrefillExchangeMode::DirectP2p
+                } else {
+                    PrefillExchangeMode::HostStagedDevice
+                };
                 execute_stream_prefill_collective(
                     &mut driver,
                     ranks,
                     sub,
                     reusing,
-                    is_p2p,
+                    exchange_mode,
                     CollectiveDType::F32,
                     elems as u32,
                     payload_bytes,
@@ -10486,6 +10915,349 @@ mod tests {
         unsafe { zero_pipelined_used_flags(base_ptr, num_barriers, ranks) };
         for idx in 0..used_words {
             assert_eq!(unsafe { read_atomic_u32(base_ptr, idx) }, 0);
+        }
+    }
+
+    #[test]
+    fn peer_slot_index_maps_all_peers_without_self_slot() {
+        for ranks in [2usize, 3, 4, 8] {
+            for rank in 0..ranks {
+                let slots: Vec<usize> = (0..ranks)
+                    .filter(|&peer| peer != rank)
+                    .map(|peer| peer_slot_index(rank, peer))
+                    .collect();
+                assert_eq!(slots, (0..(ranks - 1)).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn grow_prefill_staging_drops_old_first_allocates_p_minus_1_and_falls_back_to_host_mapped() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Debug)]
+        struct TrackedDeviceBuf {
+            rank: usize,
+            bytes: usize,
+            live_vram: Rc<RefCell<Vec<usize>>>,
+        }
+
+        impl Drop for TrackedDeviceBuf {
+            fn drop(&mut self) {
+                self.live_vram.borrow_mut()[self.rank] -= self.bytes;
+            }
+        }
+
+        struct FakeStaging {
+            cap: usize,
+            backing: AllocatedRecvBacking<TrackedDeviceBuf>,
+        }
+
+        let ranks = 4usize;
+        let peer_count = ranks - 1;
+        let total_vram = 256 << 20; // 256 MiB per rank
+        let live_vram = Rc::new(RefCell::new(vec![0usize; ranks]));
+        let mut slot: Option<FakeStaging> = None;
+
+        // 1. Initial growth to 32 MiB/peer = 96 MiB/rank + 64 MiB headroom = 160 MiB <= 256 MiB.
+        //    Must choose `Device` with strictly `ranks - 1` (3) buffers per rank.
+        let cap1 = 32 << 20;
+        let lv = Rc::clone(&live_vram);
+        grow_prefill_staging_buffers(
+            &mut slot,
+            ranks,
+            cap1,
+            |rank, cap| Ok::<(usize, usize), &'static str>((rank, cap)),
+            |rank| Some(total_vram - lv.borrow()[rank]),
+            |rank, cap| {
+                lv.borrow_mut()[rank] += cap;
+                Ok(TrackedDeviceBuf {
+                    rank,
+                    bytes: cap,
+                    live_vram: Rc::clone(&lv),
+                })
+            },
+            |rank, &(peer, _)| Ok(0xA000_0000u64 + ((rank as u64) << 16) + peer as u64),
+            |cap, _host, backing| Ok(FakeStaging { cap, backing }),
+        )
+        .unwrap();
+        let st1 = slot.as_ref().unwrap();
+        assert_eq!(st1.cap, cap1);
+        match &st1.backing {
+            AllocatedRecvBacking::Device(dev) => {
+                assert_eq!(dev.len(), ranks);
+                for row in dev {
+                    assert_eq!(row.len(), peer_count, "must allocate strictly ranks-1 peers");
+                }
+            }
+            AllocatedRecvBacking::HostMapped(_) => panic!("expected Device backing when headroom suffices"),
+        }
+        assert_eq!(*live_vram.borrow(), vec![peer_count * cap1; ranks]);
+
+        // 2. Grow to 60 MiB/peer = 180 MiB/rank + 64 MiB headroom = 244 MiB <= 256 MiB.
+        //    ONLY passes because old 96 MiB/rank staging is dropped BEFORE querying free VRAM
+        //    (otherwise 96 + 180 = 276 MiB > 256 MiB would overlap and fail!).
+        let cap2 = 60 << 20;
+        let mut saw_zero_live_during_free_check = true;
+        let lv = Rc::clone(&live_vram);
+        grow_prefill_staging_buffers(
+            &mut slot,
+            ranks,
+            cap2,
+            |rank, cap| Ok::<(usize, usize), &'static str>((rank, cap)),
+            |rank| {
+                if lv.borrow()[rank] != 0 {
+                    saw_zero_live_during_free_check = false;
+                }
+                Some(total_vram - lv.borrow()[rank])
+            },
+            |rank, cap| {
+                lv.borrow_mut()[rank] += cap;
+                Ok(TrackedDeviceBuf {
+                    rank,
+                    bytes: cap,
+                    live_vram: Rc::clone(&lv),
+                })
+            },
+            |rank, &(peer, _)| Ok(0xB000_0000u64 + ((rank as u64) << 16) + peer as u64),
+            |cap, _host, backing| Ok(FakeStaging { cap, backing }),
+        )
+        .unwrap();
+        assert!(
+            saw_zero_live_during_free_check,
+            "old PrefillStaging must drop BEFORE querying free VRAM"
+        );
+        assert!(matches!(
+            slot.as_ref().unwrap().backing,
+            AllocatedRecvBacking::Device(_)
+        ));
+        assert_eq!(*live_vram.borrow(), vec![peer_count * cap2; ranks]);
+
+        // 3. Insufficient headroom on rank 2 (e.g. cap = 80 MiB => 240 + 64 = 304 MiB > 256 MiB):
+        //    must make ZERO device allocations and fall back cleanly to HostMapped.
+        let cap3 = 80 << 20;
+        let mut dev_alloc_attempts = 0usize;
+        let lv = Rc::clone(&live_vram);
+        grow_prefill_staging_buffers(
+            &mut slot,
+            ranks,
+            cap3,
+            |rank, cap| Ok::<(usize, usize), &'static str>((rank, cap)),
+            |rank| Some(total_vram - lv.borrow()[rank]),
+            |_rank, _cap| {
+                dev_alloc_attempts += 1;
+                Err::<TrackedDeviceBuf, &'static str>("must not allocate")
+            },
+            |rank, &(peer, _)| Ok(0xC000_0000u64 + ((rank as u64) << 16) + peer as u64),
+            |cap, _host, backing| Ok(FakeStaging { cap, backing }),
+        )
+        .unwrap();
+        assert_eq!(dev_alloc_attempts, 0);
+        assert_eq!(*live_vram.borrow(), vec![0usize; ranks]);
+        match &slot.as_ref().unwrap().backing {
+            AllocatedRecvBacking::HostMapped(ptrs) => {
+                assert_eq!(ptrs.len(), ranks);
+                for rank in 0..ranks {
+                    let expected: Vec<u64> = (0..ranks)
+                        .filter(|&peer| peer != rank)
+                        .map(|peer| 0xC000_0000u64 + ((rank as u64) << 16) + peer as u64)
+                        .collect();
+                    assert_eq!(ptrs[rank], expected);
+                }
+            }
+            AllocatedRecvBacking::Device(_) => panic!("expected HostMapped fallback under headroom pressure"),
+        }
+
+        // 4. Mid-allocation driver refusal after rank 0 succeeds and rank 1 fails:
+        //    must roll back rank 0's partial device buffers cleanly (`live_vram == 0`)
+        //    and fall back to HostMapped!
+        let cap4 = 16 << 20;
+        let mut calls = 0usize;
+        let lv = Rc::clone(&live_vram);
+        grow_prefill_staging_buffers(
+            &mut slot,
+            ranks,
+            cap4,
+            |rank, cap| Ok::<(usize, usize), &'static str>((rank, cap)),
+            |rank| Some(total_vram - lv.borrow()[rank]),
+            |rank, cap| {
+                calls += 1;
+                if rank == 1 {
+                    return Err("simulated mid-rank cuMemAlloc refusal");
+                }
+                lv.borrow_mut()[rank] += cap;
+                Ok(TrackedDeviceBuf {
+                    rank,
+                    bytes: cap,
+                    live_vram: Rc::clone(&lv),
+                })
+            },
+            |rank, &(peer, _)| {
+                // Verify rollback already released rank 0's partial device buffers!
+                assert_eq!(
+                    *lv.borrow(),
+                    vec![0usize; ranks],
+                    "partial device buffers must be dropped before HostMapped fallback"
+                );
+                Ok(0xD000_0000u64 + ((rank as u64) << 16) + peer as u64)
+            },
+            |cap, _host, backing| Ok(FakeStaging { cap, backing }),
+        )
+        .unwrap();
+        assert_eq!(calls, peer_count + 1);
+        assert_eq!(*live_vram.borrow(), vec![0usize; ranks]);
+        assert!(matches!(
+            slot.as_ref().unwrap().backing,
+            AllocatedRecvBacking::HostMapped(_)
+        ));
+    }
+
+    #[test]
+    fn execute_prefill_exchange_host_mapped_direct_skips_htod_and_reduces_exact_sum() {
+        use std::collections::{HashSet, VecDeque};
+
+        #[derive(Clone, Debug)]
+        enum Op {
+            DtoH { rank: usize },
+            Record(PrefillEventId),
+            Wait(PrefillEventId),
+            Reduce { rank: usize },
+        }
+
+        struct HostMappedSim {
+            ranks: usize,
+            queues: Vec<VecDeque<Op>>,
+            recorded: HashSet<PrefillEventId>,
+            partials: Vec<f32>,
+            host_stage: Vec<f32>,
+            outputs: Vec<f32>,
+            htod_calls: usize,
+            peer_calls: usize,
+        }
+
+        impl HostMappedSim {
+            fn new(partials: Vec<f32>) -> Self {
+                let ranks = partials.len();
+                Self {
+                    ranks,
+                    queues: vec![VecDeque::new(); ranks],
+                    recorded: HashSet::new(),
+                    partials,
+                    host_stage: vec![f32::NAN; ranks],
+                    outputs: vec![0.0; ranks],
+                    htod_calls: 0,
+                    peer_calls: 0,
+                }
+            }
+
+            fn step(&mut self, rank: usize) -> bool {
+                let Some(op) = self.queues[rank].front().cloned() else {
+                    return false;
+                };
+                match op {
+                    Op::DtoH { rank: r } => {
+                        self.queues[rank].pop_front();
+                        self.host_stage[r] = self.partials[r];
+                    }
+                    Op::Record(ev) => {
+                        self.queues[rank].pop_front();
+                        self.recorded.insert(ev);
+                    }
+                    Op::Wait(ev) => {
+                        if !self.recorded.contains(&ev) {
+                            return false;
+                        }
+                        self.queues[rank].pop_front();
+                    }
+                    Op::Reduce { rank: r } => {
+                        self.queues[rank].pop_front();
+                        let mut sum = 0.0f32;
+                        for p in 0..self.ranks {
+                            sum += if p == r {
+                                self.partials[r]
+                            } else {
+                                self.host_stage[p]
+                            };
+                        }
+                        self.outputs[r] = sum;
+                    }
+                }
+                true
+            }
+        }
+
+        impl PrefillExchangeDriver for HostMappedSim {
+            fn record_event(
+                &mut self,
+                rank: usize,
+                event: PrefillEventId,
+            ) -> Result<(), CollectiveError> {
+                self.queues[rank].push_back(Op::Record(event));
+                Ok(())
+            }
+
+            fn wait_event(
+                &mut self,
+                rank: usize,
+                event: PrefillEventId,
+            ) -> Result<(), CollectiveError> {
+                self.queues[rank].push_back(Op::Wait(event));
+                Ok(())
+            }
+
+            fn copy_peer(
+                &mut self,
+                _reader: usize,
+                _owner: usize,
+                _payload_bytes: usize,
+            ) -> Result<(), CollectiveError> {
+                self.peer_calls += 1;
+                unreachable!("HostMappedDirect must never call copy_peer")
+            }
+
+            fn copy_dtoh(&mut self, rank: usize, _payload_bytes: usize) -> Result<(), CollectiveError> {
+                self.queues[rank].push_back(Op::DtoH { rank });
+                Ok(())
+            }
+
+            fn copy_htod(
+                &mut self,
+                _rank: usize,
+                _peer: usize,
+                _payload_bytes: usize,
+            ) -> Result<(), CollectiveError> {
+                self.htod_calls += 1;
+                unreachable!("HostMappedDirect must skip copy_htod")
+            }
+        }
+
+        for partials in [vec![10.0, 25.0], vec![1.0, 2.0, 4.0, 8.0]] {
+            let expected: f32 = partials.iter().sum();
+            let ranks = partials.len();
+            let mut sim = HostMappedSim::new(partials);
+            execute_prefill_exchange(
+                &mut sim,
+                ranks,
+                PrefillExchangeMode::HostMappedDirect,
+                256 * 1024,
+            )
+            .unwrap();
+            for rank in 0..ranks {
+                sim.queues[rank].push_back(Op::Reduce { rank });
+            }
+            assert_eq!(sim.htod_calls, 0);
+            assert_eq!(sim.peer_calls, 0);
+            loop {
+                let mut progressed = false;
+                for r in 0..ranks {
+                    progressed |= sim.step(r);
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            assert_eq!(sim.outputs, vec![expected; ranks]);
         }
     }
 }

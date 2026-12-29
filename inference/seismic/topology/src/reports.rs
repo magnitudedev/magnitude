@@ -662,7 +662,9 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: false,
             prefers_direct_prefill: cuda.prefers_direct_prefill,
             has_side_queue: true,
-            wddm: cuda.luid.is_some(),
+            wddm: cuda
+                .luid
+                .is_some_and(|luid| reports.adapters.iter().any(|adapter| adapter.luid == luid)),
             properties: cuda.properties,
         });
         let Ok((usable, contracts)) = placement else {
@@ -760,7 +762,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     plan_placements(&vulkan.kinds, matches!(decided, Decided::Host))?;
                 Ok((decided, contracts))
             });
-        let wddm = vulkan.kind != ExecutorKind::Cpu && vulkan.memory.luid.is_some();
+        let wddm = vulkan.kind != ExecutorKind::Cpu
+            && vulkan
+                .memory
+                .luid
+                .is_some_and(|luid| reports.adapters.iter().any(|adapter| adapter.luid == luid));
         let mut executor = builder.executor(ExecutorReport {
             physical,
             selector: ExecutorSelector::Vulkan { uuid: vulkan.uuid },

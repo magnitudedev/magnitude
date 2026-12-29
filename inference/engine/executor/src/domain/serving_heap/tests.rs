@@ -595,11 +595,12 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
         BankTier::Host => &host,
     };
     let no_pause = [0.0; BankTier::COUNT];
+    let no_idle = [0u64; BankTier::COUNT];
 
     // Before a resize pause is observed, any >= 1-block growth is admitted
     // (no arbitrary 256 MiB / sat_charge/64 suppression).
     assert_eq!(
-        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &no_pause, 0, false, t0),
+        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &no_pause, &no_idle, false, t0),
         Some((BankHolding::Experts, BankMove::Grow { to: 101 })),
     );
 
@@ -620,11 +621,11 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
     let mut high_pause = [0.0; BankTier::COUNT];
     high_pause[BankTier::Bank.index()] = 0.05;
     assert_eq!(
-        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &high_pause, 0, false, t0),
+        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &high_pause, &no_idle, false, t0),
         None,
     );
     assert_eq!(
-        super::select_bank_move(&[(&experts, 101), (&host_target, 512)], ledger_of, &[None; BankTier::COUNT], &high_pause, 0, false, t0),
+        super::select_bank_move(&[(&experts, 101), (&host_target, 512)], ledger_of, &[None; BankTier::COUNT], &high_pause, &no_idle, false, t0),
         Some((BankHolding::Host, BankMove::Grow { to: 512 })),
     );
     // With a 0.005 s resize pause (< 0.016 s saved), even a 1-slot partial grow
@@ -632,12 +633,12 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
     let mut low_pause = [0.0; BankTier::COUNT];
     low_pause[BankTier::Bank.index()] = 0.005;
     assert_eq!(
-        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &low_pause, 0, false, t0),
+        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &low_pause, &no_idle, false, t0),
         Some((BankHolding::Experts, BankMove::Grow { to: 101 })),
     );
     // Shrink on a later holding still beats an eligible grow on an earlier holding.
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512), (&host_target, 100)], ledger_of, &[None; BankTier::COUNT], &no_pause, 0, false, t0),
+        super::select_bank_move(&[(&experts, 512), (&host_target, 100)], ledger_of, &[None; BankTier::COUNT], &no_pause, &no_idle, false, t0),
         Some((BankHolding::Host, BankMove::Shrink { to: 100 })),
     );
 }
@@ -669,7 +670,7 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     device.read(device.sampled(t1), Reading::device(TOTAL, TOTAL - OTHERS - block_bytes, NO_LAG));
     let est = device.estimate();
     let mut refused = [None; BankTier::COUNT];
-    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 57, t1));
+    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 57, 0, t1));
 
     let ledger_of = |tier| match tier {
         BankTier::Bank => &device,
@@ -697,15 +698,16 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     };
 
     let no_pause = [0.0; BankTier::COUNT];
+    let no_idle = [0u64; BankTier::COUNT];
     // Unchanged store: Experts growth is latched (no retry spam).
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, 0, false, t1), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t1), None);
     // Sub-unit jitter (< block_bytes) still stays latched.
     let t2 = t1 + Duration::from_millis(50);
     device.read(device.sampled(t2), Reading::device(TOTAL, TOTAL - OTHERS - block_bytes + (block_bytes - 1), NO_LAG));
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, 0, false, t2), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t2), None);
     // Host on BankTier::Host is NOT starved while BankTier::Bank is latched.
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512), (&host_target, 512)], ledger_of, &refused, &no_pause, 0, false, t2),
+        super::select_bank_move(&[(&experts, 512), (&host_target, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t2),
         Some((BankHolding::Host, BankMove::Grow { to: 512 })),
     );
 
@@ -713,20 +715,20 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     let t3 = t2 + Duration::from_millis(50);
     device.read(device.sampled(t3), Reading::device(TOTAL, TOTAL - OTHERS, NO_LAG));
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, 0, false, t3),
+        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t3),
         Some((BankHolding::Experts, BankMove::Grow { to: 512 })),
     );
 
     // Reset reading back to refusal baseline, then release >= block_bytes of own allocation.
     let t4 = t3 + Duration::from_millis(50);
     device.read(device.sampled(t4), Reading::device(TOTAL, TOTAL - OTHERS - block_bytes, NO_LAG));
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, 0, false, t4), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t4), None);
     device.change(|_| {
         held.entry().freed(&held.entry().change(), block_bytes, seismic::memory::Wiring::Pageable);
         drop(held);
     });
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, 0, false, t4),
+        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t4),
         Some((BankHolding::Experts, BankMove::Grow { to: 512 })),
     );
 }
@@ -777,7 +779,7 @@ fn growth_refusal_breaks_on_yielding_graph_slots_without_deadlocking_idle_class(
     let est = device.estimate();
     assert!(!est.graph_slots_yield_to_bank(), "precondition: higher-value GraphSlots must not yield");
     let mut refused = [None; BankTier::COUNT];
-    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 64, t2));
+    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 64, idle_bytes, t2));
 
     let ledger_of = |tier| match tier {
         BankTier::Bank => &device,
@@ -804,9 +806,12 @@ fn growth_refusal_breaks_on_yielding_graph_slots_without_deadlocking_idle_class(
         charge: Box::new(move |slots| slots * slot_bytes),
     };
     let no_pause = [0.0; BankTier::COUNT];
+    let mut idle_dev = [0u64; BankTier::COUNT];
+    idle_dev[BankTier::Bank.index()] = idle_bytes;
+    let no_idle = [0u64; BankTier::COUNT];
 
     // Non-yielding GraphSlots: latch remains closed.
-    assert_eq!(super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, idle_bytes, false, t2), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, &idle_dev, false, t2), None);
 
     // Once decode values Bank above retired GraphSlots, GraphSlots yields to Bank:
     // Experts breaks the latch so grow_expert_bank can release IdleClass, while
@@ -815,17 +820,17 @@ fn growth_refusal_breaks_on_yielding_graph_slots_without_deadlocking_idle_class(
     bank_cache.value(Value::recompute(10.0, 1, std::num::NonZeroU64::new(block_bytes).unwrap()));
     assert!(device.estimate().graph_slots_yield_to_bank(), "precondition: lower-value GraphSlots yields to Bank");
     assert_eq!(
-        super::select_bank_move(&[(&table, 8)], ledger_of, &refused, &no_pause, idle_bytes, false, t2),
+        super::select_bank_move(&[(&table, 8)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
         None,
         "auxiliary Table must not break growth_refused via yielding GraphSlots"
     );
     assert_eq!(
-        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, 0, false, t2),
+        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, &no_idle, false, t2),
         None,
         "zero IdleClass bytes must not break growth_refused"
     );
     assert_eq!(
-        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, idle_bytes, false, t2),
+        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
         Some((BankHolding::Experts, BankMove::Grow { to: 75 })),
         "actionable yielding GraphSlots must break growth_refused for Experts so IdleClass release is never deadlocked"
     );
@@ -876,7 +881,7 @@ fn growth_refusal_does_not_spin_when_yielding_graph_slots_or_prefix_cannot_trigg
     assert_eq!(est.bank_free(), free_bytes);
 
     let mut refused = [None; BankTier::COUNT];
-    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 64, t2));
+    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 64, 0, t2));
     let ledger_of = |tier| match tier {
         BankTier::Bank => &device,
         BankTier::Host => &host,
@@ -892,11 +897,13 @@ fn growth_refusal_does_not_spin_when_yielding_graph_slots_or_prefix_cannot_trigg
         charge: Box::new(move |slots| slots * slot_bytes),
     };
     let no_pause = [0.0; BankTier::COUNT];
+    let mut idle_dev = [0u64; BankTier::COUNT];
+    idle_dev[BankTier::Bank.index()] = yielding_bytes;
 
     // Case 1: 16 MiB target fits in 64 MiB free_headroom -> grow_expert_bank
     // skips IdleClass release -> latch MUST stay closed (zero retry spin).
     assert_eq!(
-        super::select_bank_move(&[(&experts, 65)], ledger_of, &refused, &no_pause, yielding_bytes, false, t2),
+        super::select_bank_move(&[(&experts, 65)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
         None,
         "16 MiB target fitting in 64 MiB free must not reopen growth_refused via yielding GraphSlots"
     );
@@ -912,7 +919,7 @@ fn growth_refusal_does_not_spin_when_yielding_graph_slots_or_prefix_cannot_trigg
     assert!(device.estimate().prefix_yields_to_bank(), "precondition: Prefix yields to Bank");
     assert_eq!(device.estimate().cache_of(CacheKind::GraphSlots), 0);
     assert_eq!(
-        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, yielding_bytes, false, t2),
+        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
         None,
         "yielding Prefix with no GraphSlots must not reopen growth_refused"
     );
@@ -967,7 +974,7 @@ fn growth_refusal_suppresses_wddm_sawtooth_and_recovers_via_backoff_probe_with_p
     device.read(device.sampled(t1), Reading::device(TOTAL, ceiling_avail, NO_LAG));
 
     let mut refused = [None; BankTier::COUNT];
-    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &device.estimate(), BankTier::Bank, 32, t1));
+    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &device.estimate(), BankTier::Bank, 32, 0, t1));
     assert_eq!(refused[BankTier::Bank.index()].unwrap().backoff, INITIAL_REFUSAL_BACKOFF);
 
     // WDDM dips budget briefly; bank shrinks 32 -> 17 slots (releasing 15 slots
@@ -996,8 +1003,9 @@ fn growth_refusal_suppresses_wddm_sawtooth_and_recovers_via_backoff_probe_with_p
         charge: Box::new(move |slots| slots * slot_bytes),
     };
     let no_pause = [0.0; BankTier::COUNT];
+    let no_idle = [0u64; BankTier::COUNT];
     assert_eq!(
-        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, 0, false, t3),
+        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, &no_idle, false, t3),
         None,
         "WDDM budget snap-back after bank's own shrink must not trigger sawtooth regrowth"
     );
@@ -1005,7 +1013,7 @@ fn growth_refusal_suppresses_wddm_sawtooth_and_recovers_via_backoff_probe_with_p
     // Still latched just before backoff expires.
     let just_before = t1 + INITIAL_REFUSAL_BACKOFF - Duration::from_millis(10);
     assert_eq!(
-        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, 0, false, just_before),
+        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, &no_idle, false, just_before),
         None,
     );
 
@@ -1013,17 +1021,17 @@ fn growth_refusal_suppresses_wddm_sawtooth_and_recovers_via_backoff_probe_with_p
     // though WDDM's budget ceiling stayed flat (allows post-hog recovery).
     let at_probe = t1 + INITIAL_REFUSAL_BACKOFF;
     assert_eq!(
-        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, 0, false, at_probe),
+        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, &no_idle, false, at_probe),
         Some((BankHolding::Experts, BankMove::Grow { to: 57 })),
         "backoff expiry must admit a recovery probe on flat per-process budget APIs"
     );
 
     // Consecutive refusals double backoff up to MAX_REFUSAL_BACKOFF (4s -> 8s -> 16s -> 16s).
-    let r2 = GrowthRefusal::record(refused[BankTier::Bank.index()], &device.estimate(), BankTier::Bank, 17, at_probe);
+    let r2 = GrowthRefusal::record(refused[BankTier::Bank.index()], &device.estimate(), BankTier::Bank, 17, 0, at_probe);
     assert_eq!(r2.backoff, INITIAL_REFUSAL_BACKOFF * 2);
-    let r3 = GrowthRefusal::record(Some(r2), &device.estimate(), BankTier::Bank, 17, at_probe + r2.backoff);
+    let r3 = GrowthRefusal::record(Some(r2), &device.estimate(), BankTier::Bank, 17, 0, at_probe + r2.backoff);
     assert_eq!(r3.backoff, MAX_REFUSAL_BACKOFF);
-    let r4 = GrowthRefusal::record(Some(r3), &device.estimate(), BankTier::Bank, 17, at_probe + r2.backoff + r3.backoff);
+    let r4 = GrowthRefusal::record(Some(r3), &device.estimate(), BankTier::Bank, 17, 0, at_probe + r2.backoff + r3.backoff);
     assert_eq!(r4.backoff, MAX_REFUSAL_BACKOFF);
 
     // A transient 2.0 s grow pause decays exponentially with 10 s half-life so
@@ -1194,24 +1202,25 @@ fn host_growth_defers_while_serving_without_starving_experts_or_poisoning_launch
     };
     let no_pause = [0.0; BankTier::COUNT];
     let no_refusal = [None; BankTier::COUNT];
+    let no_idle = [0u64; BankTier::COUNT];
 
     // While serving, Host growth runs live alongside serving (never starved at
     // host_slots=0); Host shrinks still win unconditionally.
     assert_eq!(
-        super::select_bank_move(&[(&host_target, 341)], ledger_of, &no_refusal, &no_pause, 0, true, t0),
+        super::select_bank_move(&[(&host_target, 341)], ledger_of, &no_refusal, &no_pause, &no_idle, true, t0),
         Some((BankHolding::Host, BankMove::Grow { to: 341 })),
     );
     assert_eq!(
-        super::select_bank_move(&[(&experts, 128), (&host_target, 341)], ledger_of, &no_refusal, &no_pause, 0, true, t0),
+        super::select_bank_move(&[(&experts, 128), (&host_target, 341)], ledger_of, &no_refusal, &no_pause, &no_idle, true, t0),
         Some((BankHolding::Experts, BankMove::Grow { to: 128 })),
     );
     assert_eq!(
-        super::select_bank_move(&[(&experts, 128), (&host_target, 300)], ledger_of, &no_refusal, &no_pause, 0, true, t0),
+        super::select_bank_move(&[(&experts, 128), (&host_target, 300)], ledger_of, &no_refusal, &no_pause, &no_idle, true, t0),
         Some((BankHolding::Host, BankMove::Shrink { to: 300 })),
     );
     // When idle (`serving == false`), Host growth is selected.
     assert_eq!(
-        super::select_bank_move(&[(&host_target, 341)], ledger_of, &no_refusal, &no_pause, 0, false, t0),
+        super::select_bank_move(&[(&host_target, 341)], ledger_of, &no_refusal, &no_pause, &no_idle, false, t0),
         Some((BankHolding::Host, BankMove::Grow { to: 341 })),
     );
 
@@ -3994,29 +4003,30 @@ fn partial_table_growth_requires_store_block_unit_while_saturation_admits() {
     };
     let no_refusal = [None; BankTier::COUNT];
     let no_pause = [0.0; BankTier::COUNT];
+    let no_idle = [0u64; BankTier::COUNT];
 
     // Active serving defers synchronous `Table` growth even when >= block_unit or saturating.
     assert_eq!(
-        super::select_bank_move(&[(&table_partial, 64)], ledger_of, &no_refusal, &no_pause, 0, true, t1),
+        super::select_bank_move(&[(&table_partial, 64)], ledger_of, &no_refusal, &no_pause, &no_idle, true, t1),
         None,
         "synchronous Table growth must be deferred while requests are actively serving"
     );
 
     // At idle (`serving = false`), sub-unit partial table growth (`28 -> 29`, `28 -> 35`) is suppressed.
     assert_eq!(
-        super::select_bank_move(&[(&table_partial, 29)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        super::select_bank_move(&[(&table_partial, 29)], ledger_of, &no_refusal, &no_pause, &no_idle, false, t1),
         None,
         "2 MiB partial table growth below store block_unit must be suppressed"
     );
     assert_eq!(
-        super::select_bank_move(&[(&table_partial, 35)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        super::select_bank_move(&[(&table_partial, 35)], ledger_of, &no_refusal, &no_pause, &no_idle, false, t1),
         None,
         "14 MiB partial table growth below store block_unit must be suppressed"
     );
 
     // Partial table growth >= store block_unit (`28 -> 64` = 72 MiB) admits cleanly at idle.
     assert_eq!(
-        super::select_bank_move(&[(&table_partial, 64)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        super::select_bank_move(&[(&table_partial, 64)], ledger_of, &no_refusal, &no_pause, &no_idle, false, t1),
         Some((BankHolding::Table { table: 0 }, BankMove::Grow { to: 64 })),
         "partial table growth >= store block_unit must admit at idle"
     );
@@ -4033,7 +4043,7 @@ fn partial_table_growth_requires_store_block_unit_while_saturation_admits() {
         charge: Box::new(|slots| slots * TABLE_BLOCK),
     };
     assert_eq!(
-        super::select_bank_move(&[(&table_near_sat, 224)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        super::select_bank_move(&[(&table_near_sat, 224)], ledger_of, &no_refusal, &no_pause, &no_idle, false, t1),
         Some((BankHolding::Table { table: 0 }, BankMove::Grow { to: 224 })),
         "full table saturation must admit at idle even when remaining gap < store block_unit"
     );
@@ -8334,3 +8344,251 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             let _ = std::fs::remove_dir_all(directory);
         }
     }
+
+/// Regression test for Bug #10 Part 4: when `IdleClass` (`GraphSlots`) was
+/// ALREADY yielding at refusal time (`idle_class_yielded == true`),
+/// `select_bank_move` must stay latched (forbidding the `true -> true` 70 ms
+/// per-token retry spin), while still reopening on a genuine `false -> true`
+/// valuation flip and isolating store-scoped `idle_class_bytes` per tier.
+#[test]
+fn growth_refusal_does_not_spin_when_idle_class_was_already_yielding_at_refusal() {
+    use crate::domain::{BankHolding, GrowthRefusal};
+    use crate::experts::derived::{BankMove, BankShape, HoldingTarget};
+    use crate::memory::ledger::{CacheKind, CommittedKind, Value};
+    use crate::planning::BankTier;
+
+    let slot_bytes: u64 = 16 << 20;
+    let block_bytes: u64 = 8 << 20;
+    let idle_bytes: u64 = 2 * block_bytes;
+    let t0 = Instant::now();
+    let (device, host) = discrete_ledgers(t0);
+    let available = block_bytes + idle_bytes + block_bytes;
+    let t1 = t0 + Duration::from_millis(50);
+    device.read(device.sampled(t1), Reading::device(TOTAL, available, NO_LAG));
+    let t2 = t1 + Duration::from_millis(50);
+    device.read(device.sampled(t2), Reading::device(TOTAL, available, NO_LAG));
+
+    let bank_cache = device
+        .cache(CacheKind::Bank, block_bytes, crate::memory::ledger::Reclaim::Unbacked)
+        .expect("bank cache fits");
+    let graph_slots = device
+        .cache(CacheKind::GraphSlots, idle_bytes, crate::memory::ledger::Reclaim::Unbacked)
+        .expect("graph slots cache fits");
+    // GraphSlots is ALREADY yielding to Bank when refusal is recorded!
+    bank_cache.value(Value::recompute(10.0, 1, std::num::NonZeroU64::new(block_bytes).unwrap()));
+    graph_slots.value(Value::recompute(0.001, 1, std::num::NonZeroU64::new(idle_bytes).unwrap()));
+    let est = device.estimate();
+    assert!(est.graph_slots_yield_to_bank());
+
+    let mut refused = [None; BankTier::COUNT];
+    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(
+        None,
+        &est,
+        BankTier::Bank,
+        64,
+        idle_bytes,
+        t2,
+    ));
+    assert!(refused[BankTier::Bank.index()].unwrap().idle_class_yielded);
+
+    let ledger_of = |tier| match tier {
+        BankTier::Bank => &device,
+        BankTier::Host => &host,
+    };
+    let experts = HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: 64,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: None,
+        shape: BankShape::new(block_bytes, 8, 512, 512),
+        charge: Box::new(move |slots| slots * slot_bytes),
+    };
+    let no_pause = [0.0; BankTier::COUNT];
+    let mut idle_dev = [0u64; BankTier::COUNT];
+    idle_dev[BankTier::Bank.index()] = idle_bytes;
+
+    // `true -> true`: MUST stay latched even though `target_bytes > free_headroom`
+    // and `idle_bytes > 0`!
+    assert_eq!(
+        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
+        None,
+        "true -> true yielding GraphSlots must stay latched (no 70 ms retry spin)"
+    );
+
+    // Store-scoping check: device `IdleClass` bytes (`idle_dev[Bank] > 0`,
+    // `idle_dev[Host] == 0`) must NEVER reopen a `BankTier::Host` refusal even
+    // if `Host` has `idle_class_yielded == false` and yielding `GraphSlots`.
+    // Pin host `pinned_free()` below the 11-slot (176 MiB) target so
+    // `growth_releases_idle_class` genuinely depends on host-store `IdleClass`.
+    let host_bank = host
+        .cache(CacheKind::Bank, block_bytes, crate::memory::ledger::Reclaim::Unbacked)
+        .expect("host bank fits");
+    let host_graph = host
+        .cache(CacheKind::GraphSlots, idle_bytes, crate::memory::ledger::Reclaim::Unbacked)
+        .expect("host graph fits");
+    let host_filler_bytes = host.estimate().pinned_free().saturating_sub(block_bytes);
+    let host_filler = host
+        .change(|k| host.claim_at(&k.claims(), None, CommittedKind::Load, host_filler_bytes))
+        .expect("host filler fits");
+    host_bank.value(Value::recompute(10.0, 1, std::num::NonZeroU64::new(block_bytes).unwrap()));
+    host_graph.value(Value::recompute(0.001, 1, std::num::NonZeroU64::new(idle_bytes).unwrap()));
+    refused[BankTier::Host.index()] = Some(GrowthRefusal::record(
+        None,
+        &host.estimate(),
+        BankTier::Host,
+        64,
+        0,
+        t2,
+    ));
+    let host_target = HoldingTarget {
+        holding: BankHolding::Host,
+        tier: BankTier::Host,
+        at: 64,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: None,
+        shape: BankShape::new(block_bytes, 0, 512, 512),
+        charge: Box::new(move |slots| slots * slot_bytes),
+    };
+    assert_eq!(
+        super::select_bank_move(&[(&host_target, 75)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
+        None,
+        "device-store IdleClass bytes must not unlock a Host-tier GrowthRefusal"
+    );
+
+    // Genuine `false -> true` valuation flip on Host with Host-store IdleClass
+    // bytes DOES reopen the latch once `idle_host[Host] > 0`.
+    let mut idle_host = [0u64; BankTier::COUNT];
+    idle_host[BankTier::Host.index()] = idle_bytes;
+    assert_eq!(
+        super::select_bank_move(&[(&host_target, 75)], ledger_of, &refused, &no_pause, &idle_host, false, t2),
+        Some((BankHolding::Host, BankMove::Grow { to: 75 })),
+        "false -> true valuation flip with same-store IdleClass bytes must still reopen latch"
+    );
+
+    drop(host_filler);
+    drop(host_graph);
+    drop(host_bank);
+    drop(graph_slots);
+    drop(bank_cache);
+}
+
+/// Regression test for Bug #10 Part 3: `grow_expert_bank` clamped fallback must:
+/// 1. First clamp to `immediate_headroom + idle_bytes_in_store` when full `to`
+///    deferred on an `AtFloor` `Prefix` reclaimer while yielding `IdleClass`
+///    (`GraphSlots`) exists in the same store, so `AtFloor` `Prefix` never
+///    strands yielding `IdleClass`.
+/// 2. Never add non-fungible `bank_spare()` into `immediate_headroom` on the
+///    fallback clamp.
+#[test]
+fn grow_expert_bank_clamped_fallback_ignores_non_fungible_bank_spare_and_reclaims_idle_class_past_at_floor_prefix() {
+    use crate::domain::fixtures::{misses_by, price_growth};
+    use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, ReclaimOutcome, Value};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 6, 2);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        let total = 8 * (1u64 << 30);
+        let read_wddm = |at: Instant| {
+            let alloc = ledger.estimate().allocated();
+            ledger.read(
+                ledger.sampled(at),
+                Reading::device(total, total.saturating_sub(alloc), NO_LAG)
+                    .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal),
+            );
+        };
+        read_wddm(start + Duration::from_millis(100));
+        read_wddm(start + Duration::from_millis(200));
+
+        // 1. Hold 1 * row of retired `IdleClass` (`GraphSlots`, yielding to Bank)
+        //    + 1 * row of pinned `AtFloor` `Prefix` (also yielding to Bank) +
+        //    `1 * row` of free room inside `bank_budget()`.
+        //    Total derived target = `2 -> 5` (`3 * row`: 1 free + 1 IdleClass + 1 Prefix).
+        //    Full `to = 5` defers because `Prefix` returns `AtFloor`; clamped
+        //    fallback MUST try `immediate_headroom + idle_bytes_in_store` (`2 -> 4`,
+        //    `2 * row`) and reclaim `IdleClass` instead of stranding at `3` (`1 * row`)!
+        let idle_claim = ledger
+            .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::GroupClass, row))
+            .expect("idle claim fits");
+        ledger
+            .change(|_| idle_claim.entry().take(&idle_claim.entry().change(), row, seismic::memory::Wiring::Pageable))
+            .expect("idle allocates");
+        domain.idle_class.idle(None, vec![idle_claim]);
+        domain.value_idle_class();
+
+        let pinned_prefix = crate::memory::ledger::LocalReclaimer::new(|_, _| {
+            Ok(ReclaimOutcome::AtFloor)
+        });
+        let prefix_bytes = row + ledger.estimate().cache_of(CacheKind::Spare);
+        let prefix = ledger
+            .cache(
+                CacheKind::Prefix,
+                prefix_bytes,
+                Reclaim::Backed(
+                    std::sync::Arc::downgrade(&pinned_prefix)
+                        as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+                ),
+            )
+            .expect("prefix fits");
+        prefix.value(Value::recompute(0.000_001, 1, std::num::NonZeroU64::new(prefix_bytes).unwrap()));
+
+        let filler_bytes = ledger.estimate().bank_free().saturating_sub(row);
+        let filler = ledger
+            .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::Load, filler_bytes))
+            .expect("filler fits");
+        ledger
+            .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
+            .expect("filler allocates");
+        read_wddm(start + Duration::from_millis(300));
+
+        price_growth(&mut domain, &mut bindings, misses_by(10, &[(1, 4), (3, 4)]));
+        domain.served.borrow_mut().decode_steps = 500;
+        domain.value_cache(None).unwrap();
+        assert!(ledger.estimate().prefix_yields_to_bank());
+        assert!(ledger.estimate().graph_slots_yield_to_bank());
+        assert_eq!(domain.idle_class.bytes_in(&ledger.store()), row);
+
+        let step = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert!(
+            matches!(step, Followed::Grew(BankStep::Begun(_))),
+            "{backend:?}: must reclaim yielding IdleClass past AtFloor Prefix and begin 2 -> 4 ({step:?})"
+        );
+        for _ in 0..16 {
+            if domain.advance_expert_bank(wake()).unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            domain.expert_residency().unwrap().unwrap().slots,
+            4,
+            "{backend:?}: clamped fallback must reclaim IdleClass and land at 4 slots (1 free + 1 IdleClass), not strand at 3"
+        );
+        assert_eq!(
+            domain.idle_class.bytes_in(&ledger.store()),
+            0,
+            "{backend:?}: yielding IdleClass must have been reclaimed"
+        );
+
+        // 2. With 0 immediate headroom, 0 IdleClass, and only an AtFloor Prefix,
+        //    even if `bank_spare()` were non-zero, `grow_expert_bank` fallback
+        //    must NOT try to grow past `limit - max(held_now, physical_resident)`.
+        assert_eq!(ledger.estimate().bank_free(), 0);
+        let step_none = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert!(
+            !matches!(step_none, Followed::Grew(BankStep::Begun(_))),
+            "{backend:?}: zero immediate headroom with only AtFloor Prefix must not begin doomed growth ({step_none:?})"
+        );
+
+        drop(prefix);
+        drop(filler);
+    }
+}

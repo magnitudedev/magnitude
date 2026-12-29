@@ -697,7 +697,6 @@ impl Reading {
             (_, None) => StoreReserveKind::Discrete {
                 policy: self.reserve_policy,
                 fixed_reserve: self.cache_reserve,
-                os_reserve: 0,
             },
         };
         StoreReservePolicy {

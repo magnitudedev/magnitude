@@ -1367,6 +1367,12 @@ impl ResidencyStore {
         &self.ledgers
     }
 
+    pub(crate) fn sharded_state_pools(&self) -> Option<magnitude_state::StatePools> {
+        self.pools
+            .sharded_growing_state
+            .then(|| self.pools.state_pools())
+    }
+
     /// Changes coordinator of this store's ledgers' scope.
     pub(crate) fn changes(&self) -> &std::sync::Arc<crate::memory::ledger::Changes> {
         self.ledgers.changes()
@@ -2944,6 +2950,27 @@ impl<T: Clone> ComponentLoader<T> {
     /// The ledger `Changes` coordinator of this component's residency store.
     pub(crate) fn changes(&self) -> std::sync::Arc<crate::memory::ledger::Changes> {
         self.store.borrow().changes().clone()
+    }
+
+    /// The device ledgers of this component's residency store.
+    pub(crate) fn ledgers(&self) -> crate::memory::ledger::DeviceLedgers {
+        self.store.borrow().ledgers.clone()
+    }
+
+    /// The opened device of this component's residency store.
+    pub(crate) fn device(&self) -> Device {
+        (*self.store.borrow().device).clone()
+    }
+
+    /// The execution plan of this component's residency store.
+    pub(crate) fn execution_plan(&self) -> ExecutionPlan {
+        self.store.borrow().execution.clone()
+    }
+
+    /// Sharded growing state pools opened on this component's residency store,
+    /// when loaded via [`crate::experts::LoadPools::open_sharded_at`].
+    pub(crate) fn sharded_state_pools(&self) -> Option<magnitude_state::StatePools> {
+        self.store.borrow().sharded_state_pools()
     }
 
     /// Drop the imports the component brought into its cache; another

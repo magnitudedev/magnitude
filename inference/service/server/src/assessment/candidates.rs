@@ -56,9 +56,9 @@ use magnitude_service_models::{
 use sha2::{Digest, Sha256};
 
 use super::assessor::{
-    AssessmentPriority, ModelAssessor, map_model_placement, map_model_residency,
-    model_assessment_with_tight_fit, performance_depths, preparation_error, tiers_for_choice,
-    tight_fit_from_execution,
+    AssessmentAdmission, BackgroundPriority, ModelAssessor, map_model_placement,
+    map_model_residency, model_assessment_with_tight_fit, performance_depths, preparation_error,
+    tiers_for_choice, tight_fit_from_execution,
 };
 use super::environment::AssessmentEnvironment;
 use super::inspection_progress::InspectionProgress;
@@ -1155,7 +1155,7 @@ impl ManagedModelCandidates {
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
         model_id: &'a ModelId,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'a>,
     ) -> BoxFuture<'a, Result<Option<DrafterWithheldReason>, InventoryError>> {
         Box::pin(async move {
             let matched = self
@@ -1182,13 +1182,13 @@ impl ManagedModelCandidates {
             let withheld = match bundle {
                 ServableModelBundle::SpeculativeDecoding { method, .. } => {
                     let drafted = self
-                        .assess_in_with_context_priority(
+                        .assess_in_with_context_admission(
                             environment,
                             &target,
                             drafter.as_ref(),
                             engine_method(method),
                             context_choice,
-                            priority,
+                            admission,
                         )
                         .await?;
                     let verdict = verdict_of(&drafted.profile);
@@ -1217,11 +1217,15 @@ impl ManagedModelCandidates {
     ) -> BoxFuture<'a, Result<bool, InventoryError>> {
         Box::pin(async move {
             let environment = self.assessor.environment();
+            let permit = self
+                .assessor
+                .acquire_background_permit(BackgroundPriority::CatalogFrontier)
+                .await;
             Ok(self
                 .explore_drafter_withheld_in(
                     &environment,
                     model_id,
-                    AssessmentPriority::CatalogFrontier,
+                    AssessmentAdmission::Background(&permit),
                 )
                 .await?
                 .is_some())
@@ -1236,11 +1240,15 @@ impl ManagedModelCandidates {
         reach: Reach,
     ) -> Result<CustomModelEnrichmentResult, InventoryError> {
         let environment = self.assessor.environment();
+        let permit = self
+            .assessor
+            .acquire_background_permit(BackgroundPriority::BackgroundCatalog)
+            .await;
         self.enrich_model_in(
             &environment,
             model_id,
             reach,
-            AssessmentPriority::BackgroundCatalog,
+            AssessmentAdmission::Background(&permit),
         )
         .await
     }
@@ -1413,7 +1421,7 @@ impl ManagedModelCandidates {
         environment: &Arc<AssessmentEnvironment>,
         model_id: &ModelId,
         reach: Reach,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Result<CustomModelEnrichmentResult, InventoryError> {
         let target = self.model_target(model_id, reach).await?;
         let context_choice = self.assessor.model_context_choice(model_id);
@@ -1446,13 +1454,13 @@ impl ManagedModelCandidates {
             None
         };
         let plain = self
-            .assess_in_with_context_priority(
+            .assess_in_with_context_admission(
                 environment,
                 &target.material,
                 None,
                 ModelMethod::Auto,
                 ContextChoice::Auto,
-                priority,
+                admission,
             )
             .await?;
         let matches = self
@@ -1488,7 +1496,7 @@ impl ManagedModelCandidates {
                 None,
                 false,
                 &InspectionProgress::silent(),
-                priority,
+                admission,
             )
             .await?
             .candidates;
@@ -1529,7 +1537,7 @@ impl ManagedModelCandidates {
                         context_choice,
                         &reference,
                         &drafters,
-                        priority,
+                        admission,
                     )
                     .await
                 }
@@ -1569,7 +1577,7 @@ impl ManagedModelCandidates {
         context_choice: ContextChoice,
         reference: &DrafterReference,
         listed: &[DrafterCandidate],
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Option<DrafterCandidate> {
         if listed.iter().any(|candidate| candidate.reference == *reference) {
             return None;
@@ -1589,7 +1597,7 @@ impl ManagedModelCandidates {
             context_choice,
             &target.lineage,
             &input,
-            priority,
+            admission,
         )
         .await
         .map_err(|error| tracing::warn!(%error, "the chosen drafter could not be checked"))
@@ -1685,7 +1693,7 @@ impl ManagedModelCandidates {
                 environment,
                 model_id,
                 Reach::Local,
-                AssessmentPriority::Interactive,
+                AssessmentAdmission::Interactive,
             )
             .await?;
         if self.enrichment.record_measured_refresh(
@@ -1724,7 +1732,7 @@ impl ManagedModelCandidates {
                     &environment,
                     model_id,
                     Reach::Local,
-                    AssessmentPriority::Interactive,
+                    AssessmentAdmission::Interactive,
                 ))
                 .await
                 {
@@ -1764,7 +1772,7 @@ impl ManagedModelCandidates {
                     .explore_drafter_withheld_in(
                         &environment,
                         model_id,
-                        AssessmentPriority::Interactive,
+                        AssessmentAdmission::Interactive,
                     )
                     .await?;
                 if self.enrichment.record_explore_drafter_withheld(
@@ -2004,8 +2012,8 @@ impl ManagedModelCandidates {
                 .collect::<Vec<_>>();
             pending.sort_by_key(|(known, _)| *known);
             let priority = match reach {
-                Reach::Local => AssessmentPriority::LocalModels,
-                Reach::Hub => AssessmentPriority::BackgroundCatalog,
+                Reach::Local => BackgroundPriority::LocalModels,
+                Reach::Hub => BackgroundPriority::BackgroundCatalog,
             };
             let concurrency = match reach {
                 Reach::Local => self.assessor.background_concurrency(),
@@ -2040,14 +2048,19 @@ impl ManagedModelCandidates {
                     {
                         return None;
                     }
-                    let _permit = self.assessor.acquire_background_permit(priority).await;
+                    let permit = self.assessor.acquire_background_permit(priority).await;
                     if resolver.custom_model_inputs_revision().ok() != Some(revision)
                         || self.assessor.environment().id != *env_id_ref
                     {
                         return None;
                     }
                     let result = self
-                        .enrich_model_in(env_ref, &key.0, reach, priority)
+                        .enrich_model_in(
+                            env_ref,
+                            &key.0,
+                            reach,
+                            AssessmentAdmission::Background(&permit),
+                        )
                         .await;
                     Some((key, context_choice, result))
                 })
@@ -2200,9 +2213,13 @@ impl ManagedModelCandidates {
             let concurrency = self.assessor.background_concurrency();
             let mut results = futures_util::stream::iter(pending)
                 .map(|(model_id, context_choice, priority)| async move {
-                    let _permit = self.assessor.acquire_background_permit(priority).await;
+                    let permit = self.assessor.acquire_background_permit(priority).await;
                     let result = self
-                        .explore_drafter_withheld_in(environment, &model_id, priority)
+                        .explore_drafter_withheld_in(
+                            environment,
+                            &model_id,
+                            AssessmentAdmission::Background(&permit),
+                        )
                         .await;
                     (model_id, context_choice, result)
                 })
@@ -2370,7 +2387,7 @@ impl ManagedModelCandidates {
     }
 
     /// Assess exact header material in `environment` at `context_choice` with
-    /// [`AssessmentPriority::Interactive`].
+    /// [`AssessmentAdmission::Interactive`].
     fn assess_in_with_context<'a>(
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
@@ -2379,24 +2396,24 @@ impl ManagedModelCandidates {
         method: ModelMethod,
         context_choice: ContextChoice,
     ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
-        self.assess_in_with_context_priority(
+        self.assess_in_with_context_admission(
             environment,
             target,
             drafter,
             method,
             context_choice,
-            AssessmentPriority::Interactive,
+            AssessmentAdmission::Interactive,
         )
     }
 
-    fn assess_in_with_context_priority<'a>(
+    fn assess_in_with_context_admission<'a>(
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
         target: &'a TargetMaterial,
         drafter: Option<&'a DrafterMaterial>,
         method: ModelMethod,
         context_choice: ContextChoice,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'a>,
     ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
         self.assess_in_with_context_cancellable(
             environment,
@@ -2404,7 +2421,7 @@ impl ManagedModelCandidates {
             drafter,
             method,
             context_choice,
-            priority,
+            admission,
             None,
         )
     }
@@ -2416,7 +2433,7 @@ impl ManagedModelCandidates {
         drafter: Option<&'a DrafterMaterial>,
         method: ModelMethod,
         context_choice: ContextChoice,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'a>,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
         Box::pin(async move {
@@ -2444,12 +2461,12 @@ impl ManagedModelCandidates {
             }
             // Acquire the host CPU share before the per-evidence gate (matching
             // `ManagedModelAssessments::run_attempt` -> `ModelAssessor::work_gates`).
-            // Non-interactive callers yield to active residency loads/serving inside
-            // `DeviceLock::share_for_background_host`; holding `self.gates` across that
-            // wait deadlocks an interactive load (`EngineResidency::load` ->
-            // `refresh_auto_target_if_measured` -> `settle_model_enrichment`) that holds
+            // Non-interactive callers (carrying a `BackgroundPermit` from `L0'`) yield to active
+            // residency loads/serving inside `DeviceLock::share_for_background_host`; holding
+            // `self.gates` across that wait deadlocks an interactive load (`EngineResidency::load`
+            // -> `refresh_auto_target_if_measured` -> `settle_model_enrichment`) that holds
             // residency's `DeviceShare` and awaits the same evidence gate.
-            let _share = self.host.share(priority).await;
+            let _share = self.host.share(admission).await;
             if is_cancelled() {
                 return Err(InventoryError::ModelOperation {
                     code: "assessment_cancelled".to_owned(),
@@ -2477,7 +2494,7 @@ impl ManagedModelCandidates {
                     target,
                     drafter,
                     method,
-                    priority,
+                    admission,
                     cancelled.as_ref(),
                 )
                 .await?;
@@ -2526,8 +2543,8 @@ impl ManagedModelCandidates {
                 )))
             };
             let finish_boxed = match cancelled.as_ref() {
-                Some(flag) => Box::pin(self.assessor.run_preparation_cancellable_with_priority(
-                    priority,
+                Some(flag) => Box::pin(self.assessor.run_preparation_cancellable_with_admission(
+                    admission,
                     flag,
                     finish_work,
                 ))
@@ -2540,7 +2557,7 @@ impl ManagedModelCandidates {
                 .map_err(preparation_error)?,
                 None => Box::pin(
                     self.assessor
-                        .run_preparation_with_priority(priority, finish_work),
+                        .run_preparation_with_admission(admission, finish_work),
                 )
                 .await
                 .map_err(preparation_error)?,
@@ -2573,9 +2590,9 @@ impl ManagedModelCandidates {
         target: &TargetMaterial,
         drafter: Option<&DrafterMaterial>,
         method: ModelMethod,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Result<(Arc<PreparedModelAssessment>, u32), InventoryError> {
-        self.prepare_material_cancellable(environment, target, drafter, method, priority, None)
+        self.prepare_material_cancellable(environment, target, drafter, method, admission, None)
             .await
     }
 
@@ -2585,14 +2602,14 @@ impl ManagedModelCandidates {
         target: &TargetMaterial,
         drafter: Option<&DrafterMaterial>,
         method: ModelMethod,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
         cancelled: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<(Arc<PreparedModelAssessment>, u32), InventoryError> {
         if let Some(bundle) = bundle_for_assessment(target, drafter, method) {
-            let prepared = Box::pin(self.assessor.prepare_bundle_cached_with_priority(
+            let prepared = Box::pin(self.assessor.prepare_bundle_cached_with_admission(
                 environment,
                 bundle,
-                priority,
+                admission,
             ))
             .await
             .map_err(|failure| InventoryError::ModelOperation {
@@ -2616,7 +2633,7 @@ impl ManagedModelCandidates {
             let (prepared, fallback_context) = match cancelled {
                 Some(flag) => self
                     .assessor
-                    .run_preparation_cancellable_with_priority(priority, flag, work)
+                    .run_preparation_cancellable_with_admission(admission, flag, work)
                     .await
                     .ok_or_else(|| InventoryError::ModelOperation {
                         code: "assessment_cancelled".to_owned(),
@@ -2625,7 +2642,7 @@ impl ManagedModelCandidates {
                     })??,
                 None => {
                     self.assessor
-                        .run_preparation_with_priority(priority, work)
+                        .run_preparation_with_admission(admission, work)
                         .await?
                 }
             };
@@ -2639,7 +2656,7 @@ impl ManagedModelCandidates {
         model_id: &ModelId,
         target: &DrafterTarget,
     ) -> Result<Option<(SpeculativeMethod, Vec<ContextRungAssessment>)>, InventoryError> {
-        let priority = AssessmentPriority::Interactive;
+        let admission = AssessmentAdmission::Interactive;
         // When Auto has a recommended/catalog drafter (built-in or separate),
         // evaluate rungs with it too so the picker can show where the drafter fits.
         if let Some(matched) = self.lineage.variant(model_id)
@@ -2655,13 +2672,13 @@ impl ManagedModelCandidates {
                 &cat_target,
                 cat_drafter.as_ref(),
                 engine_method(method),
-                priority,
+                admission,
             ))
             .await?;
             Ok(Box::pin(self.assessor.assess_rungs_prepared(
                 prepared,
                 Arc::clone(environment),
-                priority,
+                admission,
             ))
             .await?
             .map(|(_, rungs)| (method.clone(), rungs)))
@@ -2692,13 +2709,13 @@ impl ManagedModelCandidates {
                     &target.material,
                     drafter_material.as_ref(),
                     engine_method(&method),
-                    priority,
+                    admission,
                 ))
                 .await?;
                 Ok(Box::pin(self.assessor.assess_rungs_prepared(
                     prepared,
                     Arc::clone(environment),
-                    priority,
+                    admission,
                 ))
                 .await?
                 .map(|(_, rungs)| (method, rungs)))
@@ -2716,7 +2733,7 @@ impl ManagedModelCandidates {
         request: ContextCandidatesRequest,
     ) -> Result<ContextCandidatesResponse, InventoryError> {
         let environment = self.assessor.environment();
-        let priority = AssessmentPriority::Interactive;
+        let admission = AssessmentAdmission::Interactive;
         let (plain_rungs, drafted_rungs) = match request {
             ContextCandidatesRequest::Model { model_id } => {
                 let target = Box::pin(self.model_target(&model_id, Reach::Local)).await?;
@@ -2731,13 +2748,13 @@ impl ManagedModelCandidates {
                     &target.material,
                     None,
                     ModelMethod::Plain,
-                    priority,
+                    admission,
                 ))
                 .await?;
                 let plain = Box::pin(self.assessor.assess_rungs_prepared(
                     plain_prepared,
                     Arc::clone(&environment),
-                    priority,
+                    admission,
                 ))
                 .await?;
                 let drafted = match drafter_choice {
@@ -2758,7 +2775,7 @@ impl ManagedModelCandidates {
                         {
                             let rungs = Box::pin(
                                 self.assessor
-                                    .assess_rungs_for_bundle(config.bundle, priority),
+                                    .assess_rungs_for_bundle(config.bundle, admission),
                             )
                             .await?;
                             // Explicit pinned drafter: all rungs evaluate with that drafter.
@@ -2784,13 +2801,13 @@ impl ManagedModelCandidates {
                     &target.material,
                     drafter.as_ref(),
                     method,
-                    priority,
+                    admission,
                 ))
                 .await?;
                 let rungs = Box::pin(self.assessor.assess_rungs_prepared(
                     prepared,
                     Arc::clone(&environment),
-                    priority,
+                    admission,
                 ))
                 .await?;
                 (rungs, None)
@@ -3453,14 +3470,8 @@ impl ManagedModelCandidates {
         identity: Option<String>,
         material: impl std::future::Future<Output = Result<TargetMaterial, InventoryError>>,
     ) -> Option<CachedModelAssessment> {
-        self.version_assessment_cancellable(
-            group,
-            identity,
-            material,
-            AssessmentPriority::Interactive,
-            None,
-        )
-        .await
+        self.version_assessment_cancellable(group, identity, material, false, None)
+            .await
     }
 
     async fn version_assessment_cancellable(
@@ -3468,13 +3479,15 @@ impl ManagedModelCandidates {
         group: &ClassifiedGroup,
         identity: Option<String>,
         material: impl std::future::Future<Output = Result<TargetMaterial, InventoryError>>,
-        priority: AssessmentPriority,
+        background: bool,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Option<CachedModelAssessment> {
-        if cancelled
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-        {
+        let is_cancelled = || {
+            cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        if is_cancelled() {
             return None;
         }
         if let Some(detail) = &group.unreadable {
@@ -3494,6 +3507,25 @@ impl ManagedModelCandidates {
             .await
             .map_err(|error| tracing::warn!(%error, "candidate version material is unavailable"))
             .ok()?;
+        if is_cancelled() {
+            return None;
+        }
+        let background_permit = if background {
+            let permit = self
+                .assessor
+                .acquire_background_permit(BackgroundPriority::IdleDrip)
+                .await;
+            if is_cancelled() {
+                return None;
+            }
+            Some(permit)
+        } else {
+            None
+        };
+        let admission = match background_permit.as_ref() {
+            Some(permit) => AssessmentAdmission::Background(permit),
+            None => AssessmentAdmission::Interactive,
+        };
         let environment = self.assessor.environment();
         self.assess_in_with_context_cancellable(
             &environment,
@@ -3501,7 +3533,7 @@ impl ManagedModelCandidates {
             None,
             ModelMethod::Plain,
             ContextChoice::Auto,
-            priority,
+            admission,
             cancelled,
         )
         .await
@@ -3695,11 +3727,6 @@ impl ManagedModelCandidates {
         commit: &str,
         background: bool,
     ) -> Result<SearchRecommendation, InventoryError> {
-        let priority = if background {
-            AssessmentPriority::IdleDrip
-        } else {
-            AssessmentPriority::Interactive
-        };
         let environment = self.assessor.environment();
         let cache_key = search_recommendation_cache_key(&environment.id, repository, commit);
         {
@@ -3808,7 +3835,7 @@ impl ManagedModelCandidates {
                             &classified,
                             identity,
                             self.hugging_face_target(snapshot_ref, shard_paths, None),
-                            priority,
+                            background,
                             Some(cancelled),
                         )
                         .await;
@@ -5093,7 +5120,7 @@ impl ManagedModelCandidates {
                 other,
                 stop_at_first_automatic,
                 progress,
-                AssessmentPriority::Interactive,
+                AssessmentAdmission::Interactive,
             )
             .await
         })
@@ -5108,17 +5135,17 @@ impl ManagedModelCandidates {
         other: Option<&'a str>,
         stop_at_first_automatic: bool,
         progress: &'a InspectionProgress,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'a>,
     ) -> BoxFuture<'a, Result<DrafterList, InventoryError>> {
         Box::pin(async move {
             let bare = self
-                .assess_in_with_context_priority(
+                .assess_in_with_context_admission(
                     environment,
                     &target.material,
                     None,
                     ModelMethod::Plain,
                     context_choice,
-                    priority,
+                    admission,
                 )
                 .await?;
             if matches!(bare.profile, ModelAssessment::Unsupported { .. }) {
@@ -5152,13 +5179,13 @@ impl ManagedModelCandidates {
                 bare.clone()
             } else {
                 let own = self
-                    .assess_in_with_context_priority(
+                    .assess_in_with_context_admission(
                         environment,
                         &target.material,
                         None,
                         ModelMethod::Auto,
                         context_choice,
-                        priority,
+                        admission,
                     )
                     .await;
                 progress.drafter_checked();
@@ -5218,7 +5245,7 @@ impl ManagedModelCandidates {
                     plain,
                     catalog_file.as_deref(),
                     progress,
-                    priority,
+                    admission,
                 )
                 .await?;
             // Deduplicate sibling drafters cleanly by canonical path.
@@ -5252,7 +5279,7 @@ impl ManagedModelCandidates {
                         matched,
                         *lineage,
                         progress,
-                        priority,
+                        admission,
                     )
                     .await
                 else {
@@ -5298,7 +5325,7 @@ impl ManagedModelCandidates {
                             &matched_catalog,
                             DrafterLineage::None,
                             &InspectionProgress::silent(),
-                            priority,
+                            admission,
                         )
                         .await
                     {
@@ -5318,7 +5345,7 @@ impl ManagedModelCandidates {
                             context_choice,
                             &related,
                             other,
-                            priority,
+                            admission,
                         )
                         .await?;
                     let key = reference_key(&candidate.reference);
@@ -5356,7 +5383,7 @@ impl ManagedModelCandidates {
         matched: &'a CatalogLineageMatch,
         lineage: DrafterLineage,
         progress: &'a InspectionProgress,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'a>,
     ) -> BoxFuture<'a, Option<DrafterCandidate>> {
         Box::pin(async move {
             let ServableModelBundle::SpeculativeDecoding {
@@ -5378,7 +5405,7 @@ impl ManagedModelCandidates {
                     lineage,
                     draft_source,
                     method,
-                    priority,
+                    admission,
                 )
                 .await;
             progress.drafter_checked();
@@ -5397,7 +5424,7 @@ impl ManagedModelCandidates {
         lineage: DrafterLineage,
         draft_source: &SpeculativeDraftSource,
         method: &SpeculativeMethod,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Option<DrafterCandidate> {
         let (drafter, size_bytes, on_this_computer, reference) = match draft_source {
             SpeculativeDraftSource::Embedded => (None, 0, true, DrafterReference::Embedded),
@@ -5426,13 +5453,13 @@ impl ManagedModelCandidates {
             }
         };
         let assessed = self
-            .assess_in_with_context_priority(
+            .assess_in_with_context_admission(
                 environment,
                 &target.material,
                 drafter.as_ref(),
                 engine_method(method),
                 context_choice,
-                priority,
+                admission,
             )
             .await
             .map_err(|error| tracing::warn!(%error, "catalog drafter assessment failed"))
@@ -5481,7 +5508,7 @@ impl ManagedModelCandidates {
         plain: &ModelAssessment,
         catalog_file: Option<&str>,
         progress: &InspectionProgress,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Result<Vec<DrafterCandidate>, InventoryError> {
         let outside_catalog = |snapshot: &HuggingFaceRepositorySnapshot, path: &Path| {
             let key = reference_key(&DrafterReference::HuggingFace {
@@ -5521,7 +5548,7 @@ impl ManagedModelCandidates {
                             snapshot,
                             path,
                             material,
-                            priority,
+                            admission,
                         )
                         .await)
                 })
@@ -5572,7 +5599,7 @@ impl ManagedModelCandidates {
                                 snapshot,
                                 path,
                                 material,
-                                priority,
+                                admission,
                             )
                             .await)
                     })
@@ -5598,7 +5625,7 @@ impl ManagedModelCandidates {
                                 plain,
                                 folder.path.join(&group.group.primary().path),
                                 group.group.size_bytes(),
-                                priority,
+                                admission,
                             )
                             .await)
                     }),
@@ -5619,11 +5646,11 @@ impl ManagedModelCandidates {
         snapshot: &HuggingFaceRepositorySnapshot,
         path: PathBuf,
         material: DrafterMaterial,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Option<DrafterCandidate> {
         let file = snapshot_file(snapshot, &path).ok()?;
         let assessed = self
-            .drafter_assessment(environment, target, &material, context_choice, priority)
+            .drafter_assessment(environment, target, &material, context_choice, admission)
             .await?;
         let verdict = verdict_of(&assessed);
         let (automatic, withheld_reason) = automatic_admission(true, &verdict, plain, &assessed);
@@ -5660,11 +5687,11 @@ impl ManagedModelCandidates {
         plain: &ModelAssessment,
         path: PathBuf,
         size_bytes: u64,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Option<DrafterCandidate> {
         let material = self.local_drafter(path.clone()).ok()?;
         let assessed = self
-            .drafter_assessment(environment, target, &material, context_choice, priority)
+            .drafter_assessment(environment, target, &material, context_choice, admission)
             .await?;
         let verdict = verdict_of(&assessed);
         let (automatic, withheld_reason) = automatic_admission(true, &verdict, plain, &assessed);
@@ -5693,7 +5720,7 @@ impl ManagedModelCandidates {
         context_choice: ContextChoice,
         related: &BTreeSet<String>,
         reference: &str,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Result<DrafterCandidate, InventoryError> {
         let reference = reference.trim();
         let local = Path::new(reference);
@@ -5704,7 +5731,7 @@ impl ManagedModelCandidates {
                 related,
             );
             let assessed = self
-                .drafter_assessment(environment, target, &material, context_choice, priority)
+                .drafter_assessment(environment, target, &material, context_choice, admission)
                 .await
                 .ok_or_else(|| InventoryError::Internal("drafter assessment failed".to_owned()))?;
             let verdict = verdict_of(&assessed);
@@ -5756,7 +5783,7 @@ impl ManagedModelCandidates {
         lineage.extend(self.header_lineage(&material.path, &material.headers));
         let lineage = lineage_kind(&lineage, related);
         let assessed = self
-            .drafter_assessment(environment, target, &material, context_choice, priority)
+            .drafter_assessment(environment, target, &material, context_choice, admission)
             .await
             .ok_or_else(|| InventoryError::Internal("drafter assessment failed".to_owned()))?;
         let verdict = verdict_of(&assessed);
@@ -5790,15 +5817,15 @@ impl ManagedModelCandidates {
         target: &DrafterTarget,
         drafter: &DrafterMaterial,
         context_choice: ContextChoice,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Option<ModelAssessment> {
-        self.assess_in_with_context_priority(
+        self.assess_in_with_context_admission(
             environment,
             &target.material,
             Some(drafter),
             ModelMethod::Auto,
             context_choice,
-            priority,
+            admission,
         )
         .await
         .map(|assessed| assessed.profile)

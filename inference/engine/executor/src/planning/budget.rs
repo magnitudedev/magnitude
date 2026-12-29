@@ -717,12 +717,11 @@ impl MemoryBudget {
                         .max(0),
                 )
                 .expect("a store's bytes fit u64");
-                let live_ceiling_cap =
-                    if device_policy.is_unwired_unified() || device_policy.is_wddm_local() {
-                        os_device_stable_bytes
-                    } else {
-                        os_static_device_capacity
-                    };
+                let live_ceiling_cap = if device_policy.is_unwired_unified() {
+                    os_device_stable_bytes
+                } else {
+                    os_static_device_capacity
+                };
                 let mut live_budget = os_device_ceiling_bytes.min(live_ceiling_cap);
                 if let Some(grant) = live_grant {
                     live_budget = live_budget.min(grant);
@@ -752,7 +751,7 @@ impl MemoryBudget {
         let device_available = device_headroom.resident_budget;
         let device_capacity = match mode {
             FitMode::Stable => static_device_capacity,
-            FitMode::Live if device_policy.is_unwired_unified() || device_policy.is_wddm_local() => {
+            FitMode::Live if device_policy.is_unwired_unified() => {
                 static_device_capacity.max(device_available)
             }
             FitMode::Live => static_device_capacity,
@@ -1815,25 +1814,24 @@ mod elastic_bank_budget_tests {
         let low_status = status_with(low_startup_dxgi);
         let stable = MemoryBudget::stable(&topology, cuda, &low_status).expect("stable budget");
         let elastic_stable = stable.for_elastic_bank();
-        let expected_static_16g =
-            16 * GIB - crate::memory::headroom::wddm_local_os_reserve(16 * GIB);
         assert_eq!(
-            stable.device.capacity, expected_static_16g,
-            "WDDM stable capacity withholds structural WDDM OS reserve (14 GiB on 16 GiB)"
+            stable.device.capacity,
+            16 * GIB,
+            "WDDM stable capacity preserves physical usable VRAM (16 GiB)"
         );
         assert_eq!(
-            stable.device.available, expected_static_16g,
-            "WDDM stable resident/floor budget matches static capacity"
+            stable.device.available,
+            16 * GIB,
+            "WDDM stable resident/floor budget matches physical usable VRAM"
         );
         assert_eq!(
             elastic_stable.device.available,
-            expected_static_16g
-                - crate::memory::supply::wddm_local_cache_reserve(expected_static_16g),
+            16 * GIB - crate::memory::supply::wddm_local_cache_reserve(16 * GIB),
             "elastic bank stable budget applies WddmLocal reserve"
         );
 
         let live_low = MemoryBudget::live_status(&topology, cuda, &low_status).expect("live low budget");
-        assert_eq!(live_low.device.capacity, expected_static_16g);
+        assert_eq!(live_low.device.capacity, 16 * GIB);
         assert_eq!(live_low.device.available, low_startup_dxgi);
         assert!(live_low.live_below_capacity());
         assert_eq!(
@@ -1841,13 +1839,13 @@ mod elastic_bank_budget_tests {
             low_startup_dxgi - crate::memory::supply::wddm_local_cache_reserve(low_startup_dxgi),
         );
 
-        // Live DXGI recovery above both a low startup dip and the static WDDM
-        // OS reserve is observed immediately without clamping (#382).
+        // Live DXGI recovery above a low startup dip is observed immediately
+        // without freezing discovery-time dips (#382).
         let status = status_with(dxgi_budget);
         let live = MemoryBudget::live_status(&topology, cuda, &status).expect("live recovered budget");
         assert_eq!(live.device.available, dxgi_budget, "live budget recovers above startup dip");
-        assert_eq!(live.device.capacity, dxgi_budget);
-        assert!(!live.live_below_capacity());
+        assert_eq!(live.device.capacity, 16 * GIB);
+        assert!(live.live_below_capacity());
         assert_eq!(
             live.for_elastic_bank().device.available,
             dxgi_budget - crate::memory::supply::wddm_local_cache_reserve(dxgi_budget),
@@ -3446,19 +3444,23 @@ mod elastic_bank_budget_tests {
         );
     }
 
-    /// Callout 2 regression: Windows WDDM discrete GPUs must reserve structural
-    /// OS/WDDM local VRAM headroom in `MemoryBudget::stable` (`(vram/8).clamp(512 MiB, 3 GiB).min(vram/4)`)
-    /// so tight-VRAM catalog assessment agrees with idle DXGI / `VK_EXT_memory_budget`
-    /// loads (`win-a10` 7.12 GiB CUDA, `w11-v710` 8.50 GiB Vulkan, 16 GiB WDDM),
-    /// while:
-    /// - `Fit::placement(...).stable_bytes` (used by `hardware.rs`) keeps raw physical VRAM;
-    /// - `MemoryBudget::live_status` still uses full live DXGI/Vulkan budget above the
-    ///   static reserve without clamping `6.84 GB` down to `6.69 GB` and keeps
-    ///   `live_below_capacity() == false` on an idle host (firing `true` when busy);
-    /// - `--vram-reserve` never double-subtracts the structural WDDM OS reserve;
-    /// - non-WDDM Linux CUDA (`Fixed`) and Linux Vulkan (`TtmSpill`) remain untouched.
+    /// Regression for GitHub Issue #986:
+    /// 1. WSL2 RTX 5070 Ti (`17,066,360,832 B`, `cuda.luid = Some(...)`,
+    ///    `reports.adapters = []`): not misclassified as WDDM (`!is_wddm()`),
+    ///    uses `DiscreteCacheReservePolicy::Fixed`, retains full
+    ///    `17,066,360,832 B` static capacity, and keeps `#982`'s `vram / 32`
+    ///    elastic headroom.
+    /// 2. Native Win11 WDDM RTX 5060 Ti (`16,829,644,800 B`, matched
+    ///    `AdapterReport`): `is_wddm()`, preserves full `16,829,644,800 B`
+    ///    static capacity (no fabricated `vram / 8` haircut), enforces real
+    ///    live `DxgiLocalBudget` (passes when idle DXGI allows, reports
+    ///    `live_below_capacity() == true` when depressed, recovers immediately
+    ///    per `#382`), and shifts static/live cleanly under `--vram-reserve`.
+    /// 3. Tight WDDM (`w11-v710` `9,126,805,504 B` Vulkan, live
+    ///    `8,060,000,000 B`): `live_status` cleanly blocks `8,083,705,280 B`
+    ///    before allocation with `live_below_capacity() == true`.
     #[test]
-    fn wddm_tight_vram_static_reserves_os_headroom_and_live_recovers_without_double_subtracting() {
+    fn issue_986_wsl2_and_native_wddm_preserve_physical_static_vram_and_enforce_live_budget() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         let now = std::time::Instant::now();
@@ -3467,7 +3469,7 @@ mod elastic_bank_budget_tests {
             page_bytes: 4096,
             total: ram,
             supply: seismic::Supply {
-                free_beyond_target: (ram - 2 * GIB) as i64,
+                free_beyond_target: ram as i64,
                 clean_cache: 0,
                 cold_reclaimable: 0,
             },
@@ -3490,6 +3492,66 @@ mod elastic_bank_budget_tests {
             user_cap: None,
             commit_headroom: None,
         };
+
+        // 1. WSL2 RTX 5070 Ti: cuDeviceGetLuid returns Some(luid), but Linux
+        //    discovery has no Windows DXGI adapters (`reports.adapters` empty).
+        let wsl2_vram: u64 = 17_066_360_832;
+        let wsl2_uuid = seismic::fixtures::rtx3090_uuid();
+        let wsl2_luid = [0x50, 0x70, 0x74, 0x69, 0, 0, 0, 0];
+        let mut wsl2_reports = seismic::fixtures::linux_host(64 * GIB);
+        let mut wsl2_cuda_rep = seismic::fixtures::rtx3090_cuda(wsl2_uuid);
+        wsl2_cuda_rep.luid = Some(wsl2_luid);
+        wsl2_cuda_rep.total = wsl2_vram;
+        wsl2_cuda_rep.max_allocation = wsl2_vram;
+        wsl2_cuda_rep.memory = seismic::fixtures::CudaMemory::Own {
+            usable: Ok(wsl2_vram),
+        };
+        wsl2_reports.cuda.push(wsl2_cuda_rep);
+        assert!(wsl2_reports.adapters.is_empty());
+
+        let wsl2_topo = seismic::fixtures::topology(&wsl2_reports);
+        let wsl2_cuda = wsl2_topo
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Cuda)
+            .expect("WSL2 CUDA executor");
+        assert!(
+            !wsl2_cuda.is_wddm(),
+            "WSL2 CUDA with LUID and no DXGI adapters must not be classified as WDDM"
+        );
+        assert_eq!(
+            crate::memory::headroom::DiscreteCacheReservePolicy::for_discrete_executor(wsl2_cuda),
+            crate::memory::headroom::DiscreteCacheReservePolicy::Fixed,
+        );
+        let wsl2_status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: make_host(64 * GIB),
+                volumes: Vec::new(),
+                executors: vec![wsl2_cuda.id()],
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+        let expected_wsl2_elastic =
+            crate::memory::headroom::discrete_cuda_elastic_headroom(wsl2_vram);
+        assert_eq!(expected_wsl2_elastic, wsl2_vram / 32);
+        let wsl2_stable = MemoryBudget::stable(&wsl2_topo, wsl2_cuda, &wsl2_status).unwrap();
+        assert_eq!(wsl2_stable.device.capacity, wsl2_vram);
+        assert_eq!(wsl2_stable.device.available, wsl2_vram);
+        assert_eq!(wsl2_stable.elastic_bank_reserve_bytes(), expected_wsl2_elastic);
+        assert_eq!(
+            wsl2_stable.for_elastic_bank().device.available,
+            wsl2_vram - expected_wsl2_elastic
+        );
+        let wsl2_live = MemoryBudget::live_status(&wsl2_topo, wsl2_cuda, &wsl2_status).unwrap();
+        assert_eq!(wsl2_live.device.capacity, wsl2_vram);
+        assert_eq!(wsl2_live.device.available, wsl2_vram);
+        assert_eq!(wsl2_live.elastic_bank_reserve_bytes(), expected_wsl2_elastic);
+        assert!(!wsl2_live.live_below_capacity());
+
+        // Helper for native Windows 11 WDDM discrete GPUs (matched DXGI adapter).
         let build_wddm = |vram: u64, ram: u64, shared: u64| {
             let uuid = seismic::fixtures::rtx3090_uuid();
             let luid = [0x41, 0x62, (vram / GIB) as u8, 0, 0, 0, 0, 0];
@@ -3555,142 +3617,119 @@ mod elastic_bank_budget_tests {
             }
         };
 
-        // 1. win-a10 (7.12 GiB = 7_644_119_040 B) CUDA WDDM:
-        //    static = 7_644_119_040 - 7_644_119_040 / 8 = 6_688_604_160 (~6.69 GB)
-        //    vs idle DXGI = 6_840_000_000 (6.84 GB) and busy = 5_500_000_000 (5.50 GB).
-        let win_a10_vram: u64 = 7_644_119_040;
-        let win_a10_static: u64 = win_a10_vram - (win_a10_vram / 8);
-        let win_a10_idle: u64 = 6_840_000_000;
-        let win_a10_busy: u64 = 5_500_000_000;
-        let topo_a10 = build_wddm(win_a10_vram, 32 * GIB, 16 * GIB);
-        let cuda_a10 = topo_a10
+        // 2. Native Win11 WDDM RTX 5060 Ti (16,829,644,800 B, matched AdapterReport):
+        //    `is_wddm()`, static capacity == physical usable VRAM (no vram/8 haircut),
+        //    live enforces real DxgiLocalBudget, recovers immediately (#382), and
+        //    `--vram-reserve` shifts static/live linearly without double-subtraction.
+        let rtx5060ti_vram: u64 = 16_829_644_800;
+        let rtx5060ti_idle_dxgi: u64 = 15_700_000_000;
+        let rtx5060ti_depressed_dxgi: u64 = 12_000_000_000;
+        let workload_15_4g = StoreDemands::Split {
+            device: 15_400_000_000,
+            host: 1 * GIB,
+        };
+        let topo_5060ti = build_wddm(rtx5060ti_vram, 64 * GIB, 32 * GIB);
+        let cuda_5060ti = topo_5060ti
             .executors()
             .iter()
             .find(|e| e.backend() == BackendName::Cuda)
-            .unwrap();
-        assert!(cuda_a10.is_wddm());
-        let idle_a10_status = status_for(cuda_a10, 32 * GIB, win_a10_idle, 16 * GIB, None);
-        // hardware.rs raw physical VRAM remains untouched!
+            .expect("Win11 WDDM CUDA executor");
+        assert!(cuda_5060ti.is_wddm());
         assert_eq!(
-            Fit::new(&topo_a10, &idle_a10_status)
-                .placement(cuda_a10, Contract::DeviceOnly)
-                .unwrap()
-                .stable_bytes,
-            win_a10_vram
-        );
-        let stable_a10 = MemoryBudget::stable(&topo_a10, cuda_a10, &idle_a10_status).unwrap();
-        assert_eq!(stable_a10.device.capacity, win_a10_static);
-        assert_eq!(stable_a10.device.available, win_a10_static);
-        assert!(!stable_a10.live_below_capacity());
-        let live_a10_idle =
-            MemoryBudget::live_status(&topo_a10, cuda_a10, &idle_a10_status).unwrap();
-        assert_eq!(
-            live_a10_idle.device.available, win_a10_idle,
-            "idle live WDDM budget must keep full 6.84 GB DXGI headroom without clamping to 6.69 GB"
-        );
-        assert_eq!(live_a10_idle.device.capacity, win_a10_idle);
-        assert!(
-            !live_a10_idle.live_below_capacity(),
-            "idle WDDM host must not report live_below_capacity()"
-        );
-        let busy_a10_status = status_for(cuda_a10, 32 * GIB, win_a10_busy, 16 * GIB, None);
-        let live_a10_busy =
-            MemoryBudget::live_status(&topo_a10, cuda_a10, &busy_a10_status).unwrap();
-        assert_eq!(live_a10_busy.device.available, win_a10_busy);
-        assert_eq!(live_a10_busy.device.capacity, win_a10_static);
-        assert!(
-            live_a10_busy.live_below_capacity(),
-            "depressed live WDDM budget below static reserve must report live_below_capacity()"
+            crate::memory::headroom::DiscreteCacheReservePolicy::for_discrete_executor(cuda_5060ti),
+            crate::memory::headroom::DiscreteCacheReservePolicy::WddmLocal,
         );
 
-        // 2. w11-v710 (8.50 GiB = 9_126_805_504 B) Vulkan WDDM:
-        //    static = 9_126_805_504 - 9_126_805_504 / 8 = 7_985_954_816 (~7.99 GB)
-        //    vs idle Vulkan budget = 8_060_000_000 (8.06 GB) and busy = 7_000_000_000 (7.00 GB).
+        let depressed_status = status_for(
+            cuda_5060ti,
+            64 * GIB,
+            rtx5060ti_depressed_dxgi,
+            32 * GIB,
+            None,
+        );
+        let stable_5060ti =
+            MemoryBudget::stable(&topo_5060ti, cuda_5060ti, &depressed_status).unwrap();
+        assert_eq!(stable_5060ti.device.capacity, rtx5060ti_vram);
+        assert_eq!(stable_5060ti.device.available, rtx5060ti_vram);
+        assert!(!stable_5060ti.live_below_capacity());
+        assert!(
+            stable_5060ti.fit_demands(workload_15_4g).short.is_none(),
+            "15.4 GB workload must pass static fit on 16.83 GB WDDM RTX 5060 Ti"
+        );
+        assert_eq!(
+            stable_5060ti.for_elastic_bank().device.available,
+            rtx5060ti_vram - crate::memory::supply::wddm_local_cache_reserve(rtx5060ti_vram),
+        );
+
+        let live_depressed =
+            MemoryBudget::live_status(&topo_5060ti, cuda_5060ti, &depressed_status).unwrap();
+        assert_eq!(live_depressed.device.capacity, rtx5060ti_vram);
+        assert_eq!(live_depressed.device.available, rtx5060ti_depressed_dxgi);
+        assert!(live_depressed.live_below_capacity());
+        assert!(
+            live_depressed.fit_demands(workload_15_4g).short.is_some(),
+            "depressed live DXGI budget must block 15.4 GB workload"
+        );
+
+        // Immediate recovery when DXGI returns to idle (#382).
+        let idle_status = status_for(cuda_5060ti, 64 * GIB, rtx5060ti_idle_dxgi, 32 * GIB, None);
+        let live_idle = MemoryBudget::live_status(&topo_5060ti, cuda_5060ti, &idle_status).unwrap();
+        assert_eq!(live_idle.device.capacity, rtx5060ti_vram);
+        assert_eq!(live_idle.device.available, rtx5060ti_idle_dxgi);
+        assert!(live_idle.live_below_capacity());
+        assert!(
+            live_idle.fit_demands(workload_15_4g).short.is_none(),
+            "idle live DXGI budget (15.7 GB) must admit 15.4 GB workload immediately after dip recovers"
+        );
+
+        // `--vram-reserve` shifts both static and live ceilings linearly.
+        for reserve in [512 * MIB, 3 * GIB] {
+            let res_status = status_for(
+                cuda_5060ti,
+                64 * GIB,
+                rtx5060ti_idle_dxgi,
+                32 * GIB,
+                Some(reserve),
+            );
+            let res_stable = MemoryBudget::stable(&topo_5060ti, cuda_5060ti, &res_status).unwrap();
+            let res_live =
+                MemoryBudget::live_status(&topo_5060ti, cuda_5060ti, &res_status).unwrap();
+            assert_eq!(res_stable.device.capacity, rtx5060ti_vram - reserve);
+            assert_eq!(res_stable.device.available, rtx5060ti_vram - reserve);
+            assert_eq!(res_live.device.capacity, rtx5060ti_vram - reserve);
+            assert_eq!(res_live.device.available, rtx5060ti_idle_dxgi - reserve);
+        }
+
+        // 3. Tight WDDM (`w11-v710`: 9,126,805,504 B Vulkan, live 8,060,000,000 B):
+        //    `live_status` cleanly blocks 8,083,705,280 B before allocation with
+        //    `live_below_capacity() == true`.
         let v710_vram: u64 = 9_126_805_504;
-        let v710_static: u64 = v710_vram - (v710_vram / 8);
-        let v710_idle: u64 = 8_060_000_000;
-        let v710_busy: u64 = 7_000_000_000;
+        let v710_live_budget: u64 = 8_060_000_000;
+        let v710_demand_bytes: u64 = 8_083_705_280;
         let topo_v710 = build_wddm(v710_vram, 32 * GIB, 16 * GIB);
         let vk_v710 = topo_v710
             .executors()
             .iter()
             .find(|e| e.backend() == BackendName::Vulkan)
-            .unwrap();
+            .expect("w11-v710 Vulkan executor");
         assert!(vk_v710.is_wddm());
-        let idle_v710_status = status_for(vk_v710, 32 * GIB, v710_idle, 16 * GIB, None);
-        let stable_v710 = MemoryBudget::stable(&topo_v710, vk_v710, &idle_v710_status).unwrap();
-        assert_eq!(stable_v710.device.capacity, v710_static);
-        assert_eq!(stable_v710.device.available, v710_static);
-        let live_v710_idle =
-            MemoryBudget::live_status(&topo_v710, vk_v710, &idle_v710_status).unwrap();
-        assert_eq!(live_v710_idle.device.available, v710_idle);
-        assert_eq!(live_v710_idle.device.capacity, v710_idle);
-        assert!(!live_v710_idle.live_below_capacity());
-        let busy_v710_status = status_for(vk_v710, 32 * GIB, v710_busy, 16 * GIB, None);
-        let live_v710_busy =
-            MemoryBudget::live_status(&topo_v710, vk_v710, &busy_v710_status).unwrap();
-        assert_eq!(live_v710_busy.device.available, v710_busy);
-        assert_eq!(live_v710_busy.device.capacity, v710_static);
-        assert!(live_v710_busy.live_below_capacity());
-
-        // 3. 16 GiB WDDM CUDA: static = 14 GiB (os_reserve = 2 GiB); `--vram-reserve` must
-        //    never double-subtract with WDDM structural OS reserve.
-        let topo16 = build_wddm(16 * GIB, 64 * GIB, 32 * GIB);
-        let cuda16 = topo16
-            .executors()
-            .iter()
-            .find(|e| e.backend() == BackendName::Cuda)
-            .unwrap();
-        let status_no_res = status_for(cuda16, 64 * GIB, 14_720 * MIB, 32 * GIB, None);
-        let stable_no_res = MemoryBudget::stable(&topo16, cuda16, &status_no_res).unwrap();
-        assert_eq!(stable_no_res.device.capacity, 14 * GIB);
-        let status_512m = status_for(cuda16, 64 * GIB, 14_720 * MIB, 32 * GIB, Some(512 * MIB));
-        let stable_512m = MemoryBudget::stable(&topo16, cuda16, &status_512m).unwrap();
+        let v710_status = status_for(vk_v710, 32 * GIB, v710_live_budget, 16 * GIB, None);
+        let stable_v710 = MemoryBudget::stable(&topo_v710, vk_v710, &v710_status).unwrap();
+        assert_eq!(stable_v710.device.capacity, v710_vram);
+        let live_v710 = MemoryBudget::live_status(&topo_v710, vk_v710, &v710_status).unwrap();
+        assert_eq!(live_v710.device.capacity, v710_vram);
+        assert_eq!(live_v710.device.available, v710_live_budget);
+        assert!(live_v710.live_below_capacity());
+        let v710_fit = live_v710.fit_demands(StoreDemands::Split {
+            device: v710_demand_bytes,
+            host: 1 * GIB,
+        });
         assert_eq!(
-            stable_512m.device.capacity,
-            14 * GIB,
-            "--vram-reserve 512 MiB below 2 GiB WDDM OS reserve must not double-subtract"
+            v710_fit.short.map(NonZeroU64::get),
+            Some(v710_demand_bytes - v710_live_budget),
+            "w11-v710 live_status must block 8,083,705,280 B against 8,060,000,000 B live budget before allocation"
         );
-        let status_3g = status_for(cuda16, 64 * GIB, 14_720 * MIB, 32 * GIB, Some(3 * GIB));
-        let stable_3g = MemoryBudget::stable(&topo16, cuda16, &status_3g).unwrap();
-        assert_eq!(
-            stable_3g.device.capacity,
-            13 * GIB,
-            "--vram-reserve 3 GiB above 2 GiB WDDM OS reserve must withhold only 3 GiB"
-        );
-
-        // 4. Negative control: Linux discrete CUDA (Fixed) & Vulkan (TtmSpill) have os_reserve == 0.
-        let linux_top = seismic::fixtures::recorded::rtx3090();
-        let linux_cuda = linux_top
-            .executors()
-            .iter()
-            .find(|e| e.backend() == BackendName::Cuda)
-            .unwrap();
-        let linux_vk = linux_top
-            .executors()
-            .iter()
-            .find(|e| e.backend() == BackendName::Vulkan)
-            .unwrap();
-        assert!(!linux_cuda.is_wddm() && !linux_vk.is_wddm());
-        let linux_status = seismic::Status {
-            sample: seismic::Sample {
-                taken: std::time::SystemTime::now(),
-                host: make_host(64 * GIB),
-                volumes: Vec::new(),
-                executors: vec![linux_cuda.id(), linux_vk.id()],
-                grants: Vec::new(),
-                memory_limits: seismic::MemoryLimits::default(),
-            },
-            runtime: seismic::RuntimeStatus::default(),
-        };
-        for exec in [linux_cuda, linux_vk] {
-            let physical = Fit::new(&linux_top, &linux_status)
-                .placement(exec, Contract::DeviceOnly)
-                .unwrap()
-                .stable_bytes;
-            let stable = MemoryBudget::stable(&linux_top, exec, &linux_status).unwrap();
-            assert_eq!(stable.device.capacity, physical);
-        }
+        assert_eq!(v710_fit.limiting, Some(DomainRole::Allocation));
     }
 
     /// Regression for GitHub Issue #982:

@@ -1192,7 +1192,7 @@ pub(super) async fn settle_prices<S: StoredRecords>(
     let mut releases = device.releases();
     let mut status = measurement.clone();
     defer.await?;
-    device.requested();
+    let _demand = device.demand_measurement();
     let unavailable = async {
         loop {
             if let Some(failure) = unavailable_measurement(&status) {
@@ -2377,6 +2377,7 @@ impl EngineResidency {
             tracing::info!(device = %device.id, active_devices = devices.len(), "model ready");
             Ok(PreparedResidency {
                 package_ids: effective_resolved.package_ids.clone(),
+                file_hold: Some(Arc::clone(&effective_resolved) as Arc<dyn Send + Sync>),
                 allocation,
                 device,
                 devices,
@@ -2386,7 +2387,7 @@ impl EngineResidency {
                     host,
                     client,
                     context_window_tokens,
-                    _configuration: Arc::clone(&effective_resolved),
+                    _configuration: effective_resolved,
                 },
             })
         })
@@ -2988,6 +2989,46 @@ mod tests {
             waiter.await.expect("waiter").expect("settled"),
             SettleProgress::Progressed
         );
+    }
+
+    /// Regression test for the cold CPU / empty-cache Docker deadlock: when a foreground load
+    /// holds `settle_prices` while the background assessment pool is unsettled (paused by
+    /// `ForegroundLoadGuard`), `settle_prices` registers active `MeasurementDemand`, waking
+    /// `measurement::run` so the load completes instead of hanging forever.
+    #[tokio::test]
+    async fn settle_prices_registers_demand_and_releases_on_completion() {
+        let device = DeviceLock::default();
+        let (_tx, measurement) = test_measurement(TestRecords::Pending);
+        let mut demands = device.measurement_demands();
+
+        let waiter = tokio::spawn({
+            let device = device.clone();
+            let measurement = measurement.clone();
+            async move { settle_prices(&device, &measurement, async { Ok(()) }).await }
+        });
+
+        // `settle_prices` must activate level-triggered foreground demand.
+        tokio::time::timeout(std::time::Duration::from_secs(1), demands.wait_active())
+            .await
+            .expect("settle_prices must register active measurement demand");
+
+        // Complete a measurement job -> `settle_prices` finishes and drops its demand.
+        let mut job = device.try_job().expect("measurement job takes device");
+        job.progressed();
+        drop(job);
+
+        assert_eq!(
+            waiter.await.expect("waiter").expect("settled"),
+            SettleProgress::Progressed
+        );
+
+        // After `settle_prices` finishes, background host shares are unblocked again.
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            device.share_for_background_host(),
+        )
+        .await
+        .expect("background host share must resume once settle_prices drops its demand");
     }
 
     use magnitude_service_contracts::models::{ModelAssessmentDomainSnapshot, ModelAssessmentsSnapshot};

@@ -1983,12 +1983,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     true
                 })
                 .collect();
+            let mut idle_class_bytes = [0u64; crate::planning::BankTier::COUNT];
+            for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
+                let store = self.resources.ledgers().of(tier).store();
+                idle_class_bytes[tier.index()] = self.idle_class.bytes_in(&store);
+            }
             select_bank_move(
                 &filtered,
                 |tier| self.resources.ledgers().of(tier),
                 &self.growth_refused,
                 &grow_pauses,
-                self.idle_class.bytes(),
+                &idle_class_bytes,
                 serving,
                 now,
             )
@@ -2073,25 +2078,66 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if let Some(tier) = bank_tier {
                 let targets = bank.targets()?;
                 if let Some(t) = targets.iter().find(|t| t.holding == holding) {
-                    let est = self.resources.ledgers().of(tier).estimate();
+                    let ledger = self.resources.ledgers().of(tier);
+                    let est = ledger.estimate();
                     let budget = match tier {
                         crate::planning::BankTier::Host => est.pinned_budget(),
                         crate::planning::BankTier::Bank => est.bank_budget(),
                     };
                     let limit = est.cap().map_or(budget, |cap| budget.min(cap));
+                    let occupied = est.held_now().max(est.physical_resident());
                     let immediate_headroom = limit
-                        .saturating_sub(est.held_now())
-                        .saturating_sub(est.guarantee())
-                        .saturating_add(est.bank_spare());
-                    let clamped = crate::experts::derived::slots_within(
-                        immediate_headroom,
-                        (t.at, to),
-                        &|s| Ok::<_, std::convert::Infallible>((t.charge)(s)),
-                    )
-                    .unwrap_or_else(|never| match never {});
-                    let clamped_bytes = (t.charge)(clamped).saturating_sub((t.charge)(t.at));
-                    if clamped > t.at && clamped < to && clamped_bytes >= t.shape.block_bytes() {
-                        step = bank.grow(self.resources.ledgers(), holding, clamped, mode, make_wake())?;
+                        .saturating_sub(occupied)
+                        .saturating_sub(est.guarantee());
+                    let idle_bytes_in_store = self.idle_class.bytes_in(&ledger.store());
+                    let mut tried_to = to;
+                    if idle_bytes_in_store > 0 && est.graph_slots_yield_to_bank() {
+                        let with_idle = immediate_headroom.saturating_add(idle_bytes_in_store);
+                        let clamped_with_idle = crate::experts::derived::slots_within(
+                            with_idle,
+                            (t.at, to),
+                            &|s| Ok::<_, std::convert::Infallible>((t.charge)(s)),
+                        )
+                        .unwrap_or_else(|never| match never {});
+                        let clamped_bytes =
+                            (t.charge)(clamped_with_idle).saturating_sub((t.charge)(t.at));
+                        if clamped_with_idle > t.at
+                            && clamped_with_idle < to
+                            && clamped_bytes >= t.shape.block_bytes()
+                        {
+                            tried_to = clamped_with_idle;
+                            step = bank.grow(
+                                self.resources.ledgers(),
+                                holding,
+                                clamped_with_idle,
+                                mode,
+                                make_wake(),
+                            )?;
+                        }
+                    }
+                    if matches!(step, BankStep::Deferred)
+                        && !self.wants_idle_class_gap.get()
+                        && !self.resources.releasing_slots()
+                    {
+                        let clamped = crate::experts::derived::slots_within(
+                            immediate_headroom,
+                            (t.at, tried_to),
+                            &|s| Ok::<_, std::convert::Infallible>((t.charge)(s)),
+                        )
+                        .unwrap_or_else(|never| match never {});
+                        let clamped_bytes = (t.charge)(clamped).saturating_sub((t.charge)(t.at));
+                        if clamped > t.at
+                            && clamped < tried_to
+                            && clamped_bytes >= t.shape.block_bytes()
+                        {
+                            step = bank.grow(
+                                self.resources.ledgers(),
+                                holding,
+                                clamped,
+                                mode,
+                                make_wake(),
+                            )?;
+                        }
                     }
                 }
             }
@@ -4572,7 +4618,7 @@ fn select_bank_move<'a>(
     ledger_of: impl Fn(crate::planning::BankTier) -> &'a crate::memory::ledger::Ledger,
     growth_refused: &[Option<super::GrowthRefusal>; crate::planning::BankTier::COUNT],
     last_grow_seconds: &[f64; crate::planning::BankTier::COUNT],
-    idle_class_bytes: u64,
+    idle_class_bytes: &[u64; crate::planning::BankTier::COUNT],
     serving: bool,
     now: Instant,
 ) -> Option<(BankHolding, BankMove)> {
@@ -4589,7 +4635,7 @@ fn select_bank_move<'a>(
                         ledger_of(target.tier),
                         growth_refused[target.tier.index()].as_ref(),
                         last_grow_seconds[target.tier.index()],
-                        idle_class_bytes,
+                        idle_class_bytes[target.tier.index()],
                         serving,
                         now,
                     )
@@ -4660,8 +4706,8 @@ fn allow_bank_grow(
         };
         let released = refusal.non_bank_held.saturating_sub(super::non_bank_held(&est)) >= unit;
         let budget_grew = budget_now.saturating_sub(refusal.budget) >= unit;
-        let will_release_idle_class =
-            growth_releases_idle_class(target.holding, target.tier, gained, &est, idle_class_bytes);
+        let will_release_idle_class = !refusal.idle_class_yielded
+            && growth_releases_idle_class(target.holding, target.tier, gained, &est, idle_class_bytes);
         let probe_due = now.saturating_duration_since(refusal.at) >= refusal.backoff;
         if !released && !budget_grew && !will_release_idle_class && !probe_due {
             return false;

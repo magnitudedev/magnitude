@@ -278,6 +278,10 @@ fn verify_worker_retirement(worker: &dyn ResidencyWorker) -> Result<(), ModelOpe
 
 pub struct PreparedResidency<R> {
     pub package_ids: Vec<ModelPackageId>,
+    /// Opaque handle keeping the instance's file-reader holds (`HeldConfiguration` /
+    /// `ReadersHold`) owned by [`ModelResidency`] across `Ready` and `Releasing` until worker
+    /// retirement is verified in `finish_stopped`.
+    pub file_hold: Option<Arc<dyn Send + Sync>>,
     pub allocation: ModelInstanceAllocation,
     /// The primary device the worker opened.
     pub device: ModelLoadDevice,
@@ -353,6 +357,7 @@ impl<R> ReadyResidency<R> {
 
 struct ResidentResources<R> {
     package_ids: Vec<ModelPackageId>,
+    file_hold: Option<Arc<dyn Send + Sync>>,
     worker: Arc<dyn ResidencyWorker>,
     resident: R,
     leases: std::collections::BTreeSet<u64>,
@@ -396,6 +401,10 @@ enum ReleaseOperation<R> {
 
 struct ReleasingResidency<R> {
     instance: ModelInstance,
+    package_ids: Vec<ModelPackageId>,
+    /// File-reader hold kept alive until `finish_stopped` proves the worker has exited and drops
+    /// `ReleasingResidency` synchronously before replying `Ok(())` to `stop_replies`.
+    file_hold: Option<Arc<dyn Send + Sync>>,
     reason: ModelReleaseReason,
     terminal_failure: Option<ModelOperationFailure>,
     operation: ReleaseOperation<R>,
@@ -1476,25 +1485,70 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             let _ = reply.send(Err(Self::inventory_failure(failure)));
             return;
         }
-        let reading = |read: &[ModelPackageId]| package_ids.iter().find(|package_id| read.contains(package_id)).cloned();
-        // The instance loading or serving one of the packages, and the first it reads.
-        let reader = match &self.state {
-            ResidencyState::Loading(loading) => reading(&loading.configuration.bundle.package_ids())
-                .map(|package_id| (loading.instance.id.clone(), package_id)),
-            ResidencyState::Ready(ready) => {
-                reading(&ready.resources.package_ids).map(|package_id| (ready.instance.id.clone(), package_id))
-            }
-            // A release under way ends by itself; the removal waits for what it held.
-            ResidencyState::Vacant | ResidencyState::Releasing(_) => None,
+        let reading = |read: &[ModelPackageId]| {
+            package_ids
+                .iter()
+                .find(|package_id| read.contains(package_id))
+                .cloned()
         };
-        match (reader, loaded) {
-            (None, _) => {
+        match &mut self.state {
+            ResidencyState::Vacant => {
                 let _ = reply.send(Ok(()));
             }
-            (Some((_, package_id)), LoadedPackages::Keep) => {
-                let _ = reply.send(Err(InventoryError::Loaded(package_id.0)));
+            ResidencyState::Loading(loading) => {
+                match (reading(&loading.configuration.bundle.package_ids()), loaded) {
+                    (None, _) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    (Some(package_id), LoadedPackages::Keep) => {
+                        let _ = reply.send(Err(InventoryError::Loaded(package_id.0)));
+                    }
+                    (Some(_), LoadedPackages::Stop) => {
+                        let instance_id = loading.instance.id.clone();
+                        self.stop(instance_id, reply);
+                    }
+                }
             }
-            (Some((instance_id, _)), LoadedPackages::Stop) => self.stop(instance_id, reply),
+            ResidencyState::Ready(ready) => {
+                match (reading(&ready.resources.package_ids), loaded) {
+                    (None, _) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    (Some(package_id), LoadedPackages::Keep) => {
+                        let _ = reply.send(Err(InventoryError::Loaded(package_id.0)));
+                    }
+                    (Some(_), LoadedPackages::Stop) => {
+                        let instance_id = ready.instance.id.clone();
+                        self.stop(instance_id, reply);
+                    }
+                }
+            }
+            ResidencyState::Releasing(releasing) => {
+                let Some(package_id) = reading(&releasing.package_ids) else {
+                    let _ = reply.send(Ok(()));
+                    return;
+                };
+                match loaded {
+                    LoadedPackages::Stop => {
+                        let instance_id = releasing.instance.id.clone();
+                        self.stop(instance_id, reply);
+                    }
+                    LoadedPackages::Keep => match &releasing.operation {
+                        ReleaseOperation::Draining { .. } => {
+                            let _ = reply.send(Err(InventoryError::Loaded(package_id.0)));
+                        }
+                        ReleaseOperation::Stopping { .. }
+                        | ReleaseOperation::StoppingLoad { .. } => {
+                            // Passively wait for the already-stopping instance to retire without
+                            // escalating or interrupting a graceful unload.
+                            releasing.stop_replies.push(reply);
+                        }
+                        ReleaseOperation::RetirementFailed { failure, .. } => {
+                            let _ = reply.send(Err(Self::inventory_failure(failure)));
+                        }
+                    },
+                }
+            }
         }
     }
 
@@ -1712,8 +1766,11 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 },
             },
         };
+        let package_ids = loading.configuration.bundle.package_ids();
         self.state = ResidencyState::Releasing(ReleasingResidency {
             instance: stopping,
+            package_ids,
+            file_hold: None,
             reason,
             terminal_failure: None,
             operation: ReleaseOperation::StoppingLoad {
@@ -1800,6 +1857,8 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 );
                 self.state = ResidencyState::Releasing(ReleasingResidency {
                     instance: stopping,
+                    package_ids: ready.resources.package_ids,
+                    file_hold: ready.resources.file_hold,
                     reason: ModelReleaseReason::UserStop,
                     terminal_failure: None,
                     operation: ReleaseOperation::Stopping { control },
@@ -1900,6 +1959,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                     stable_auto_key: loading.stable_auto_key,
                     resources: ResidentResources {
                         package_ids: prepared.package_ids,
+                        file_hold: prepared.file_hold,
                         worker: prepared.worker,
                         resident: prepared.resident,
                         leases: std::collections::BTreeSet::new(),
@@ -1936,7 +1996,8 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                     let _ = waiter.reply.send(Err(Self::inventory_failure(&failure)));
                 }
                 if let Some(worker) = loading.worker {
-                    self.begin_failed_release(loading.instance, worker, failure);
+                    let package_ids = loading.configuration.bundle.package_ids();
+                    self.begin_failed_release(loading.instance, package_ids, None, worker, failure);
                 } else {
                     self.finish_failed(instance_id, loading.instance.model_id, failure);
                 }
@@ -1966,19 +2027,24 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             );
             self.state = ResidencyState::Releasing(ReleasingResidency {
                 instance: stopping,
+                package_ids: ready.resources.package_ids,
+                file_hold: ready.resources.file_hold,
                 reason,
                 terminal_failure: None,
                 operation: ReleaseOperation::Stopping { control },
                 stop_replies,
             });
         } else {
+            let package_ids = ready.resources.package_ids.clone();
+            let mut resources = ready.resources;
+            let file_hold = resources.file_hold.take();
             self.state = ResidencyState::Releasing(ReleasingResidency {
                 instance: stopping,
+                package_ids,
+                file_hold,
                 reason,
                 terminal_failure: None,
-                operation: ReleaseOperation::Draining {
-                    resources: ready.resources,
-                },
+                operation: ReleaseOperation::Draining { resources },
                 stop_replies,
             });
         }
@@ -2118,12 +2184,20 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             self.device_lost.reset();
         }
         let failure = self.record_failure(failure);
-        self.begin_failed_release(ready.instance, ready.resources.worker, failure);
+        self.begin_failed_release(
+            ready.instance,
+            ready.resources.package_ids,
+            ready.resources.file_hold,
+            ready.resources.worker,
+            failure,
+        );
     }
 
     fn begin_failed_release(
         &mut self,
         mut instance: ModelInstance,
+        package_ids: Vec<ModelPackageId>,
+        file_hold: Option<Arc<dyn Send + Sync>>,
         worker: Arc<dyn ResidencyWorker>,
         failure: ModelOperationFailure,
     ) {
@@ -2147,6 +2221,8 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             .start_worker_release(instance.id.clone(), worker, true);
         self.state = ResidencyState::Releasing(ReleasingResidency {
             instance,
+            package_ids,
+            file_hold,
             reason: ModelReleaseReason::Failure,
             terminal_failure: Some(failure),
             operation: ReleaseOperation::Stopping { control },
@@ -2196,9 +2272,9 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             return;
         }
         let terminal = ModelInstance {
-            id: releasing.instance.id,
-            model_id: releasing.instance.model_id,
-            lifecycle: match releasing.terminal_failure {
+            id: releasing.instance.id.clone(),
+            model_id: releasing.instance.model_id.clone(),
+            lifecycle: match releasing.terminal_failure.take() {
                 Some(failure) => ModelInstanceLifecycle::Failed {
                     failure: failure.into_instance_failure(),
                 },
@@ -2207,8 +2283,12 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 },
             },
         };
+        let stop_replies = std::mem::take(&mut releasing.stop_replies);
+        // Drop `releasing` (including `file_hold` / `ReadersHold` and worker handles)
+        // synchronously BEFORE answering `stop_replies` or starting the next queued load.
+        drop(releasing);
         self.publish_terminal(terminal);
-        for reply in releasing.stop_replies.drain(..) {
+        for reply in stop_replies {
             let _ = reply.send(Ok(()));
         }
         self.start_next_queued();
@@ -2732,6 +2812,7 @@ mod tests {
                         Ok(PreparedResidency {
                             // One package, named as its model.
                             package_ids: vec![ModelPackageId(model_id.to_string())],
+                            file_hold: None,
                             allocation: allocation(1),
                             device: test_device(),
                             devices: vec![test_device()],
@@ -4440,6 +4521,7 @@ mod tests {
             instance_id.clone(),
             Ok(PreparedResidency {
                 package_ids: vec![ModelPackageId("pkg-model-a".to_owned())],
+                file_hold: None,
                 allocation: allocation(1),
                 device: test_device(),
                 devices: Vec::new(),
@@ -4530,6 +4612,7 @@ mod tests {
             instance_a.clone(),
             Ok(PreparedResidency {
                 package_ids: vec![ModelPackageId("pkg-model-a".to_owned())],
+                file_hold: None,
                 allocation: allocation(1),
                 device: test_device(),
                 devices: Vec::new(),
@@ -4570,6 +4653,7 @@ mod tests {
     fn test_prepared(model: &str) -> PreparedResidency<String> {
         PreparedResidency {
             package_ids: vec![ModelPackageId(format!("pkg-{model}"))],
+            file_hold: None,
             allocation: allocation(1),
             device: test_device(),
             devices: Vec::new(),
@@ -5088,6 +5172,403 @@ mod tests {
         assert!(worker.interrupted.load(Ordering::Acquire) >= 1);
         assert!(worker.retired.load(Ordering::Acquire));
 
+        actor.abort();
+    }
+
+    struct ReleaseStart {
+        interrupt_immediately: bool,
+        interrupt_rx: tokio::sync::watch::Receiver<bool>,
+    }
+
+    #[derive(Clone)]
+    struct DeferredReleaseDriver {
+        client: ResidencyClient<TestResident>,
+        next_instance_id: Arc<AtomicU64>,
+        loads: tokio::sync::mpsc::UnboundedSender<(ModelInstanceId, String)>,
+        releases: tokio::sync::mpsc::UnboundedSender<ReleaseStart>,
+    }
+
+    impl ModelResidencyDriver for DeferredReleaseDriver {
+        type Resident = TestResident;
+
+        fn client(&self) -> &ResidencyClient<TestResident> {
+            &self.client
+        }
+
+        fn next_instance_id(&self) -> ModelInstanceId {
+            ModelInstanceId(format!(
+                "deferred-instance-{}",
+                self.next_instance_id.fetch_add(1, Ordering::Relaxed)
+            ))
+        }
+
+        fn start_model_load(
+            &self,
+            instance_id: ModelInstanceId,
+            target: ResolvedResidencyTarget,
+            sequence: LoadSequence,
+        ) -> Result<tokio::task::JoinHandle<()>, InventoryError> {
+            self.loads
+                .send((instance_id, target.model_id.to_string()))
+                .expect("load channel open");
+            Ok(tokio::spawn(async move {
+                let _sequence = sequence;
+                std::future::pending::<()>().await
+            }))
+        }
+
+        fn start_worker_release(
+            &self,
+            _instance_id: ModelInstanceId,
+            worker: Arc<dyn ResidencyWorker>,
+            interrupt_immediately: bool,
+        ) -> ReleaseControl {
+            let (interrupt, interrupt_rx) = tokio::sync::watch::channel(interrupt_immediately);
+            let _ = self.releases.send(ReleaseStart {
+                interrupt_immediately,
+                interrupt_rx,
+            });
+            ReleaseControl { interrupt, worker }
+        }
+
+        fn supervise_worker(
+            &self,
+            _instance_id: ModelInstanceId,
+            _worker: Arc<dyn ResidencyWorker>,
+            _resident: TestResident,
+        ) {
+        }
+
+        fn idle_timeout(&self) -> Option<std::time::Duration> {
+            None
+        }
+
+        fn demand_ended(&self) {}
+
+        fn resident_idle(&self, _resident: Option<(&ModelInstanceId, &TestResident)>) {}
+
+        fn resident_leased(&self) {}
+    }
+
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    type DeferredResidencyHandle = (
+        ResidencyClient<TestResident>,
+        tokio::sync::mpsc::UnboundedReceiver<(ModelInstanceId, String)>,
+        tokio::sync::mpsc::UnboundedReceiver<ReleaseStart>,
+        tokio::task::JoinHandle<()>,
+    );
+
+    fn deferred_residency() -> DeferredResidencyHandle {
+        let (client, inbox) = ResidencyClient::channel();
+        let (loads_tx, loads_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (releases_tx, releases_rx) = tokio::sync::mpsc::unbounded_channel();
+        let driver = DeferredReleaseDriver {
+            client: client.clone(),
+            next_instance_id: Arc::new(AtomicU64::new(1)),
+            loads: loads_tx,
+            releases: releases_tx,
+        };
+        let actor = tokio::spawn(ModelResidency::new(driver).run(inbox));
+        (client, loads_rx, releases_rx, actor)
+    }
+
+    async fn load_ready_with_hold(
+        client: &ResidencyClient<TestResident>,
+        loads: &mut tokio::sync::mpsc::UnboundedReceiver<(ModelInstanceId, String)>,
+        model: &str,
+        package_id: &str,
+        file_hold: Option<Arc<dyn Send + Sync>>,
+    ) -> (ModelInstanceId, Arc<TestResidencyWorker>) {
+        let warm = tokio::spawn({
+            let client = client.clone();
+            let target = test_target(model);
+            async move { client.acquire(target, ResidencyAcquisition::Warm).await }
+        });
+        let (instance_id, _) = loads.recv().await.expect("load started");
+        let worker = Arc::new(TestResidencyWorker::default());
+        client.load_completion().finish(
+            instance_id.clone(),
+            Ok(PreparedResidency {
+                package_ids: vec![ModelPackageId(package_id.to_owned())],
+                file_hold,
+                allocation: allocation(1),
+                device: test_device(),
+                devices: Vec::new(),
+                mesh: None,
+                worker: Arc::clone(&worker) as Arc<dyn ResidencyWorker>,
+                resident: model.to_owned(),
+            }),
+        );
+        warm.await.unwrap().expect("warm ready");
+        (instance_id, worker)
+    }
+
+    #[tokio::test]
+    async fn release_packages_stop_during_stopping_waits_for_retirement_and_drops_file_hold_before_reply()
+    {
+        let (client, mut loads, mut releases, actor) = deferred_residency();
+        let hold_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold: Arc<dyn Send + Sync> = Arc::new(DropFlag(Arc::clone(&hold_dropped)));
+        let (instance_id, worker) =
+            load_ready_with_hold(&client, &mut loads, "model-a", "pkg-a", Some(hold)).await;
+
+        // Begin a graceful idle-release -> Releasing(Stopping), worker not yet retired.
+        client.notifier().send(ResidencyNotification::ReleaseRequested {
+            instance_id: instance_id.clone(),
+            reason: ModelReleaseReason::IdleTimeout,
+        });
+        let started = releases.recv().await.expect("release started");
+        assert!(!started.interrupt_immediately);
+        assert!(
+            !hold_dropped.load(Ordering::Acquire),
+            "file_hold must stay alive while worker is still stopping"
+        );
+
+        // release_packages(Stop) must escalate (interrupt) and wait until retirement is verified.
+        let release_pkg = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .release_packages(vec![ModelPackageId("pkg-a".to_owned())], LoadedPackages::Stop)
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            !release_pkg.is_finished(),
+            "release_packages(Stop) must not return Ok(()) while worker is still Stopping"
+        );
+        assert!(
+            *started.interrupt_rx.borrow(),
+            "release_packages(Stop) during Stopping must interrupt the release"
+        );
+        assert!(
+            !hold_dropped.load(Ordering::Acquire),
+            "file_hold must remain held until worker retirement is verified"
+        );
+
+        // Retire worker and send ReleaseFinished: file_hold MUST already be dropped when Ok(()) arrives.
+        worker.retired.store(true, Ordering::Release);
+        client.notifier().send(ResidencyNotification::ReleaseFinished {
+            instance_id,
+            result: Ok(()),
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), release_pkg)
+            .await
+            .expect("release_packages timed out after retirement")
+            .expect("join")
+            .expect("release_packages succeeded");
+        assert!(
+            hold_dropped.load(Ordering::Acquire),
+            "file_hold must be dropped deterministically before release_packages replies Ok(())"
+        );
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn release_packages_stop_during_draining_escalates_and_waits_for_retirement() {
+        let (client, mut loads, mut releases, actor) = deferred_residency();
+        let hold_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold: Arc<dyn Send + Sync> = Arc::new(DropFlag(Arc::clone(&hold_dropped)));
+        let (instance_id, worker) =
+            load_ready_with_hold(&client, &mut loads, "model-a", "pkg-a", Some(hold)).await;
+        let lease = client.lease(instance_id.clone()).await.expect("lease");
+
+        // Trigger Draining while lease is held.
+        client.notifier().send(ResidencyNotification::ReleaseRequested {
+            instance_id: instance_id.clone(),
+            reason: ModelReleaseReason::MemoryPressure,
+        });
+        let _ = client.snapshot().await.unwrap();
+        assert!(releases.try_recv().is_err(), "Draining must not start worker release yet");
+
+        // release_packages(Stop) escalates Draining -> Stopping immediately and waits for retirement.
+        let release_pkg = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .release_packages(vec![ModelPackageId("pkg-a".to_owned())], LoadedPackages::Stop)
+                    .await
+            }
+        });
+        let started = tokio::time::timeout(std::time::Duration::from_secs(2), releases.recv())
+            .await
+            .expect("Draining did not escalate to Stopping")
+            .expect("release started");
+        assert!(started.interrupt_immediately);
+        assert!(!release_pkg.is_finished());
+        assert!(!hold_dropped.load(Ordering::Acquire));
+
+        worker.retired.store(true, Ordering::Release);
+        client.notifier().send(ResidencyNotification::ReleaseFinished {
+            instance_id,
+            result: Ok(()),
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), release_pkg)
+            .await
+            .expect("release_packages timed out")
+            .expect("join")
+            .expect("release_packages ok");
+        assert!(hold_dropped.load(Ordering::Acquire));
+        drop(lease);
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn release_packages_keep_during_draining_returns_loaded_without_escalating() {
+        let (client, mut loads, mut releases, actor) = deferred_residency();
+        let (instance_id, _worker) =
+            load_ready_with_hold(&client, &mut loads, "model-a", "pkg-a", None).await;
+        let lease = client.lease(instance_id.clone()).await.expect("lease");
+
+        client.notifier().send(ResidencyNotification::ReleaseRequested {
+            instance_id: instance_id.clone(),
+            reason: ModelReleaseReason::MemoryPressure,
+        });
+        let _ = client.snapshot().await.unwrap();
+
+        let err = client
+            .release_packages(vec![ModelPackageId("pkg-a".to_owned())], LoadedPackages::Keep)
+            .await
+            .expect_err("Keep during Draining must report Loaded");
+        assert!(matches!(err, InventoryError::Loaded(ref id) if id == "pkg-a"));
+        assert!(
+            releases.try_recv().is_err(),
+            "Keep during Draining must not escalate to Stopping"
+        );
+        drop(lease);
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn release_packages_keep_during_stopping_waits_passively_without_escalating() {
+        let (client, mut loads, mut releases, actor) = deferred_residency();
+        let hold_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold: Arc<dyn Send + Sync> = Arc::new(DropFlag(Arc::clone(&hold_dropped)));
+        let (instance_id, worker) =
+            load_ready_with_hold(&client, &mut loads, "model-a", "pkg-a", Some(hold)).await;
+
+        client.notifier().send(ResidencyNotification::ReleaseRequested {
+            instance_id: instance_id.clone(),
+            reason: ModelReleaseReason::IdleTimeout,
+        });
+        let started = releases.recv().await.expect("release started");
+        assert!(!started.interrupt_immediately);
+
+        let release_pkg = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .release_packages(vec![ModelPackageId("pkg-a".to_owned())], LoadedPackages::Keep)
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            !release_pkg.is_finished(),
+            "Keep during Stopping must wait passively until worker retires"
+        );
+        assert!(
+            !*started.interrupt_rx.borrow(),
+            "Keep during Stopping must NOT escalate or interrupt graceful unload"
+        );
+
+        worker.retired.store(true, Ordering::Release);
+        client.notifier().send(ResidencyNotification::ReleaseFinished {
+            instance_id,
+            result: Ok(()),
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), release_pkg)
+            .await
+            .expect("passive Keep wait timed out")
+            .expect("join")
+            .expect("passive Keep wait ok");
+        assert!(hold_dropped.load(Ordering::Acquire));
+        let snapshot = client.snapshot().await.unwrap();
+        assert!(matches!(
+            snapshot.instances.last().map(|i| &i.lifecycle),
+            Some(ModelInstanceLifecycle::Stopped {
+                reason: ModelReleaseReason::IdleTimeout
+            })
+        ));
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn release_packages_during_stopping_propagates_retirement_failure() {
+        let (client, mut loads, mut releases, actor) = deferred_residency();
+        let hold_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold: Arc<dyn Send + Sync> = Arc::new(DropFlag(Arc::clone(&hold_dropped)));
+        let (instance_id, _worker) =
+            load_ready_with_hold(&client, &mut loads, "model-a", "pkg-a", Some(hold)).await;
+
+        client.notifier().send(ResidencyNotification::ReleaseRequested {
+            instance_id: instance_id.clone(),
+            reason: ModelReleaseReason::IdleTimeout,
+        });
+        let _started = releases.recv().await.expect("release started");
+
+        let release_pkg = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .release_packages(vec![ModelPackageId("pkg-a".to_owned())], LoadedPackages::Keep)
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Worker is NOT marked retired -> verify_worker_retirement fails -> RetirementFailed.
+        client.notifier().send(ResidencyNotification::ReleaseFinished {
+            instance_id,
+            result: Ok(()),
+        });
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), release_pkg)
+            .await
+            .expect("release_packages timed out on retirement failure")
+            .expect("join")
+            .expect_err("must propagate worker_retirement_failed");
+        assert!(matches!(
+            err,
+            InventoryError::ModelOperation { ref code, .. } if code == "worker_retirement_failed"
+        ));
+        assert!(
+            !hold_dropped.load(Ordering::Acquire),
+            "file_hold must remain held while worker retirement is unproven"
+        );
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn release_packages_for_unrelated_package_does_not_block_on_releasing_instance() {
+        let (client, mut loads, mut releases, actor) = deferred_residency();
+        let (instance_id, _worker) =
+            load_ready_with_hold(&client, &mut loads, "model-a", "pkg-a", None).await;
+
+        client.notifier().send(ResidencyNotification::ReleaseRequested {
+            instance_id,
+            reason: ModelReleaseReason::IdleTimeout,
+        });
+        let _started = releases.recv().await.expect("release started");
+
+        // Unrelated package B returns Ok(()) immediately even though model A is stuck in Stopping.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.release_packages(
+                vec![ModelPackageId("pkg-unrelated".to_owned())],
+                LoadedPackages::Stop,
+            ),
+        )
+        .await
+        .expect("unrelated package must not block on releasing model-a")
+        .expect("unrelated package release ok");
         actor.abort();
     }
 }

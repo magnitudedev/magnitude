@@ -468,3 +468,149 @@ fn zero_recopy_demand_landing_five_way_invariant_test() {
     assert_eq!(got_after, vec![0xEEu8; 64], "promoted slot must retain exact bytes");
     let _ = BankRecord(slot_v as u32);
 }
+
+/// Regression test for Bug #11 through real `Watcher::drop`: dropping 2
+/// consecutive `Watcher`s while 64 MiB `Promote` and `PrefillFill` batches are
+/// in flight on `seismic_io::global_plane()` must cleanly retire every
+/// `RunningBatch` without leaking `OpState::Issued` credits or deadlocking
+/// `LINK_H2D` for a 3rd healthy `Watcher`.
+#[test]
+fn watcher_drop_with_in_flight_copies_retires_global_plane_and_never_deadlocks_h2d() {
+    use crate::experts::copies::{BatchItem, PrefillBatch, Run, TransferPriority};
+    use crate::experts::transport::ScratchGenId;
+    use seismic::Charges;
+    use seismic_io::{global_plane, BUS_HOST_DDR, BUS_PCIE_ROOT, LINK_COPY_H2D};
+
+    let _alone = alone();
+    const BATCH_BYTES: u64 = 64 << 20;
+
+    let plane = global_plane();
+    let snapshot = || {
+        let h2d = plane.link_ledger(LINK_COPY_H2D).unwrap_or_default();
+        let ddr = plane.bus_ledger(BUS_HOST_DDR).unwrap_or_default();
+        let pcie = plane.bus_ledger(BUS_PCIE_ROOT).unwrap_or_default();
+        (
+            h2d.total_in_flight_ops(),
+            h2d.total_in_flight_bytes(),
+            ddr.in_flight_weighted_bytes,
+            pcie.in_flight_weighted_bytes,
+            h2d.quarantined_ops,
+        )
+    };
+    let make_buffers = |harness: &Harness| {
+        let device = harness.scratch[0].device();
+        let charges = Charges::tally(&device);
+        let src = Tensor::shared(&charges, Element::i32(), &[BATCH_BYTES / 4]).expect("64 MiB src");
+        let dst = Tensor::shared(&charges, Element::i32(), &[BATCH_BYTES / 4]).expect("64 MiB dst");
+        (src, dst)
+    };
+    let make_runs = |src: &Tensor, dst: &Tensor| {
+        vec![Run {
+            source: src.clone(),
+            source_offset: 0,
+            destination: dst.clone(),
+            destination_offset: 0,
+            bytes: BATCH_BYTES,
+        }]
+    };
+    let make_items = |src: &Tensor, dst: &Tensor| {
+        make_runs(src, dst)
+            .into_iter()
+            .map(BatchItem::Run)
+            .collect::<Vec<_>>()
+    };
+    let make_prefill = |seq: u64| PrefillBatch {
+        layer: 0,
+        sequence: seq,
+        window: 0,
+        generation: ScratchGenId(seq),
+        publish_sync: false,
+        wait_after: None,
+        extra_sync: None,
+    };
+
+    let before = snapshot();
+    for round in 0..2u64 {
+        let harness = promoting(&format!("watcher-drop-drain-{round}"), 2, TIER);
+        let (src, dst) = make_buffers(&harness);
+        let (_, t_promote) = harness
+            .copies
+            .post_within(8, TransferPriority::Promote, || (make_runs(&src, &dst), ()))
+            .expect("post 64 MiB promote")
+            .expect("depth available");
+        let t_prefill = harness
+            .copies
+            .post_prefill(make_items(&src, &dst), make_prefill(round + 1))
+            .expect("post 64 MiB prefill");
+        // Wait until `expert-copies-issue` has claimed at least one batch into
+        // `Submitting`/`Issued` before triggering `Watcher::drop`.
+        let spin_deadline = Instant::now() + Duration::from_secs(2);
+        while !harness.copies.is_begun(t_promote)
+            && !harness.copies.is_begun(t_prefill)
+            && Instant::now() < spin_deadline
+        {
+            std::thread::yield_now();
+        }
+        // Drop `Watcher` while 64 MiB copies are actively issuing/running.
+        drop(harness);
+
+        let after = snapshot();
+        assert_eq!(
+            after.0.saturating_sub(before.0),
+            0,
+            "round {round}: delta_ops leaked on global_plane (before={before:?}, after={after:?})"
+        );
+        assert_eq!(
+            after.1.saturating_sub(before.1),
+            0,
+            "round {round}: delta_h2d_bytes leaked on global_plane (before={before:?}, after={after:?})"
+        );
+        assert_eq!(
+            after.2.saturating_sub(before.2),
+            0,
+            "round {round}: delta_ddr_bytes leaked on global_plane (before={before:?}, after={after:?})"
+        );
+        assert_eq!(
+            after.3.saturating_sub(before.3),
+            0,
+            "round {round}: delta_pcie_bytes leaked on global_plane (before={before:?}, after={after:?})"
+        );
+        assert_eq!(
+            after.4.saturating_sub(before.4),
+            0,
+            "round {round}: unexpected quarantined ops on global_plane (before={before:?}, after={after:?})"
+        );
+    }
+
+    // A 3rd healthy `Watcher` must immediately admit and complete BOTH
+    // 64 MiB `Promote` and `PrefillFill` batches on `global_plane()`.
+    let healthy = promoting("watcher-drop-drain-healthy", 2, TIER);
+    let (src, dst) = make_buffers(&healthy);
+    let (_, t_promote) = healthy
+        .copies
+        .post_within(8, TransferPriority::Promote, || (make_runs(&src, &dst), ()))
+        .expect("post healthy promote")
+        .expect("depth available");
+    let t_prefill = healthy
+        .copies
+        .post_prefill(make_items(&src, &dst), make_prefill(3))
+        .expect("post healthy prefill");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !healthy.copies.completed(t_promote).unwrap()
+        || !healthy.copies.completed(t_prefill).unwrap()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "3rd Watcher deadlocked on LINK_H2D: {}",
+            healthy.copies.describe()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(healthy);
+    let after_all = snapshot();
+    assert_eq!(after_all.0.saturating_sub(before.0), 0);
+    assert_eq!(after_all.1.saturating_sub(before.1), 0);
+    assert_eq!(after_all.2.saturating_sub(before.2), 0);
+    assert_eq!(after_all.3.saturating_sub(before.3), 0);
+    assert_eq!(after_all.4.saturating_sub(before.4), 0);
+}

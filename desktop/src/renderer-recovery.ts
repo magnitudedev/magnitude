@@ -26,6 +26,7 @@ const machine = FSM.defineFSM({ Operational, Unresponsive, Suspended, GpuLost },
 export const makeRendererRecovery = Effect.gen(function* () {
   const state = yield* Ref.make<RecoveryState>(new Operational({ retries: 0 }))
   return {
+    isOperational: Ref.get(state).pipe(Effect.map(current => current._tag === "Operational")),
     crashed: Ref.modify(state, (current): readonly [boolean, RecoveryState] => {
       switch (current._tag) {
         case "Suspended":
