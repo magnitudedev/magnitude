@@ -1193,11 +1193,11 @@ impl StoreReservePolicy {
                 let elastic_bank_budget = match input.user_cap {
                     Some(cap) => {
                         // A discrete user VRAM cap (`--vram-max` / per-GPU limit)
-                        // bounds total process VRAM, including untracked driver
-                        // and collective pools alongside ledger-tracked blocks.
-                        // Enforce the discrete elastic reserve below `cap` itself
-                        // rather than letting spare physical VRAM above `cap`
-                        // absorb it.
+                        // bounds total process VRAM. Callers pass the effective
+                        // cap (`raw_cap - own_untracked`), so enforce the discrete
+                        // elastic reserve below `cap` itself (with `others = 0` so
+                        // `own_untracked` is never double-counted) rather than
+                        // letting spare physical VRAM above `cap` absorb it.
                         let cap_safe = policy.safe_occupancy(
                             cap.min(input.total),
                             0,
@@ -1309,6 +1309,8 @@ impl StoreReservePolicy {
                     .saturating_sub(input.rise)
                     .saturating_sub(demand);
                 if let Some(user_cap) = input.user_cap {
+                    // `user_cap` is already the effective cap (`raw_cap - own_untracked`);
+                    // pass `others = 0` so `own_untracked` is never double-counted.
                     let cap_safe = policy.safe_occupancy(
                         user_cap.min(input.total),
                         0,

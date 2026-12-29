@@ -995,6 +995,13 @@ pub(super) struct Read {
     cap: Option<u64>,
     /// User-configured hard ceiling (`MemoryLimits::max_bytes`), if any.
     user_cap: Option<u64>,
+    /// Live untracked bytes held by THIS process on a discrete device store
+    /// beside ledger-tracked `in_use` (e.g. CUDA primary context, cuBLAS/NCCL
+    /// pools, or unledgered device allocations), queried via `Footprints`
+    /// (NVML) or inferred from per-process WDDM `others` when `user_cap` is set.
+    /// Subtracted from `user_cap` via [`Self::effective_user_cap`] so total
+    /// process VRAM (`in_use + own_untracked`) never overshoots `--vram-max`.
+    own_untracked: u64,
     /// Growth is admissible at the reading: the store reads no paging
     /// signals, or a baseline judges harm and no growth step's window λ_h
     /// is open.
@@ -1007,6 +1014,12 @@ impl Read {
     /// what its grants' processes hold of their grants.
     fn in_use(&self) -> u64 {
         self.visible - self.nonresident - self.unobserved + self.credited
+    }
+
+    /// Effective user cap available to ledger-tracked holdings after
+    /// subtracting [`Self::own_untracked`].
+    fn effective_user_cap(&self) -> Option<u64> {
+        self.user_cap.map(|cap| cap.saturating_sub(self.own_untracked))
     }
 }
 
@@ -1188,6 +1201,13 @@ impl Estimate {
         self.read.others
     }
 
+    /// Live untracked bytes held by THIS process on a discrete device store
+    /// when a `user_cap` (`--vram-max`) is active, deducted from `user_cap` so
+    /// total process VRAM never overshoots the configured cap.
+    pub fn own_untracked(&self) -> u64 {
+        self.read.own_untracked
+    }
+
     /// The process's pageable bytes the OS reported holding outside RAM
     /// at the reading, compressed or swapped
     /// (`seismic::HostSample::own_reclaimed`): the process's still, held by
@@ -1297,25 +1317,25 @@ impl Estimate {
     }
 
     /// Room in the store's own supply without the wired GPU grant ceiling:
-    /// `min(user_cap, (in_use + supply).max(0)) - committed - guarantee`.
+    /// `min(effective_user_cap, (in_use + supply).max(0)) - committed - guarantee`.
     pub fn host_room(&self) -> u64 {
         let room = u64::try_from(
             (i128::from(self.read.in_use()) + i128::from(self.read.supply)).max(0),
         )
         .expect("a store's bytes fit u64");
-        let room = self.read.user_cap.map_or(room, |cap| room.min(cap));
+        let room = self.read.effective_user_cap().map_or(room, |cap| room.min(cap));
         room.saturating_sub(self.committed.saturating_add(self.guarantee()))
     }
 
-    /// What the process may hold in the store: `min(user_cap, grant, in_use +
-    /// supply)`, `in_use` what the store's use holds of the process's
+    /// What the process may hold in the store: `min(effective_user_cap, grant,
+    /// in_use + supply)`, `in_use` what the store's use holds of the process's
     /// allocated bytes as the sample shows them (those out of RAM come
     /// back only into the supply), the grant the wired ceiling's where one
     /// bounds the store (§4.3).
     pub fn budget(&self) -> u64 {
         let room = u64::try_from((i128::from(self.read.in_use()) + i128::from(self.read.supply)).max(0)).expect("a store's bytes fit u64");
         let base = self.read.grant.map_or(room, |grant| grant.min(room));
-        self.read.user_cap.map_or(base, |cap| base.min(cap))
+        self.read.effective_user_cap().map_or(base, |cap| base.min(cap))
     }
 
     /// Room a new holding may take: the budget less everything held and
@@ -1360,7 +1380,7 @@ impl Estimate {
         )
         .expect("a store's bytes fit u64");
         let base = self.read.grant.map_or(room, |grant| grant.min(room));
-        self.read.user_cap.map_or(base, |cap| base.min(cap))
+        self.read.effective_user_cap().map_or(base, |cap| base.min(cap))
     }
 
     /// Room a new optional elastic cache holding (`CacheKind::Prefix`,
@@ -1509,7 +1529,7 @@ impl Estimate {
     fn pinned_supply_budget(&self) -> u64 {
         let supply = i128::from(self.read.immediate_supply) - i128::from(self.read.pinned_reserve);
         let raw = u64::try_from((i128::from(self.read.in_use()) + supply).max(0)).expect("a store's bytes fit u64");
-        self.read.user_cap.map_or(raw, |cap| raw.min(cap))
+        self.read.effective_user_cap().map_or(raw, |cap| raw.min(cap))
     }
 
     /// Host-RAM supply ceiling for elastic wired-Metal (`HostGrant::Wired`)
@@ -1520,7 +1540,7 @@ impl Estimate {
     fn elastic_supply_budget(&self) -> u64 {
         let supply = i128::from(self.read.supply) - i128::from(self.read.pinned_reserve);
         let raw = u64::try_from((i128::from(self.read.in_use()) + supply).max(0)).expect("a store's bytes fit u64");
-        self.read.user_cap.map_or(raw, |cap| raw.min(cap))
+        self.read.effective_user_cap().map_or(raw, |cap| raw.min(cap))
     }
 
     /// Single-owner headroom snapshot from [`StoreReservePolicy::compute`].
@@ -1548,7 +1568,7 @@ impl Estimate {
             unit: self.read.unit,
             guarantee: self.guarantee(),
             cap: self.cap(),
-            user_cap: self.read.user_cap,
+            user_cap: self.read.effective_user_cap(),
             pressure: self.read.pressure,
             allow_critical_veto,
         })
@@ -1875,7 +1895,7 @@ impl Estimate {
                 wired_room: None,
                 grant: None,
                 cap: self.cap(),
-                user_cap: self.read.user_cap.or(sample.user_cap),
+                user_cap: self.read.effective_user_cap().or(sample.user_cap),
                 discrete_live: None,
                 total: sample.total,
                 others: self.read.others,
@@ -1936,7 +1956,7 @@ impl Estimate {
             wired_room: None,
             grant: None,
             cap: self.cap(),
-            user_cap: self.read.user_cap,
+            user_cap: self.read.effective_user_cap(),
             discrete_live: Some((live_budget, live_left)),
             total: self.read.total,
             others: self.read.others,
@@ -2037,7 +2057,7 @@ impl Estimate {
             wired_room: None,
             grant,
             cap: self.cap(),
-            user_cap: self.read.user_cap,
+            user_cap: self.read.effective_user_cap(),
             discrete_live: None,
             total: self.read.total,
             others: self.read.others,
@@ -2280,7 +2300,7 @@ impl Estimate {
             wired_room,
             grant: self.read.grant,
             cap: self.cap(),
-            user_cap: self.read.user_cap.or(sample.user_cap),
+            user_cap: self.read.effective_user_cap().or(sample.user_cap),
             discrete_live: None,
             total: sample.total,
             others: self.read.others,
@@ -2667,10 +2687,22 @@ impl State {
     }
 
     /// Fold in `reading`, sampled at `at` (§4.1-4.3), `events`, the OS's
-    /// pressure events in the store no reading took yet, and `after_idle`,
-    /// whether the store had no readings across an unmonitored idle sleep;
-    /// each grant's process's footprint read from `footprints`.
-    pub(super) fn read(&mut self, store: &seismic::StoreIdentity, at: Sampled, reading: Reading, events: u64, after_idle: bool, footprints: &super::grant::Footprinted) {
+    /// pressure events in the store no reading took yet, `after_idle`,
+    /// whether the store had no readings across an unmonitored idle sleep,
+    /// `footprints`, each grant's process's footprint, and `own_footprint`,
+    /// this process's live device footprint when `user_cap` is set on a
+    /// discrete device store.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn read(
+        &mut self,
+        store: &seismic::StoreIdentity,
+        at: Sampled,
+        reading: Reading,
+        events: u64,
+        after_idle: bool,
+        footprints: &super::grant::Footprinted,
+        own_footprint: seismic::ProcessFootprint,
+    ) {
         self.readings += 1;
         self.waiting = false;
         let settled = after_idle && events == 0;
@@ -3007,6 +3039,26 @@ impl State {
         let pinned_reserve = reading.pinned_reserve(unit);
         let cache_reserve = reading.cache_reserve();
         let policy = reading.reserve_policy_spec(u64::MAX);
+        // On a discrete device with an explicit `--vram-max` (`user_cap`),
+        // deduct this process's own untracked VRAM (CUDA primary context,
+        // cuBLAS/NCCL pools, unledgered buffers) from `user_cap` so total
+        // process VRAM (`in_use + own_untracked`) never overshoots the cap.
+        // NVML `ProcessFootprint::Observed` isolates our own PID from external
+        // processes; on Windows WDDM where `cuMemGetInfo` is per-process and
+        // NVML is unavailable, fall back to `others`.
+        let own_untracked = if reading.user_cap().is_some()
+            && matches!(store, seismic::StoreIdentity::DeviceMemory(_))
+        {
+            match own_footprint {
+                seismic::ProcessFootprint::Observed(own_fp) => {
+                    own_fp.saturating_sub(in_use).min(others)
+                }
+                seismic::ProcessFootprint::Unobserved if policy.is_wddm_local() => others,
+                seismic::ProcessFootprint::Unobserved => 0,
+            }
+        } else {
+            0
+        };
         let (cap, grows) = (self.boundary.cap(), !paged || self.boundary.admits_growth());
         let active_shrink = self.releasing > 0;
         let now = at.at();
@@ -3071,6 +3123,7 @@ impl State {
             swap_used: reading.paging().map_or(0, |p| p.swap_used),
             cap,
             user_cap: reading.user_cap(),
+            own_untracked,
             grows,
         };
         self.folded = Some(FoldedReading { read, wired_others, answered: prev.and_then(|before| before.answered) });

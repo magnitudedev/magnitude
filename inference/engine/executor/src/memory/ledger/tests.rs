@@ -8301,3 +8301,172 @@ fn backing_exact_does_not_credit_non_fungible_records_spare_across_heterogeneous
     ledger.change(|_| records_pool.freed(&records_pool.change(), initial_bank + pool_a_spare, Pageable));
     drop(base_claim);
 }
+
+#[test]
+fn discrete_user_cap_subtracts_nvml_own_untracked_and_never_overshoots() {
+    use crate::memory::supply::DiscreteCacheReservePolicy;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 24 * GIB;
+    const USER_CAP: u64 = 12 * GIB;
+    const RESERVE: u64 = 512 * MIB;
+    const OWN_UNTRACKED_1: u64 = 1228 * MIB; // ~1.2 GiB
+    const OWN_UNTRACKED_2: u64 = 2048 * MIB; // 2.0 GiB
+
+    struct ScriptedFootprint(std::sync::Mutex<seismic::ProcessFootprint>);
+    impl Footprints for ScriptedFootprint {
+        fn footprint(
+            &self,
+            _: seismic::ProcessId,
+            _: &seismic::StoreIdentity,
+        ) -> seismic::ProcessFootprint {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    let fp = Arc::new(ScriptedFootprint(std::sync::Mutex::new(
+        seismic::ProcessFootprint::Observed(OWN_UNTRACKED_1),
+    )));
+    let scope = Ledgers::footprinted(fp.clone());
+    let store_id = seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0xA1; 16]));
+    let ledger = scope.ledger(store_id, shape());
+    let mut clock = Clock::new();
+    let limit = seismic::StoreMemoryLimit {
+        max_bytes: Some(USER_CAP),
+        reserve_bytes: None,
+    };
+
+    // Initial reading: 0 ledger-allocated, 1.2 GiB untracked driver/NCCL overhead.
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(TOTAL, TOTAL - OWN_UNTRACKED_1, NOW, limit)
+            .with_cache_reserve(RESERVE)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let est0 = ledger.estimate();
+    assert_eq!(est0.own_untracked(), OWN_UNTRACKED_1);
+    assert_eq!(est0.budget(), USER_CAP - OWN_UNTRACKED_1);
+    assert_eq!(est0.allocatable(), USER_CAP - OWN_UNTRACKED_1);
+    assert!(
+        est0.bank_hold_ceiling() <= USER_CAP - OWN_UNTRACKED_1 - RESERVE,
+        "bank_hold_ceiling ({}) must reserve at least {RESERVE} below effective user_cap ({})",
+        est0.bank_hold_ceiling(),
+        USER_CAP - OWN_UNTRACKED_1
+    );
+    assert_eq!(est0.bank_hold_ceiling(), USER_CAP - OWN_UNTRACKED_1 - RESERVE);
+
+    // Fill ledger-tracked allocations right up to bank_hold_ceiling().
+    let fill = est0.bank_hold_ceiling();
+    let _held = commit(&ledger, fill);
+    *fp.0.lock().unwrap() = seismic::ProcessFootprint::Observed(fill + OWN_UNTRACKED_1);
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(TOTAL, TOTAL - fill - OWN_UNTRACKED_1, NOW, limit)
+            .with_cache_reserve(RESERVE)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let est1 = ledger.estimate();
+    assert_eq!(est1.own_untracked(), OWN_UNTRACKED_1);
+    assert_eq!(est1.budget(), USER_CAP - OWN_UNTRACKED_1);
+    assert_eq!(est1.bank_reserve_excess(), 0);
+    assert_eq!(est1.allocatable(), RESERVE);
+
+    // Mid-run untracked growth (+820 MiB): own_untracked rises to 2.0 GiB,
+    // lowering effective_user_cap and bank_hold_ceiling() so bank_reserve_excess() > 0.
+    *fp.0.lock().unwrap() = seismic::ProcessFootprint::Observed(fill + OWN_UNTRACKED_2);
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(TOTAL, TOTAL - fill - OWN_UNTRACKED_2, NOW, limit)
+            .with_cache_reserve(RESERVE)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let est2 = ledger.estimate();
+    assert_eq!(est2.own_untracked(), OWN_UNTRACKED_2);
+    assert_eq!(est2.budget(), USER_CAP - OWN_UNTRACKED_2);
+    assert_eq!(est2.bank_hold_ceiling(), USER_CAP - OWN_UNTRACKED_2 - RESERVE);
+    assert_eq!(
+        est2.bank_reserve_excess(),
+        OWN_UNTRACKED_2 - OWN_UNTRACKED_1,
+        "mid-run own_untracked growth must raise bank_reserve_excess() by exact delta"
+    );
+
+    // WDDM fallback when NVML is Unobserved: per-process `others` becomes `own_untracked`.
+    *fp.0.lock().unwrap() = seismic::ProcessFootprint::Unobserved;
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(TOTAL, TOTAL - fill - OWN_UNTRACKED_2, NOW, limit)
+            .with_reserve_policy(DiscreteCacheReservePolicy::WddmLocal),
+    );
+    let est_wddm = ledger.estimate();
+    assert_eq!(est_wddm.own_untracked(), OWN_UNTRACKED_2);
+    assert_eq!(est_wddm.budget(), USER_CAP - OWN_UNTRACKED_2);
+}
+
+#[test]
+fn discrete_user_cap_ignores_other_processes_when_nvml_isolates_own_footprint() {
+    use crate::memory::supply::DiscreteCacheReservePolicy;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 24 * GIB;
+    const USER_CAP: u64 = 12 * GIB;
+    const RESERVE: u64 = 512 * MIB;
+    const ALLOCATED: u64 = 4 * GIB;
+    const EXTERNAL_PROC: u64 = 6 * GIB;
+    const OWN_UNTRACKED: u64 = 400 * MIB;
+
+    struct ScriptedFootprint(std::sync::Mutex<seismic::ProcessFootprint>);
+    impl Footprints for ScriptedFootprint {
+        fn footprint(
+            &self,
+            _: seismic::ProcessId,
+            _: &seismic::StoreIdentity,
+        ) -> seismic::ProcessFootprint {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    let fp = Arc::new(ScriptedFootprint(std::sync::Mutex::new(
+        seismic::ProcessFootprint::Observed(OWN_UNTRACKED),
+    )));
+    let scope = Ledgers::footprinted(fp.clone());
+    let store_id = seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0xA2; 16]));
+    let ledger = scope.ledger(store_id, shape());
+    let mut clock = Clock::new();
+    let limit = seismic::StoreMemoryLimit {
+        max_bytes: Some(USER_CAP),
+        reserve_bytes: None,
+    };
+
+    // Initial reading with 6 GiB external process + 400 MiB own untracked (`others = 6.4 GiB`).
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(TOTAL, TOTAL - EXTERNAL_PROC - OWN_UNTRACKED, NOW, limit)
+            .with_cache_reserve(RESERVE)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let _held = commit(&ledger, ALLOCATED);
+    *fp.0.lock().unwrap() = seismic::ProcessFootprint::Observed(ALLOCATED + OWN_UNTRACKED);
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(
+            TOTAL,
+            TOTAL - ALLOCATED - EXTERNAL_PROC - OWN_UNTRACKED,
+            NOW,
+            limit,
+        )
+        .with_cache_reserve(RESERVE)
+        .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+
+    let est = ledger.estimate();
+    assert_eq!(est.others(), EXTERNAL_PROC + OWN_UNTRACKED);
+    assert_eq!(
+        est.own_untracked(),
+        OWN_UNTRACKED,
+        "NVML must isolate our own 400 MiB untracked VRAM instead of charging external process's 6 GiB"
+    );
+    assert_eq!(est.budget(), USER_CAP - OWN_UNTRACKED);
+    assert_eq!(est.bank_hold_ceiling(), USER_CAP - OWN_UNTRACKED - RESERVE);
+}
