@@ -11,7 +11,7 @@ import { MachineCardSkeleton, OfferedModelsSkeleton } from "./skeletons"
 import type { OfferedModel } from "./expanding-model"
 import { useRecommendedSelection } from "./recommended-for-your-machine"
 import type { Recommendation } from "./recommendations"
-import { HARDWARE_BENCHMARK_TITLE } from "./benchmark"
+import { HARDWARE_BENCHMARK_TITLE, localizeBenchmarkText } from "./benchmark"
 import { downloadContents } from "./data"
 import type { UnrunnableFile } from "./your-models"
 import type { MachineView, QuantView } from "./view"
@@ -45,6 +45,7 @@ export const preparationLabels = [
 ] as const
 
 export function PreparationProgress({ steps }: { steps: readonly PreparationStep[] }) {
+  const trUi = useUiText()
   return <div role="status" aria-live="polite" className={cn(cardClass, "mt-3 px-5 py-4")}>
     <ol className="space-y-2">
       {steps.map(step => <li key={step.label} className="flex items-center gap-2.5 text-[13px]">
@@ -53,13 +54,13 @@ export function PreparationProgress({ steps }: { steps: readonly PreparationStep
             : step.state === "active" ? <CircleNotchIcon className="size-4 text-blue-600 motion-safe:animate-spin dark:text-blue-400" />
             : <span className="size-1.5 rounded-full bg-slate-300 dark:bg-slate-600" />}
         </span>
-        <span className={cn("shrink-0", step.state === "pending" ? "text-slate-500" : step.state === "active" ? "font-medium" : "text-slate-700 dark:text-slate-300")}>{step.label}</span>
-        {step.state === "active" && step.subtitle && <span className="min-w-0 truncate text-xs text-slate-500 dark:text-slate-400">· {step.subtitle}</span>}
+        <span className={cn("shrink-0", step.state === "pending" ? "text-slate-500" : step.state === "active" ? "font-medium" : "text-slate-700 dark:text-slate-300")}>{localizeBenchmarkText(step.label, trUi)}</span>
+        {step.state === "active" && step.subtitle && <span className="min-w-0 truncate text-xs text-slate-500 dark:text-slate-400">· {localizeBenchmarkText(step.subtitle, trUi)}</span>}
         <span className="ml-auto flex shrink-0 items-center gap-2.5">
           {step.state === "active" && step.fraction !== null && <span aria-hidden="true" className="h-1 w-20 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-750">
             <span className="block h-full rounded-full bg-blue-600 transition-[width] duration-300 dark:bg-blue-400" style={{ width: `${Math.max(0.04, step.fraction) * 100}%` }} />
           </span>}
-          {step.detail && <span className={cn("text-xs tabular-nums text-slate-500", step.state === "active" && step.fraction !== null && "w-8 text-right")}>{step.detail}</span>}
+          {step.detail && <span className={cn("text-xs tabular-nums text-slate-500", step.state === "active" && step.fraction !== null && "w-8 text-right")}>{localizeBenchmarkText(step.detail, trUi)}</span>}
         </span>
       </li>)}
     </ol>

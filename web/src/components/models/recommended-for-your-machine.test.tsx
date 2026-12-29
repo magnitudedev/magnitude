@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest"
 import { Option } from "effect"
 import { HuggingFaceFormModelIdSchema, type LocalModel, type RecommendedModel } from "@magnitudedev/sdk"
 import { makeSetupModel } from "@magnitudedev/client-common/fixtures/model"
-import { hardwareBenchmarkView, type HardwareBenchmarkView } from "./benchmark"
+import { hardwareBenchmarkView, localizeBenchmarkText, type HardwareBenchmarkView } from "./benchmark"
+import { translateUi, type UiTranslator } from "../../i18n/draft"
 import { offeredFromRecommendation } from "./data"
 import { PreparationProgress, preparationLabels } from "./onboarding"
 import { RecommendedForYourMachine, selectedModel, useRecommendedSelection } from "./recommended-for-your-machine"
@@ -135,5 +136,21 @@ describe("the chosen recommendation", () => {
   it("opens the first while a filter leaves the chosen model out, and the chosen one again once it is back", () => {
     expect(selectedModel("qwen4", listed("lfm25", "lfm3"))).toBe("lfm25")
     expect(selectedModel("qwen4", listed("qwen4", "lfm25", "lfm3"))).toBe("qwen4")
+  })
+})
+
+describe("localized benchmark presentation", () => {
+  const ko: UiTranslator = (key, params) => translateUi("ko", key, params)
+  const en: UiTranslator = (key, params) => translateUi("en", key, params)
+  it("keeps canonical benchmark state unchanged while rendering Korean counts and retry time", () => {
+    const view = hardwareBenchmarkView({ _tag: "Measured" }, false, true, { measured: 18, rungs: 73 })!
+    expect(view.title).toBe("Ranking models for your machine")
+    expect(localizeBenchmarkText(view.title, ko)).toBe("기기에 맞는 모델 순위 산정 중")
+    expect(localizeBenchmarkText(view.subtitle, ko)).toBe("모델 73개 중 18개 평가 완료")
+    expect(localizeBenchmarkText(view.subtitle, en)).toBe(view.subtitle)
+    expect(localizeBenchmarkText("Could not benchmark hardware · retrying at 12:34", ko)).toContain("12:34")
+    expect(localizeBenchmarkText("0 models found", ko)).toBe("모델 0개 발견")
+    expect(localizeBenchmarkText("1 model found", ko)).toBe("모델 1개 발견")
+    expect(localizeBenchmarkText("25%", ko)).toBe("25%")
   })
 })

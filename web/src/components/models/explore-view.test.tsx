@@ -1,3 +1,4 @@
+import { translateUi } from "../../i18n/draft"
 import { renderToStaticMarkup } from "react-dom/server"
 import { act, create, type ReactTestRenderer } from "react-test-renderer"
 import { describe, expect, it, vi } from "vitest"
@@ -844,4 +845,12 @@ describe("Explore cold-cache Picks priority gating", () => {
     expect(html).toContain("Qwen4 35B-A3B would be the top pick here")
     expect(html).toContain("more free disk space")
   })
+})
+
+it("localizes the supported model summary without changing the exact model family", () => {
+  const families = [{ lab: undefined, models: "Qwen 3.5–4", comingSoon: false }, { lab: undefined, models: "Future", comingSoon: true }]
+  const translated = runnableSummary(families, (key, params) => translateUi("ko", key, params))
+  expect(translated).toContain("Qwen 3.5–4")
+  expect(translated).toContain("미세 조정 모델")
+  expect(translated).not.toContain("Future")
 })

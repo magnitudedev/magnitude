@@ -1,4 +1,4 @@
-import { useUiText } from "../../i18n/draft"
+import { useUiText, type UiTranslator, translateUi } from "../../i18n/draft"
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
 import {
   ArrowRightIcon,
@@ -55,7 +55,7 @@ import {
 } from "./sort-filter"
 import { OfferedModelsSkeleton, PicksLoading } from "./skeletons"
 import { ExpandingModel, type OfferedModel } from "./expanding-model"
-import { RANKING_MODELS_TITLE, type HardwareBenchmarkView } from "./benchmark"
+import { RANKING_MODELS_TITLE, localizeBenchmarkText, type HardwareBenchmarkView } from "./benchmark"
 import type { Recommendation } from "./recommendations"
 import type { QuantView } from "./view"
 
@@ -78,8 +78,8 @@ export const familySearchQuery = (models: string): string => {
   return trimmed
 }
 
-export const runnableSummary = (families: readonly RunnableFamily[]) =>
-  `Magnitude runs models built on ${families.filter(family => !family.comingSoon).map(family => family.models).join(", ")}, including their finetunes.`
+export const runnableSummary = (families: readonly RunnableFamily[], trUi: UiTranslator = (source, params) => translateUi("en", source, params)) =>
+  trUi("Magnitude runs models built on {families}, including their finetunes.", { families: families.filter(family => !family.comingSoon).map(family => family.models).join(", ") })
 
 /** The quant displayed on a collapsed Explore card: its recommended quant, else the first fitting quant, else the first quant. */
 export const recommendedQuantOf = (model: OfferedModel): QuantView | undefined =>
@@ -802,12 +802,12 @@ function UncheckedCard({ repository, name, lab, gated, retrying, retry, huggingF
   const trUi = useUiText()
   const hfState = huggingFace?.state ?? "SignedIn"
   const description = !gated
-    ? "Couldn't check how this runs here."
+    ? trUi("Couldn't check how this runs here.")
     : hfState === "SignedOut"
-      ? <>Gated on Hugging Face. Sign in and <RepositoryLink repository={repository}>{trUi("accept its terms")}</RepositoryLink> to check this model.</>
+      ? <>{trUi("Gated on Hugging Face. Sign in and ")}<RepositoryLink repository={repository}>{trUi("accept its terms")}</RepositoryLink>{trUi(" to check this model.")}</>
       : hfState === "SigningIn"
-        ? <>Gated on Hugging Face. Finish signing in, then <RepositoryLink repository={repository}>{trUi("accept its terms")}</RepositoryLink> to check this model.</>
-        : "Gated on Hugging Face. Accept its terms on Hugging Face to check this model."
+        ? <>{trUi("Gated on Hugging Face. Finish signing in, then ")}<RepositoryLink repository={repository}>{trUi("accept its terms")}</RepositoryLink>{trUi(" to check this model.")}</>
+        : trUi("Gated on Hugging Face. Accept its terms on Hugging Face to check this model.")
   const actions = !gated
     ? <Button size="sm" variant="outline" disabled={retrying} onClick={retry}>
         {retrying ? <><CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" />{trUi("Checking…")}</> : trUi("Try again")}
@@ -909,6 +909,7 @@ const POPULAR_TABS: readonly { readonly id: PopularHuggingFaceTab; readonly labe
 
 /** Hardware benchmark & model-ranking progress centered inside the dimmed Magnitude Picks skeleton grid (zero layout shift). */
 function ExploreBenchmarkOverlay({ benchmark }: { benchmark: HardwareBenchmarkView }) {
+  const trUi = useUiText()
   const showDeterminate = benchmark.fraction !== null && benchmark.fraction > 0
   const width = showDeterminate ? `${Math.max(0.04, benchmark.fraction!) * 100}%` : null
   const icon = benchmark.failed
@@ -932,13 +933,13 @@ function ExploreBenchmarkOverlay({ benchmark }: { benchmark: HardwareBenchmarkVi
         <div className="flex items-center justify-between gap-3 text-[13px]">
           <span className="flex min-w-0 items-center gap-2 font-medium text-slate-900 dark:text-slate-100">
             {icon}
-            <span className="truncate">{benchmark.title}</span>
+            <span className="truncate">{localizeBenchmarkText(benchmark.title, trUi)}</span>
           </span>
           {showDeterminate && benchmark.percent !== null && (
             <span className="shrink-0 text-xs tabular-nums text-slate-500 dark:text-slate-400">{benchmark.percent}%</span>
           )}
         </div>
-        <p className="mt-1 truncate pl-6 text-xs text-slate-500 dark:text-slate-400">{benchmark.subtitle}</p>
+        <p className="mt-1 truncate pl-6 text-xs text-slate-500 dark:text-slate-400">{localizeBenchmarkText(benchmark.subtitle, trUi)}</p>
         {width !== null ? (
           <div aria-hidden="true" className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-750/90">
             <div className="h-full rounded-full bg-blue-600 transition-[width] duration-300 dark:bg-blue-400" style={{ width }} />
@@ -953,11 +954,11 @@ function ExploreBenchmarkOverlay({ benchmark }: { benchmark: HardwareBenchmarkVi
   )
 }
 
-const popularWaitingLabel = (benchmark: HardwareBenchmarkView | null | undefined): string => {
-  if (!benchmark || benchmark.failed) return "Loading…"
-  if (benchmark.title === RANKING_MODELS_TITLE) return "Waiting for picks…"
-  if (benchmark.percent === null) return "Waiting for hardware check…"
-  return "Waiting for hardware benchmark…"
+const popularWaitingLabel = (benchmark: HardwareBenchmarkView | null | undefined, trUi: UiTranslator): string => {
+  if (!benchmark || benchmark.failed) return trUi("Loading…")
+  if (benchmark.title === RANKING_MODELS_TITLE) return trUi("Waiting for picks…")
+  if (benchmark.percent === null) return trUi("Waiting for hardware check…")
+  return trUi("Waiting for hardware benchmark…")
 }
 
 /** Explore tab of the unified Models hub: Search + Supported families dropdown, 2-section Idle (Magnitude Picks + Popular on HF), or live search results. */
@@ -1166,9 +1167,9 @@ export function ExploreView({
     const popularBusy = popular._tag === "Ready" && (popular.more?._tag === "Loading" || popular.more?._tag === "Checking")
     const popularBackfilling = popular._tag === "Ready" && (popularBusy || willAutoBackfill(visiblePopular.length, popular.more))
     const inlineStatusLabel = popular._tag === "Loading"
-      ? popularWaitingLabel(idleBenchmark)
+      ? popularWaitingLabel(idleBenchmark, trUi)
       : popular._tag === "Ready" && readyRows.length === 0 && popular.checking
-        ? "Checking…"
+        ? trUi("Checking…")
         : null
     const renderTooLargeSection = () => showTooLargeDivider ? (
       <div className={readyRows.length > 0 || (popular._tag === "Ready" && popular.checking) ? "mt-5" : undefined}>
@@ -1376,14 +1377,14 @@ export function ExploreView({
         </> : results.more?._tag === "Manual" ? <div>
           <p className="max-w-lg text-[13px] text-slate-500">
             {searchPickCards
-              ? `No other models in the most downloaded Hugging Face results for “${query.trim()}” run in Magnitude yet.`
-              : `No models in the most downloaded Hugging Face results for “${query.trim()}” run in Magnitude yet. ${runnableSummary(families)}`}
+              ? trUi("No other models in the most downloaded Hugging Face results for “{query}” run in Magnitude yet.", { query: query.trim() })
+              : trUi("No models in the most downloaded Hugging Face results for “{query}” run in Magnitude yet.", { query: query.trim() }) + " " + runnableSummary(families, trUi)}
           </p>
           <div className="mt-3"><Button variant="outline" size="sm" onClick={results.more.onMore}>{trUi("Check more results")}</Button></div>
         </div> : <p className="max-w-lg text-[13px] text-slate-500">
           {searchPickCards
-            ? `No other models on Hugging Face match “${query.trim()}”.`
-            : `No models on Hugging Face that run in Magnitude match “${query.trim()}”. ${runnableSummary(families)}`}
+            ? trUi("No other models on Hugging Face match “{query}”.", { query: query.trim() })
+            : trUi("No models on Hugging Face that run in Magnitude match “{query}”.", { query: query.trim() }) + " " + runnableSummary(families, trUi)}
         </p>}
         {results.unsupported && results.unsupported.length > 0 && (
           <UnsupportedResultsDisclosure items={results.unsupported} />
