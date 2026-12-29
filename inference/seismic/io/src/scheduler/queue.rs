@@ -242,6 +242,12 @@ pub(crate) struct Returned {
 /// coupled-bus admission and wire/bus accounting.
 pub(crate) struct Queue {
     plane: Arc<IoPlane>,
+    /// Per-volume in-flight piece ceiling: `MAX_WORKERS` on blocking
+    /// `ThreadPool` backends (matching `Device::workers()`'s per-volume cap so
+    /// one volume never steals another volume's workers or violates
+    /// `queue.taken() <= pool.target()` when another volume's claim releases),
+    /// or `u64::MAX` on Linux `io_uring` (bounded by `shape.queue_depth()`).
+    max_pieces_per_volume: u64,
     submitted: u64,
     /// The pieces taken and not yet ended, on every link.
     taken: usize,
@@ -262,14 +268,24 @@ impl Default for Queue {
 
 impl Queue {
     pub(crate) fn with_plane(plane: Arc<IoPlane>) -> Self {
+        Self::with_plane_and_limit(plane, super::MAX_WORKERS as u64)
+    }
+
+    pub(crate) fn with_plane_and_limit(plane: Arc<IoPlane>, max_pieces_per_volume: u64) -> Self {
         Self {
             plane,
+            max_pieces_per_volume,
             submitted: 0,
             taken: 0,
             links: HashMap::new(),
             wants: HashMap::new(),
             waits: HashMap::new(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_max_pieces_per_volume(&mut self, max_pieces_per_volume: u64) {
+        self.max_pieces_per_volume = max_pieces_per_volume;
     }
 }
 
@@ -347,36 +363,36 @@ impl Link {
     /// head read ahead, where the parked bytes and those read ahead in
     /// flight leave it room ([`admits`]). Any due head held back at the due
     /// depth holds back everything behind it, including read-ahead work.
-    fn next(&self, plane: &IoPlane) -> Option<((Want, u64), Standing)> {
+    fn next(&self, plane: &IoPlane, max_pieces: u64) -> Option<((Want, u64), Standing)> {
         let head = self.requests.first_key_value().map(|(key, request)| (*key, request, key.0.standing()));
         let streamed = self.streamed.first_key_value().map(|(key, request)| (*key, request, key.0.standing()));
         let due = [head, streamed].into_iter().flatten().filter(|(_, _, standing)| standing.due()).min_by_key(|(key, ..)| *key);
         if let Some((key, request, standing)) = due {
-            return self.admits(request, standing).then_some((key, standing));
+            return self.admits(request, standing, max_pieces).then_some((key, standing));
         }
         match head {
             Some((key, request, Standing::Ahead)) => (!plane.has_coupled_blocking_waiting(LINK_STORAGE_NVME)
-                && self.admits(request, Standing::Ahead))
+                && self.admits(request, Standing::Ahead, max_pieces))
             .then_some((key, Standing::Ahead)),
             _ => None,
         }
     }
 
-    fn admits(&self, request: &Queued, standing: Standing) -> bool {
+    fn admits(&self, request: &Queued, standing: Standing, max_pieces: u64) -> bool {
         let piece = request.pieces.front().expect("a queued request has a piece");
-        admits(self.flight, &request.volume.shape, piece.end - piece.start, standing)
+        admits(self.flight, &request.volume.shape, piece.end - piece.start, standing, max_pieces)
     }
 
     /// Whether a piece of it may start now.
-    fn ready(&self, plane: &IoPlane) -> bool {
-        self.next(plane).is_some()
+    fn ready(&self, plane: &IoPlane, max_pieces: u64) -> bool {
+        self.next(plane, max_pieces).is_some()
     }
 
     /// How many pieces, in order, of the request [`Self::next`] names, then
     /// of the head read ahead where nothing parked is queued, may start
     /// now beside what is in flight: the workers to wake for them.
-    fn room(&self, plane: &IoPlane) -> usize {
-        let Some((key, standing)) = self.next(plane) else {
+    fn room(&self, plane: &IoPlane, max_pieces: u64) -> usize {
+        let Some((key, standing)) = self.next(plane, max_pieces) else {
             return 0;
         };
         let mut flight = self.flight;
@@ -384,7 +400,7 @@ impl Link {
         let mut count = |request: &Queued, standing: Standing| {
             for piece in &request.pieces {
                 let bytes = piece.end - piece.start;
-                if !admits(flight, &request.volume.shape, bytes, standing) {
+                if !admits(flight, &request.volume.shape, bytes, standing, max_pieces) {
                     break;
                 }
                 flight.take(standing, bytes);
@@ -399,16 +415,17 @@ impl Link {
 
 /// Whether a piece of `bytes`, standing `standing`, may start beside
 /// `flight` by `shape`'s depths ("Order and depth"): never past `shape`'s
-/// queue depth in pieces (matching the per-device worker cap in
-/// `Device::workers`), a due piece while the due bytes in flight, parked
+/// queue depth or `max_pieces` in pieces (matching the per-device worker cap in
+/// `Device::workers` on `ThreadPool`, or full `shape.queue_depth()` on
+/// `io_uring`), a due piece while the due bytes in flight, parked
 /// and streamed, leave it room under the due depth; a piece read ahead
 /// (the caller's to know that nothing parked is queued) while the parked
 /// bytes in flight and those read ahead leave it room under the knee, so it
 /// may start beside parked pieces in flight: a stream's bytes are its own,
 /// at the rate the stream takes. A piece past its byte depth starts where
 /// nothing it is counted against is in flight.
-fn admits(flight: InFlight, shape: &Shape, bytes: u64, standing: Standing) -> bool {
-    if flight.pieces >= shape.queue_depth() {
+fn admits(flight: InFlight, shape: &Shape, bytes: u64, standing: Standing, max_pieces: u64) -> bool {
+    if flight.pieces >= shape.queue_depth().min(max_pieces) {
         return false;
     }
     let (counted, depth) = match standing {
@@ -464,7 +481,7 @@ impl Queue {
             link.queued_due_bytes = link.queued_due_bytes.saturating_add(request.remaining_bytes);
         }
         link.map(&want).insert((want, id), request);
-        (id, link.room(&self.plane))
+        (id, link.room(&self.plane, self.max_pieces_per_volume))
     }
 
     /// The most urgent piece of every link's that its link may start now
@@ -475,10 +492,11 @@ impl Queue {
     /// due waits.
     pub(crate) fn take(&mut self) -> Option<Taken> {
         let now = Instant::now();
+        let max_pieces = self.max_pieces_per_volume;
         let (volume, key, standing) = self
             .links
             .iter()
-            .filter_map(|(volume, link)| link.next(&self.plane).map(|(key, standing)| (*volume, key, standing)))
+            .filter_map(|(volume, link)| link.next(&self.plane, max_pieces).map(|(key, standing)| (*volume, key, standing)))
             .min_by_key(|(_, key, _)| *key)?;
         let link = self.links.get_mut(&volume).expect("a ready link");
         let flight = link.flight.total();
@@ -513,7 +531,7 @@ impl Queue {
                     let can_merge = match request.pieces.front() {
                         Some(next) if next.start == piece.end => {
                             let merged = next.end - piece.start;
-                            merged <= max_piece && admits(link_flight, shape, merged, standing)
+                            merged <= max_piece && admits(link_flight, shape, merged, standing, max_pieces)
                         }
                         _ => false,
                     };
@@ -571,7 +589,8 @@ impl Queue {
     /// took one wakes another for, so a link's depth fills one piece after
     /// another however many its last change freed.
     pub(crate) fn ready(&self) -> bool {
-        self.links.values().any(|link| link.ready(&self.plane))
+        let max_pieces = self.max_pieces_per_volume;
+        self.links.values().any(|link| link.ready(&self.plane, max_pieces))
     }
 
     /// `returned`'s piece ended as its read returned, counted in its link's
@@ -624,7 +643,7 @@ impl Queue {
         }
         crate::timeline::note(crate::timeline::Kind::Reprice, id, (i64::from(!want.due()), request.pieces.len() as i64, 0));
         link.map(&want).insert((want, id), request);
-        link.room(&self.plane)
+        link.room(&self.plane, self.max_pieces_per_volume)
     }
 
     /// Cancel request `id`: its pieces no worker took and the workers to wake
@@ -645,7 +664,7 @@ impl Queue {
         crate::timeline::note(crate::timeline::Kind::Cancel, id, (request.pieces.len() as i64, 0, 0));
         settle(&mut self.waits, id, |wait| wait.cancelled(&mut link.book, Instant::now()));
         request.need.ended(request.pieces.len());
-        Some((request, link.room(&self.plane)))
+        Some((request, link.room(&self.plane, self.max_pieces_per_volume)))
     }
 }
 
