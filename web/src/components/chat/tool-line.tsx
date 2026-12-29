@@ -1,4 +1,4 @@
-import { useUiText } from "../../i18n/draft"
+import { useUiText, sharedUiText } from "../../i18n/draft"
 import { useState, type ReactNode } from "react"
 import { Option } from "effect"
 import { useAtomValue, Result } from "@effect-atom/atom-react"
@@ -248,7 +248,7 @@ function ToolDetailsView({
       if (details?._tag === "command") {
         const hasOutput = outcome.content.some((block) =>
           block._tag === "file" || block.text.length > 0 || Option.isSome(block.saved) || Option.exists(block.truncated, Boolean))
-        const note = commandDetailsNote(call, details, hasOutput)
+        const note = commandDetailsNote(call, details, hasOutput, sharedUiText(trUi))
         return (
           <>
             {note && <p className="chat-tool-note">{note}</p>}
@@ -314,8 +314,9 @@ export function ToolLineRow({
   open?: boolean
   onToggle?: () => void
 }) {
+  const trUi = useUiText()
   const [localOpen, setLocalOpen] = useState(false)
-  const line = toolLine(call)
+  const line = toolLine(call, sharedUiText(trUi))
   const running = active || line.tone === "running" || line.tone === "pending"
   const outcome = Option.getOrUndefined(call.end)?.outcome
   const details = outcome?._tag === "completed" ? Option.getOrUndefined(outcome.details) : undefined

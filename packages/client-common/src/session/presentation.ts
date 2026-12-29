@@ -1,3 +1,4 @@
+import { englishPresentation, type PresentationText } from "../utils/presentation-text"
 import { Option } from "effect"
 import { decodeRate } from "@magnitudedev/sdk"
 import type {
@@ -154,29 +155,30 @@ export const commandDetailsNote = (
   call: Pick<ToolCallEntry, "input">,
   details: CommandDetails,
   hasOutput: boolean,
+  trUi: PresentationText = englishPresentation,
 ): string | undefined => {
   const took = formatCommandDuration(details.durationMs)
   if (details.timedOut) {
     return Option.match(details.timeoutMs, {
-      onNone: () => `Timed out. Took ${took}.`,
-      onSome: (limitMs) => `Timed out after ${formatCommandDuration(limitMs)} limit. Took ${took}.`,
+      onNone: () => trUi("Timed out. Took {duration}.", { duration: took }),
+      onSome: (limitMs) => trUi("Timed out after {limit} limit. Took {duration}.", { limit: formatCommandDuration(limitMs), duration: took }),
     })
   }
   const input = parseInput(call.input)
   const customTimeout = typeof input.timeoutSeconds === "number" || typeof input.timeout === "number"
   const timeoutPart = customTimeout && Option.isSome(details.timeoutMs)
-    ? ` (${formatCommandDuration(details.timeoutMs.value)} timeout)`
+    ? trUi(" ({limit} timeout)", { limit: formatCommandDuration(details.timeoutMs.value) })
     : ""
   if (!hasOutput) {
     const status = Option.isSome(details.exitCode) && details.exitCode.value !== 0
-      ? ` Exit code ${details.exitCode.value}.`
+      ? trUi(" Exit code {code}.", { code: details.exitCode.value })
       : Option.isSome(details.signal)
-      ? ` Ended by signal ${details.signal.value}.`
+      ? trUi(" Ended by signal {signal}.", { signal: details.signal.value })
       : ""
-    return `No output.${status} Took ${took}${timeoutPart}.`
+    return trUi("No output.{status} Took {duration}{timeout}.", { status, duration: took, timeout: timeoutPart })
   }
   if (customTimeout && Option.isSome(details.timeoutMs)) {
-    return `Took ${took} (${formatCommandDuration(details.timeoutMs.value)} timeout).`
+    return trUi("Took {duration} ({limit} timeout).", { duration: took, limit: formatCommandDuration(details.timeoutMs.value) })
   }
   return undefined
 }
@@ -186,7 +188,7 @@ export const notRun = (call: ToolCallEntry) =>
   Option.isNone(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted")
 
 /** One line for a tool call: derived from structured `ToolDetails` with clean generic fallback when `details` is omitted. */
-export const toolLine = (call: ToolCallEntry): ToolLine => {
+export const toolLine = (call: ToolCallEntry, trUi: PresentationText = englishPresentation): ToolLine => {
   const kind = kindOf(call.name)
   const tone = toneOf(call)
   const input = parseInput(call.input)
@@ -199,7 +201,7 @@ export const toolLine = (call: ToolCallEntry): ToolLine => {
   const line = (label: string, target?: string, path?: string, detail?: string): ToolLine => ({
     kind,
     tone,
-    label: tone === "stopped" ? (notRun(call) ? "Not run" : "Stopped") : label,
+    label: tone === "stopped" ? (notRun(call) ? trUi("Not run") : trUi("Stopped")) : label,
     target: Option.fromNullable(target),
     path: Option.fromNullable(path),
     detail: Option.orElse(Option.fromNullable(detail), () => failure),
@@ -210,15 +212,15 @@ export const toolLine = (call: ToolCallEntry): ToolLine => {
       const d = Option.getOrUndefined(details)
       const resolvedPath = d?._tag === "file_read" ? d.path : pathInput
       const listing = d?._tag === "file_read" && d.kind === "directory"
-      return line(done ? (listing ? "Listed" : "Read") : tone === "error" ? "Couldn't read" : "Reading", resolvedPath && baseName(resolvedPath), resolvedPath)
+      return line(done ? (listing ? trUi("Listed") : trUi("Read")) : tone === "error" ? trUi("Couldn't read") : trUi("Reading"), resolvedPath && baseName(resolvedPath), resolvedPath)
     }
     case "write": {
       const d = Option.getOrUndefined(details)
       const change = d?._tag === "file_change" ? d.changes[0] : undefined
       const resolvedPath = change?.path ?? pathInput
       const created = change?.type === "create"
-      const lines = change !== undefined && Option.isSome(change.lines) ? ` (${plural(change.lines.value, "line")})` : ""
-      return line(done ? (created ? "Created" : "Wrote") : tone === "error" ? "Couldn't write" : "Writing", resolvedPath && `${baseName(resolvedPath)}${done ? lines : ""}`, resolvedPath)
+      const lines = change !== undefined && Option.isSome(change.lines) ? ` (${trUi(change.lines.value === 1 ? "{count} line" : "{count} lines", { count: change.lines.value })})` : ""
+      return line(done ? (created ? trUi("Created") : trUi("Wrote")) : tone === "error" ? trUi("Couldn't write") : trUi("Writing"), resolvedPath && `${baseName(resolvedPath)}${done ? lines : ""}`, resolvedPath)
     }
     case "edit": {
       const d = Option.getOrUndefined(details)
@@ -229,29 +231,29 @@ export const toolLine = (call: ToolCallEntry): ToolLine => {
         ? editLineCounts(resolved.before.value, resolved.after.value)
         : undefined
       const delta = counts ? ` +${counts.added} −${counts.removed}` : ""
-      return line(done ? "Edited" : tone === "error" ? "Edit failed" : "Editing", resolvedPath && `${baseName(resolvedPath)}${delta}`, resolvedPath)
+      return line(done ? trUi("Edited") : tone === "error" ? trUi("Edit failed") : trUi("Editing"), resolvedPath && `${baseName(resolvedPath)}${delta}`, resolvedPath)
     }
     case "glob": {
       const d = Option.getOrUndefined(details)
       const pattern = text(input.pattern) ?? ""
       return d?._tag === "search"
-        ? line(d.matches === 0 ? "Found no files" : `Found ${plural(d.matches, "file")}${d.truncated ? "+" : ""}`, `matching ${pattern}`)
-        : line(tone === "error" ? "Couldn't search for" : "Finding", `files matching ${pattern}`)
+        ? line(d.matches === 0 ? trUi("Found no files") : trUi(d.matches === 1 ? "Found {count} file{extra}" : "Found {count} files{extra}", { count: d.matches, extra: d.truncated ? "+" : "" }), trUi("matching {pattern}", { pattern }))
+        : line(tone === "error" ? trUi("Couldn't search for") : trUi("Finding"), trUi("files matching {pattern}", { pattern }))
     }
     case "grep": {
       const d = Option.getOrUndefined(details)
       const pattern = text(input.pattern) ?? ""
       return d?._tag === "search"
         ? line(
-            `Searched ${quote(pattern)}`,
+            trUi("Searched {pattern}", { pattern: quote(pattern) }),
             d.matches === 0
-              ? "no matches"
+              ? trUi("no matches")
               : Option.match(d.files, {
-                  onNone: () => `${plural(d.matches, "match", "matches")}${d.truncated ? "+" : ""}`,
-                  onSome: (files) => `${plural(d.matches, "match", "matches")} in ${plural(files, "file")}`,
+                  onNone: () => trUi(d.matches === 1 ? "{count} match{extra}" : "{count} matches{extra}", { count: d.matches, extra: d.truncated ? "+" : "" }),
+                  onSome: (files) => trUi(d.matches === 1 ? (files === 1 ? "{count} match in {files} file" : "{count} match in {files} files") : (files === 1 ? "{count} matches in {files} file" : "{count} matches in {files} files"), { count: d.matches, files }),
                 }),
           )
-        : line(tone === "error" ? "Couldn't search" : "Searching", quote(pattern))
+        : line(tone === "error" ? trUi("Couldn't search") : trUi("Searching"), quote(pattern))
     }
     case "shell": {
       const command = text(input.command) ?? ""
@@ -259,22 +261,22 @@ export const toolLine = (call: ToolCallEntry): ToolLine => {
       const exit = d?._tag === "command" ? Option.getOrUndefined(d.exitCode) : undefined
       const detail = d?._tag === "command" && d.timedOut
         ? Option.match(d.timeoutMs, {
-            onNone: () => "timed out",
-            onSome: (timeoutMs) => `timed out after ${formatCommandDuration(timeoutMs)}`,
+            onNone: () => trUi("timed out"),
+            onSome: (timeoutMs) => trUi("timed out after {duration}", { duration: formatCommandDuration(timeoutMs) }),
           })
         : exit !== undefined && exit !== 0
-        ? `exit code ${exit}`
+        ? trUi("exit code {code}", { code: exit })
         : d?._tag === "command" && Option.isSome(d.signal)
-        ? `signal ${d.signal.value}`
+        ? trUi("signal {signal}", { signal: d.signal.value })
         : undefined
-      return line(done ? "Ran" : tone === "error" ? "Couldn't run" : "Running", command.split("\n")[0], undefined, detail)
+      return line(done ? trUi("Ran") : tone === "error" ? trUi("Couldn't run") : trUi("Running"), command.split("\n")[0], undefined, detail)
     }
     case "skill": {
       const name = text(input.name) ?? ""
-      return line(done ? "Used the skill" : tone === "error" ? "Couldn't use the skill" : "Starting the skill", name)
+      return line(done ? trUi("Used the skill") : tone === "error" ? trUi("Couldn't use the skill") : trUi("Starting the skill"), name)
     }
     case "other":
-      return line(done ? `Used ${call.name}` : tone === "error" ? `${call.name} failed` : `Using ${call.name}`)
+      return line(done ? trUi("Used {name}", { name: call.name }) : tone === "error" ? trUi("{name} failed", { name: call.name }) : trUi("Using {name}", { name: call.name }))
   }
 }
 
@@ -321,25 +323,25 @@ export const idleLive: LiveState = {
 }
 
 /** One plain sentence for why a model call failed; normalized once on `ModelFailure.type`. */
-export const failureHeadline = (failure: ModelCallFailure): string => {
+export const failureHeadline = (failure: ModelCallFailure, trUi: PresentationText = englishPresentation): string => {
   switch (failure.type) {
     case "model_unavailable":
-      return "The model couldn’t load."
+      return trUi("The model couldn’t load.")
     case "context_exceeded":
-      return "The conversation is longer than the model’s context."
+      return trUi("The conversation is longer than the model’s context.")
     case "rate_limit":
-      return "The model is temporarily rate limited."
+      return trUi("The model is temporarily rate limited.")
     case "auth":
-      return "Authentication with the model provider failed."
+      return trUi("Authentication with the model provider failed.")
     case "transport":
-      return "Magnitude couldn’t reach the inference service."
+      return trUi("Magnitude couldn’t reach the inference service.")
     case "invalid_request":
       return failure.message
     case "invalid_response":
-      return "The model’s reply couldn’t be read."
+      return trUi("The model’s reply couldn’t be read.")
     case "server":
     case "unknown":
-      return "The model stopped with an error."
+      return trUi("The model stopped with an error.")
   }
 }
 
@@ -352,7 +354,7 @@ const failureOf = (step: StepEntry) => Option.flatMap(step.end, (end) =>
  * row of a running turn is the one in progress. Every turn ends with a footer counting the time from the
  * message that began it, still open while the turn runs.
  */
-export const timeline = (entries: ReadonlyArray<TranscriptEntry>, live: LiveState, running: boolean): ReadonlyArray<TimelineItem> => {
+export const timeline = (entries: ReadonlyArray<TranscriptEntry>, live: LiveState, running: boolean, trUi: PresentationText = englishPresentation): ReadonlyArray<TimelineItem> => {
   const items: TimelineItem[] = []
   let block: { key: string; items: BlockItem[]; calls: ToolCallEntry[] } | null = null
   let turnSteps: StepEntry[] = []
@@ -452,7 +454,7 @@ export const timeline = (entries: ReadonlyArray<TranscriptEntry>, live: LiveStat
           const last = entries.slice(index + 1).find((later) => later._tag === "step" || later._tag === "notice" || later._tag === "user")
           if (last === undefined || last._tag === "notice") {
             closeBlock()
-            items.push({ _tag: "failure", key: `failure:${entry.id}`, headline: failureHeadline(failure), detail: failure.message })
+            items.push({ _tag: "failure", key: `failure:${entry.id}`, headline: failureHeadline(failure, trUi), detail: failure.message })
           }
         })
         return
@@ -483,20 +485,20 @@ export const timeline = (entries: ReadonlyArray<TranscriptEntry>, live: LiveStat
 }
 
 /** How long the model thought, or has been thinking: "Thought for 45s", "Thinking for 1m 5s"; under a second, "Thought for <1s" and "Thinking". */
-export const thoughtLabel = (ms: number, active: boolean): string => {
-  if (active) return ms < 1000 ? "Thinking" : `Thinking for ${duration(ms)}`
-  return ms < 1000 ? "Thought for <1s" : `Thought for ${duration(ms)}`
+export const thoughtLabel = (ms: number, active: boolean, trUi: PresentationText = englishPresentation): string => {
+  if (active) return ms < 1000 ? trUi("Thinking") : trUi("Thinking for {duration}", { duration: duration(ms) })
+  return ms < 1000 ? trUi("Thought for <1s") : trUi("Thought for {duration}", { duration: duration(ms) })
 }
 
 /** How long a finished thought took, from its first token to its last. */
 export const thoughtMs = (item: Extract<BlockItem, { _tag: "thought" }>) => Option.getOrElse(item.ended, () => item.started) - item.started
 
 /** An activity row's summary once it is done: the call it made, the kinds of calls counted, or how long it only thought. */
-export const activitySummary = (row: { readonly items: ReadonlyArray<BlockItem>; readonly calls: ReadonlyArray<ToolCallEntry> }): string => {
+export const activitySummary = (row: { readonly items: ReadonlyArray<BlockItem>; readonly calls: ReadonlyArray<ToolCallEntry> }, trUi: PresentationText = englishPresentation): string => {
   const calls = row.calls
-  if (calls.length === 0) return thoughtLabel(row.items.reduce((sum, item) => item._tag === "thought" ? sum + thoughtMs(item) : sum, 0), false)
+  if (calls.length === 0) return thoughtLabel(row.items.reduce((sum, item) => item._tag === "thought" ? sum + thoughtMs(item) : sum, 0), false, trUi)
   if (calls.length === 1) {
-    const line = toolLine(calls[0]!)
+    const line = toolLine(calls[0]!, trUi)
     return Option.match(line.target, { onNone: () => line.label, onSome: (target) => `${line.label} ${target}` })
   }
   return blockSummary(calls)

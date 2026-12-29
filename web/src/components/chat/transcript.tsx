@@ -1,4 +1,4 @@
-import { translateUi, useUiText, type UiTranslator } from "../../i18n/draft"
+import { sharedUiText, translateUi, useUiText, type UiTranslator } from "../../i18n/draft"
 import { memo, useEffect, useState } from "react"
 import { Effect, Option } from "effect"
 import { DEFAULT_MAX_TOOL_CALLS_PER_TURN, type LiveState, type NoticeEntry, type SessionId, type StoredFile, type TranscriptEntry, type UserPart } from "@magnitudedev/sdk"
@@ -110,19 +110,21 @@ export const userPartsText = (parts: ReadonlyArray<UserPart>): string =>
 
 /** "Thinking for 12s", counting up from when the thought began. */
 function ThinkingFor({ started }: { started: number }) {
+  const trUi = useUiText()
   const now = useNow()
-  return <>{thoughtLabel(now - started, true)}</>
+  return <>{thoughtLabel(now - started, true, sharedUiText(trUi))}</>
 }
 
 /** A stretch of thinking: counting up while it runs, how long it took after, opening to what the model thought. */
 function ThoughtRow({ thought, active }: { thought: Extract<BlockItem, { _tag: "thought" }>; active: boolean }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(false)
   return (
     <div className="chat-tool">
       <ActivityButton tone={active ? "running" : "done"} expanded={open} onClick={() => setOpen(!open)}>
         {active ? <BrainIcon aria-hidden="true" className="chat-tool-icon" /> : <CheckIcon aria-hidden="true" className="chat-tool-icon" />}
         <span className={active ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>
-          {active ? <ThinkingFor started={thought.started} /> : thoughtLabel(thoughtMs(thought), false)}
+          {active ? <ThinkingFor started={thought.started} /> : thoughtLabel(thoughtMs(thought), false, sharedUiText(trUi))}
         </span>
       </ActivityButton>
       {open && <div className="chat-tool-details chat-thought">{thought.text}</div>}
@@ -178,14 +180,14 @@ export function ActivityRow({
     )
   }
   const latest = item.items.at(-1)!
-  const latestLine = latest._tag === "call" ? toolLine(latest.call) : undefined
+  const latestLine = latest._tag === "call" ? toolLine(latest.call, sharedUiText(trUi)) : undefined
   const stopped = item.calls.some((call) => Option.isSome(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted"))
   const status = running
     ? latest._tag === "thought" ? <ThinkingFor started={latest.started} />
       : latestLine?.tone === "error" ? trUi("Working")
       : latestLine?.kind === "shell" ? trUi("Running command")
       : [latestLine?.label, latestLine && Option.getOrUndefined(latestLine.target)].filter(Boolean).join(" ")
-    : item.calls.length === 0 ? activitySummary(item) : workedFor(item.items, trUi)
+    : item.calls.length === 0 ? activitySummary(item, sharedUiText(trUi)) : workedFor(item.items, trUi)
   return (
     <div className="workspace-activity">
       <div className="workspace-activity-row" data-tone={running ? "running" : stopped ? "stopped" : "done"}>
@@ -273,7 +275,7 @@ export const Transcript = memo(function Transcript({
   actions: TranscriptActions
 }) {
   const trUi = useUiText()
-  const items = timeline(entries, live, running)
+  const items = timeline(entries, live, running, sharedUiText(trUi))
   // The timeline keeps the last activity open between steps. Once the engine reports
   // a new wait, let that phase take over from the previous tool or thought.
   const waiting = Option.isSome(live.retryAt) || Option.exists(live.phase, p => p.phase._tag !== "generating")
