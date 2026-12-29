@@ -371,6 +371,11 @@ async fn run(command: Command) -> anyhow::Result<()> {
             let address = listener
                 .local_addr()
                 .context("failed to read bound address")?;
+            let app = app(state, serving).layer(
+                TraceLayer::new_for_http()
+                    .make_span_with(telemetry::http_request_span)
+                    .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
+            );
             let startup = IcnStartupRecord {
                 record_type: IcnStartupRecordType::IcnReady,
                 protocol_version: 1,
@@ -381,15 +386,11 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 native_build,
             };
             println!("MAGNITUDE_ICN_READY {}", serde_json::to_string(&startup)?);
+            let _ = std::io::Write::flush(&mut std::io::stdout());
             tracing::info!(
                 service.name = telemetry::SERVICE_NAME,
                 server.address = %address,
                 "inference service ready"
-            );
-            let app = app(state, serving).layer(
-                TraceLayer::new_for_http()
-                    .make_span_with(telemetry::http_request_span)
-                    .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
             );
             let graceful_shutdown_tx = Arc::clone(&shutdown_tx);
             let served = axum::serve(listener, app)
