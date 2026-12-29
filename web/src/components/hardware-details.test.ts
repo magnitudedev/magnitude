@@ -1,3 +1,5 @@
+import { localizeHardwareDetail } from "./machine-summary"
+import { translateUi } from "../i18n/draft"
 import { Option, Schema } from "effect"
 import { expect, it } from "vitest"
 import { hardwareDetails, hardwareFactsCatalog, normalizeProcessorName } from "./hardware-details"
@@ -210,4 +212,13 @@ it.each(["RTX 5090", "Radeon 8060S Graphics", "Arc B580", "RX 580"])("omits impl
   const group = result.groups.find(group => group.label === "GPU")!
   expect(group.details.some(detail => /CUDA cores|GPU compute units|Xe cores|Stream processors/.test(detail))).toBe(false)
   expect(group.details[0]).toBe("17.2 GB VRAM")
+})
+
+it("localizes hardware facts without changing exact measured values or backend names", () => {
+  const tr = (key: Parameters<typeof translateUi>[1], params?: Parameters<typeof translateUi>[2]) => translateUi("ko", key, params)
+  expect(localizeHardwareDetail("546 GB/s Memory bandwidth (spec)", tr)).toBe("546 GB/s 메모리 대역폭")
+  expect(localizeHardwareDetail("32 GiB VRAM + shared system RAM", tr)).toBe("32 GiB VRAM + 공유 시스템 RAM")
+  expect(localizeHardwareDetail("CUDA acceleration", tr)).toBe("CUDA 가속")
+  expect(localizeHardwareDetail("Local acceleration", tr)).toBe("로컬 가속")
+  expect(localizeHardwareDetail("Unrecognized fact", tr)).toBe("Unrecognized fact")
 })

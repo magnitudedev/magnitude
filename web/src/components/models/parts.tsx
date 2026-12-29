@@ -1,4 +1,4 @@
-import { useUiText, translateUi, type UiTranslator } from "../../i18n/draft"
+import { useUiText, translateUi, sharedUiText, type UiTranslator } from "../../i18n/draft"
 import { useState, type ReactNode } from "react"
 import { Button } from "../ui/button"
 import { Skeleton } from "../ui/skeleton"
@@ -557,6 +557,8 @@ function MemoryLimitSliderRow({
 }) {
   const trUi = useUiText()
   const DomainIcon = domain.kind === "PhysicalDevice" ? GraphicsCardIcon : MemoryIcon
+  const domainLabel = domain.kind === "PhysicalDevice" ? domain.shortLabel : trUi(domain.kind === "UnifiedMemory" ? "Unified memory" : "System RAM")
+  const systemLabel = domain.kind === "PhysicalDevice" ? trUi("display & system") : trUi("{os} & other apps", { os: domain.systemLabel.replace(/ & other apps$/, "") })
   const rangeSpan = domain.maxGb - domain.minGb
   const fillPct = rangeSpan > 0
     ? Math.max(0, Math.min(100, ((domain.configuredMaxGb - domain.minGb) / rangeSpan) * 100))
@@ -582,11 +584,11 @@ function MemoryLimitSliderRow({
               domain.active ? "text-slate-800 dark:text-slate-200" : "text-slate-400 dark:text-slate-500",
             )}
           >
-            {domain.shortLabel}
+            {domainLabel}
           </span>
           {domain.active && domain.sharePercent !== undefined && (
             <span className="shrink-0 text-xs tabular-nums text-slate-400 dark:text-slate-500">
-              · {domain.sharePercent}% share
+              · {trUi("{percent}% share", { percent: domain.sharePercent })}
             </span>
           )}
         </div>
@@ -599,13 +601,13 @@ function MemoryLimitSliderRow({
                   <strong className="font-semibold text-slate-900 dark:text-slate-100">
                     {domain.configuredMaxGb}{" "}{trUi("GB")}
                   </strong>
-                  <span className="text-slate-400 dark:text-slate-500"> of {domain.totalGb}{" "}{trUi("GB")}</span>
+                  <span className="text-slate-400 dark:text-slate-500">{trUi(" of {size} GB", { size: domain.totalGb })}</span>
                 </>
               ) : (
                 <>
                   <span className="font-medium text-slate-600 dark:text-slate-300">{trUi("Auto")}</span>
                   <span className="text-slate-400 dark:text-slate-500">
-                    {" "}· up to {domain.autoMaxGb}{" "}{trUi("GB")}
+                    {trUi(" · up to {size} GB", { size: domain.autoMaxGb })}
                   </span>
                 </>
               )}
@@ -616,7 +618,7 @@ function MemoryLimitSliderRow({
 
           {showGpuToggle && onToggleGpu && (
             <Switch
-              aria-label={`Use ${domain.shortLabel}`}
+              aria-label={trUi("Use {domain}", { domain: domainLabel })}
               checked={domain.active}
               disabled={disabled || disableGpuToggle}
               onCheckedChange={onToggleGpu}
@@ -646,7 +648,7 @@ function MemoryLimitSliderRow({
             </div>
             <input
               type="range"
-              aria-label={`Maximum ${domain.shortLabel} for Magnitude`}
+              aria-label={trUi("Maximum {domain} for Magnitude", { domain: domainLabel })}
               min={domain.minGb}
               max={domain.maxGb}
               step={domain.stepGb}
@@ -669,8 +671,8 @@ function MemoryLimitSliderRow({
               }
             >
               {tightHeadroom
-                ? `Only ${domain.leftForSystemGb} GB left for ${domain.systemLabel} — may cause slowdown`
-                : `${domain.leftForSystemGb} GB left for ${domain.systemLabel}`}
+                ? trUi("Only {size} GB left for {system} — may cause slowdown", { size: domain.leftForSystemGb, system: systemLabel })
+                : trUi("{size} GB left for {system}", { size: domain.leftForSystemGb, system: systemLabel })}
             </span>
             {domain.isCustom && (
               <button
@@ -689,6 +691,13 @@ function MemoryLimitSliderRow({
   )
 }
 
+/** Translate only trusted, generated memory summaries; never rewrite model names. */
+export function localizeMemorySummary(source: string, trUi: UiTranslator): string {
+  const reserve = /^Keep (.+) free$/.exec(source)
+  if (reserve) return trUi("Keep {size} free", { size: reserve[1]! })
+  return sharedUiText(trUi)(source)
+}
+
 /** Single-line summary of the machine for the Models page: name, memory tiers and free disk, separated by spacing. */
 export function MachineStrip({ machine, formFactor }: { machine: MachineView; formFactor?: string }) {
   const trUi = useUiText()
@@ -697,7 +706,7 @@ export function MachineStrip({ machine, formFactor }: { machine: MachineView; fo
   const pooledBytes = active.reduce((sum, gpu) => sum + gpu.memoryBytes, 0)
   const DeviceIcon = formFactor === "Laptop" ? LaptopIcon : formFactor === "Server" ? HardDrivesIcon : formFactor === "Desktop" ? DesktopTowerIcon : MonitorIcon
   const gpuSpecLabel = active.length > 1
-    ? `${active.length} GPUs`
+    ? trUi("{count} GPUs", { count: active.length })
     : several
       ? `GPU ${machine.gpus.indexOf(active[0]!) + 1}`
       : "GPU"
@@ -711,9 +720,9 @@ export function MachineStrip({ machine, formFactor }: { machine: MachineView; fo
   const subtitle = several
     ? active.length === machine.gpus.length
       ? null
-      : `${active.length} of ${machine.gpus.length} GPUs`
+      : trUi("{active} of {total} GPUs", { active: active.length, total: machine.gpus.length })
     : chipDetail
-  return <div data-ui-region="your-machine" aria-label={`Your machine: ${machine.name}`} className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-slate-500">
+  return <div data-ui-region="your-machine" aria-label={trUi("Your machine: {machine}", { machine: machine.name })} className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-slate-500">
     <span className="inline-flex min-w-0 items-center gap-1.5">
       <DeviceIcon aria-hidden="true" className="size-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
       <span>{trUi("Your machine:")}</span>
@@ -723,7 +732,7 @@ export function MachineStrip({ machine, formFactor }: { machine: MachineView; fo
     {specs.map(spec => <span key={spec.label} className="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums">
       <spec.icon aria-hidden="true" className="size-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
       <span className="font-medium text-slate-700 dark:text-slate-200">{spec.value}</span>
-      <span>{spec.label}</span>
+      <span>{sharedUiText(trUi)(spec.label)}</span>
     </span>)}
   </div>
 }
@@ -750,8 +759,8 @@ export function MachineCard({
   const chipDetail = machine.chip && machine.chip !== machine.name ? machine.chip : null
   const subtitle = several
     ? active.length === machine.gpus.length
-      ? `${machine.gpus.length} GPUs`
-      : `${active.length} of ${machine.gpus.length} GPUs`
+      ? trUi("{count} GPUs", { count: machine.gpus.length })
+      : trUi("{active} of {total} GPUs", { active: active.length, total: machine.gpus.length })
     : chipDetail
   const parts = [
     ...(machine.unifiedMemoryBytes !== null ? [{ icon: MemoryIcon, name: "Memory", value: formatMemoryCapacity(machine.unifiedMemoryBytes) }] : []),
@@ -812,7 +821,7 @@ export function MachineCard({
       </div>
       <div className={cn("grid shrink-0 items-start gap-6", parts.length >= 3 ? "grid-cols-3" : "grid-cols-2")}>
         {parts.map(part => <div key={part.name}>
-          <p className="flex items-center gap-1.5 text-[11px] text-slate-500"><part.icon className="size-3.5" />{part.name}</p>
+          <p className="flex items-center gap-1.5 text-[11px] text-slate-500"><part.icon className="size-3.5" />{sharedUiText(trUi)(part.name)}</p>
           <p className="mt-0.5 font-heading text-[17px] font-semibold leading-tight tabular-nums">{part.value}</p>
         </div>)}
       </div>
@@ -826,7 +835,7 @@ export function MachineCard({
           className="flex w-full cursor-pointer items-center justify-between gap-4 border-t border-slate-200/80 px-5 py-2.5 text-left transition-colors hover:bg-slate-50/80 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500 dark:border-slate-750/80 dark:hover:bg-slate-800/40"
         >
           <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            {memoryLimits.disclosureLabel}
+            {sharedUiText(trUi)(memoryLimits.disclosureLabel)}
           </span>
           <span className="inline-flex min-w-0 items-center gap-1.5 text-xs tabular-nums">
             <span
@@ -837,7 +846,7 @@ export function MachineCard({
                   : "text-slate-400 dark:text-slate-500",
               )}
             >
-              {memoryLimits.collapsedSummary}
+              {localizeMemorySummary(memoryLimits.collapsedSummary, trUi)}
             </span>
             <CaretDownIcon
               aria-hidden="true"
@@ -908,7 +917,7 @@ export function MachineCard({
                   className="flex min-w-0 flex-1 items-center gap-1.5 text-xs"
                   title={
                     memoryLimits.loadedModelName
-                      ? `Applying new limits will stop ${memoryLimits.loadedModelName}.`
+                      ? trUi("Applying new limits will stop {model}.", { model: memoryLimits.loadedModelName })
                       : trUi("Applies to the next loaded model.")
                   }
                 >
@@ -947,7 +956,7 @@ export function MachineCard({
                         {trUi("Applying…")}
                       </>
                     ) : (
-                      "Apply"
+                      trUi("Apply")
                     )}
                   </Button>
                 </div>
@@ -985,7 +994,7 @@ export function MachineCard({
                   <CircleNotchIcon aria-hidden="true" className="size-3 shrink-0 motion-safe:animate-spin" />
                   <span>{trUi("Updating GPU selection…")}</span>
                 </span>
-              : link && active.length > 1 && <span>Connected via {link}</span>}
+              : link && active.length > 1 && <span>{trUi("Connected via {link}", { link })}</span>}
           </div>
           <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white dark:divide-slate-750 dark:border-slate-750 dark:bg-slate-850">
             {machine.gpus.map((gpu, index) => {
@@ -1010,7 +1019,7 @@ export function MachineCard({
                 {gpuPicker.mode === "automatic"
                   ? <span className="text-xs font-medium text-slate-500 dark:text-slate-400">{unavailable ? trUi("Not used") : trUi("Active")}</span>
                   : <Switch
-                      aria-label={`Use GPU ${index + 1} (${gpu.name})`}
+                      aria-label={trUi("Use GPU {index} ({name})", { index: index + 1, name: gpu.name })}
                       checked={checked}
                       disabled={pending || unavailable || lastActive}
                       onCheckedChange={next => gpuPicker.onToggleGpu(id, next)}

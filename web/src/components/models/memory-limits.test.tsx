@@ -1,3 +1,5 @@
+import { localizeMemorySummary } from "./parts"
+import { translateUi } from "../../i18n/draft"
 import { renderToStaticMarkup } from "react-dom/server"
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
@@ -613,4 +615,11 @@ describe("MachineCard memory limits progressive disclosure", () => {
       vram: { reserveBytes: 2 * GiB },
     })
   })
+})
+
+it("localizes memory summaries and preserves exact capacities", () => {
+  const tr = (key: Parameters<typeof translateUi>[1], params?: Parameters<typeof translateUi>[2]) => translateUi("ko", key, params)
+  expect(localizeMemorySummary("Automatic", tr)).toBe(translateUi("ko", "Automatic"))
+  expect(localizeMemorySummary("Keep 4 GiB free", tr)).toContain("4 GiB")
+  expect(localizeMemorySummary("GPU 1 16 GB · RAM 24 GB", tr)).toBe("GPU 1 16 GB · RAM 24 GB")
 })
