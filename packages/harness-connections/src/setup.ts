@@ -102,17 +102,21 @@ const plan = (target: HarnessSetupTarget): SetupPlan => {
         notes: [],
       }
     }
-    case "hermes": return {
-      name: "Hermes",
-      files: [{ path: platform === "win32" ? "%LOCALAPPDATA%\\hermes\\config.yaml" : at(".hermes/config.yaml"), format: "yaml", purpose: "the Magnitude provider, default model, and reasoning setting",
-        content: {
-          providers: { magnitude: { ...hermesProviderConfig(models, endpoints.hermes), api_key: apiKey } },
-          model: { provider: "custom:magnitude", default: hermesLocalModelId(model.id) },
-          agent: { reasoning_overrides: hermesReasoningOverrides(models) },
-        } }],
-      overrides: ["HERMES_HOME"],
-      environment: [],
-      notes: [],
+    case "hermes": {
+      const reasoningOverrides = hermesReasoningOverrides(models)
+      const hasReasoningOverrides = Object.keys(reasoningOverrides).length > 0
+      return {
+        name: "Hermes",
+        files: [{ path: platform === "win32" ? "%LOCALAPPDATA%\\hermes\\config.yaml" : at(".hermes/config.yaml"), format: "yaml", purpose: hasReasoningOverrides ? "the Magnitude provider, default model, and reasoning setting" : "the Magnitude provider and default model",
+          content: {
+            providers: { magnitude: { ...hermesProviderConfig(models, endpoints.hermes), api_key: apiKey } },
+            model: { provider: "custom:magnitude", default: hermesLocalModelId(model.id) },
+            ...(hasReasoningOverrides ? { agent: { reasoning_overrides: reasoningOverrides } } : {}),
+          } }],
+        overrides: ["HERMES_HOME"],
+        environment: [],
+        notes: [],
+      }
     }
     case "openclaw": return {
       name: "OpenClaw",

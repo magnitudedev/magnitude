@@ -1175,6 +1175,73 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  it("omits Hermes reasoning_overrides for reasoning models while keeping none for non-reasoning models", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-hermes-no-pin-" })
+      const paths = fixturePaths(root)
+      yield* writeFixtures({
+        ...initialFiles(paths),
+        [paths.hermes]: "agent:\n  reasoning_effort: medium\n",
+      })
+      const service = yield* installedService(paths)
+      yield* service.connect(HarnessIdSchema.make("hermes"), { model: Option.some(model) })
+
+      expect(hermesReasoningOverrides(models)).toEqual({
+        [hermesLocalModelId(secondModel)]: "none",
+      })
+      expect(readYaml(yield* fs.readFileString(paths.hermes))).toEqual({
+        providers: { magnitude: hermesProviderConfig(models) },
+        model: { provider: "custom:magnitude", default: hermesLocalModelId(model) },
+        agent: {
+          reasoning_effort: "medium",
+          reasoning_overrides: {
+            [hermesLocalModelId(secondModel)]: "none",
+          },
+        },
+      })
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it("preserves user-authored Hermes reasoning_overrides on reasoning models across connect, sync, and disconnect", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-hermes-user-override-" })
+      const paths = fixturePaths(root)
+      const hermes = HarnessIdSchema.make("hermes")
+      yield* writeFixtures({
+        ...initialFiles(paths),
+        [paths.hermes]: `agent:\n  reasoning_effort: medium\n  reasoning_overrides:\n    "${hermesLocalModelId(model)}": high\n`,
+      })
+      const service = yield* installedService(paths)
+
+      yield* service.connect(hermes, { model: Option.some(model) })
+      yield* service.connect(hermes, { model: Option.some(secondModel) })
+      yield* service.sync(hermes)
+
+      expect(readYaml(yield* fs.readFileString(paths.hermes))).toMatchObject({
+        agent: {
+          reasoning_effort: "medium",
+          reasoning_overrides: {
+            [hermesLocalModelId(model)]: "high",
+            [hermesLocalModelId(secondModel)]: "none",
+          },
+        },
+      })
+
+      yield* service.disconnect(hermes)
+
+      expect(readYaml(yield* fs.readFileString(paths.hermes))).toEqual({
+        agent: {
+          reasoning_effort: "medium",
+          reasoning_overrides: {
+            [hermesLocalModelId(model)]: "high",
+          },
+        },
+      })
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
   it("leaves the user's numbers in YAML configuration as written", async () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
