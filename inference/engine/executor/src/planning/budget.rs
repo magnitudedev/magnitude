@@ -3448,7 +3448,7 @@ mod elastic_bank_budget_tests {
     /// 1. WSL2 RTX 5070 Ti (`17,066,360,832 B`, `cuda.luid = Some(...)`,
     ///    `reports.adapters = []`): not misclassified as WDDM (`!is_wddm()`),
     ///    uses `DiscreteCacheReservePolicy::Fixed`, retains full
-    ///    `17,066,360,832 B` static capacity, and keeps `#982`'s `512 MiB`
+    ///    `17,066,360,832 B` static capacity, and keeps `#982`'s `vram / 32`
     ///    elastic headroom.
     /// 2. Native Win11 WDDM RTX 5060 Ti (`16,829,644,800 B`, matched
     ///    `AdapterReport`): `is_wddm()`, preserves full `16,829,644,800 B`
@@ -3469,7 +3469,7 @@ mod elastic_bank_budget_tests {
             page_bytes: 4096,
             total: ram,
             supply: seismic::Supply {
-                free_beyond_target: (ram - 2 * GIB) as i64,
+                free_beyond_target: ram as i64,
                 clean_cache: 0,
                 cold_reclaimable: 0,
             },
