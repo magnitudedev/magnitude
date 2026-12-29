@@ -1,4 +1,4 @@
-import { useUiText } from "../i18n/draft"
+import { useUiText, type UiMessage } from "../i18n/draft"
 import { useState } from "react"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Option } from "effect"
@@ -14,7 +14,7 @@ import { Button } from "./ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select"
 import { Switch } from "./ui/switch"
 
-const USE_LABELS: Readonly<Record<SkillUse, string>> = { Automatic: "Automatic", Manual: "Only when I pick it", Off: "Off" }
+const USE_LABELS: Readonly<Record<SkillUse, UiMessage>> = { Automatic: "Automatic", Manual: "Only when I pick it", Off: "Off" }
 
 /** A path shown with the home folder as ~, as people write it. */
 const shortPath = (path: string, home: string) => home.length > 0 && path.startsWith(home) ? `~${path.slice(home.length)}` : path
@@ -24,8 +24,8 @@ const homeOf = (folders: ReadonlyArray<SkillFolder>) => {
   return builtIn ? builtIn.path.replace(/[\\/]\.agents[\\/]skills$/, "").replace(/[\\/]\.claude[\\/]skills$/, "") : ""
 }
 
-const failureMessage = (result: Result.Result<unknown, unknown>) => Result.isFailure(result) && !result.waiting
-  ? Option.getOrUndefined(Option.map(Cause.failureOption(result.cause), (error) => (error as { readonly message?: string }).message ?? "That didn't work. Try again."))
+const failureMessage = (result: Result.Result<unknown, unknown>, trUi: ReturnType<typeof useUiText>) => Result.isFailure(result) && !result.waiting
+  ? Option.getOrUndefined(Option.map(Cause.failureOption(result.cause), (error) => (error as { readonly message?: string }).message ?? trUi("That didn't work. Try again.")))
   : undefined
 
 /** Settings › Skills: the folders Magnitude reads skills from, then every skill in them and how each is used. */
@@ -43,8 +43,8 @@ export function SkillsSettings({ onOpenChat }: { onOpenChat: () => void }) {
   const native = useNativeOpenPath()
   const [browsing, setBrowsing] = useState(false)
   const [query, setQuery] = useState("")
-  const choose = choosePath(native, { title: "Add a skill folder", defaultPath: Option.none() }, path => addFolder({ path }), () => setBrowsing(true))
-  const addError = failureMessage(added)
+  const choose = choosePath(native, { title: trUi("Add a skill folder"), defaultPath: Option.none() }, path => addFolder({ path }), () => setBrowsing(true))
+  const addError = failureMessage(added, trUi)
   if (Result.isFailure(snapshot)) return <ErrorNotice title={trUi("Couldn’t read your skills")} description={trUi("Magnitude can’t read its skill settings right now. Try again in a moment.")} />
   if (!Result.isSuccess(snapshot)) return <p className="px-1 text-sm text-slate-500">{trUi("Loading skills…")}</p>
   const { folders, skills } = snapshot.value
@@ -86,6 +86,7 @@ export function SkillsSettings({ onOpenChat }: { onOpenChat: () => void }) {
 }
 
 function FolderRow({ folder, home }: { folder: SkillFolder; home: string }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const setEnabled = useAtomSet(client.Skills.SetSkillFolderEnabled)
   const remove = useAtomSet(client.Skills.RemoveSkillFolder, { mode: "promise" })
@@ -94,28 +95,29 @@ function FolderRow({ folder, home }: { folder: SkillFolder; home: string }) {
   const onRemove = () => {
     setRemoveError(null)
     remove({ folder: folder.id }).catch((error: unknown) => {
-      const msg = error && typeof error === "object" && "message" in error ? String(error.message) : "That didn't work. Try again."
+      const msg = error && typeof error === "object" && "message" in error ? String(error.message) : trUi("That didn't work. Try again.")
       setRemoveError(msg)
     })
   }
-  const count = folder.holds === "Skill" ? "One skill" : folder.skillCount === 1 ? "1 skill" : `${folder.skillCount} skills`
+  const count = folder.holds === "Skill" ? trUi("One skill") : folder.skillCount === 1 ? trUi("1 skill") : trUi("{count} skills", { count: folder.skillCount })
   const status = Option.getOrElse(folder.problem, () => count)
   return <div className="flex items-center gap-3 px-4 py-2.5">
     <FolderIcon aria-hidden="true" className="size-4 shrink-0 text-slate-500" />
     <div className="min-w-0 flex-1">
       <p className="truncate font-mono text-[12.5px]" title={folder.path}>{shortPath(folder.path, home)}</p>
-      <p className={`text-xs ${Option.isSome(folder.problem) ? "text-orange-700 dark:text-orange-400" : "text-slate-500"}`}>{folder.kind === "BuiltIn" ? `${status} · Built in` : status}</p>
+      <p className={`text-xs ${Option.isSome(folder.problem) ? "text-orange-700 dark:text-orange-400" : "text-slate-500"}`}>{folder.kind === "BuiltIn" ? trUi("{status} · Built in", { status }) : status}</p>
       {removeError !== null && <p className="text-xs text-red-600">{removeError}</p>}
     </div>
-    <Switch aria-label={`Read skills from ${shortPath(folder.path, home)}`} checked={folder.enabled} onCheckedChange={(enabled) => setEnabled({ folder: folder.id, enabled })} />
-    <RowMenu label={`More for ${shortPath(folder.path, home)}`} items={[
-      ...(Option.isNone(folder.problem) ? [{ label: "Show in folder", run: () => reveal({ path: folder.path }) }] : []),
-      ...(folder.kind === "Added" ? [{ label: "Remove", run: onRemove }] : []),
+    <Switch aria-label={trUi("Read skills from {path}", { path: shortPath(folder.path, home) })} checked={folder.enabled} onCheckedChange={(enabled) => setEnabled({ folder: folder.id, enabled })} />
+    <RowMenu label={trUi("More for {name}", { name: shortPath(folder.path, home) })} items={[
+      ...(Option.isNone(folder.problem) ? [{ label: trUi("Show in folder"), run: () => reveal({ path: folder.path }) }] : []),
+      ...(folder.kind === "Added" ? [{ label: trUi("Remove"), run: onRemove }] : []),
     ]} />
   </div>
 }
 
 function SkillRow({ skill, skills, folders, home, onOpen }: { skill: Skill; skills: ReadonlyArray<Skill>; folders: ReadonlyArray<SkillFolder>; home: string; onOpen: (skill: Skill) => void }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const setUse = useAtomSet(client.Skills.SetSkillUse)
   const reveal = useAtomSet(client.Files.RevealPath)
@@ -133,20 +135,20 @@ function SkillRow({ skill, skills, folders, home, onOpen }: { skill: Skill; skil
       })}
       <p className="truncate text-[11px] text-slate-400" title={skill.path}>
         {Option.match(winner, {
-          onSome: (used) => `Not used: the skill with this name in ${shortPath(used.path, home)} is used instead`,
-          onNone: () => folder ? `From ${shortPath(folder.path, home)}` : shortPath(skill.path, home),
+          onSome: (used) => trUi("Not used: the skill with this name in {path} is used instead", { path: shortPath(used.path, home) }),
+          onNone: () => folder ? trUi("From {path}", { path: shortPath(folder.path, home) }) : shortPath(skill.path, home),
         })}
       </p>
     </div>
     {usable && (
-      <Select items={uses.map((use) => ({ value: use, label: USE_LABELS[use] }))} value={skill.use} onValueChange={(value) => value !== null && setUse({ skill: skill.id, use: value as SkillUse })}>
-        <SelectTrigger aria-label={`How ${skill.name} is used`} className="min-w-44"><SelectValue /></SelectTrigger>
-        <SelectContent>{uses.map((use) => <SelectItem key={use} value={use}>{USE_LABELS[use]}</SelectItem>)}</SelectContent>
+      <Select items={uses.map((use) => ({ value: use, label: trUi(USE_LABELS[use]) }))} value={skill.use} onValueChange={(value) => value !== null && setUse({ skill: skill.id, use: value as SkillUse })}>
+        <SelectTrigger aria-label={trUi("How {name} is used", { name: skill.name })} className="min-w-44"><SelectValue /></SelectTrigger>
+        <SelectContent>{uses.map((use) => <SelectItem key={use} value={use}>{trUi(USE_LABELS[use])}</SelectItem>)}</SelectContent>
       </Select>
     )}
-    <RowMenu label={`More for ${skill.name}`} items={[
-      ...(Option.isNone(skill.problem) ? [{ label: "Open in right panel", run: () => onOpen(skill) }] : []),
-      { label: "Show in folder", run: () => reveal({ path: skill.path }) },
+    <RowMenu label={trUi("More for {name}", { name: skill.name })} items={[
+      ...(Option.isNone(skill.problem) ? [{ label: trUi("Open in right panel"), run: () => onOpen(skill) }] : []),
+      { label: trUi("Show in folder"), run: () => reveal({ path: skill.path }) },
     ]} />
   </div>
 }

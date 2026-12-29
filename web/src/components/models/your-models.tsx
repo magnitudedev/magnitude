@@ -115,7 +115,7 @@ function FilterMenu({ filters, setFilters, labs }: { filters: ModelFilters; setF
   const ref = useDismiss(open, () => setOpen(false))
   const active = (filters.lab ? 1 : 0) + (filters.usOnly ? 1 : 0) + (filters.fitsOnly ? 1 : 0)
   return <span ref={ref} className="relative inline-flex">
-    <Button size="icon-sm" variant={active > 0 ? "secondary" : "ghost"} data-testid="local-models-filter" aria-label={active > 0 ? `Filter (${active} on)` : trUi("Filter")} aria-haspopup="menu" aria-expanded={open} title={trUi("Filter")} onClick={() => setOpen(value => !value)} className="relative">
+    <Button size="icon-sm" variant={active > 0 ? "secondary" : "ghost"} data-testid="local-models-filter" aria-label={active > 0 ? trUi("Filter ({count} on)", { count: active }) : trUi("Filter")} aria-haspopup="menu" aria-expanded={open} title={trUi("Filter")} onClick={() => setOpen(value => !value)} className="relative">
       <FunnelSimpleIcon />
       {active > 0 && <ActiveControlDot />}
     </Button>
@@ -283,7 +283,7 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
             ? trUi("Not assessed yet.")
             : model.quant.assessmentStatus === "Unsupported"
               ? trUi("Unsupported on this computer.")
-              : tightFit ? `Doesn’t fit at ${formatContext(model.quant.customContext ?? 32_768)} context.` : trUi("Doesn’t fit on this computer")}</p>}
+              : tightFit ? trUi("Doesn’t fit at {context} context.", { context: formatContext(model.quant.customContext ?? 32_768) }) : trUi("Doesn’t fit on this computer")}</p>}
     <dl className="grid grid-cols-[80px_minmax(0,1fr)] items-center gap-x-4 gap-y-2 text-xs">
       {rows.map(([label, value]) => <Fragment key={label}><dt className="text-slate-500">{label}</dt><dd className="flex min-w-0 items-center">{value}</dd></Fragment>)}
     </dl>
@@ -339,7 +339,7 @@ function HiddenRow({ model, onUnhide, onDelete }: {
     <span className="flex shrink-0 items-center gap-1.5">
       <Button size="sm" variant="outline" disabled={model.managementPending} onClick={() => onUnhide(model)}><EyeIcon />{trUi("Show")}</Button>
       {!model.found && onDelete && (
-        <Button size="icon-sm" variant="ghost" disabled={model.managementPending} aria-label={`Delete ${model.name}`} title={trUi("Delete…")} className="text-slate-400 hover:text-red-600 dark:hover:text-red-400" onClick={() => setConfirming(true)}>
+        <Button size="icon-sm" variant="ghost" disabled={model.managementPending} aria-label={trUi("Delete {name}", { name: model.name })} title={trUi("Delete…")} className="text-slate-400 hover:text-red-600 dark:hover:text-red-400" onClick={() => setConfirming(true)}>
           <TrashIcon className="size-3.5" />
         </Button>
       )}

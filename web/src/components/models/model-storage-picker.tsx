@@ -74,7 +74,7 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
 
   const openFolderChooser = choosePath(
     native,
-    { title: "Choose a folder for downloaded models", defaultPath: current ? Option.some(current.path) : Option.none() },
+    { title: trUi("Choose a folder for downloaded models"), defaultPath: current ? Option.some(current.path) : Option.none() },
     path => applyPath(Option.some(path)),
     () => setChoosing(true),
   )
@@ -91,7 +91,7 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
       title={trUi("Choose a folder for downloaded models")} description={trUi("Folders on the computer running Magnitude.")} confirmLabel={trUi("Use this folder")}
       onChoose={path => applyPath(Option.some(path))} />
     <button ref={trigger} type="button" disabled={busy} aria-expanded={open} aria-haspopup="menu" onClick={() => setOpen(value => !value)}
-      title={`Download location: ${current.path}`}
+      title={trUi("Download location: {path}", { path: current.path })}
       className="group inline-flex max-w-full items-center gap-1.5 text-left text-xs text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 disabled:opacity-60 dark:text-slate-400 dark:hover:text-slate-200">
       {busy
         ? <CircleNotchIcon aria-hidden="true" className="size-3.5 shrink-0 text-blue-600 motion-safe:animate-spin dark:text-blue-400" />

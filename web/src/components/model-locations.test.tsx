@@ -1,3 +1,4 @@
+import { translateUi, type UiTranslator } from "../i18n/draft"
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import { Option } from "effect"
@@ -148,4 +149,11 @@ describe("native open dialog", () => {
     choosePath(Option.some(() => {}), folder, path => calls.push(path), () => calls.push("browse"))()
     expect(calls).toEqual([])
   })
+})
+
+it("localizes location summaries without changing the location kind or path", () => {
+  const korean: UiTranslator = (source, params) => translateUi("ko", source, params)
+  expect(modelLocationsSummary(locations, korean)).toBe("Hugging Face 캐시 · 폴더 1개")
+  expect(modelLocationsSummary([locations[2]!], korean)).toBe("Magnitude는 다른 위치에서 모델을 검색하지 않습니다.")
+  expect(locations[3]?.paths[0].path).toBe("/Volumes/External/models")
 })

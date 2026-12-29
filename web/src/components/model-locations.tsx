@@ -1,4 +1,4 @@
-import { useUiText } from "../i18n/draft"
+import { useUiText, translateUi, type UiTranslator, type UiMessage } from "../i18n/draft"
 import { useState } from "react"
 import { Cause, Option } from "effect"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
@@ -13,18 +13,16 @@ import { SkeletonLine } from "./page-skeletons"
 import { FolderPicker, choosePath, useNativeOpenPath } from "./folder-picker"
 import { modelLocationErrorNotice } from "./candidate-errors"
 
-const locationNames: Record<ModelLocationKind, string> = { HuggingFaceCache: "Hugging Face cache", LmStudio: "LM Studio", LlamaCpp: "llama.cpp", Ollama: "Ollama", Folder: "Folder" }
+const locationNames: Record<ModelLocationKind, UiMessage> = { HuggingFaceCache: "Hugging Face cache", LmStudio: "LM Studio", LlamaCpp: "llama.cpp", Ollama: "Ollama", Folder: "Folder" }
 
 const folderName = (path: string) => path.split(/[\\/]/).filter(part => part.length > 0).at(-1) ?? path
 
-const folderCount = (count: number) => `${count} ${count === 1 ? "folder" : "folders"}`
-
 /** "Hugging Face cache, LM Studio · 1 folder": the automatic locations found and on, then how many folders are added. */
-export const modelLocationsSummary = (locations: readonly ModelLocation[]): string => {
-  const automatic = locations.flatMap(location => location.kind !== "Folder" && location.state === "Found" && location.enabled ? [locationNames[location.kind]] : [])
+export const modelLocationsSummary = (locations: readonly ModelLocation[], trUi: UiTranslator = (source, params) => translateUi("en", source, params)): string => {
+  const automatic = locations.flatMap(location => location.kind !== "Folder" && location.state === "Found" && location.enabled ? [trUi(locationNames[location.kind])] : [])
   const folders = locations.filter(location => location.kind === "Folder").length
-  const parts = [...(automatic.length > 0 ? [automatic.join(", ")] : []), ...(folders > 0 ? [folderCount(folders)] : [])]
-  return parts.length > 0 ? parts.join(" · ") : "Magnitude isn’t looking anywhere else for models"
+  const parts = [...(automatic.length > 0 ? [automatic.join(", ")] : []), ...(folders > 0 ? [trUi(folders === 1 ? "{count} folder" : "{count} folders", { count: folders })] : [])]
+  return parts.length > 0 ? parts.join(" · ") : trUi("Magnitude isn’t looking anywhere else for models")
 }
 
 const pathText = "block truncate text-xs text-slate-500"
@@ -33,8 +31,8 @@ const listClass = "divide-y divide-slate-200 rounded-lg border border-slate-200 
 const rowClass = "flex items-center gap-3 px-3 py-2"
 
 /** The directories a location row lists, each marked when Magnitude can't read it or it isn't there. */
-const locationPaths = (location: ModelLocation) => shownModelLocationPaths(location).map(({ path, state }) =>
-  <span key={path} className={pathText} title={path}>{state === "Found" ? path : `${state === "Unreadable" ? "Can’t read" : "Not found"} · ${path}`}</span>)
+const locationPaths = (location: ModelLocation, trUi: UiTranslator) => shownModelLocationPaths(location).map(({ path, state }) =>
+  <span key={path} className={pathText} title={path}>{state === "Found" ? path : `${state === "Unreadable" ? trUi("Can’t read") : trUi("Not found")} · ${path}`}</span>)
 
 const unreadableHint = (location: ModelLocation) =>
   location.paths.some(({ state }) => state === "Unreadable")
@@ -68,17 +66,17 @@ export function ModelLocationsManager({ locations, busy, notice, onToggle, onRem
         ? <p className="text-xs text-slate-500">{trUi("No other apps’ model folders were found.")}</p>
         : <ul className={listClass}>
           {found.map(location => {
-            const name = locationNames[location.kind]
+            const name = trUi(locationNames[location.kind])
             return <li key={location.kind} className={rowClass}>
-              <span className="min-w-0 flex-1"><span className="block text-sm font-medium">{name}</span>{locationPaths(location)}{unreadableHint(location)}</span>
-              <Switch aria-label={`Look for models in ${name}`} checked={location.enabled} disabled={busy} onCheckedChange={checked => onToggle(location.kind, checked)} />
+              <span className="min-w-0 flex-1"><span className="block text-sm font-medium">{name}</span>{locationPaths(location, trUi)}{unreadableHint(location)}</span>
+              <Switch aria-label={trUi("Look for models in {name}", { name })} checked={location.enabled} disabled={busy} onCheckedChange={checked => onToggle(location.kind, checked)} />
             </li>
           })}
         </ul>}
       {missing.length > 0 && <details className="text-xs text-slate-500">
-        <summary className="cursor-pointer select-none">Not found on this computer ({missing.length})</summary>
+        <summary className="cursor-pointer select-none">{trUi("Not found on this computer ({count})", { count: missing.length })}</summary>
         <ul className="mt-1.5 space-y-1 pl-4">
-          {missing.map(location => <li key={location.kind} className="min-w-0"><span>{locationNames[location.kind]}</span>
+          {missing.map(location => <li key={location.kind} className="min-w-0"><span>{trUi(locationNames[location.kind])}</span>
             {location.paths.map(({ path }) => <span key={path} className="block truncate" title={path}>{path}</span>)}</li>)}
         </ul>
       </details>}
@@ -93,8 +91,8 @@ export function ModelLocationsManager({ locations, busy, notice, onToggle, onRem
         : trUi("Magnitude watches these folders, so files added or deleted later appear or disappear.")}</p>
       {folders.length > 0 && <ul className={listClass}>
         {folders.map(folder => <li key={folderPath(folder)} className={rowClass}>
-          <span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{folderName(folderPath(folder))}</span>{locationPaths(folder)}{unreadableHint(folder)}</span>
-          <Button size="sm" variant="ghost" disabled={busy} aria-label={`Remove ${folderPath(folder)}`} onClick={() => onRemove(folderPath(folder))}>{trUi("Remove")}</Button>
+          <span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{folderName(folderPath(folder))}</span>{locationPaths(folder, trUi)}{unreadableHint(folder)}</span>
+          <Button size="sm" variant="ghost" disabled={busy} aria-label={trUi("Remove {path}", { path: folderPath(folder) })} onClick={() => onRemove(folderPath(folder))}>{trUi("Remove")}</Button>
         </li>)}
       </ul>}
     </section>
@@ -107,7 +105,7 @@ export function ModelLocationsRow({ onManage }: { onManage: () => void }) {
   const client = useAgentClient()
   const locations = useAtomValue(client.Models.ListModelLocations({})).result
   return <SettingsRow label={trUi("Model locations")}
-    hint={Result.isSuccess(locations) ? modelLocationsSummary(locations.value.locations)
+    hint={Result.isSuccess(locations) ? modelLocationsSummary(locations.value.locations, trUi)
       : Result.isFailure(locations) ? undefined
       : <SkeletonLine className="h-4 text-xs" width="220px" />}
     alert={Result.isFailure(locations) ? <ErrorNotice title={trUi("Couldn’t read model locations")} description={trUi("Magnitude keeps looking in the locations it already uses.")} /> : undefined}

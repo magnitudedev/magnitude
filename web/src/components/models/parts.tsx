@@ -31,7 +31,7 @@ export const formatDownloads = (count: number): string => {
 
 export function DownloadsCount({ count }: { count: number }) {
   const trUi = useUiText()
-  return <span title={`${count.toLocaleString()} downloads on Hugging Face in the last 30 days`} className="inline-flex items-center gap-0.5 whitespace-nowrap tabular-nums">
+  return <span title={trUi("{count} downloads on Hugging Face in the last 30 days", { count: count.toLocaleString() })} className="inline-flex items-center gap-0.5 whitespace-nowrap tabular-nums">
     <DownloadSimpleIcon aria-hidden="true" className="size-3 shrink-0" />
     {formatDownloads(count)}{" "}{trUi("/ mo")}
   </span>
@@ -105,7 +105,8 @@ export function ContextText({ quant, limit, modelName }: { quant: QuantView; lim
 
 /** A repository's page on Hugging Face as an icon alone, beside a name that does something else when clicked. */
 export function RepositoryIconLink({ repository }: { repository: string }) {
-  return <a href={`https://huggingface.co/${repository}`} target="_blank" rel="noreferrer" title={repository} aria-label={`Open ${repository} on Hugging Face`}
+  const trUi = useUiText()
+  return <a href={`https://huggingface.co/${repository}`} target="_blank" rel="noreferrer" title={repository} aria-label={trUi("Open {repository} on Hugging Face", { repository })}
     className="relative z-10 inline-flex shrink-0 items-center rounded p-0.5 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-blue-500 dark:hover:text-blue-400">
     <ArrowSquareOutIcon className="size-3" />
   </a>
@@ -282,7 +283,7 @@ export function PlacementBar({ quant }: { quant: QuantView }) {
     return undefined
   }
   return <div>
-    <p className="mb-2 text-xs font-medium text-slate-700 dark:text-slate-300">{bits ? `How ${bits} runs on your machine` : trUi("How this model runs on your machine")}</p>
+    <p className="mb-2 text-xs font-medium text-slate-700 dark:text-slate-300">{bits ? trUi("How {bits} runs on your machine", { bits }) : trUi("How this model runs on your machine")}</p>
     <div className="flex gap-0.5">
       {tiers.map(tier => <div key={tier.kind} className={cn("h-2 min-w-1 rounded-full", tierColor[tier.kind])} style={{ width: `${tier.bytes / total * 100}%` }} />)}
     </div>
