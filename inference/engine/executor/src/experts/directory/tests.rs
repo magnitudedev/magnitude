@@ -1188,6 +1188,41 @@ fn every_exit_of_a_banked_expert_is_priced() {
     }
 }
 
+#[test]
+fn a_shrink_writes_back_what_the_tiers_cover_would_read_again() {
+    let shrink = |directory: &mut Directory| played().unbegun(|at| directory.evict(&[vec![6, 7]], |_, _| None, |_| at.into(), at));
+    let terms = magnitude_cost_model::Terms { compute: 1., drive: 0., link: 0., cpu: 0., memory: 0. };
+    let hidden = WriteBack { terms, drive: 1., link: 1., demand_stall: 0. };
+    assert!(!hidden.can_pay(), "beside a whole bank the drive binds no step");
+    let banked = |tier: u32, price: Option<WriteBack>| {
+        let bank_maps = vec![StampedMap::new(cpu_words(&[8, magnitude_kernels::constants::MAP_WORDS], 0))];
+        let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[8], -1))];
+        let placement = Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] };
+        let mut directory = Directory::new(&[8], &[0], &[8], HostTier { records: vec![tier], lent: vec![0], reserve: 1, placement });
+        directory.commit_group_home_experts(0, &std::array::from_fn::<_, 8, _>(|expert| ((0, expert), expert)));
+        directory.price_write_backs(0, price);
+        directory
+    };
+    for (tier, price, written) in [(6, Some(hidden), true), (6, None, false), (1, Some(hidden), false)] {
+        let replaced = banked(tier, price).exit_now_for_test(0, 7, (0, 7));
+        assert_eq!(replaced.back().is_some(), written, "{tier} host records, priced: {}, replaced", price.is_some());
+        let mut directory = banked(tier, price);
+        assert_eq!(shrink(&mut directory), !written, "{tier} host records, priced: {}", price.is_some());
+        let queued = directory.backs_queued();
+        assert_eq!(queued.iter().map(|&(_, _, staged, _)| staged).collect::<BTreeSet<_>>(), if written { BTreeSet::from([(0, 6), (0, 7)]) } else { BTreeSet::new() });
+        if !written {
+            continue;
+        }
+        for (_, record, ..) in queued {
+            directory.back_copy(0, record, 7);
+            directory.written_back(0, record, true);
+        }
+        assert!(shrink(&mut directory), "the copies ended, the shrink evicts");
+        assert_eq!(directory.records(), [6]);
+        assert!(!directory.cover_pending(), "the file holds no expert alone");
+    }
+}
+
 /// Two layers of one group of four records.
 fn directory() -> Directory {
     Directory::new(&[4], &[0, 0], &[8, 8], HostTier::replay(vec![0; 1]))

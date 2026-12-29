@@ -658,6 +658,7 @@ struct Exits<'a> {
     /// What a write-back's landing would take with the reserve's keep, at
     /// τ_1 ([`HostRecords::displaced`]).
     displaced: std::cell::OnceCell<Option<Option<(Kept, Rank)>>>,
+    kept: std::cell::OnceCell<bool>,
 }
 
 impl Exits<'_> {
@@ -671,9 +672,12 @@ impl Exits<'_> {
         if directory.placer != crate::planning::Placer::Tier || directory.host[group].located(staged) != Located::Lacked {
             return None;
         }
+        let read = beside(&directory.prompt_reads, staged, reuse.last(layer, expert));
+        if *self.kept.get_or_init(|| directory.group_keeps_exits(group)) {
+            return Some(read.map(|read| read.step));
+        }
         let stay = self.stay?;
         let ranker = reuse.ranker(group, Tier::HOST, Reader::Move);
-        let read = beside(&directory.prompt_reads, staged, reuse.last(layer, expert));
         price.pays(ranker.expected(layer, expert, read).uses(), stay).then(|| read.map(|read| read.step))
     }
 
@@ -1779,6 +1783,17 @@ impl Directory {
     /// expert of `group` disjointly (leaving zero choice of which remaining
     /// non-VRAM experts to keep in RAM).
     fn group_disjoint_covers(&self, group: usize) -> bool {
+        self.covers_beside(group, self.group_held(group))
+    }
+
+    fn group_held(&self, group: usize) -> usize {
+        self.homes[group]
+            .iter()
+            .map(|&(_, layer)| self.bank.held_count(layer))
+            .sum()
+    }
+
+    fn covers_beside(&self, group: usize, bank_held: usize) -> bool {
         if self.placer != crate::planning::Placer::Tier || self.host[group].covers() {
             return false;
         }
@@ -1789,10 +1804,6 @@ impl Directory {
         if host_usable == 0 {
             return false;
         }
-        let bank_held: usize = self.homes[group]
-            .iter()
-            .map(|&(_, layer)| self.bank.held_count(layer))
-            .sum();
         bank_held.saturating_add(host_usable) >= host.experts()
     }
 
@@ -2515,6 +2526,12 @@ impl Directory {
         self.homes[group]
             .iter()
             .any(|&(_, layer)| self.write_backs[layer].is_none_or(|wb| wb.can_pay()))
+            || self.group_keeps_exits(group)
+    }
+
+    fn group_keeps_exits(&self, group: usize) -> bool {
+        self.homes[group].iter().any(|&(_, layer)| self.write_backs[layer].is_some())
+            && self.covers_beside(group, self.group_held(group).saturating_sub(1))
     }
 
     /// Whether `group` may issue a D2H write-back transfer
@@ -2527,6 +2544,7 @@ impl Directory {
         self.homes[group]
             .iter()
             .any(|&(_, layer)| self.write_backs[layer].is_some_and(|wb| wb.can_pay()))
+            || self.group_keeps_exits(group)
     }
 
     /// Whether any host tier has copies to eagerly surrender (`HostRecords::surrenders`
@@ -2896,7 +2914,7 @@ impl Directory {
                 Some(tau / times.tokens_per_step(group).expect("ā exists wherever τ does"))
             })
             .flatten();
-        Exits { directory: self, reuse, group, stay, displaced: std::cell::OnceCell::new() }
+        Exits { directory: self, reuse, group, stay, displaced: std::cell::OnceCell::new(), kept: std::cell::OnceCell::new() }
     }
 
     /// Carry `leaving` out of bank record `record` of group `group`: where
@@ -4621,9 +4639,11 @@ impl Directory {
             // A stale same-layer expert from a previous request (`has_stale_decode_pool`)
             // that is not in `pinned` was never routed once in the current prompt:
             // allow replacing it directly during prefill seeding without requiring
-            // a D2H write-back so `request 2+` starts decode with warm VRAM.
+            // a D2H write-back so `request 2+` starts decode with warm VRAM,
+            // unless RAM keeps every exit of the group.
+            let keeps_exits = self.group_keeps_exits(group);
             let stale_unrouted_same_layer = |record: usize| {
-                matches!(
+                !keeps_exits && matches!(
                     contents[record],
                     Record::Held((owner, _)) if owner == layer && reuse.has_stale_decode_pool(owner)
                 ) && !pinned.contains(&record)
