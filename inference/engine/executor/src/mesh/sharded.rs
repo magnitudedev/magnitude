@@ -16925,11 +16925,14 @@ impl ShardedMeshExecutor {
             if !bank.has_planned_host_tier() {
                 continue;
             }
-            let reclaimed = rank
-                .resident
-                .ledgers
-                .host()
-                .reclaim(need_bytes, crate::memory::ledger::ReliefBoundary::Idle);
+            let reclaimed = crate::domain::reclaim_host_for_aperture(
+                rank.resident.ledgers.host(),
+                rank.resident.ledgers.has_separate_host(),
+                rank.device.host_tier_headroom(),
+                need_bytes,
+                need_bytes,
+                crate::memory::ledger::ReliefBoundary::Idle,
+            );
             if reclaimed > 0 {
                 let backoff_until = std::time::Instant::now() + std::time::Duration::from_secs(8);
                 if let Some(slot) = self.rank_growth_backoff.get_mut(rank_idx) {

@@ -40,6 +40,7 @@ mod queue;
 pub use queue::Unchained;
 mod reconcile;
 mod state;
+pub(crate) use state::reclaim_host_for_aperture;
 pub(crate) use state::claimed_through;
 pub use state::request_slot_bytes;
 mod target;
