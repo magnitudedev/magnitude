@@ -251,8 +251,8 @@ fn muse_dflash_windows_every_layer() {
 
 #[test]
 fn muse_1_5_dflash2_binds_with_selector_and_conv() {
-    let target_dir = headers::target("muse-glimmer-1.5-30b:gguf:q4-qat");
-    let draft_dir = headers::draft("muse-glimmer-1.5-30b:gguf:q4-qat");
+    let target_dir = headers::target("muse-glimmer-1.5-30b:gguf:eq4");
+    let draft_dir = headers::draft("muse-glimmer-1.5-30b:gguf:eq4");
     assert!(recognizes(&draft_dir));
     let model = MuseGlimmerFamily
         .inspect(&target_dir, None, identity())

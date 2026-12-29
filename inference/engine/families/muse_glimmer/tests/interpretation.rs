@@ -367,8 +367,8 @@ fn muse_glimmer_1_5_projector_binds_split_temporal_patch_frames() {
 
 #[test]
 fn muse_glimmer_1_5_catalog_variant_binds_target_and_projector() {
-    let target = headers::target("muse-glimmer-1.5-30b:gguf:q4-qat");
-    let projector = headers::projector("muse-glimmer-1.5-30b:gguf:q4-qat");
+    let target = headers::target("muse-glimmer-1.5-30b:gguf:eq4");
+    let projector = headers::projector("muse-glimmer-1.5-30b:gguf:eq4");
     assert!(recognize(&target));
     let model = inspect_components(&target, Some(&projector), identity()).unwrap();
     assert_eq!(model.family.0, "muse-glimmer");
