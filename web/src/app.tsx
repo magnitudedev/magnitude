@@ -424,7 +424,7 @@ function RestartRequired({ storage, network }: { storage: Option.Option<ModelSto
   const relaunching = useAtomValue(client.Application.RestartApplication)
   return <>
     {disconnect.dialog}
-    <RestartNotice reason={restartReason({ storage: Option.isSome(storage), network })} canRestart={supports("RestartService")}
+    <RestartNotice reason={restartReason({ storage: Option.isSome(storage), network }, trUi)} canRestart={supports("RestartService")}
       failed={Result.isFailure(relaunching) && !relaunching.waiting} restarting={relaunching.waiting}
       onRestart={() => disconnect.warn("Restart", () => restartApplication({}))}>
       {Option.isSome(storage) && <details className="mt-2 text-xs text-slate-600 dark:text-slate-400">
@@ -466,7 +466,7 @@ function NetworkAccessRows() {
   return <>
     {disconnect.dialog}
     <SettingsRow label={trUi("Network access")} hint={current ? <>{managed ? trUi("Set by the container: it accepts connections on every interface with an API key. MAGNITUDE_NETWORK_KEY sets the key and MAGNITUDE_ALLOWED_HOSTS adds host names. ") : remote ? trUi("Network access settings can only be changed on the computer running Magnitude. ") : trUi("Let other devices on your network use Magnitude for inference. ")}<a href={managed ? "https://docs.magnitude.dev/installation/docker" : "https://docs.magnitude.dev/api/network-access"} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium text-slate-700 hover:underline dark:text-slate-300">{managed ? trUi("Docker guide") : trUi("Network access guide")}<ArrowUpRightIcon aria-hidden="true" className="size-3" /></a></> : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="240px" /> : undefined}
-      alert={!busy && failure ? <ErrorNotice title={trUi("Network settings weren’t saved")} description={trUi("Your previous saved settings are still in use.")} /> : Result.isFailure(settings) ? <ErrorNotice title={trUi("Couldn’t read network settings")} description={trUi("The running service’s network settings have not been changed.")} /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title={networkWarningTitle(current.warning.value)} description={current.warning.value} /> : undefined}
+      alert={!busy && failure ? <ErrorNotice title={trUi("Network settings weren’t saved")} description={trUi("Your previous saved settings are still in use.")} /> : Result.isFailure(settings) ? <ErrorNotice title={trUi("Couldn’t read network settings")} description={trUi("The running service’s network settings have not been changed.")} /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title={networkWarningTitle(current.warning.value, trUi)} description={current.warning.value} /> : undefined}
       control={current && <Switch aria-label={trUi("Network access")} checked={current.enabled} disabled={busy} onCheckedChange={checked => checked ? update({ enabled: Option.some(true) }) : disconnect.warn("TurnOffNetworkAccess", () => update({ enabled: Option.some(false) }))} />}>
       {current?.pending && !managed && <div className="mt-2"><RestartRequired storage={Option.none()} network={Option.some(current)} /></div>}
     </SettingsRow>
@@ -823,7 +823,7 @@ export function MagnitudeStartupRetrying({ retry, onOpenStatus }: {
   const now = useRetryNowMillis(true)
   return <ErrorNotice className="mt-8" severity="warning"
     title={trUi("Magnitude is having trouble starting")}
-    description={formatStartupRetryDescription(retry, now)}
+    description={formatStartupRetryDescription(retry, now, trUi)}
     actions={<NoticeAction onClick={onOpenStatus}>{trUi("See status")}</NoticeAction>} />
 }
 /**

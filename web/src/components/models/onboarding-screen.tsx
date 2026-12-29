@@ -36,7 +36,7 @@ export function OnboardingScreen() {
   const startupRetry = service?._tag === "Starting" ? service.retry : undefined
   const now = useRetryNowMillis(startupRetry !== undefined)
   const startupAlert = startupRetry
-    ? <ErrorNotice severity="warning" title={trUi("Magnitude is having trouble starting")} description={formatStartupRetryDescription(startupRetry, now)} />
+    ? <ErrorNotice severity="warning" title={trUi("Magnitude is having trouble starting")} description={formatStartupRetryDescription(startupRetry, now, trUi)} />
     : service?._tag === "Failed"
       ? <ErrorNotice title={trUi("Magnitude’s service couldn’t start")} description={service.message}
           actions={observation.canRetry ? <NoticeAction onClick={() => retryService()}>{trUi("Retry")}</NoticeAction> : undefined} />

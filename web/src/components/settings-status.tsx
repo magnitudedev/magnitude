@@ -1,4 +1,4 @@
-import { useUiText } from "../i18n/draft"
+import { useUiText, type UiMessage } from "../i18n/draft"
 import { useMemo } from "react"
 import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Option } from "effect"
@@ -17,7 +17,7 @@ import { SkeletonLine } from "./page-skeletons"
 import { MemoryFigures, type ActivePlacementSummary } from "./memory-breakdown"
 import { serviceIndicator } from "./service-indicator"
 
-const loadLabels: Record<ModelLoadStage, string> = {
+const loadLabels: Record<ModelLoadStage, UiMessage> = {
   queued: "Waiting for memory",
   preparing: "Preparing model",
   compiling: "Compiling kernels",
@@ -49,27 +49,27 @@ export function SettingsStatus({ observation }: { observation: ServiceObservatio
   const active = ready && Result.isSuccess(models) ? Option.getOrUndefined(activeLocalModel(models.value)) : undefined
   const residency = active?.residency
   const loading = residency?._tag === "Requested" || residency?._tag === "Loading"
-  const activity = residency?._tag === "Requested" ? "Preparing model"
-    : residency?._tag === "Loading" ? loadLabels[residency.stage]
-    : residency?._tag === "Stopping" ? "Stopping model" : null
+  const activity = residency?._tag === "Requested" ? trUi("Preparing model")
+    : residency?._tag === "Loading" ? trUi(loadLabels[residency.stage])
+    : residency?._tag === "Stopping" ? trUi("Stopping model") : null
   const fraction = residency?._tag === "Loading" && isMeasuredModelLoadStage(residency.stage) ? residency.fraction : null
   const indicator = serviceIndicator({ ready, unavailable, modelActive: active !== undefined })
   const serviceStopping = service?._tag === "Stopping"
-  const serviceLabel = ready ? "Magnitude service running" : unavailable ? "Magnitude service unavailable"
-    : serviceStopping ? "Magnitude service stopping"
-    : service?._tag === "Reconnecting" ? "Reconnecting to Magnitude" : "Magnitude service starting"
+  const serviceLabel = ready ? trUi("Magnitude service running") : unavailable ? trUi("Magnitude service unavailable")
+    : serviceStopping ? trUi("Magnitude service stopping")
+    : service?._tag === "Reconnecting" ? trUi("Reconnecting to Magnitude") : trUi("Magnitude service starting")
   const title = active ? formatLocalModelDisplayName(active.model)
-    : unavailable ? "Magnitude is unavailable"
-    : serviceStopping ? "Stopping Magnitude"
-    : service?._tag === "Reconnecting" ? "Reconnecting to Magnitude"
-    : !ready ? "Starting Magnitude"
-    : Result.isFailure(models) ? "Model status unavailable"
-    : "No model loaded"
+    : unavailable ? trUi("Magnitude is unavailable")
+    : serviceStopping ? trUi("Stopping Magnitude")
+    : service?._tag === "Reconnecting" ? trUi("Reconnecting to Magnitude")
+    : !ready ? trUi("Starting Magnitude")
+    : Result.isFailure(models) ? trUi("Model status unavailable")
+    : trUi("No model loaded")
   const resident = residency === undefined ? Option.none() : residentModelAllocation(residency)
   const allocation: Option.Option<ModelInstanceAllocation> | null = !ready || !Result.isSuccess(models) ? null
     : Option.isSome(resident) || residency === undefined ? resident : null
-  const pendingLabel = unavailable || Result.isFailure(models) ? "Unavailable" : loading ? "Available once loaded"
-    : residency?._tag === "Stopping" ? "Releasing memory" : "Waiting for service"
+  const pendingLabel = unavailable || Result.isFailure(models) ? trUi("Unavailable") : loading ? trUi("Available once loaded")
+    : residency?._tag === "Stopping" ? trUi("Releasing memory") : trUi("Waiting for service")
   const placement: ActivePlacementSummary | null = useMemo(() => {
     if (residency?._tag !== "Ready" || !Result.isSuccess(hardware)) return null
     const hw = hardware.value
@@ -126,7 +126,7 @@ export function SettingsStatus({ observation }: { observation: ServiceObservatio
       </div>
       <MemoryFigures allocation={allocation} hardware={Result.value(hardware)} reading={reading} pendingLabel={pendingLabel} {...(placement ? { placement } : {})} />
       <div className="empty:hidden space-y-2 px-4 pb-3">
-        {startupRetry && <ErrorNotice severity="warning" title={trUi("Magnitude is having trouble starting")} description={formatStartupRetryDescription(startupRetry, retryNow)} />}
+        {startupRetry && <ErrorNotice severity="warning" title={trUi("Magnitude is having trouble starting")} description={formatStartupRetryDescription(startupRetry, retryNow, trUi)} />}
         {service && "message" in service && <ErrorNotice title={service._tag === "CleanupFailed" ? trUi("Couldn’t confirm the service has stopped") : trUi("The service couldn’t start")} description={service._tag === "CleanupFailed" ? trUi("Some background work may still be running. Quit Magnitude to retry cleanup.") : service.message} />}
         {Result.isFailure(observation.service) && <ErrorNotice title={trUi("Couldn’t read service status")} description={trUi("Magnitude can’t confirm the service’s current state.")} />}
         {service?._tag === "Unreachable" && <ErrorNotice title={trUi("Can’t reach Magnitude")} description={trUi("Check that Magnitude is running and this device can reach it. This page keeps trying to reconnect.")} />}

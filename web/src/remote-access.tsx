@@ -1,4 +1,4 @@
-import { useUiText, useLocale, type UiTranslator, translateUi } from "./i18n/draft"
+import { useUiText, useLocale, type UiTranslator, type UiMessage, translateUi } from "./i18n/draft"
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react"
 import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Effect, Option } from "effect"
@@ -91,7 +91,7 @@ export function useSignInRecheck(): Effect.Effect<boolean> {
 
 export type DisconnectWarning = "TurnOffNetworkAccess" | "RegenerateKey" | "StopRequiringKey" | "ChangeAddress" | "Restart"
 
-const warnings: Record<DisconnectWarning, { title: string; description: string; confirmLabel: string }> = {
+const warnings: Record<DisconnectWarning, { title: UiMessage; description: UiMessage; confirmLabel: UiMessage }> = {
   TurnOffNetworkAccess: {
     title: "Turn off network access?",
     description: "This browser is connected over the network. The next time Magnitude restarts, including for an automatic update, remote access stops: this browser and every other device, app and agent lose access, and only someone on the computer running Magnitude can turn it back on.",
@@ -119,14 +119,20 @@ const warnings: Record<DisconnectWarning, { title: string; description: string; 
   },
 }
 
+export const disconnectWarningCopy = (warning: DisconnectWarning, trUi: UiTranslator = (source, params) => translateUi("en", source, params)) => {
+  const copy = warnings[warning]
+  return { title: trUi(copy.title), description: trUi(copy.description), confirmLabel: trUi(copy.confirmLabel) }
+}
+
 /**
  * Runs an action that can cut this browser off. From another device it first asks in an
  * AlertDialog; on the server's own machine it runs at once.
  */
 export function useDisconnectWarning(): { readonly warn: (warning: DisconnectWarning, action: () => void) => void; readonly dialog: ReactNode } {
+  const trUi = useUiText()
   const { remote } = useRemoteAccess()
   const [pending, setPending] = useState<{ warning: DisconnectWarning; action: () => void } | null>(null)
-  const copy = pending === null ? null : warnings[pending.warning]
+  const copy = pending === null ? null : disconnectWarningCopy(pending.warning, trUi)
   return {
     warn: (warning, action) => remote ? setPending({ warning, action }) : action(),
     dialog: copy && <ConfirmDialog open onOpenChange={open => { if (!open) setPending(null) }} title={copy.title} description={copy.description}

@@ -1,3 +1,4 @@
+import { translateUi, type UiTranslator } from "./i18n/draft"
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 import { Atom, Result, useAtomValue } from "@effect-atom/atom-react"
 import { Duration, Effect, Option, Schedule, Stream, SubscriptionRef } from "effect"
@@ -11,9 +12,9 @@ export interface StartupRetry {
   readonly retryAtMillis: number
 }
 
-export const formatStartupRetryDescription = (retry: StartupRetry, nowMillis: number = Date.now()): string => {
+export const formatStartupRetryDescription = (retry: StartupRetry, nowMillis: number = Date.now(), trUi: UiTranslator = (source, params) => translateUi("en", source, params)): string => {
   const seconds = Math.max(0, Math.ceil((retry.retryAtMillis - nowMillis) / 1000))
-  const timing = seconds === 0 ? "Retrying now…" : `Retrying in ${seconds} s.`
+  const timing = seconds === 0 ? trUi("Retrying now…") : trUi("Retrying in {seconds} s.", { seconds })
   return `${retry.message} ${timing}`
 }
 
