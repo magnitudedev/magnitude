@@ -437,6 +437,8 @@ pub struct ManagedModelStore {
     pub(crate) operations:
         Arc<tokio::sync::Mutex<BTreeMap<String, Arc<crate::download::DownloadOperation>>>>,
     pub(crate) download_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) repository_gates:
+        Arc<std::sync::Mutex<BTreeMap<String, Weak<tokio::sync::Semaphore>>>>,
     pub(crate) cache: ModelCache,
     local_models: Arc<RwLock<Arc<LocalModelsConfiguration>>>,
     root_scans: Arc<std::sync::Mutex<RootScans>>,
@@ -512,6 +514,7 @@ impl Clone for ManagedModelStore {
             models: Arc::clone(&self.models),
             operations: Arc::clone(&self.operations),
             download_slots: Arc::clone(&self.download_slots),
+            repository_gates: Arc::clone(&self.repository_gates),
             cache: self.cache.clone(),
             local_models: Arc::clone(&self.local_models),
             root_scans: Arc::clone(&self.root_scans),
@@ -532,6 +535,23 @@ impl Clone for ManagedModelStore {
 }
 
 impl ManagedModelStore {
+    /// Returns the per-repository in-process gate (1 permit) keyed by the normalized repository
+    /// directory name, pruning entries whose semaphore has no remaining holders.
+    pub(crate) fn repository_gate(&self, repository: &str) -> Arc<tokio::sync::Semaphore> {
+        let key = hf_repo_dir(repository);
+        let mut gates = self
+            .repository_gates
+            .lock()
+            .expect("repository gates mutex is never poisoned");
+        gates.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = gates.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        gates.insert(key, Arc::downgrade(&gate));
+        gate
+    }
+
     pub(crate) fn set_installed_packages_observer(
         &self,
         observer: Weak<dyn InstalledPackagesObserver>,
@@ -723,6 +743,7 @@ impl ManagedModelStore {
             let manager = Self {
                 volume: Arc::new(crate::download::VolumeWrites::new(download_space)),
                 download_slots: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_downloads)),
+                repository_gates: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 config,
                 client,
                 hub_credential: Arc::new(RwLock::new(None)),

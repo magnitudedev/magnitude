@@ -31,7 +31,7 @@ use crate::hugging_face::{
 };
 use crate::identity::{content_id, inventory_entry_id};
 use crate::inventory::{DownloadSpace, ManagedModelStore, build_model, hf_repo_dir, now};
-use crate::store_fs::{ensure_owned_directory as ensure_store_directory, lock_repository};
+use crate::store_fs::{ensure_owned_directory as ensure_store_directory, try_lock_repository};
 use crate::validation::ValidatedDownloadPackage;
 
 const MAX_ATTEMPTS: usize = 5;
@@ -44,6 +44,9 @@ const DOWNLOAD_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
 /// Longest a source request may go without delivering bytes before the attempt is abandoned as a
 /// retryable network interruption.
 const SOURCE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Initial and maximum backoff when another process holds a repository's filesystem lock.
+const REPOSITORY_LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+const REPOSITORY_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(250);
 
 /// The store's writes to its volume, their one owner: the space the
 /// volume's reserve leaves them ([`DownloadSpace`]), every byte the store's
@@ -945,9 +948,14 @@ impl ManagedModelStore {
     /// Runs one package download under its repository lock, and discards a cancelled download's
     /// partial files while still holding it, so no other download can be resuming from them.
     ///
-    /// Acquires a concurrency slot before locking the repository so queued downloads never hold
-    /// `repository_lock` while waiting for a slot, and cancellation while queued settles
-    /// immediately without blocking on active transfers.
+    /// Enforces the 3-layer lock order `repo_gate -> download_slots -> non-blocking
+    /// try_lock_repository`:
+    /// 1. Same-repository siblings serialize on the per-repository in-process gate without
+    ///    consuming global `download_slots` and wake immediately on cancellation.
+    /// 2. Global `download_slots` are acquired only by the single in-process owner for a repo.
+    /// 3. Cross-process filesystem lock contention (`try_lock_repository -> Ok(None)`) drops the
+    ///    download slot immediately and backs off cancellably so unrelated repositories are never
+    ///    starved and cancellation completes promptly.
     async fn run_download_locked(
         &self,
         operation_id: &str,
@@ -956,13 +964,41 @@ impl ManagedModelStore {
         admitted_space: SpaceAdmission,
     ) -> Result<(), DownloadError> {
         operation.ensure_active()?;
-        let _slot = acquire_download_slot(&self.download_slots, &operation.control).await?;
         let (repository, _) = package.repository_revision();
         let repo_root = self.config.root.join("hub").join(hf_repo_dir(repository));
-        let repository_lock = lock_repository(&self.config.root, repository)
-            .await
-            .map_err(inventory_download_error)?;
         let components = package.components().to_vec();
+
+        let gate = self.repository_gate(repository);
+        let _repo_gate = acquire_repository_gate(gate, &operation.control).await?;
+
+        let mut backoff = REPOSITORY_LOCK_INITIAL_BACKOFF;
+        let (_slot, repository_lock) = loop {
+            let slot = match acquire_download_slot(&self.download_slots, &operation.control).await {
+                Ok(slot) => slot,
+                Err(error) => {
+                    if matches!(error.kind, DownloadErrorKind::Cancelled)
+                        && operation.discard_partial.load(Ordering::Acquire)
+                        && let Ok(Some(_lock)) =
+                            try_lock_repository(&self.config.root, repository).await
+                    {
+                        discard_partial_components(&repo_root, &components).await;
+                    }
+                    return Err(error);
+                }
+            };
+            match try_lock_repository(&self.config.root, repository)
+                .await
+                .map_err(inventory_download_error)?
+            {
+                Some(lock) => break (slot, lock),
+                None => {
+                    drop(slot);
+                    operation.control.backoff(backoff).await?;
+                    backoff = backoff.saturating_mul(2).min(REPOSITORY_LOCK_MAX_BACKOFF);
+                }
+            }
+        };
+
         let result = self
             .run_download_inner(operation_id, package, operation, admitted_space)
             .await;
@@ -981,6 +1017,8 @@ impl ManagedModelStore {
             .await;
         }
         drop(repository_lock);
+        drop(_slot);
+        drop(_repo_gate);
         result
     }
 
@@ -1993,6 +2031,22 @@ fn relocated_source(repo_root: &Path, component: &ModelComponent) -> Option<Loca
         return None;
     }
     crate::snapshot_blobs::relocated_holder(repo_root, &blob, component.size_bytes).map(LocalSource::Copy)
+}
+
+async fn acquire_repository_gate(
+    gate: Arc<tokio::sync::Semaphore>,
+    control: &TransferControl,
+) -> Result<tokio::sync::OwnedSemaphorePermit, DownloadError> {
+    tokio::select! {
+        biased;
+        () = control.cancellation() => Err(cancelled_error()),
+        permit = gate.acquire_owned() => permit.map_err(|error| DownloadError {
+            kind: DownloadErrorKind::Internal,
+            message: error.to_string(),
+            retryable: false,
+            resumable: true,
+        }),
+    }
 }
 
 async fn acquire_download_slot<'a>(
@@ -4222,12 +4276,28 @@ mod tests {
     #[tokio::test]
     async fn a_user_cancellation_discards_partial_files_and_a_stopped_sibling_keeps_them() {
         for discard_partial in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind stalled hub");
+            let addr = listener.local_addr().expect("hub addr");
+            let accepted = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let server_accepted = Arc::clone(&accepted);
+            let server_release = Arc::clone(&release);
+            let server = tokio::spawn(async move {
+                if let Ok((_socket, _)) = listener.accept().await {
+                    server_accepted.notify_one();
+                    server_release.notified().await;
+                }
+            });
+
             let directory = tempfile::tempdir().expect("temporary directory");
-            let config = InventoryConfig::with_roots(
+            let mut config = InventoryConfig::with_roots(
                 directory.path().join("models"),
                 directory.path().join("cache"),
             )
             .expect("inventory config");
+            config.hub_endpoint = Some(format!("http://{addr}"));
             let manager = ManagedModelStore::open_unbounded(config)
                 .await
                 .expect("model manager");
@@ -4247,23 +4317,20 @@ mod tests {
             tokio::fs::write(&paths.checkpoint, b"{}")
                 .await
                 .expect("checkpoint");
-            // The operation waits on the repository lock, so it is cancelled before any transfer.
-            let repository_lock = crate::store_fs::model_store(&manager.config.root)
-            .unwrap()
-                .lock_owned(&repository_record("owner/repository"))
-                .expect("repository lock");
+            // Wait until the download holds the repository lock and hits the stalled Hub endpoint.
             let mut stream = manager
                 .start_target_downloads(vec![package.clone()])
                 .await
                 .expect("admission")
                 .pop()
                 .expect("download stream");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+                .await
+                .expect("download reached stalled hub endpoint");
             manager
                 .cancel_package_download(&package, discard_partial)
                 .await
                 .expect("cancel");
-            drop(repository_lock);
             while let Some(event) = stream.next().await {
                 if matches!(event, ModelDownloadEvent::Cancelled { .. }) {
                     break;
@@ -4271,6 +4338,8 @@ mod tests {
             }
             assert_eq!(paths.partial.exists(), !discard_partial);
             assert_eq!(paths.checkpoint.exists(), !discard_partial);
+            release.notify_waiters();
+            server.abort();
         }
     }
 
@@ -5687,6 +5756,313 @@ mod tests {
         cancel_task.await.expect("cancel task");
         let error = result.expect_err("slot wait must abort on cancellation");
         assert!(matches!(error.kind, DownloadErrorKind::Cancelled));
+    }
+
+    fn exact_package_for(
+        repository: &str,
+        id: &str,
+        path: &str,
+        contents: &[u8],
+    ) -> ModelPackage {
+        let mut package = exact_package(path, contents);
+        package.id = ModelPackageId(id.to_owned());
+        package.source = ModelPackageSource::HuggingFace {
+            repository: repository.to_owned(),
+            revision: "a".repeat(40),
+        };
+        package
+    }
+
+    async fn spawn_repo_routing_stalled_hub(
+        repo_a: &'static str,
+        repo_b: &'static str,
+    ) -> (
+        String,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock hub");
+        let addr = listener.local_addr().expect("mock hub addr");
+        let repo_a_reached = Arc::new(tokio::sync::Notify::new());
+        let repo_b_reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let a_notify = Arc::clone(&repo_a_reached);
+        let b_notify = Arc::clone(&repo_b_reached);
+        let server_release = Arc::clone(&release);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let a = Arc::clone(&a_notify);
+                let b = Arc::clone(&b_notify);
+                let rel = Arc::clone(&server_release);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 2048];
+                    if let Ok(n) = socket.read(&mut buf).await {
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains(repo_a) {
+                            a.notify_waiters();
+                        } else if req.contains(repo_b) {
+                            b.notify_waiters();
+                        }
+                    }
+                    rel.notified().await;
+                });
+            }
+        });
+        (
+            format!("http://{addr}"),
+            repo_a_reached,
+            repo_b_reached,
+            release,
+            handle,
+        )
+    }
+
+    #[tokio::test]
+    async fn same_repo_concurrent_downloads_never_starve_unrelated_repo() {
+        let (endpoint, repo_a_reached, repo_b_reached, release, server) =
+            spawn_repo_routing_stalled_hub("owner/repo-a", "owner/repo-b").await;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut config = InventoryConfig::with_roots(
+            directory.path().join("models"),
+            directory.path().join("cache"),
+        )
+        .expect("config");
+        config.max_concurrent_downloads = 2;
+        config.hub_endpoint = Some(endpoint);
+        let manager = ManagedModelStore::open_unbounded(config)
+            .await
+            .expect("store");
+
+        let pkg_a1 = exact_package_for("owner/repo-a", "pkg_a1", "a1.gguf", b"weights-a1");
+        let pkg_a2 = exact_package_for("owner/repo-a", "pkg_a2", "a2.gguf", b"weights-a2");
+        let pkg_b = exact_package_for("owner/repo-b", "pkg_b", "b.gguf", b"weights-b");
+
+        let _s1 = manager
+            .start_target_downloads(vec![pkg_a1])
+            .await
+            .expect("start dl1");
+        tokio::time::timeout(Duration::from_secs(5), repo_a_reached.notified())
+            .await
+            .expect("dl1 reached hub");
+
+        // DL2 targets the same repo as DL1; it must queue on repo_gate without taking the 2nd slot.
+        let _s2 = manager
+            .start_target_downloads(vec![pkg_a2])
+            .await
+            .expect("start dl2");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            manager.download_slots.available_permits(),
+            1,
+            "queued same-repo DL2 must not consume a global download slot"
+        );
+
+        // DL3 targets an unrelated repo and must reach the hub immediately using the remaining slot.
+        let _s3 = manager
+            .start_target_downloads(vec![pkg_b])
+            .await
+            .expect("start dl3");
+        tokio::time::timeout(Duration::from_secs(2), repo_b_reached.notified())
+            .await
+            .expect("dl3 must not be starved by same-repo dl1 + dl2");
+
+        manager.cancel_all_downloads_and_wait().await;
+        release.notify_waiters();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_queued_same_repo_download_completes_immediately_and_releases_resources() {
+        let (endpoint, repo_a_reached, _repo_b_reached, release, server) =
+            spawn_repo_routing_stalled_hub("owner/repo-a", "owner/repo-b").await;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut config = InventoryConfig::with_roots(
+            directory.path().join("models"),
+            directory.path().join("cache"),
+        )
+        .expect("config");
+        config.max_concurrent_downloads = 2;
+        config.hub_endpoint = Some(endpoint);
+        let manager = ManagedModelStore::open_unbounded(config)
+            .await
+            .expect("store");
+
+        let pkg_a1 = exact_package_for("owner/repo-a", "pkg_a1", "a1.gguf", &[1_u8; 100]);
+        let pkg_a2 = exact_package_for("owner/repo-a", "pkg_a2", "a2.gguf", &[2_u8; 250]);
+        let key_a1 = package_download_key(&pkg_a1);
+        let key_a2 = package_download_key(&pkg_a2);
+
+        let _s1 = manager
+            .start_target_downloads(vec![pkg_a1])
+            .await
+            .expect("start dl1");
+        tokio::time::timeout(Duration::from_secs(5), repo_a_reached.notified())
+            .await
+            .expect("dl1 reached hub");
+        let committed_after_dl1 = manager.volume.ledger().committed;
+        assert_eq!(committed_after_dl1, 100);
+
+        let mut s2 = manager
+            .start_target_downloads(vec![pkg_a2.clone()])
+            .await
+            .expect("start dl2")
+            .pop()
+            .expect("dl2 stream");
+        let dl2_op = Arc::clone(
+            manager
+                .operations
+                .lock()
+                .await
+                .get(&key_a2)
+                .expect("dl2 operation registered"),
+        );
+        assert_eq!(manager.volume.ledger().committed, 350);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let started = Instant::now();
+        manager
+            .cancel_package_download(&pkg_a2, false)
+            .await
+            .expect("cancel dl2");
+        tokio::time::timeout(Duration::from_millis(100), async {
+            while let Some(event) = s2.next().await {
+                if matches!(event, ModelDownloadEvent::Cancelled { .. }) {
+                    break;
+                }
+            }
+            dl2_op.wait_finished().await;
+        })
+        .await
+        .expect("cancelling queued DL2 must complete within 100ms");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "queued DL2 cancellation took {:?}",
+            started.elapsed()
+        );
+
+        assert!(
+            manager.operations.lock().await.get(&key_a2).is_none(),
+            "cancelled DL2 must be removed from operations"
+        );
+        assert_eq!(
+            manager.volume.ledger().committed,
+            committed_after_dl1,
+            "cancelled DL2 must release its VolumeWrites committed bytes"
+        );
+        assert!(
+            manager
+                .operations
+                .lock()
+                .await
+                .get(&key_a1)
+                .is_some_and(|op| !op.is_cancelled()),
+            "DL1 must continue running unaffected"
+        );
+
+        manager.cancel_all_downloads_and_wait().await;
+        release.notify_waiters();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_process_repository_lock_contention_drops_slot_and_honours_cancellation() {
+        let (endpoint, _repo_a_reached, repo_b_reached, release, server) =
+            spawn_repo_routing_stalled_hub("owner/repo-a", "owner/repo-b").await;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut config = InventoryConfig::with_roots(
+            directory.path().join("models"),
+            directory.path().join("cache"),
+        )
+        .expect("config");
+        config.max_concurrent_downloads = 1;
+        config.hub_endpoint = Some(endpoint);
+        let manager = ManagedModelStore::open_unbounded(config)
+            .await
+            .expect("store");
+
+        // Simulate an external process holding the repository flock on owner/repo-a.
+        let external_lock = crate::store_fs::model_store(&manager.config.root)
+            .expect("store")
+            .lock_owned(&repository_record("owner/repo-a"))
+            .expect("external flock");
+
+        let pkg_a = exact_package_for("owner/repo-a", "pkg_a", "a.gguf", &[3_u8; 128]);
+        let pkg_b = exact_package_for("owner/repo-b", "pkg_b", "b.gguf", &[4_u8; 64]);
+        let key_a = package_download_key(&pkg_a);
+
+        let mut s_a = manager
+            .start_target_downloads(vec![pkg_a.clone()])
+            .await
+            .expect("start dl_a")
+            .pop()
+            .expect("dl_a stream");
+        let dl_a_op = Arc::clone(
+            manager
+                .operations
+                .lock()
+                .await
+                .get(&key_a)
+                .expect("dl_a registered"),
+        );
+
+        // Give DL_a a moment to hit try_lock_repository -> None, drop its sole slot, and back off.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // With only 1 global download slot, unrelated DL_b must still reach the hub while DL_a
+        // backs off on cross-process flock contention.
+        let _s_b = manager
+            .start_target_downloads(vec![pkg_b])
+            .await
+            .expect("start dl_b");
+        tokio::time::timeout(Duration::from_secs(2), repo_b_reached.notified())
+            .await
+            .expect("dl_b must acquire the sole slot while dl_a backs off on external flock");
+
+        // Cancelling DL_a while external_lock is STILL held must wake immediately out of backoff.
+        let started = Instant::now();
+        manager
+            .cancel_package_download(&pkg_a, false)
+            .await
+            .expect("cancel dl_a");
+        tokio::time::timeout(Duration::from_millis(100), async {
+            while let Some(event) = s_a.next().await {
+                if matches!(event, ModelDownloadEvent::Cancelled { .. }) {
+                    break;
+                }
+            }
+            dl_a_op.wait_finished().await;
+        })
+        .await
+        .expect("dl_a cancellation must not block on external flock");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "dl_a cancellation took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            manager.operations.lock().await.get(&key_a).is_none(),
+            "cancelled dl_a must be removed from operations"
+        );
+        assert_eq!(
+            manager.volume.ledger().committed,
+            64,
+            "dl_a committed bytes must be released while dl_b remains active"
+        );
+
+        drop(external_lock);
+        manager.cancel_all_downloads_and_wait().await;
+        release.notify_waiters();
+        server.abort();
     }
 
     #[tokio::test]
