@@ -1,4 +1,4 @@
-import { useUiText } from "./i18n/draft"
+import { useUiText, type UiTranslator } from "./i18n/draft"
 import { translate, useLocale, useLanguagePreference, setLanguagePreference, type LanguagePreference } from "./i18n/draft"; import { ChatPage } from "./components/chat"
 import { SidePanel } from "./components/panel/side-panel"
 import { SkillsSettings } from "./components/skills-settings"
@@ -444,6 +444,15 @@ function RestartRequiredBar() {
   </div>
 }
 
+/** Describe the actual reachable inference endpoint and its authentication requirement. */
+export function NetworkEndpointRow({ address, settings, trUi }: { address: string; settings: Pick<NetworkAccessSettings, "requireApiKey" | "port" | "tls">; trUi: UiTranslator }) {
+  return <SettingsRow nested label={trUi("Reachable at")} hint={settings.requireApiKey
+    ? trUi("Use this as the OpenAI-compatible base URL on other devices, with the API key above. Anthropic-compatible apps use /inference/anthropic on the same address.")
+    : trUi("Use this as the OpenAI-compatible base URL on other devices. Anthropic-compatible apps use /inference/anthropic on the same address.")}>
+    <div className="mt-2"><CopyCommand command={inferenceUrl(address, settings.port, settings.tls)} label={trUi("Copy base URL")} /></div>
+  </SettingsRow>
+}
+
 function NetworkAccessRows() {
   const trUi = useUiText()
   const client = useAgentClient()
@@ -486,9 +495,7 @@ function NetworkAccessRows() {
         control={<Switch aria-label={trUi("Remote web interface")} checked={current.remoteApp} disabled={busy} onCheckedChange={checked => update({ remoteApp: Option.some(checked) })} />}>
         {current.remoteApp && reachable && !managed && !current.pending && <div className="mt-2"><CopyCommand command={webAppUrl(reachable, current.port, current.tls)} label={trUi("Copy web interface URL")} /></div>}
       </SettingsRow>
-      {reachable && !managed && <SettingsRow nested label={trUi("Reachable at")} hint={current.requireApiKey ? trUi("All interfaces") : trUi("Use this as the OpenAI-compatible base URL on other devices, with the API key above. Anthropic-compatible apps use /inference/anthropic on the same address.")}>
-        <div className="mt-2"><CopyCommand command={inferenceUrl(reachable, current.port, current.tls)} label={trUi("Copy base URL")} /></div>
-      </SettingsRow>}
+      {reachable && !managed && <NetworkEndpointRow address={reachable} settings={current} trUi={trUi} />}
     </>}
   </>
 }
