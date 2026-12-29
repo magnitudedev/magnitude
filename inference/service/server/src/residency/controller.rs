@@ -2377,6 +2377,7 @@ impl EngineResidency {
             tracing::info!(device = %device.id, active_devices = devices.len(), "model ready");
             Ok(PreparedResidency {
                 package_ids: effective_resolved.package_ids.clone(),
+                file_hold: Some(Arc::clone(&effective_resolved) as Arc<dyn Send + Sync>),
                 allocation,
                 device,
                 devices,
@@ -2386,7 +2387,7 @@ impl EngineResidency {
                     host,
                     client,
                     context_window_tokens,
-                    _configuration: Arc::clone(&effective_resolved),
+                    _configuration: effective_resolved,
                 },
             })
         })
