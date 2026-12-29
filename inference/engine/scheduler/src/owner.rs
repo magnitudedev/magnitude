@@ -10881,14 +10881,19 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
     ///    `Draining`, `reconcile` aborts the outcomes, finishes the round,
     ///    retires the request, and returns `in_flight: false` without ever
     ///    launching another flight.
-    #[test]
-    fn issue_982_in_flight_memory_pressure_unload_terminalizes_round_members_immediately() {
-        let control = fixtures::PendingControl::default();
-        let (domain, bindings) = fixtures::fixture(Some(control.clone()));
+    #[inline(never)]
+    fn issue_982_spawn_in_flight(
+        control: fixtures::PendingControl,
+    ) -> (
+        Box<Owner<fixtures::TestFamily>>,
+        RequestId,
+        crate::publication::PublicationReceiver,
+    ) {
+        let (domain, bindings) = fixtures::fixture(Some(control));
         let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
-        let mut owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
+        let mut owner = Box::new(Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap());
 
-        let (req, mut rx) = owner
+        let (req, rx) = owner
             .admit(
                 fresh(vocabulary),
                 PreparedModelInput::continuation_only(),
@@ -10897,9 +10902,25 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 0,
             )
             .unwrap();
-        let (mut owner, ran0) = owner.run(1).expect("initial submit succeeds");
+        let (owner, ran0) = (*owner).run(1).expect("initial submit succeeds");
         assert!(ran0.in_flight && !ran0.unload);
         assert!(matches!(owner.pipeline, Pipeline::InFlight(..)));
+        (Box::new(owner), req, rx)
+    }
+
+    #[inline(never)]
+    fn issue_982_step_owner(
+        owner: Box<Owner<fixtures::TestFamily>>,
+        now: u64,
+    ) -> (Box<Owner<fixtures::TestFamily>>, Ran) {
+        let (owner, ran) = (*owner).run(now).expect("owner.run succeeds");
+        (Box::new(owner), ran)
+    }
+
+    #[test]
+    fn issue_982_in_flight_memory_pressure_unload_terminalizes_round_members_immediately() {
+        let control = fixtures::PendingControl::default();
+        let (mut owner, req, mut rx) = issue_982_spawn_in_flight(control.clone());
 
         // Simulate `MemoryHost::unload()` firing while the flight is in-flight
         // (its `self.terminalize_all(..., None)` skips `round.members`!).
@@ -10910,7 +10931,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         // - terminalize `round.members` immediately,
         // - keep `owner.service.unloaded` latched `true`, and
         // - report `Ran { in_flight: true, unload: true, .. }`.
-        let (owner, ran1) = owner.run(2).expect("in-flight unload run succeeds");
+        let (owner, ran1) = issue_982_step_owner(owner, 2);
         assert!(ran1.in_flight, "flight is still pending on device");
         assert!(ran1.unload, "must signal unload=true to ExecutionOwner");
         assert!(owner.service.unloaded, "unloaded latch must stay true across drain");
@@ -10935,7 +10956,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         // `owner.run` reconciles/aborts cleanly to `Pipeline::Idle` without
         // launching another flight or clearing `unloaded`.
         control.resolve(Ok(()));
-        let (owner, ran2) = owner.run(3).expect("drain reconcile succeeds");
+        let (owner, ran2) = issue_982_step_owner(owner, 3);
         assert!(!ran2.in_flight, "drain must complete to Idle without launching a new flight");
         assert!(ran2.unload, "unloaded latch stays true");
         assert!(owner.service.unloaded);

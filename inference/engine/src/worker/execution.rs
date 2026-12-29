@@ -7661,13 +7661,18 @@ mod tests {
     /// parking `ended: Some(owner)` in `Stopped`, so even when a flight stalls
     /// past `DRAIN_TIMEOUT` and `owner` remains parked at `queue.wait_release()`,
     /// no un-failed `PublicationSender` can ever deadlock `Session::progress()`.
-    #[test]
-    fn issue_982_execution_owner_drain_and_stop_always_terminalize_in_flight_members() {
+    #[inline(never)]
+    fn issue_982_make_in_flight_owner() -> (
+        Box<Owner<fixtures::TestFamily>>,
+        magnitude_scheduler::publication::PublicationReceiver,
+    ) {
         use magnitude_executor::fixtures::PendingControl;
+        use magnitude_executor::{Shaping, TokenId};
         use magnitude_family_contracts::PreparedModelInput;
-        use magnitude_generation::GenerationSeed;
-        use magnitude_scheduler::{prefix_cache::PrefixRetention, publication::Publication};
-        use std::task::{Context, Poll, Waker};
+        use magnitude_generation::{
+            EndOfGeneration, GenerationSeed, InputLayout, MethodChoice, Options, Sampling,
+        };
+        use magnitude_scheduler::prefix_cache::PrefixRetention;
 
         let limits = ServiceLimits {
             prefill: magnitude_scheduler::PrefillAllowance::Explicit(2),
@@ -7676,69 +7681,94 @@ mod tests {
             locality_seconds: 1.0,
             conversations: std::num::NonZeroUsize::MIN,
         };
-        let cache = tempfile::tempdir().unwrap();
-        let (pricing, _) = LoadPricing::fixture(
-            magnitude_executor::platform::DeviceRequest::Automatic,
-            false,
-            Some(cache.path().to_owned()),
-        );
         let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
-        let make_gen = || {
-            use magnitude_executor::{Shaping, TokenId};
-            use magnitude_generation::{EndOfGeneration, InputLayout, MethodChoice, Options, Sampling};
-            let prompt = vec![TokenId(1), TokenId(2), TokenId(3), TokenId(4)];
-            let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
-            let opts = Options {
-                vocabulary,
-                max_tokens: 2,
-                context_limit: 8,
-                output_capacity: 4,
-                sampling: Sampling::Greedy,
-                shaping: Shaping {
-                    temperature: 0.0,
-                    ..Shaping::default()
-                },
-                suppressed_tokens: BTreeSet::new(),
-                stop_tokens: BTreeSet::new(),
-                seed: 0,
-                forced_quantum: 0,
-                method: MethodChoice::Plain,
-                end_of_generation: EndOfGeneration::Stop,
-                reasoning_budget: None,
-            };
-            GenerationSeed::new(prompt, layout, opts, None)
-                .unwrap()
-                .into_generation(Arc::new(Plain))
-                .unwrap()
+        let prompt = vec![TokenId(1), TokenId(2), TokenId(3), TokenId(4)];
+        let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+        let opts = Options {
+            vocabulary,
+            max_tokens: 2,
+            context_limit: 8,
+            output_capacity: 4,
+            sampling: Sampling::Greedy,
+            shaping: Shaping {
+                temperature: 0.0,
+                ..Shaping::default()
+            },
+            suppressed_tokens: BTreeSet::new(),
+            stop_tokens: BTreeSet::new(),
+            seed: 0,
+            forced_quantum: 0,
+            method: MethodChoice::Plain,
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
         };
+        let gen = GenerationSeed::new(prompt, layout, opts, None)
+            .unwrap()
+            .into_generation(Arc::new(Plain))
+            .unwrap();
 
-        // 1. In-flight flight + `Execution::drain(_, MemoryPressure)` followed by
-        //    `DRAIN_TIMEOUT` -> `Execution::Stopped { ended: Some(owner) }`:
-        //    receiver must fail immediately with `ModelUnloaded(MemoryPressure)`
-        //    and close even while `execution` keeps `ended: Some(owner)` alive.
         let control = PendingControl::default();
         let (domain, bindings) = fixtures::fixture(Some(control));
-        let mut owner = Owner::new(domain, bindings, limits.clone(), Arc::new(Unwoken)).unwrap();
-        let (_req, mut rx) = owner
+        let mut owner = Box::new(Owner::new(domain, bindings, limits, Arc::new(Unwoken)).unwrap());
+        let (_req, rx) = owner
             .admit(
-                make_gen(),
+                gen,
                 PreparedModelInput::continuation_only(),
                 PrefixRetention::Transient,
                 4,
                 0,
             )
             .unwrap();
-        let (owner, ran) = owner.run(1).expect("submit into InFlight");
+        let (owner, ran) = (*owner).run(1).expect("submit into InFlight");
         assert!(ran.in_flight);
+        (Box::new(owner), rx)
+    }
 
-        let mut execution = ExecutionOwner {
-            execution: Execution::drain(owner, UnloadCause::MemoryPressure),
+    #[inline(never)]
+    fn issue_982_make_draining_execution(
+        owner: Box<Owner<fixtures::TestFamily>>,
+        cache_dir: std::path::PathBuf,
+    ) -> Box<ExecutionOwner<fixtures::TestFamily>> {
+        let (pricing, _) = LoadPricing::fixture(
+            magnitude_executor::platform::DeviceRequest::Automatic,
+            false,
+            Some(cache_dir),
+        );
+        Box::new(ExecutionOwner {
+            execution: Execution::drain(*owner, UnloadCause::MemoryPressure),
             method: Arc::new(Plain),
             pricing,
             census: Arc::default(),
             last_census: None,
             statuses: Arc::default(),
-        };
+        })
+    }
+
+    #[inline(never)]
+    fn issue_982_stop_internal(
+        owner: Box<Owner<fixtures::TestFamily>>,
+    ) -> Box<Execution<fixtures::TestFamily>> {
+        Box::new(Execution::stop(
+            *owner,
+            UnloadCause::Internal {
+                reason: "synthetic census failure".into(),
+            },
+        ))
+    }
+
+    #[test]
+    fn issue_982_execution_owner_drain_and_stop_always_terminalize_in_flight_members() {
+        use magnitude_scheduler::publication::Publication;
+        use std::task::{Context, Poll, Waker};
+
+        let cache = tempfile::tempdir().unwrap();
+
+        // 1. In-flight flight + `Execution::drain(_, MemoryPressure)` followed by
+        //    `DRAIN_TIMEOUT` -> `Execution::Stopped { ended: Some(owner) }`:
+        //    receiver must fail immediately with `ModelUnloaded(MemoryPressure)`
+        //    and close even while `execution` keeps `ended: Some(owner)` alive.
+        let (owner, mut rx) = issue_982_make_in_flight_owner();
+        let mut execution = issue_982_make_draining_execution(owner, cache.path().to_owned());
         // Force `DRAIN_TIMEOUT` expiry by backdating `started`.
         if let Execution::Draining(_, _, started) = &mut execution.execution {
             *started = Instant::now() - DRAIN_TIMEOUT - Duration::from_secs(1);
@@ -7777,27 +7807,8 @@ mod tests {
 
         // 2. `Execution::stop(_, Internal)` (e.g. census count failure) must
         //    likewise fail live/in-flight requests while parking `ended: Some(owner)`.
-        let control2 = PendingControl::default();
-        let (domain2, bindings2) = fixtures::fixture(Some(control2));
-        let mut owner2 = Owner::new(domain2, bindings2, limits, Arc::new(Unwoken)).unwrap();
-        let (_req2, mut rx2) = owner2
-            .admit(
-                make_gen(),
-                PreparedModelInput::continuation_only(),
-                PrefixRetention::Transient,
-                4,
-                0,
-            )
-            .unwrap();
-        let (owner2, ran2) = owner2.run(1).expect("submit into InFlight");
-        assert!(ran2.in_flight);
-
-        let _parked = Execution::stop(
-            owner2,
-            UnloadCause::Internal {
-                reason: "synthetic census failure".into(),
-            },
-        );
+        let (owner2, mut rx2) = issue_982_make_in_flight_owner();
+        let _parked = issue_982_stop_internal(owner2);
         let msg2 = rx2.poll_next(&mut cx);
         assert!(
             matches!(
