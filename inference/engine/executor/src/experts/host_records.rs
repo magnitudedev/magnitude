@@ -1034,7 +1034,8 @@ impl HostRecords {
         match (self.kept.get(&staged), self.landing.get(&staged)) {
             (Some(&record), _) => self.records[record as usize].whole().is_some_and(|whole| whole.from.step() <= last),
             (None, Some(&record)) => matches!(self.records[record as usize], Host::Landing { from, .. } if from.step() <= last),
-            (None, None) => self.inbound.claimed(staged) && self.graced_record(staged).is_none(),
+            (None, None) if self.inbound.claimed(staged) => self.graced_record(staged).is_none(),
+            (None, None) => self.writes_back(staged),
         }
     }
 

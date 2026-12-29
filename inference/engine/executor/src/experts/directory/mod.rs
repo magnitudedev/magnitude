@@ -521,6 +521,7 @@ pub(super) struct Directory {
     /// tier ([`WriteBack`]), none until the passes and the copy line are
     /// measured: no write-back is asked before.
     write_backs: Vec<Option<WriteBack>>,
+    back_link_measured: bool,
     /// Each release's write-back in flight, by its bank record (group,
     /// record): the grant of its tier record's landing, which maps it once
     /// written, and the step that last read its expert, which ranks it in
@@ -668,7 +669,6 @@ impl Exits<'_> {
     /// so paired VRAM↔Host swaps can price the vacated destination directly.
     fn pays_read(&self, staged @ (layer, expert): Staged) -> Option<Option<Step>> {
         let Self { directory, reuse, group, .. } = *self;
-        let price = directory.write_backs[layer]?;
         if directory.placer != crate::planning::Placer::Tier || directory.host[group].located(staged) != Located::Lacked {
             return None;
         }
@@ -676,6 +676,7 @@ impl Exits<'_> {
         if *self.kept.get_or_init(|| directory.group_keeps_exits(group)) {
             return Some(read.map(|read| read.step));
         }
+        let price = directory.write_backs[layer]?;
         let stay = self.stay?;
         let ranker = reuse.ranker(group, Tier::HOST, Reader::Move);
         price.pays(ranker.expected(layer, expert, read).uses(), stay).then(|| read.map(|read| read.step))
@@ -1118,6 +1119,7 @@ impl Directory {
             asked: 0,
             time,
             write_backs: vec![None; layers.len()],
+            back_link_measured: false,
             backs: HashMap::new(),
             seeding: Vec::new(),
         }
@@ -1566,7 +1568,7 @@ impl Directory {
             && (self.bank.held(layer, expert).is_some() || self.bank.placing((layer, expert)))
     }
 
-    fn unread_ahead(&self, layer: usize, expert: usize) -> bool {
+    pub fn unread_ahead(&self, layer: usize, expert: usize) -> bool {
         let host = &self.host[self.bank.group(layer)];
         host.writes_back((layer, expert)) || !host.covers() && self.in_bank(layer, expert)
     }
@@ -2538,8 +2540,7 @@ impl Directory {
     }
 
     fn group_keeps_exits(&self, group: usize) -> bool {
-        self.homes[group].iter().any(|&(_, layer)| self.write_backs[layer].is_some())
-            && self.covers_beside(group, self.group_held(group).saturating_sub(1))
+        self.back_link_measured && self.covers_beside(group, self.group_held(group).saturating_sub(1))
     }
 
     /// Whether `group` may issue a D2H write-back transfer
@@ -3063,6 +3064,10 @@ impl Directory {
     /// before the passes and the copy line are measured.
     pub fn price_write_backs(&mut self, layer: usize, price: Option<WriteBack>) {
         self.write_backs[layer] = price;
+    }
+
+    pub fn set_back_link_measured(&mut self, measured: bool) {
+        self.back_link_measured = measured;
     }
 
     /// The promotions every group has asked since the load.

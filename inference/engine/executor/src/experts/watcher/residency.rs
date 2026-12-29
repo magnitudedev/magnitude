@@ -1477,6 +1477,7 @@ impl Residency {
     pub(super) fn publish_lines(&mut self) {
         let priced = self.shared.priced().map(|lines| self.shared.telemetry.refined(&lines));
         let copy = self.shared.copy.lock().expect("a copy's price").clone();
+        self.core.directory.set_back_link_measured(copy.is_some());
         if let (Some(lines), Some(copy)) = (&priced, &copy) {
             let beside = self.shared.telemetry.beside();
             let terms = self.shared.telemetry.terms();

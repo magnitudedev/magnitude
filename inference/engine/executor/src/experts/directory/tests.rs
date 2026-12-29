@@ -1194,28 +1194,31 @@ fn a_shrink_writes_back_what_the_tiers_cover_would_read_again() {
     let terms = magnitude_cost_model::Terms { compute: 1., drive: 0., link: 0., cpu: 0., memory: 0. };
     let hidden = WriteBack { terms, drive: 1., link: 1., demand_stall: 0. };
     assert!(!hidden.can_pay(), "beside a whole bank the drive binds no step");
-    let banked = |tier: u32, price: Option<WriteBack>| {
+    let banked = |tier: u32, link: bool, price: Option<WriteBack>| {
         let bank_maps = vec![StampedMap::new(cpu_words(&[8, magnitude_kernels::constants::MAP_WORDS], 0))];
         let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[8], -1))];
         let placement = Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] };
         let mut directory = Directory::new(&[8], &[0], &[8], HostTier { records: vec![tier], lent: vec![0], reserve: 1, placement });
         directory.commit_group_home_experts(0, &std::array::from_fn::<_, 8, _>(|expert| ((0, expert), expert)));
+        directory.set_back_link_measured(link);
         directory.price_write_backs(0, price);
         directory
     };
-    for (tier, price, written) in [(6, Some(hidden), true), (6, None, false), (1, Some(hidden), false)] {
-        let replaced = banked(tier, price).exit_now_for_test(0, 7, (0, 7));
-        assert_eq!(replaced.back().is_some(), written, "{tier} host records, priced: {}, replaced", price.is_some());
-        let mut directory = banked(tier, price);
-        assert_eq!(shrink(&mut directory), !written, "{tier} host records, priced: {}", price.is_some());
+    for (tier, link, price, written) in [(6, true, Some(hidden), true), (6, true, None, true), (6, false, None, false), (1, true, Some(hidden), false)] {
+        let replaced = banked(tier, link, price).exit_now_for_test(0, 7, (0, 7));
+        assert_eq!(replaced.back().is_some(), written, "{tier} host records, link: {link}, priced: {}, replaced", price.is_some());
+        let mut directory = banked(tier, link, price);
+        assert_eq!(shrink(&mut directory), !written, "{tier} host records, link: {link}, priced: {}", price.is_some());
         let queued = directory.backs_queued();
         assert_eq!(queued.iter().map(|&(_, _, staged, _)| staged).collect::<BTreeSet<_>>(), if written { BTreeSet::from([(0, 6), (0, 7)]) } else { BTreeSet::new() });
         if !written {
             continue;
         }
         for copied in [true, false] {
-            let mut directory = banked(tier, price);
+            let mut directory = banked(tier, link, price);
+            assert!(!directory.tier_serves(0, 7, 200), "the bank holds the expert, the tier brings nothing");
             assert!(!shrink(&mut directory), "the shrink waits for the copies");
+            assert!(directory.tier_serves(0, 7, 200), "a prompt group waits for the copy, not for the file");
             assert!(!directory.cover_pending(), "the copies bring what the bank gives up");
             assert!(directory.cover_order(8, |_| false).is_empty());
             assert!(matches!(directory.claim_cover(0, 7, 0, Taking::Out), Claim::Short), "no read of the file overtakes a copy");
@@ -1223,6 +1226,7 @@ fn a_shrink_writes_back_what_the_tiers_cover_would_read_again() {
                 directory.back_copy(0, record, 7);
                 directory.written_back(0, record, copied);
             }
+            assert_eq!(directory.tier_serves(0, 7, 200), copied, "copied: {copied}, a copy that failed leaves the expert to the file");
             assert!(shrink(&mut directory), "the copies ended, the shrink evicts");
             assert_eq!(directory.records(), [6]);
             let lacked: &[Staged] = if copied { &[] } else { &[(0, 6), (0, 7)] };
