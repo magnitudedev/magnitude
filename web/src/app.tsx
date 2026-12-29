@@ -571,7 +571,7 @@ function AboutRow() {
     children={current?._tag === "ImageAvailable" && <div className="mt-2"><CopyCommand command={`docker pull ${current.image}`} label={trUi("Copy pull command")} /></div>}
     alert={hasFailure && !busy ? <ErrorNotice
       title={Result.isFailure(discarding) && !discarding.waiting ? trUi("Couldn’t discard the update") : current?._tag === "InstallationFailed" ? trUi("Update {version} wasn’t completed", { version: current.version }) : checkFailed ? trUi("Couldn’t check for updates") : trUi("The update couldn’t finish")}
-      description={updateAlertDescription(snapshot)}
+      description={updateAlertDescription(snapshot, trUi)}
       actions={actions} /> : undefined}
     control={hasFailure ? busy ? <span className="text-xs text-slate-500">{trUi("Working…")}</span> : null : <>
       {canManageUpdates && installable && <Button size="sm" variant="ghost" disabled={pending} onClick={() => discard()}>{trUi("Discard download")}</Button>}
@@ -601,14 +601,14 @@ function VersionRow() {
   const previous = snapshot.previousVersion ?? Option.none<string>()
   const versionsState = Option.getOrElse(snapshot.availableVersions ?? Option.none(), () => ({ _tag: "Idle" as const }))
   const remoteVersions = versionsState._tag === "Loaded" ? versionsState.versions : []
-  const choices = buildVersionChoices({ remoteVersions, currentVersion: runningVersion, previousVersion: previous, pinnedVersion: pinned })
+  const choices = buildVersionChoices({ remoteVersions, currentVersion: runningVersion, previousVersion: previous, pinnedVersion: pinned }, trUi)
   const activeTransfer = snapshot.transfer._tag === "Downloading" || snapshot.transfer._tag === "Staging" || snapshot.transfer._tag === "Cancelling"
   const closed = snapshot.transfer._tag === "Closed"
   const disabled = pending || activeTransfer || closed
   const pinnedDiffers = selectedTarget === null && Option.isSome(pinned) && runningVersion !== undefined && pinned.value !== runningVersion
-  const selectedInstruction = selectedTarget ? versionSwitchInstruction(snapshot.downgradeMode, runningVersion, selectedTarget) : Option.none()
+  const selectedInstruction = selectedTarget ? versionSwitchInstruction(snapshot.downgradeMode, runningVersion, selectedTarget, trUi) : Option.none()
   const pinnedInstruction = pinnedDiffers && Option.isSome(pinned)
-    ? versionSwitchInstruction(snapshot.downgradeMode, runningVersion, pinned.value)
+    ? versionSwitchInstruction(snapshot.downgradeMode, runningVersion, pinned.value, trUi)
     : Option.none()
   const commandInstruction = Option.isSome(selectedInstruction) ? selectedInstruction : pinnedInstruction
   const confirmTarget = selectedTarget !== null && Option.isNone(selectedInstruction) ? selectedTarget : null
