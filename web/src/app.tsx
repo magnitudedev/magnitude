@@ -1,4 +1,4 @@
-import { ChatPage } from "./components/chat"
+import { translate, useLocale, useLanguagePreference, setLanguagePreference, type LanguagePreference } from "./i18n/draft"; import { ChatPage } from "./components/chat"
 import { SidePanel } from "./components/panel/side-panel"
 import { SkillsSettings } from "./components/skills-settings"
 import { ErrorBoundary } from "./components/error-boundary"
@@ -708,18 +708,18 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
   const refreshUpdateState = useAtomSet(client.Application.RefreshApplicationUpdateState)
   useEffect(() => { if (!remote) refreshUpdateState({}) }, [client, remote])
   useAtomMount(useMemo(() => Atom.make(Effect.all([Atom.refresh(client.Configuration.GetModelStorage({})), Atom.refresh(client.Configuration.GetModelIdleTimeout({})), Atom.refresh(client.Configuration.GetMaxToolCallsPerTurn({})), Atom.refresh(client.Configuration.GetChatInstructions({})), Atom.refresh(client.Configuration.GetChatFontSize({})), Atom.refresh(client.Configuration.GetNetworkAccess({})), Atom.refresh(client.Models.ListModelLocations({}))], { discard: true })), [client]))
-  const choose = (next: SettingsTab) => { setLocations(false); setTab(next) }
-  return <AppModal title="Settings" onClose={onClose}>
+  const locale = useLocale(); const preference = useLanguagePreference(); const t = (key: import("./i18n/draft").MessageKey) => translate(locale, key); const localizedTabs = settingsTabs.map(item => ({ ...item, label: t(item.key) })); const choose = (next: SettingsTab) => { setLocations(false); setTab(next) }
+  return <AppModal title={t("settings")} onClose={onClose}>
     <div className={narrow ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1"}>
       {narrow
         ? <div className="shrink-0 border-b border-slate-200 px-6 py-3 dark:border-slate-750">
-            <Select items={settingsTabs.map(({ key, label }) => ({ value: key, label }))} value={tab} onValueChange={next => { if (next) choose(next as SettingsTab) }}>
-              <SelectTrigger aria-label="Settings section" className="w-full text-[13px]"><SelectValue /></SelectTrigger>
-              <SelectContent>{settingsTabs.map(({ key, label }) => <SelectItem key={key} value={key}>{label}</SelectItem>)}</SelectContent>
+            <Select items={localizedTabs.map(({ key, label }) => ({ value: key, label }))} value={tab} onValueChange={next => { if (next) choose(next as SettingsTab) }}>
+              <SelectTrigger aria-label={t("settingsSection")} className="w-full text-[13px]"><SelectValue /></SelectTrigger>
+              <SelectContent>{localizedTabs.map(({ key, label }) => <SelectItem key={key} value={key}>{label}</SelectItem>)}</SelectContent>
             </Select>
           </div>
-        : <nav aria-label="Settings sections" className="flex w-44 shrink-0 flex-col gap-0.5 border-r border-slate-200 p-3 dark:border-slate-750">
-            {settingsTabs.map(({ key, label, icon: TabIcon }) =>
+        : <nav aria-label={t("settingsSections")} className="flex w-44 shrink-0 flex-col gap-0.5 border-r border-slate-200 p-3 dark:border-slate-750">
+            {localizedTabs.map(({ key, label, icon: TabIcon }) =>
               <button key={key} type="button" aria-current={tab === key ? "page" : undefined} onClick={() => choose(key)}
                 className={`flex h-8 items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] font-medium ${tab === key ? "bg-slate-100 text-slate-900 dark:bg-slate-800 dark:text-slate-100" : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"}`}>
                 <TabIcon className="size-4 shrink-0" />{label}
@@ -728,7 +728,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {locations ? <>
           <div className="flex shrink-0 items-center gap-2 border-b border-slate-200 px-6 py-3 dark:border-slate-750">
-            <Button variant="ghost" size="icon-sm" aria-label="Back" className="-ml-2" onClick={() => setLocations(false)}><ArrowLeftIcon /></Button>
+            <Button variant="ghost" size="icon-sm" aria-label={t("back")} className="-ml-2" onClick={() => setLocations(false)}><ArrowLeftIcon /></Button>
             <h2 className="truncate text-sm font-semibold">Model locations</h2>
           </div>
           <ModalBody>
@@ -748,7 +748,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             description="Try again, or switch to another Settings section."
             actionLabel="Try again"
           >
-            {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /><ModelIdleTimeoutRow /></SettingsGroup></>}
+            {tab === "general" && <><SettingsGroup><SettingsRow label={t("language")} control={<select aria-label={t("language")} value={preference} onChange={event => setLanguagePreference(event.currentTarget.value as LanguagePreference)}><option value="system">{t("system")}</option><option value="en">English</option><option value="ko">한국어</option></select>} /></SettingsGroup><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /><ModelIdleTimeoutRow /></SettingsGroup></>}
             {tab === "appearance" && <><SettingsGroup label="Theme"><ThemeRow /></SettingsGroup><SettingsGroup label="Display"><UiZoomRow /><ChatFontSizeRow /></SettingsGroup><SettingsGroup label="Layout"><ChatWidthRow /><ResetLayoutRow /></SettingsGroup></>}
             {tab === "chat" && <ChatModelSettings initialModel={shortcut ?? undefined} onOpenModels={() => { onClose(); navigate("models") }} />}
             {tab === "skills" && <SkillsSettings onOpenChat={() => navigate("chat")} />}
@@ -932,7 +932,7 @@ export function AppShell({ page, chatFontSize = DEFAULT_CHAT_FONT_SIZE, navigate
   const effectiveSidebar = sidebarWidthFor(preferredSidebar, width)
   const sidebarMax = maxSidebarWidth(width)
   const pending = useSidebarUpdate().update._tag !== "None"
-  const label = hidden ? (pending ? "Expand sidebar, update available" : "Expand sidebar") : "Collapse sidebar"
+  const locale = useLocale(); const t = (key: import("./i18n/draft").MessageKey) => translate(locale, key); const label = hidden ? (pending ? t("expandSidebarUpdate") : t("expandSidebar")) : t("collapseSidebar")
   const select = useAtomSet(selectedSession)
   const open = (target: ApplicationPage) => { setDrawer(false); navigate?.(target) }
   const link = (target: ApplicationPage, name: string, Glyph: Icon) => (
@@ -949,20 +949,20 @@ export function AppShell({ page, chatFontSize = DEFAULT_CHAT_FONT_SIZE, navigate
     onKeyDown={event => {
       if (drawer && event.key === "Escape") setDrawer(false)
     }}>
-    {narrow && drawer && <button aria-label="Dismiss navigation" className="absolute inset-0 z-[6] bg-black/40" onClick={() => setDrawer(false)} />}
-    <nav id="workspace-sidebar" className="workspace-nav" data-drawer={narrow} aria-label="Workspace" inert={hidden} aria-hidden={hidden}>
+    {narrow && drawer && <button aria-label={t("dismissNavigation")} className="absolute inset-0 z-[6] bg-black/40" onClick={() => setDrawer(false)} />}
+    <nav id="workspace-sidebar" className="workspace-nav" data-drawer={narrow} aria-label={t("workspace")} inert={hidden} aria-hidden={hidden}>
       <div className="workspace-strip">
         <div className="workspace-nav-head" data-window-drag-region />
         <button className="workspace-compose" disabled={!navigate || serviceState !== "ready"}
           onClick={() => { select(null); open("chat") }}>
-          <PlusIcon aria-hidden="true" size={16} weight="bold" />New Chat
+          <PlusIcon aria-hidden="true" size={16} weight="bold" />{t("newChat")}
         </button>
-        {link("chat", "Chat", ChatCircleIcon)}
-        {link("models", "Models", CubeIcon)}
-        {link("connections", "Connections", PlugsIcon)}
+        {link("chat", t("chat"), ChatCircleIcon)}
+        {link("models", t("models"), CubeIcon)}
+        {link("connections", t("connections"), PlugsIcon)}
         <SidebarChats page={page} covered={covered || drawer || (panel.open && panel.expanded)} navigate={navigate} onNavigate={() => setDrawer(false)} serviceState={serviceState ?? "unavailable"} />
         <div className="mt-auto empty:hidden"><SidebarUpdatePill navigate={navigate} onNavigate={() => setDrawer(false)} /></div>
-        {link("settings", "Settings", GearSixIcon)}
+        {link("settings", t("settings"), GearSixIcon)}
       </div>
     </nav>
     <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={narrow && drawer}>
