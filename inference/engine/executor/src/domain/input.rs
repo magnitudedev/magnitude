@@ -259,18 +259,43 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let end = position
             .checked_add(tokens.len())
             .ok_or("input end overflows")?;
-        if !entry.input.layout().boundary(position)
-            || !entry.input.layout().boundary(end)
-            || (position < entry.input.tokens().len() && end > entry.input.tokens().len())
-            || tokens.iter().enumerate().any(|(index, token)| {
-                entry
-                    .input
-                    .tokens()
-                    .get(position + index)
-                    .is_some_and(|expected| expected != token)
-            })
-        {
-            return Err("target rows differ from admitted prepared input".into());
+        let shift = resident.hydrated_shift;
+        if shift == 0 {
+            if !entry.input.layout().boundary(position)
+                || !entry.input.layout().boundary(end)
+                || (position < entry.input.tokens().len() && end > entry.input.tokens().len())
+                || tokens.iter().enumerate().any(|(index, token)| {
+                    entry
+                        .input
+                        .tokens()
+                        .get(position + index)
+                        .is_some_and(|expected| expected != token)
+                })
+            {
+                return Err("target rows differ from admitted prepared input".into());
+            }
+        } else {
+            // Hydrated MongrelKV prefix decouples `[0, hydrated_end)` from continuation
+            // prompt tokens: user suffix tokens sit at `[hydrated_end, prompt_end)`.
+            let prompt_end = entry
+                .input
+                .tokens()
+                .len()
+                .checked_add(shift)
+                .ok_or("hydrated prompt end overflows")?;
+            if position < shift
+                || (position < prompt_end && end > prompt_end)
+                || tokens.iter().enumerate().any(|(index, token)| {
+                    let logical = position + index;
+                    entry
+                        .input
+                        .tokens()
+                        .get(logical - shift)
+                        .is_some_and(|expected| expected != token)
+                })
+            {
+                return Err("target rows differ from admitted prepared input".into());
+            }
         }
         let mut slices = Vec::new();
         for span in entry

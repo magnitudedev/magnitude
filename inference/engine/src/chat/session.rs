@@ -173,6 +173,7 @@ async fn run(
             PromptCache::Disabled => PrefixRetention::Transient,
         },
         output_capacity: limits.output_capacity,
+        mongrel_kv: request.controls.mongrel_kv,
     }, release).await;
     let mut admitted = match admission {
         Ok(admitted) => admitted,

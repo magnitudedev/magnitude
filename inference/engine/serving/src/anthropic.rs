@@ -85,6 +85,10 @@ mod schema {
         /// (Unicode scalar values).
         #[schema(nullable = false, min_length = 1)]
         pub cache_salt: Option<String>,
+        /// Optional MongrelKV binary memory page (`MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2).
+        #[serde(default)]
+        #[schema(nullable = false)]
+        pub mongrel_kv: Option<crate::mongrelkv::MongrelKvRequest>,
     }
 
     /// `count_tokens` takes only what renders the prompt; generation controls
@@ -386,8 +390,17 @@ struct AdaptedInput {
 }
 
 pub fn adapt(request: MessagesRequest) -> Result<AdaptedRequest, ApiError> {
+    let disabled = magnitude_engine::mongrelkv::MongrelKvConfig::disabled();
+    adapt_with_config(request, &disabled)
+}
+
+pub fn adapt_with_config(
+    request: MessagesRequest,
+    mongrel_kv_config: &magnitude_engine::mongrelkv::MongrelKvConfig,
+) -> Result<AdaptedRequest, ApiError> {
+    let adaptive_thinking = matches!(request.thinking, Some(Thinking::Adaptive));
     // A Messages request's prompt is exactly the `count_tokens` request.
-    let adapted = adapt_input(CountTokensRequest {
+    let mut adapted = adapt_input(CountTokensRequest {
         model: request.model,
         messages: request.messages,
         system: request.system,
@@ -397,6 +410,21 @@ pub fn adapt(request: MessagesRequest) -> Result<AdaptedRequest, ApiError> {
         output_config: request.output_config,
     })?;
     let partition = crate::chat::cache_salt(request.cache_salt)?;
+    let thinking_enabled = adaptive_thinking
+        || adapted.reasoning_budget.is_some()
+        || matches!(adapted.input.reasoning, ReasoningIntent::Enabled)
+        || matches!(&adapted.input.reasoning, ReasoningIntent::Effort { effort } if effort.as_str() != "none");
+    let (prompt_cache, mongrel_kv) = crate::mongrelkv::resolve_request(
+        mongrel_kv_config,
+        request.mongrel_kv,
+        PromptCache::Allowed { partition },
+        thinking_enabled,
+        &adapted.input.conversation,
+    )?;
+    if mongrel_kv.is_some() {
+        adapted.input.reasoning = ReasoningIntent::Disabled;
+        adapted.reasoning_budget = None;
+    }
     let max_tokens = NonZeroU32::new(request.max_tokens)
         .ok_or_else(|| ApiError::invalid("max_tokens must be greater than zero"))?;
     if request
@@ -427,7 +455,8 @@ pub fn adapt(request: MessagesRequest) -> Result<AdaptedRequest, ApiError> {
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: adapted.reasoning_budget,
                 suppressed_tokens: BTreeSet::new(),
-                prompt_cache: PromptCache::Allowed { partition },
+                prompt_cache,
+                mongrel_kv,
             },
         },
         stream: request.stream,
@@ -1471,7 +1500,7 @@ async fn messages(
     request: MessagesRequest,
     request_id: String,
 ) -> Result<Response, ApiError> {
-    let adapted = adapt(request)?;
+    let adapted = adapt_with_config(request, state.mongrel_kv())?;
     let bound = or_shutdown(
         state.shutdown(),
         state.models.invoke(adapted.model.as_deref(), None),

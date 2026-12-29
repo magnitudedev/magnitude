@@ -246,6 +246,36 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                     Ok(WorkerReply::AdmissionRefused(unloaded(cause)))
                 }
             },
+            WorkerCommand::AdmitWithMongrelKv {
+                request:
+                    AdmitRequest {
+                        seed,
+                        input,
+                        retention,
+                        output_capacity,
+                    },
+                payload,
+            } => match &mut self.execution {
+                Execution::Serving(owner) => {
+                    let generation = seed.into_generation(self.method.clone())?;
+                    Ok(
+                        match owner.admit_with_mongrelkv(
+                            generation,
+                            input,
+                            retention,
+                            output_capacity,
+                            now,
+                            Some(payload),
+                        ) {
+                            Ok((request, receiver)) => WorkerReply::Admitted { request, receiver },
+                            Err(error) => WorkerReply::AdmissionRefused(error),
+                        },
+                    )
+                }
+                Execution::Draining(_, cause, _) | Execution::Stopped { cause, .. } => {
+                    Ok(WorkerReply::AdmissionRefused(unloaded(cause)))
+                }
+            },
             WorkerCommand::Stop { request } => {
                 if let Execution::Serving(owner) | Execution::Draining(owner, _, _) =
                     &mut self.execution
@@ -2307,6 +2337,14 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
 impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
     fn handle_command(&mut self, command: WorkerCommand, _now: u64) -> Result<WorkerReply, String> {
         match command {
+            WorkerCommand::AdmitWithMongrelKv { .. } => {
+                Ok(WorkerReply::AdmissionRefused(AdmissionError::Refused(
+                    RequestError::Input(
+                        "MongrelKV page injection is not supported on TP-sharded mesh workers (fail-closed)"
+                            .into(),
+                    ),
+                )))
+            }
             WorkerCommand::Admit(AdmitRequest {
                 seed,
                 input,

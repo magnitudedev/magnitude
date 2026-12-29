@@ -7191,3 +7191,198 @@ fn grant_state_growth_shortfall_reports_request_state_for_peer_preemption() {
         plan.preempt()
     );
 }
+
+#[test]
+fn mongrelkv_hydration_decouples_prefix_span_from_short_continuation_prompt() {
+    use magnitude_family_contracts::{HistoryRows, Operator, ProjectedRows, TokenDomain, TokenPlan};
+    use magnitude_state::mongrelkv::{
+        encode_mkkv_v1_with_options, load_and_verify_page, KvQuantKind, MkkvLayer, MkkvPage,
+        MongrelKvConfig, MongrelKvScope, PageLoadRequest, PageSourceInput,
+    };
+
+    // Build a 24-block sparse global-only + SWA Bolt-like decoder ({5,11,17,23} global,
+    // all other 20 blocks SWA window=512).
+    let mut def = tiny_definition();
+    let base_block = def.decoder.blocks[0].clone();
+    def.decoder.blocks.clear();
+    for block_idx in 0..24usize {
+        let mut block = base_block.clone();
+        if !matches!(block_idx, 5 | 11 | 17 | 23) {
+            for sublayer in &mut block.sublayers {
+                if let Operator::Attention(attn) = &mut sublayer.op {
+                    for src in &mut attn.history {
+                        if let HistoryRows::Own(magnitude_family_contracts::RowProducer::Projected(
+                            proj,
+                        )) = &mut src.rows
+                        {
+                            proj.domain = TokenDomain::Window { tokens: 512 };
+                        }
+                    }
+                }
+            }
+        }
+        def.decoder.blocks.push(block);
+    }
+    let (mut domain, mut bindings) = fixture_of(
+        def,
+        limits(2, 1, false),
+        None,
+        false,
+        platform::DeviceRequest::Automatic,
+    );
+    let n_tokens = 4u32;
+
+    // Synthesize a valid sparse global-only MKKV v1 page (fa_5_11_17_23) matching the
+    // decoder's global layers.
+    let mut layers = Vec::new();
+    let mut n_kv_heads = 0u16;
+    for (block_idx, block) in domain.definition.decoder.blocks.iter().enumerate() {
+        if !matches!(block_idx, 5 | 11 | 17 | 23) {
+            continue;
+        }
+        for sublayer in &block.sublayers {
+            if let Operator::Attention(attn) = &sublayer.op {
+                if let HistoryRows::Own(magnitude_family_contracts::RowProducer::Projected(
+                    ProjectedRows { .. },
+                )) = attn.fresh().rows
+                {
+                    let kv_heads = attn.kv_heads as u16;
+                    let head_dim = attn.width as u16;
+                    n_kv_heads = kv_heads;
+                    let n_el = (n_tokens as usize) * (kv_heads as usize) * (head_dim as usize);
+                    let mut k_data = Vec::with_capacity(n_el * 2);
+                    let mut v_data = Vec::with_capacity(n_el * 2);
+                    for _ in 0..n_el {
+                        k_data.extend_from_slice(&0x3E80u16.to_le_bytes()); // +0.25 in BF16
+                        v_data.extend_from_slice(&0xBF00u16.to_le_bytes()); // -0.50 in BF16
+                    }
+                    layers.push(MkkvLayer {
+                        layer_id: block_idx as u16,
+                        is_global: true,
+                        head_dim,
+                        quant: None,
+                        k_data,
+                        v_data,
+                        k_scales_f16: Vec::new(),
+                        v_scales_f16: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    assert_eq!(layers.len(), 4, "fixture decoder must have 4 global layers");
+    let page_bytes = encode_mkkv_v1_with_options(
+        &MkkvPage {
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads,
+            is_mixed_v2: false,
+            layers,
+        },
+        false,
+    )
+    .expect("encode fixture MKKV page");
+    let mut cfg = MongrelKvConfig::disabled();
+    cfg.allow_inline_pages = true;
+    let payload = load_and_verify_page(
+        &cfg,
+        &PageLoadRequest {
+            source: PageSourceInput::InlineBytes {
+                page_bytes: &page_bytes,
+                manifest_json: None,
+                raw_bytes: None,
+            },
+            tenant_id: "exec-e2e",
+            pos_offset: 0,
+            captured_token_origin: None,
+            expected_crc32: None,
+            expected_sha256: None,
+            request_system_prompt_sha256: None,
+            request_base_fingerprint: None,
+            enable_thinking: false,
+        },
+    )
+    .expect("verify fixture MKKV payload");
+
+    // Short user continuation prompt (2 tokens) with hydrated page longer than prompt (4 >= 2)
+    // and ZERO placeholder tokens!
+    let request = RequestId(991);
+    let user_tokens = vec![crate::TokenId(7), crate::TokenId(9)];
+    let prepared = PreparedModelInput::new(
+        &domain.definition,
+        TokenPlan::new(
+            user_tokens.clone(),
+            magnitude_artifacts::InputLayout::new(user_tokens.len(), Vec::new()).unwrap(),
+        )
+        .unwrap(),
+        vec![[0, 0, 0], [1, 1, 1]],
+        user_tokens.len(),
+        vec![0, 1, 2],
+        BTreeMap::new(),
+    )
+    .unwrap();
+    domain.install_input(request, prepared).unwrap();
+
+    assert!(domain.hydration_contract.borrow().is_none());
+    let unchained = domain.unchained(&mut bindings).unwrap();
+    let (resident_pos, encodes) = domain
+        .open_state_with_mongrelkv(unchained, request, None, user_tokens.len() as u64, Some(&payload))
+        .expect("short continuation prompt (len=2) after 4-token hydrated page must succeed");
+    assert!(encodes.is_empty());
+    assert_eq!(resident_pos, n_tokens as usize);
+    assert!(
+        domain.hydration_contract.borrow().is_some(),
+        "HydrationTargetContract must be cached on ExecutorDomain after first hydrated open"
+    );
+
+    // Continuation prefill runs ALL 2 user suffix tokens at logical positions [4, 6)!
+    let prefill_op = Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: user_tokens.clone(),
+        position: resident_pos,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: user_tokens.len(),
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let flight = submit_reserved_target(&mut domain, bindings, vec![prefill_op]);
+    let (pending, bindings) = finish_one(&mut domain, flight);
+    domain
+        .reconcile(pending, PhysicalDecision::rows(user_tokens.len()))
+        .unwrap();
+    assert_eq!(
+        domain.resume_state(request).unwrap().target.position(),
+        (n_tokens as usize) + user_tokens.len(),
+        "hydrated prefix (4) + full user continuation prompt (2) must advance to position 6"
+    );
+
+    // Follow-on decode step at logical position 6 advances cleanly to position 7.
+    let decode_op = Operation::Forward {
+        request,
+        kind: WorkKind::Decode,
+        tokens: vec![crate::TokenId(11)],
+        position: (n_tokens as usize) + user_tokens.len(),
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 1,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let flight = submit_reserved_target(&mut domain, bindings, vec![decode_op]);
+    let (pending, _bindings) = finish_one(&mut domain, flight);
+    domain
+        .reconcile(pending, PhysicalDecision::rows(1))
+        .unwrap();
+    assert_eq!(
+        domain.resume_state(request).unwrap().target.position(),
+        (n_tokens as usize) + user_tokens.len() + 1
+    );
+}

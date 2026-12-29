@@ -764,6 +764,10 @@ pub(super) struct ResidentRequest {
     /// next target launch's decode continuation publishes its feature
     /// (`queue::continuations`, `ExecutorDomain::publish_behind`).
     pub(super) publishing: bool,
+    /// Logical token-position shift introduced by an injected MongrelKV page
+    /// (`0` on standard requests). Continuation prompt tokens `entry.input.tokens()`
+    /// map to logical positions `[hydrated_shift, hydrated_shift + input.len())`.
+    pub(super) hydrated_shift: usize,
 }
 
 impl RequestEntry {
@@ -1318,6 +1322,9 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// [`Self::measure_load`] instead of reconstructing `MissModel` on every
     /// flight boundary.
     streamed_layers: Option<magnitude_cost_model::StreamedLayers>,
+    /// Lazily derived and cached MongrelKV [`HydrationTargetContract`] for this
+    /// loaded decoder so hydrated opens do not re-derive `ModelStateLayout`.
+    hydration_contract: RefCell<Option<Result<magnitude_state::mongrelkv::HydrationTargetContract, String>>>,
     /// Single-owner memoized [`magnitude_cost_model::DecodePrice`] step cache
     /// shared across cache valuation, priors, and drafter-yield counterfactuals.
     decode_price_cache: RefCell<Option<DecodePriceCache>>,
@@ -4692,6 +4699,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             measures: None,
             measures_generation: 0,
             streamed_layers: None,
+            hydration_contract: RefCell::new(None),
             decode_price_cache: RefCell::new(None),
             resize_held: ResizeHeld::default(),
             shrink_step: false,

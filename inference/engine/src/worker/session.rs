@@ -424,6 +424,7 @@ impl Session {
             constraint,
             retention,
             output_capacity,
+            mongrel_kv,
         } = admission;
         let invalid = |reason: String| RequestError::InvalidRequest { reason };
         if output_capacity == 0 {
@@ -448,15 +449,20 @@ impl Session {
                 input.prompt_coordinates(),
             )
             .map_err(invalid)?;
-        Ok((
-            WorkerCommand::Admit(AdmitRequest {
-                seed,
-                input,
-                retention,
-                output_capacity,
-            }),
+        let admit_req = AdmitRequest {
+            seed,
+            input,
+            retention,
             output_capacity,
-        ))
+        };
+        let command = match mongrel_kv {
+            Some(payload) => WorkerCommand::AdmitWithMongrelKv {
+                request: admit_req,
+                payload,
+            },
+            None => WorkerCommand::Admit(admit_req),
+        };
+        Ok((command, output_capacity))
     }
 
     fn refuse(&self, id: HostRequestId, error: RequestError) -> Result<(), TransportError> {

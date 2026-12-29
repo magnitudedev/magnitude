@@ -172,6 +172,7 @@ magnitude-service-contracts = { path = "service/contracts" }
 magnitude-service-utils = { path = "service/utils" }
 magnitude-service-models = { path = "service/models" }
 magnitude-family-nemochonk = { path = "engine/families/nemochonk" }
+mongrelkv = { path = "../../mongrelkv/rust" }
 anyhow = "1.0.100"
 async-trait = "0.1.92"
 axum = "0.8.9"

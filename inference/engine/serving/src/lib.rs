@@ -17,6 +17,7 @@ pub mod chat;
 pub mod engine;
 pub mod error;
 mod media;
+pub mod mongrelkv;
 pub mod properties;
 pub mod responses;
 mod sampling;
@@ -50,17 +51,20 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use error::{ApiError, ApiErrorBody, ErrorResponse, ModelUnavailable, ServingError};
 pub use media::MAX_HTTP_BODY_BYTES;
+pub use mongrelkv::MongrelKvRequest;
 pub use source::{
     BoundInvocation, GenerationEvent, GenerationStream, HostChat, LoadProgress, ModelInvocation,
     ModelLoadProgress, ModelLoadStage, ModelLookup, ServedModels,
 };
 
-/// Protocol handler state: the model source, response identities, and shutdown signal.
+/// Protocol handler state: the model source, response identities, MongrelKV
+/// policy, and shutdown signal.
 #[derive(Clone)]
 pub struct Serving {
     models: Arc<dyn ServedModels>,
     next_id: Arc<AtomicU64>,
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    mongrel_kv: Arc<magnitude_engine::mongrelkv::MongrelKvConfig>,
 }
 
 impl Serving {
@@ -69,6 +73,7 @@ impl Serving {
             models,
             next_id: Arc::new(AtomicU64::new(1)),
             shutdown: None,
+            mongrel_kv: Arc::new(magnitude_engine::mongrelkv::MongrelKvConfig::disabled()),
         }
     }
 
@@ -76,6 +81,19 @@ impl Serving {
     pub fn with_shutdown(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
         self.shutdown = Some(shutdown);
         self
+    }
+
+    #[must_use]
+    pub fn with_mongrel_kv(
+        mut self,
+        config: magnitude_engine::mongrelkv::MongrelKvConfig,
+    ) -> Self {
+        self.mongrel_kv = Arc::new(config);
+        self
+    }
+
+    pub fn mongrel_kv(&self) -> &magnitude_engine::mongrelkv::MongrelKvConfig {
+        &self.mongrel_kv
     }
 
     pub(crate) fn next_id(&self, prefix: &str) -> String {

@@ -485,6 +485,8 @@ pub struct GenerationControls {
     /// Tokens the request never selects, in addition to the tokenizer's own.
     pub suppressed_tokens: BTreeSet<magnitude_generation::TokenId>,
     pub prompt_cache: PromptCache,
+    /// Optional verified & integrity-pinned MongrelKV binary page injection payload.
+    pub mongrel_kv: Option<magnitude_generation::VerifiedMongrelKvPayload>,
 }
 
 /// A generation request: the rendered input plus how to generate from it.

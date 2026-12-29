@@ -26,6 +26,7 @@ pub mod generation;
 pub mod host;
 pub mod inputs;
 pub mod invocation;
+pub use magnitude_state::mongrelkv;
 pub mod options;
 pub mod planning;
 pub mod preview;

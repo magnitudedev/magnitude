@@ -3026,6 +3026,7 @@ fn real_gguf_2gpu_load_mesh_domain_measured_topology_and_worker_serving() {
                 constraint: None,
                 retention: PrefixRetention::Transient,
                 output_capacity: 1,
+                mongrel_kv: None,
             })
             .await
             .expect("worker admit (capacity-1) succeeds");
@@ -3076,6 +3077,7 @@ fn real_gguf_2gpu_load_mesh_domain_measured_topology_and_worker_serving() {
                     constraint: None,
                     retention: PrefixRetention::Transient,
                     output_capacity: 4,
+                    mongrel_kv: None,
                 })
                 .await
                 .expect("categorical admit succeeds");
@@ -3115,6 +3117,7 @@ fn real_gguf_2gpu_load_mesh_domain_measured_topology_and_worker_serving() {
                     partition: None,
                 },
                 output_capacity: 1,
+                mongrel_kv: None,
             })
             .await
             .expect("default ordinary chat PrefixRetention::Retain must be admitted transiently");
@@ -3154,6 +3157,7 @@ fn real_gguf_2gpu_load_mesh_domain_measured_topology_and_worker_serving() {
                     constraint: None,
                     retention: PrefixRetention::Transient,
                     output_capacity: 1,
+                    mongrel_kv: None,
                 })
                 .await
                 .expect("cancel test admit succeeds");
@@ -3173,6 +3177,7 @@ fn real_gguf_2gpu_load_mesh_domain_measured_topology_and_worker_serving() {
                 constraint: None,
                 retention: PrefixRetention::Transient,
                 output_capacity: 1,
+                mongrel_kv: None,
             })
             .await
             .expect("post-cancel admit succeeds");
@@ -3218,6 +3223,7 @@ fn real_gguf_2gpu_load_mesh_domain_measured_topology_and_worker_serving() {
                 constraint: None,
                 retention: PrefixRetention::Transient,
                 output_capacity: 4,
+                mongrel_kv: None,
             })
             .await
             .expect("non-linear coordinate admit succeeds");

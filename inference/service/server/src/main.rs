@@ -134,6 +134,27 @@ enum Command {
         /// Evaluation: every load decodes plainly, its drafter left out.
         #[arg(long, hide = true)]
         plain: bool,
+        /// Opt-in directory allowlist for confined MongrelKV page loading (repeatable; disabled when omitted).
+        #[arg(long = "enable-mongrel-kv-dir")]
+        mongrel_kv_dirs: Vec<PathBuf>,
+        /// Allow base64-encoded inline MongrelKV page submission (default: disabled).
+        #[arg(long)]
+        allow_mongrel_kv_inline: bool,
+        /// Shared RFC 2104 HMAC-SHA256 key for verifying MongrelKV page manifests.
+        #[arg(long, env = "MAGNITUDE_MONGREL_KV_HMAC_KEY", hide_env_values = true)]
+        mongrel_kv_hmac_key: Option<String>,
+        /// File containing the shared RFC 2104 HMAC-SHA256 key (preferred over CLI arg).
+        #[arg(long)]
+        mongrel_kv_hmac_key_file: Option<PathBuf>,
+        /// Path to `mindfall_base_fingerprint.json` pinning `vo_basis_sha256` and `is_oscar_rv_folded`.
+        #[arg(long)]
+        mongrel_kv_base_fingerprint: Option<PathBuf>,
+        /// Pin expected `system_prompt_sha256` (requires manifest provenance).
+        #[arg(long)]
+        mongrel_kv_system_prompt_sha256: Option<String>,
+        /// Require a verified companion manifest and combined checksum for every MongrelKV page.
+        #[arg(long)]
+        mongrel_kv_require_manifest: bool,
     },
     Doctor,
     Version {
@@ -268,7 +289,58 @@ async fn run(command: Command) -> anyhow::Result<()> {
             weight_cap,
             context_tokens,
             plain,
+            mongrel_kv_dirs,
+            allow_mongrel_kv_inline,
+            mongrel_kv_hmac_key,
+            mongrel_kv_hmac_key_file,
+            mongrel_kv_base_fingerprint,
+            mongrel_kv_system_prompt_sha256,
+            mongrel_kv_require_manifest,
         } => {
+            let mut mongrel_kv = magnitude_engine::mongrelkv::MongrelKvConfig::disabled();
+            mongrel_kv.allowed_page_dirs = mongrel_kv_dirs;
+            mongrel_kv.allow_inline_pages = allow_mongrel_kv_inline;
+            if mongrel_kv_hmac_key.is_some() && mongrel_kv_hmac_key_file.is_some() {
+                anyhow::bail!("specify either --mongrel-kv-hmac-key or --mongrel-kv-hmac-key-file, not both");
+            }
+            if let Some(key) = mongrel_kv_hmac_key {
+                if key.is_empty() {
+                    anyhow::bail!("--mongrel-kv-hmac-key must not be empty");
+                }
+                mongrel_kv.security_policy.manifest_hmac_key = Some(key.into_bytes());
+            } else if let Some(ref key_path) = mongrel_kv_hmac_key_file {
+                let key = magnitude_engine::mongrelkv::MongrelKvConfig::read_hmac_key_file(
+                    key_path,
+                )
+                .with_context(|| {
+                    format!(
+                        "invalid --mongrel-kv-hmac-key-file at {}",
+                        key_path.display()
+                    )
+                })?;
+                mongrel_kv.security_policy.manifest_hmac_key = Some(key);
+            }
+            if let Some(ref bfp_path) = mongrel_kv_base_fingerprint {
+                mongrel_kv = mongrel_kv
+                    .with_base_fingerprint_file(bfp_path)
+                    .with_context(|| {
+                        format!(
+                            "invalid --mongrel-kv-base-fingerprint at {}",
+                            bfp_path.display()
+                        )
+                    })?;
+            }
+            if let Some(sys_sha) = mongrel_kv_system_prompt_sha256 {
+                mongrel_kv.security_policy.expected_system_prompt_sha256 = Some(sys_sha);
+                mongrel_kv.security_policy.require_system_prompt_sha256 = true;
+            }
+            if mongrel_kv_require_manifest {
+                mongrel_kv.security_policy.require_manifest = true;
+                mongrel_kv.security_policy.require_checksum = true;
+            }
+            mongrel_kv
+                .validate_startup_policy()
+                .context("invalid MongrelKV startup configuration")?;
             magnitude_service_utils::owner::spawn("the allocator's release of free memory", allocator::release_free_memory());
             let bounds = LoadBounds { weight_bound: weight_cap.map(magnitude_executor::WeightBound::Cap), context_tokens, plain };
             let installation = installation::Installation::load(&installation)
@@ -363,8 +435,9 @@ async fn run(command: Command) -> anyhow::Result<()> {
             if let Some(auth_token) = auth_token {
                 state = state.with_authorization(auth_token);
             }
-            let serving =
-                magnitude_serving::Serving::new(Arc::new(runtime.clone())).with_shutdown(shutdown_rx);
+            let serving = magnitude_serving::Serving::new(Arc::new(runtime.clone()))
+                .with_shutdown(shutdown_rx)
+                .with_mongrel_kv(mongrel_kv);
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
                 .with_context(|| format!("failed to bind {bind}"))?;

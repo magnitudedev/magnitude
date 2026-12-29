@@ -103,11 +103,32 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// ([`ResumeState::forkable_at`]).
     pub fn open_state_at(
         &mut self,
-        mut unchained: Unchained<'_>,
+        unchained: Unchained<'_>,
         request: RequestId,
         from: Option<(&ResumeState, usize)>,
         rows: u64,
     ) -> Result<Vec<Operation>, DomainError> {
+        let (_position, encodes) =
+            self.open_state_with_mongrelkv(unchained, request, from, rows, None)?;
+        Ok(encodes)
+    }
+
+    /// Open `request` resident and optionally hydrate a verified MongrelKV page
+    /// (`MKKV` v1/v2, `MHSP` v1/v2, or `CHSP` v1/v2) atomically into the live target
+    /// [`StateStore`] before returning `(resident_position, encodes)`.
+    ///
+    /// When `mongrel_kv` is `None`, incurs zero MongrelKV overhead and behaves identically
+    /// to [`Self::open_state_at`]. When `Some`, performs worker-side TOCTOU re-verification,
+    /// architecture/geometry/RoPE validation, and two-phase slab/bank hydration before
+    /// publishing resident state; any error rolls back cleanly without mutating live slabs.
+    pub fn open_state_with_mongrelkv(
+        &mut self,
+        mut unchained: Unchained<'_>,
+        request: RequestId,
+        from: Option<(&ResumeState, usize)>,
+        rows: u64,
+        mongrel_kv: Option<&magnitude_state::mongrelkv::VerifiedMongrelKvPayload>,
+    ) -> Result<(usize, Vec<Operation>), DomainError> {
         let entry = self.requests.get(&request).expect("invariant violated: an opened request has no installed input");
         assert!(
             matches!(entry.residency, RequestResidency::Dormant),
@@ -120,6 +141,40 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             "invariant violated: request {} resumes at row {resumes}, past the {rows} rows it opens with",
             request.0
         );
+        // Validate MongrelKV pos_offset & decoupled continuation-token bounds up front before
+        // reserving. Continuation prompt tokens run at `[hydrated_end, hydrated_end + suffix_len)`
+        // without requiring `hydrated_end < input.tokens().len()` or dummy placeholder tokens.
+        let mut open_rows = rows;
+        if let Some(payload) = mongrel_kv {
+            payload
+                .verify_pinned_integrity()
+                .map_err(|e| DomainError::Input(e.to_string()))?;
+            let pos_offset = payload.pos_offset as usize;
+            let input_len = entry.input.tokens().len();
+            if input_len <= pos_offset {
+                return Err(DomainError::Input(format!(
+                    "MongrelKV pos_offset={pos_offset} leaves no continuation token within prompt length {input_len}"
+                )));
+            }
+            if payload.pos_offset > 0 && resumes != u64::from(payload.pos_offset) {
+                return Err(DomainError::Input(format!(
+                    "MongrelKV pos_offset={} requires a matching warmed prefix at position {} (got {resumes})",
+                    payload.pos_offset, payload.pos_offset
+                )));
+            }
+            let total_prompt_end = (input_len as u64)
+                .checked_add(u64::from(payload.n_tokens))
+                .ok_or_else(|| {
+                    DomainError::Input("MongrelKV n_tokens + prompt length overflow".into())
+                })?;
+            let context_limit = self.execution.resources().target_state().context_rows as u64;
+            if total_prompt_end > context_limit {
+                return Err(DomainError::Input(format!(
+                    "MongrelKV hydrated span + continuation prompt ({total_prompt_end}) exceeds context capacity ({context_limit})"
+                )));
+            }
+            open_rows = open_rows.max(total_prompt_end);
+        }
         let needs_vision = !entry.images.is_empty();
         // Conclude any queued speculative successor before reserving or
         // reclaiming memory: `open_state_at` holds `Unchained<'_>` (no active
@@ -134,7 +189,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if self.head_component.idle_taken() {
             self.reclaim_taken_optional(OptionalComponent::Drafter);
         }
-        let reserved = crate::memory::ledger::RequestRows::of(&self.execution).opening(rows);
+        let reserved = crate::memory::ledger::RequestRows::of(&self.execution).opening(open_rows);
         let changes = self.resources.ledgers().changes().clone();
         let encodes = if let Some((state, resume_pos)) = from {
             // Resuming from a cached prefix: `0..resume_pos` KV slabs are
@@ -224,6 +279,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     image_features,
                     verifying: false,
                     publishing: false,
+                    hydrated_shift: 0,
                 });
                 self.settle_state_slabs();
                 self.restore_kept_reserves(&claiming);
@@ -297,6 +353,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     image_features,
                     verifying: false,
                     publishing: false,
+                    hydrated_shift: 0,
                 });
             });
             encodes
@@ -311,11 +368,115 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             });
             return Err(error);
         }
+        // Two-phase atomic MongrelKV hydration into the resident target StateStore.
+        let resident_position = if let Some(payload) = mongrel_kv {
+            // Reuse the cached decoder `HydrationTargetContract` instead of re-deriving
+            // `ModelStateLayout` on every hydrated open.
+            let contract = {
+                let mut cache = self.hydration_contract.borrow_mut();
+                if cache.is_none() {
+                    let derived = magnitude_state::ModelStateLayout::derive(
+                        &self.definition.decoder,
+                        &[],
+                        magnitude_state::KvCodec::Dense,
+                        0,
+                    )
+                    .and_then(|l| {
+                        magnitude_state::mongrelkv::HydrationTargetContract::from_decoder(
+                            &self.definition.decoder,
+                            &l,
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                    *cache = Some(derived);
+                }
+                cache
+                    .as_ref()
+                    .expect("initialized above")
+                    .clone()
+                    .map_err(DomainError::Input)
+            };
+            let hydrated_res = contract.and_then(|contract| {
+                let entry = self
+                    .requests
+                    .get_mut(&request)
+                    .expect("request resident");
+                let RequestResidency::Resident(resident) = &mut entry.residency else {
+                    unreachable!("request just opened resident");
+                };
+                let base_state = resident
+                    .target
+                    .take()
+                    .expect("target state present on fresh open");
+                match self.target_store.hydrate_mongrelkv(
+                    &mut unchained.bindings().target,
+                    base_state,
+                    payload,
+                    &contract,
+                ) {
+                    Ok(hydrated) => {
+                        let new_pos = hydrated.state.position();
+                        let pos_offset = payload.pos_offset as usize;
+                        let n_tokens = payload.n_tokens as usize;
+                        let mut token_history = Vec::with_capacity(new_pos);
+                        if pos_offset > 0 {
+                            let warmed = entry.input.tokens().get(..pos_offset).ok_or_else(|| {
+                                DomainError::Input(format!(
+                                    "MongrelKV pos_offset {pos_offset} exceeds prepared input token count {}",
+                                    entry.input.tokens().len()
+                                ))
+                            })?;
+                            token_history.extend_from_slice(warmed);
+                        }
+                        if let Some(ref mhsp_tokens) = hydrated.report.prefix_tokens {
+                            if mhsp_tokens.len() == n_tokens {
+                                token_history
+                                    .extend(mhsp_tokens.iter().copied().map(crate::TokenId));
+                            } else {
+                                token_history.resize(new_pos, crate::TokenId(0));
+                            }
+                        } else {
+                            token_history.resize(new_pos, crate::TokenId(0));
+                        }
+                        resident.target = Some(hydrated.state);
+                        resident.claim.grow(new_pos as u64);
+                        resident.tokens = input::TokenHistory::starting(&token_history);
+                        resident.boundary = None;
+                        resident.hydrated_shift = n_tokens;
+                        Ok(new_pos)
+                    }
+                    Err(error) => Err(DomainError::Input(error.to_string())),
+                }
+            });
+            match hydrated_res {
+                Ok(new_pos) => {
+                    self.settle_state_slabs();
+                    new_pos
+                }
+                Err(error) => {
+                    // Roll back residency cleanly so no leaked slabs or reservation survive.
+                    self.change_state(|this, _| {
+                        this.requests
+                            .get_mut(&request)
+                            .expect("request checked above")
+                            .residency = RequestResidency::Dormant;
+                        this.idle_kept();
+                    });
+                    return Err(error);
+                }
+            }
+        } else {
+            self.requests
+                .get(&request)
+                .and_then(RequestEntry::resident)
+                .and_then(|r| r.target.as_ref())
+                .map_or(0, SequenceState::position)
+        };
         self.activate_components();
         if encodes.is_empty() {
             self.idle_optional();
         }
-        Ok(encodes)
+        Ok((resident_position, encodes))
     }
 
     /// A test's open of `request` about to write the load's served context:

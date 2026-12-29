@@ -49,15 +49,37 @@ pub fn of_closure_excluding_paths(package: &str, excluded_subpaths: &[&str]) -> 
         .map(|subpath| workspace.root.join(subpath))
         .collect();
     let mut digest = Sha256::new();
-    let mut files = Vec::new();
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
     for locked in workspace.closure(package) {
         match locked.source.as_deref() {
             None => {
                 let directory = &workspace.members[&locked.name].directory;
+                let mut pkg_files = Vec::new();
                 let mut watches = Vec::new();
-                walk(directory, &excluded_dirs, &mut files, &mut watches);
+                walk(directory, &excluded_dirs, &mut pkg_files, &mut watches);
                 for path in watches {
                     println!("cargo:rerun-if-changed={}", path.display());
+                }
+                for file in pkg_files {
+                    // The path with '/' separators on every host, so Windows derives the same identity.
+                    // Workspace members use workspace-root-relative paths; external path dependencies
+                    // use a portable `external/<name>/...` key independent of sibling checkout location.
+                    let key = if let Ok(rel) = file.strip_prefix(&workspace.root) {
+                        rel.components()
+                            .map(|c| c.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    } else {
+                        let rel = file
+                            .strip_prefix(directory)
+                            .expect("an external path dependency source lies under its package directory")
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        format!("external/{}/{rel}", locked.name)
+                    };
+                    files.push((key, file));
                 }
             }
             // A registry or git package is fixed by its name, version and source.
@@ -74,17 +96,9 @@ pub fn of_closure_excluding_paths(package: &str, excluded_subpaths: &[&str]) -> 
     println!("cargo:rerun-if-changed={}", workspace.root.join("Cargo.lock").display());
     let manifest = workspace.root.join("Cargo.toml");
     println!("cargo:rerun-if-changed={}", manifest.display());
-    files.push(manifest);
-    files.sort();
-    for file in files {
-        // The path with '/' separators on every host, so Windows derives the same identity.
-        let relative = file
-            .strip_prefix(&workspace.root)
-            .expect("a source lies under the workspace root")
-            .components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
+    files.push(("Cargo.toml".to_owned(), manifest));
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (relative, file) in files {
         digest.update(relative.as_bytes());
         digest.update([0]);
         digest.update(std::fs::read(&file).unwrap_or_else(|error| panic!("reading {}: {error}", file.display())));
@@ -256,27 +270,71 @@ impl Workspace {
             .unwrap_or_else(|error| panic!("running cargo metadata: {error}"));
         assert!(output.status.success(), "cargo metadata failed: {}", String::from_utf8_lossy(&output.stderr));
         let metadata: Value = serde_json::from_slice(&output.stdout).expect("cargo metadata prints JSON");
-        let members = list(&metadata["packages"])
-            .iter()
-            .map(|package| {
-                let directory = Path::new(text(&package["manifest_path"]))
-                    .parent()
-                    .expect("a manifest lies in its package directory")
-                    .to_owned();
-                let builds = list(&package["dependencies"])
-                    .iter()
-                    .filter(|dependency| dependency["kind"].as_str() != Some("dev"))
-                    .filter(|dependency| {
-                        dependency["kind"].as_str() == Some("build")
-                            || dependency["target"]
-                                .as_str()
-                                .is_none_or(|platform| target.selects(platform))
-                    })
-                    .map(|dependency| text(&dependency["name"]).to_owned())
-                    .collect();
-                (text(&package["name"]).to_owned(), Member { directory, builds })
-            })
-            .collect();
+        let parse_package = |package: &Value| -> (String, Member, Vec<PathBuf>) {
+            let directory = Path::new(text(&package["manifest_path"]))
+                .parent()
+                .expect("a manifest lies in its package directory")
+                .to_owned();
+            let mut builds = BTreeSet::new();
+            let mut external_paths = Vec::new();
+            for dependency in list(&package["dependencies"]) {
+                if dependency["kind"].as_str() == Some("dev") {
+                    continue;
+                }
+                let selected = dependency["kind"].as_str() == Some("build")
+                    || dependency["target"]
+                        .as_str()
+                        .is_none_or(|platform| target.selects(platform));
+                if selected {
+                    builds.insert(text(&dependency["name"]).to_owned());
+                    if let Some(dep_path) = dependency["path"].as_str() {
+                        external_paths.push(PathBuf::from(dep_path));
+                    }
+                }
+            }
+            (
+                text(&package["name"]).to_owned(),
+                Member { directory, builds },
+                external_paths,
+            )
+        };
+        let mut members = BTreeMap::new();
+        let mut pending_paths = Vec::new();
+        for package in list(&metadata["packages"]) {
+            let (name, member, ext) = parse_package(package);
+            members.insert(name, member);
+            pending_paths.extend(ext);
+        }
+        let mut seen_dirs: BTreeSet<PathBuf> =
+            members.values().map(|m| m.directory.clone()).collect();
+        while let Some(dep_dir) = pending_paths.pop() {
+            if !seen_dirs.insert(dep_dir.clone()) {
+                continue;
+            }
+            let dep_manifest = dep_dir.join("Cargo.toml");
+            if !dep_manifest.is_file() {
+                continue;
+            }
+            let dep_out = Command::new(variable("CARGO"))
+                .args(["metadata", "--format-version", "1", "--no-deps", "--offline", "--manifest-path"])
+                .arg(&dep_manifest)
+                .output()
+                .unwrap_or_else(|error| panic!("running cargo metadata for {}: {error}", dep_manifest.display()));
+            assert!(
+                dep_out.status.success(),
+                "cargo metadata for {} failed: {}",
+                dep_manifest.display(),
+                String::from_utf8_lossy(&dep_out.stderr)
+            );
+            let dep_meta: Value =
+                serde_json::from_slice(&dep_out.stdout).expect("cargo metadata prints JSON");
+            for package in list(&dep_meta["packages"]) {
+                let (name, member, ext) = parse_package(package);
+                seen_dirs.insert(member.directory.clone());
+                members.entry(name).or_insert(member);
+                pending_paths.extend(ext);
+            }
+        }
         let root = PathBuf::from(text(&metadata["workspace_root"]));
         let locked = read_lock(&root.join("Cargo.lock"));
         Self { root, members, locked }

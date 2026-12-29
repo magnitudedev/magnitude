@@ -56,6 +56,7 @@ struct Options {
     kernel_cache: Option<PathBuf>,
     tuning: TuningSettings,
     tuning_trace: Option<PathBuf>,
+    mongrel_kv: magnitude_engine::mongrelkv::MongrelKvConfig,
 }
 
 const USAGE: &str = "magnitude-engine --model TARGET.gguf [--projector PROJECTOR.gguf | --no-projector] \
@@ -63,7 +64,9 @@ const USAGE: &str = "magnitude-engine --model TARGET.gguf [--projector PROJECTOR
 [--output-capacity N] [--prefill-tokens N] [--method auto|plain|mtp|dflash|dspark|dflash2|lilicorr] [--mtp-proposals N] [--draft-budget JSON|adaptive] \
 [--kv-codec dense|affine-k8v4] [--numerical-profile JSON_FILE] [--lookahead on|off] [--weight-cap BYTES | --device-room BYTES] [--telemetry URL] \
 [--device auto|metal|cuda|vulkan|cpu|SELECTOR] [--cache-dir DIR] \
-[--tuning-budget SECONDS] [--fresh-tuning] [--tuning-trace FILE]";
+[--tuning-budget SECONDS] [--fresh-tuning] [--tuning-trace FILE] \
+[--enable-mongrel-kv-dir DIR]... [--allow-mongrel-kv-inline] [--mongrel-kv-hmac-key KEY] \
+[--mongrel-kv-base-fingerprint PATH] [--mongrel-kv-system-prompt-sha256 HEX] [--mongrel-kv-require-manifest]";
 
 /// The load's one weight bound, `given`: `--weight-cap` and `--device-room`
 /// bound the weights in ways of their own, so a load takes one of them.
@@ -123,6 +126,12 @@ fn parse() -> Result<Options, String> {
     let mut kernel_cache = None;
     let mut tuning = TuningSettings::STANDARD;
     let mut tuning_trace = None;
+    let mut mongrel_kv = magnitude_engine::mongrelkv::MongrelKvConfig::disabled();
+    if let Ok(key) = std::env::var("MAGNITUDE_MONGREL_KV_HMAC_KEY") {
+        if !key.is_empty() {
+            mongrel_kv.security_policy.manifest_hmac_key = Some(key.into_bytes());
+        }
+    }
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -179,6 +188,52 @@ fn parse() -> Result<Options, String> {
             }
             "--fresh-tuning" => tuning.fresh = true,
             "--tuning-trace" => tuning_trace = Some(PathBuf::from(value(&flag, &mut args)?)),
+            "--enable-mongrel-kv-dir" => {
+                mongrel_kv
+                    .allowed_page_dirs
+                    .push(PathBuf::from(value(&flag, &mut args)?));
+            }
+            "--allow-mongrel-kv-inline" => mongrel_kv.allow_inline_pages = true,
+            "--mongrel-kv-hmac-key" => {
+                if mongrel_kv.security_policy.manifest_hmac_key.is_some() {
+                    return Err(
+                        "specify either --mongrel-kv-hmac-key or --mongrel-kv-hmac-key-file once, not both"
+                            .into(),
+                    );
+                }
+                let key = value(&flag, &mut args)?;
+                if key.is_empty() {
+                    return Err("--mongrel-kv-hmac-key must not be empty".into());
+                }
+                mongrel_kv.security_policy.manifest_hmac_key = Some(key.into_bytes());
+            }
+            "--mongrel-kv-hmac-key-file" => {
+                if mongrel_kv.security_policy.manifest_hmac_key.is_some() {
+                    return Err(
+                        "specify either --mongrel-kv-hmac-key or --mongrel-kv-hmac-key-file once, not both"
+                            .into(),
+                    );
+                }
+                let path = PathBuf::from(value(&flag, &mut args)?);
+                let key = magnitude_engine::mongrelkv::MongrelKvConfig::read_hmac_key_file(&path)
+                    .map_err(|e| e.to_string())?;
+                mongrel_kv.security_policy.manifest_hmac_key = Some(key);
+            }
+            "--mongrel-kv-base-fingerprint" => {
+                let path = PathBuf::from(value(&flag, &mut args)?);
+                mongrel_kv = mongrel_kv
+                    .with_base_fingerprint_file(&path)
+                    .map_err(|e| format!("--mongrel-kv-base-fingerprint: {e}"))?;
+            }
+            "--mongrel-kv-system-prompt-sha256" => {
+                let digest = value(&flag, &mut args)?;
+                mongrel_kv.security_policy.expected_system_prompt_sha256 = Some(digest);
+                mongrel_kv.security_policy.require_system_prompt_sha256 = true;
+            }
+            "--mongrel-kv-require-manifest" => {
+                mongrel_kv.security_policy.require_manifest = true;
+                mongrel_kv.security_policy.require_checksum = true;
+            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -199,6 +254,9 @@ fn parse() -> Result<Options, String> {
     if context_tokens == Some(0) || output_capacity == 0 || prefill_tokens == Some(0) {
         return Err("context, output capacity, and prefill tokens must be positive".into());
     }
+    mongrel_kv
+        .validate_startup_policy()
+        .map_err(|e| e.to_string())?;
     Ok(Options {
         target_shards,
         projector,
@@ -221,6 +279,7 @@ fn parse() -> Result<Options, String> {
         kernel_cache,
         tuning,
         tuning_trace,
+        mongrel_kv,
     })
 }
 
@@ -471,7 +530,8 @@ fn run() -> Result<(), String> {
             output_capacity: options.output_capacity,
             max_output_bytes: 8 << 20,
         },
-    }));
+    }))
+    .with_mongrel_kv(options.mongrel_kv);
     let app = Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))

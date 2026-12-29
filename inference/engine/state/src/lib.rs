@@ -9,6 +9,7 @@ mod codec;
 mod domain;
 mod layout;
 mod mesh;
+pub mod mongrelkv;
 
 pub use advance::{
     CodecConversionStep, OwnedAdvanceBindings, OwnedAdvanceResolution, OwnedChainAdvance,

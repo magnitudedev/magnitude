@@ -568,6 +568,9 @@ struct Record {
     preemption_debt: u32,
     /// Prefix-cache participation; `None` when the request is transient.
     prefix: Option<PrefixParticipation>,
+    /// Optional verified MongrelKV binary page injection payload hydrated atomically
+    /// when the request opens residency.
+    mongrel_kv: Option<magnitude_state::mongrelkv::VerifiedMongrelKvPayload>,
     /// The host's stream and its publication state; `None` once the host
     /// released the request or its terminal outcome was delivered.
     publication: Option<ActivePublication>,
@@ -1856,12 +1859,32 @@ impl<F: ProgramFamily> Owner<F> {
         output_capacity: usize,
         now: u64,
     ) -> Result<(RequestId, PublicationReceiver), AdmissionError> {
+        self.admit_with_mongrelkv(generation, input, retention, output_capacity, now, None)
+    }
+
+    /// Logical admission with an optional verified MongrelKV page injection payload.
+    pub fn admit_with_mongrelkv(
+        &mut self,
+        generation: Generation,
+        input: PreparedModelInput,
+        retention: PrefixRetention,
+        output_capacity: usize,
+        now: u64,
+        mongrel_kv: Option<magnitude_state::mongrelkv::VerifiedMongrelKvPayload>,
+    ) -> Result<(RequestId, PublicationReceiver), AdmissionError> {
         let members = match &mut self.pipeline {
             Pipeline::InFlight(round, _) => Some(&mut round.members),
             Pipeline::Idle(_) => None,
         };
-        self.service
-            .admit(generation, input, retention, output_capacity, now, members)
+        self.service.admit(
+            generation,
+            input,
+            retention,
+            output_capacity,
+            now,
+            members,
+            mongrel_kv,
+        )
     }
 
     /// Stop a live request through its ordered stream. Work in flight still
@@ -2139,6 +2162,7 @@ impl<F: ProgramFamily> Service<F> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit(
         &mut self,
         mut generation: Generation,
@@ -2147,6 +2171,7 @@ impl<F: ProgramFamily> Service<F> {
         output_capacity: usize,
         now: u64,
         members: Option<&mut BTreeMap<RequestId, Member>>,
+        mongrel_kv: Option<magnitude_state::mongrelkv::VerifiedMongrelKvPayload>,
     ) -> Result<(RequestId, PublicationReceiver), AdmissionError> {
         self.time(now).map_err(AdmissionError::Refused)?;
         self.domain.stop_expert_rehome();
@@ -2162,13 +2187,22 @@ impl<F: ProgramFamily> Service<F> {
                 cache_points,
                 user_branch,
                 partition,
-            } => (
-                PrefixReuse::Reusable {
-                    partition: partition.map(Arc::from),
-                },
-                cache_points,
-                user_branch,
-            ),
+            } => {
+                // Defense-in-depth (spec/SECURITY.md §5): escape any standard request's
+                // partition starting with "mongrelkv:", while MongrelKV requests pin their
+                // unforgeable cryptographic isolation salt.
+                let safe_partition = match &mongrel_kv {
+                    Some(payload) => Some(payload.isolation_salt.clone()),
+                    None => magnitude_state::mongrelkv::sanitize_standard_cache_salt(partition),
+                };
+                (
+                    PrefixReuse::Reusable {
+                        partition: safe_partition.map(Arc::from),
+                    },
+                    cache_points,
+                    user_branch,
+                )
+            }
         };
         let prefix_cache = matches!(reuse, PrefixReuse::Reusable { .. });
         if let Some(point) = user_branch {
@@ -2240,6 +2274,7 @@ impl<F: ProgramFamily> Service<F> {
                     error: None,
                     preemption_debt: 0,
                     prefix,
+                    mongrel_kv,
                     publication: Some(ActivePublication::new(sender, output_capacity)),
                     retirement: receiver.retirement(),
                 },
@@ -3873,7 +3908,12 @@ impl<F: ProgramFamily> Service<F> {
         // (`ExecutorDomain::open_state`), so no prompt row waits on memory.
         // Later rows are reserved ahead at its steps' boundaries
         // (`ExecutorDomain::provision`).
-        let rows = generation.resume_bound() as u64;
+        let rows = (generation.resume_bound() as u64).saturating_add(
+            record
+                .mongrel_kv
+                .as_ref()
+                .map_or(0, |payload| u64::from(payload.n_tokens)),
+        );
         // Short of memory, it is relieved as any claim is ([`relieve`]),
         // taking cache alone, its prefix looked up afresh at each try, as an
         // eviction may drop it. While another request's chain is under way
@@ -3888,12 +3928,13 @@ impl<F: ProgramFamily> Service<F> {
         let _opening_guard = OpeningPrefixGuard {
             pinned: std::rc::Rc::clone(&self.pinned_prefixes),
         };
+        let mongrel_kv = record.mongrel_kv.clone();
         let open = |this: &mut Self, bindings: &mut StateBindings| {
                 let Some(unchained) = this.domain.unchained(bindings) else {
                     this.pinned_prefixes.borrow_mut().opening = None;
                     return Ok(Ok(None));
                 };
-                let matched = match prefix {
+                let mut matched = match prefix {
                     true => this
                         .prefix_cache
                         .borrow_mut()
@@ -3911,6 +3952,56 @@ impl<F: ProgramFamily> Service<F> {
                         }),
                     false => None,
                 };
+                // Determine whether MongrelKV hydration is needed or already satisfied by an
+                // isolated prefix-cache hit covering `[0, pos_offset + n_tokens)`.
+                let mut inject_payload: Option<&magnitude_state::mongrelkv::VerifiedMongrelKvPayload> =
+                    None;
+                if let Some(ref payload) = mongrel_kv {
+                    let target_end = (payload.pos_offset as usize)
+                        .saturating_add(payload.n_tokens as usize);
+                    let already_covered = matched
+                        .as_ref()
+                        .is_some_and(|(opened, _)| opened.position >= target_end);
+                    if !already_covered {
+                        // When `pos_offset > 0`, `[0, pos_offset)` may reuse a standard warmed
+                        // system-prompt prefix before appending the isolated MongrelKV page
+                        // (spec/SECURITY.md §5).
+                        if payload.pos_offset > 0
+                            && matched
+                                .as_ref()
+                                .is_none_or(|(opened, _)| opened.position != payload.pos_offset as usize)
+                        {
+                            let std_path = PrefixPath::new(
+                                None,
+                                generation.prompt(),
+                                generation.generated(),
+                                generation.layout(),
+                                generation.coordinates(),
+                                generation.method_choice(),
+                            );
+                            let warmed = this
+                                .prefix_cache
+                                .borrow_mut()
+                                .lookup(std_path, (payload.pos_offset as usize).saturating_add(1))
+                                .map_err(invariant("prefix cache"))?
+                                .filter(|hit| hit.position() == payload.pos_offset as usize)
+                                .map(|hit| {
+                                    (
+                                        OpenedPrefix {
+                                            id: hit.id(),
+                                            position: hit.position(),
+                                            method: hit.method().clone(),
+                                        },
+                                        std::rc::Rc::clone(hit.state()),
+                                    )
+                                });
+                            matched = warmed;
+                        } else if payload.pos_offset == 0 {
+                            matched = None;
+                        }
+                        inject_payload = Some(payload);
+                    }
+                }
                 this.sync_pinned_prefixes(None);
                 {
                     let mut pinned = this.pinned_prefixes.borrow_mut();
@@ -3922,9 +4013,17 @@ impl<F: ProgramFamily> Service<F> {
                 let from = matched
                     .as_ref()
                     .map(|(opened, state)| (state.as_ref(), opened.position));
-                let opened = this.domain.open_state_at(unchained, id, from, rows);
+                let opened = this.domain.open_state_with_mongrelkv(
+                    unchained,
+                    id,
+                    from,
+                    rows,
+                    inject_payload,
+                );
                 let opened_prefix = matched.map(|(opened, _)| opened);
-                Ok(opened.map(|encodes| Some((opened_prefix, encodes))))
+                Ok(opened.map(|(resident_pos, encodes)| {
+                    Some((opened_prefix, resident_pos, inject_payload.is_some(), encodes))
+                }))
             };
         let first = open(self, bindings).map_err(fatal)?;
         // Protect the idle drafter only when this request actually uses
@@ -3973,7 +4072,7 @@ impl<F: ProgramFamily> Service<F> {
                 .map_err(fatal)?;
         }
         generation.observe_drafter_yielded(self.domain.drafter_is_runtime_yielded());
-        let (opened_prefix, encodes) = match relieved.current {
+        let (opened_prefix, resident_pos, hydrated_mongrelkv, encodes) = match relieved.current {
             Ok(Some(opened)) => opened,
             Ok(None) => return Ok(Residency::Waiting(generation, Wait { at: self.epoch, on: WaitsOn::Chain })),
             // New work waits for memory a change of ours will free.
@@ -3999,9 +4098,17 @@ impl<F: ProgramFamily> Service<F> {
                 return Ok(Residency::Failed(generation));
             }
         };
-        let resumed = match &opened_prefix {
-            Some(prefix) => generation.resume_at(Some((prefix.position, &prefix.method))),
-            None => generation.resume_at(None),
+        let resumed = if hydrated_mongrelkv {
+            let shift = record
+                .mongrel_kv
+                .as_ref()
+                .map_or(0, |payload| payload.n_tokens as usize);
+            generation.resume_hydrated(resident_pos, shift)
+        } else {
+            match &opened_prefix {
+                Some(prefix) => generation.resume_at(Some((prefix.position, &prefix.method))),
+                None => generation.resume_at(None),
+            }
         };
         if let Err(error) = resumed {
             return match self.domain.release_state(&[id]) {
@@ -4017,7 +4124,7 @@ impl<F: ProgramFamily> Service<F> {
         // The table rows of the tokens the host knows it will feed, its path
         // from where its state resumes, are prefetched ahead of their steps.
         let position = generation.resident_position();
-        let path = generation.prompt().iter().chain(generation.generated()).skip(position).copied().collect::<Vec<_>>();
+        let path = generation.remaining_tokens_from(position);
         if let Err(error) = self.domain.prefetch_prompt(id, position, &path) {
             return Err(fatal(invariant("stored table prefetch")(error)));
         }
@@ -9504,6 +9611,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 1,
                 0,
                 None,
+                None,
             )
             .expect("admit follow-up turn");
         let request = service.requests.remove(&turn_id).expect("request admitted");
@@ -9690,6 +9798,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 1,
                 0,
                 None,
+                None,
             )
             .expect("admit follow-up");
         let request = service.requests.remove(&turn_id).expect("request admitted");
@@ -9871,6 +9980,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 },
                 1,
                 0,
+                None,
                 None,
             )
             .expect("admit follow-up");
@@ -11998,6 +12108,7 @@ mod front_rows_tests {
         Record {
             waiting_since: 0, solo_memory_wait_since: None, service_ns: 0, clock: RequestClock::Waiting, error: None, preemption_debt: 0,
             prefix: None,
+            mongrel_kv: None,
             retirement: PublicationQueue::bounded(1, |_| {}).unwrap().1.retirement(),
             publication: None,
         }

@@ -2879,6 +2879,68 @@ mod tests {
         plan_periodic_checkpoints(&mut branches, with_media.path(), 0, 2048, |_| false);
         assert_eq!(branches, BTreeSet::from([4096]));
     }
+
+    #[test]
+    fn mongrelkv_prefix_cache_isolation_blocks_standard_and_spoofed_salt_hits() {
+        let mut cache: PrefixCache<Rows> = PrefixCache::new(PrefixCacheCapacity {
+            max_entries: 16,
+            workload_state_bytes: u64::MAX,
+        });
+        let prompt = text(256, "shared-prompt");
+        let salt_tenant_a: Arc<str> = Arc::from(
+            "mongrelkv:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        let salt_tenant_b: Arc<str> = Arc::from(
+            "mongrelkv:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        );
+        let escaped_spoof: Arc<str> = Arc::from(
+            magnitude_state::mongrelkv::sanitize_standard_cache_salt(Some(
+                salt_tenant_a.to_string(),
+            ))
+            .unwrap(),
+        );
+        assert!(escaped_spoof.starts_with("standard:mongrelkv:"));
+
+        assert!(
+            cache
+                .retain(
+                    prompt.within(&salt_tenant_a),
+                    128,
+                    CachePoint::Branch,
+                    rows(0..128),
+                    MethodCheckpoint::Plain,
+                )
+                .unwrap()
+                .inserted()
+        );
+
+        // 1. Same tenant/page salt hits cleanly.
+        let hit = cache
+            .lookup(prompt.within(&salt_tenant_a), 256)
+            .unwrap()
+            .expect("identical MongrelKV isolation salt must hit");
+        assert_eq!(hit.position(), 128);
+
+        // 2. Standard unpartitioned request MUST NOT hit MongrelKV-isolated blocks.
+        assert!(cache.lookup(prompt.path(), 256).unwrap().is_none());
+
+        // 3. Standard caller trying to spoof `mongrelkv:<sha256>` (escaped to `standard:...`)
+        //    MUST NOT hit MongrelKV-isolated blocks.
+        assert!(
+            cache
+                .lookup(prompt.within(&escaped_spoof), 256)
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. Different tenant/page salt MUST NOT hit tenant A's blocks.
+        assert!(
+            cache
+                .lookup(prompt.within(&salt_tenant_b), 256)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[cfg(test)]

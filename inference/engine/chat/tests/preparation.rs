@@ -126,6 +126,7 @@ fn controls(sampling: SamplingControls) -> GenerationControls {
         reasoning_budget: None,
         suppressed_tokens: BTreeSet::new(),
         prompt_cache: PromptCache::Allowed { partition: None },
+        mongrel_kv: None,
     }
 }
 

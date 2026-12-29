@@ -37,6 +37,7 @@ pub use magnitude_executor::{
     Demand, FeatureReader, FeatureRef, FrontGrant, LaunchDuration, Operation, Priming, RequestId, Sampling,
     SelectSpec, Shaping, TokenId, WorkKind,
 };
+pub use magnitude_executor::mongrelkv::VerifiedMongrelKvPayload;
 use magnitude_executor::{AheadVerdict, ChainEntry, Guess, GuessKind, PhysicalDecision, Rows, StreamedVerifyPrior, TwoRowDecode};
 pub use method::{
     CheckpointCompatibility, DevicePriming, DraftCheckpoint, FrontEntry, Method, MethodCheckpoint,
@@ -378,6 +379,10 @@ pub struct Generation {
     resident_position: usize,
     accepted_position: usize,
     reconciliation_target: usize,
+    /// Logical token-position shift introduced by a hydrated MongrelKV binary
+    /// prefix (`0` on standard requests). Continuation prompt tokens `self.prompt`
+    /// sit at logical positions `[hydrated_shift, hydrated_shift + self.prompt.len())`.
+    hydrated_shift: usize,
     resident: bool,
     prefix_reuse: PrefixReuse,
     /// Planned intermediate prompt retention boundaries (`cache_points` and
@@ -493,6 +498,7 @@ impl Generation {
             resident_position: 0,
             accepted_position: 0,
             reconciliation_target: 0,
+            hydrated_shift: 0,
             resident: false,
             prefix_reuse: PrefixReuse::Reusable { partition: None },
             prefix_stops: BTreeSet::new(),
@@ -512,6 +518,46 @@ impl Generation {
     }
     pub fn prompt(&self) -> &[TokenId] {
         &self.prompt
+    }
+    /// Logical end of the prompt including any hydrated MongrelKV prefix shift.
+    pub fn prompt_end(&self) -> usize {
+        self.prompt.len().saturating_add(self.hydrated_shift)
+    }
+    fn prompt_token(&self, position: usize) -> TokenId {
+        self.prompt[position - self.hydrated_shift]
+    }
+    fn prompt_slice(&self, start: usize, end: usize) -> &[TokenId] {
+        &self.prompt[start - self.hydrated_shift..end - self.hydrated_shift]
+    }
+    fn prompt_chunk_end(
+        &self,
+        start: usize,
+        available_end: usize,
+        allowance: usize,
+    ) -> Result<usize, String> {
+        if self.hydrated_shift == 0 {
+            self.layout.chunk_end(start, available_end, allowance)
+        } else {
+            let local_start = start
+                .checked_sub(self.hydrated_shift)
+                .ok_or("hydrated prompt chunk start precedes hydrated shift")?;
+            let local_end = available_end
+                .checked_sub(self.hydrated_shift)
+                .ok_or("hydrated prompt chunk end precedes hydrated shift")?;
+            let end = self.layout.chunk_end(local_start, local_end, allowance)?;
+            end.checked_add(self.hydrated_shift)
+                .ok_or_else(|| "hydrated prompt chunk end overflows".into())
+        }
+    }
+    /// Remaining prompt + generated tokens starting at logical `position`.
+    pub fn remaining_tokens_from(&self, position: usize) -> Vec<TokenId> {
+        let local_pos = position.saturating_sub(self.hydrated_shift);
+        self.prompt
+            .iter()
+            .chain(&self.generated)
+            .skip(local_pos)
+            .copied()
+            .collect()
     }
     pub fn layout(&self) -> &InputLayout {
         &self.layout
@@ -542,13 +588,13 @@ impl Generation {
     }
     pub fn usage(&self) -> Usage {
         Usage {
-            prompt_tokens: self.prompt.len(),
+            prompt_tokens: self.prompt_end(),
             completion_tokens: self.generated.len(),
         }
     }
     pub fn detailed_usage(&self) -> DetailedUsage {
         DetailedUsage {
-            prompt_tokens: self.prompt.len(),
+            prompt_tokens: self.prompt_end(),
             completion_tokens: self.generated.len(),
             cached_tokens: self.cached_tokens,
             draft_n: self.draft_stats.proposed,
@@ -636,7 +682,7 @@ impl Generation {
         let Some(window) = self.method_factory.history_window() else {
             return false;
         };
-        if end >= self.prompt.len() {
+        if end >= self.prompt_end() {
             return false;
         }
         let next_stop = self
@@ -644,8 +690,8 @@ impl Generation {
             .range(end..)
             .next()
             .copied()
-            .unwrap_or(self.prompt.len())
-            .min(self.prompt.len());
+            .unwrap_or(self.prompt_end())
+            .min(self.prompt_end());
         end.saturating_add(window) < next_stop
     }
 
@@ -665,7 +711,7 @@ impl Generation {
         if self.reusable_prefixes() {
             boundary
         } else {
-            self.prompt.len() + self.generated.len()
+            self.prompt_end() + self.generated.len()
         }
     }
     /// Export owned method state for prefix retention.
@@ -686,7 +732,12 @@ impl Generation {
         position: usize,
         checkpoint: &MethodCheckpoint,
     ) -> Result<Box<dyn MethodState>, String> {
-        let successor = self.prompt.iter().chain(&self.generated).nth(position).copied();
+        let successor = self
+            .prompt
+            .iter()
+            .chain(&self.generated)
+            .nth(position.saturating_sub(self.hydrated_shift))
+            .copied();
         if !checkpoint.resumes(self.options.method, position, successor) {
             return Err("retained method checkpoint does not match the generation".into());
         }
@@ -785,7 +836,7 @@ impl Generation {
     pub fn publication_bound(&self, allowance: usize) -> Result<usize, String> {
         Ok(match self.plan_round(allowance)? {
             RoundPlan::Replay { .. } => 0,
-            RoundPlan::Prefill { end } => usize::from(end == self.prompt.len()),
+            RoundPlan::Prefill { end } => usize::from(end == self.prompt_end()),
             RoundPlan::Forced(tokens) => tokens.len(),
             RoundPlan::Propose { limit } => limit + 1,
         })
@@ -805,25 +856,24 @@ impl Generation {
             return Err("generation output is full".into());
         }
         let position = self.resident_position;
+        let prompt_end = self.prompt_end();
         if position < self.reconciliation_target {
             // A replay from inside the prompt ends at the prompt end: the executor admits
             // target rows only within, or wholly past, the prepared input.
-            let target = if position < self.prompt.len() {
-                self.reconciliation_target.min(self.prompt.len())
+            let target = if position < prompt_end {
+                self.reconciliation_target.min(prompt_end)
             } else {
                 self.reconciliation_target
             };
-            let end = self.layout.chunk_end(position, target, allowance)?;
+            let end = self.prompt_chunk_end(position, target, allowance)?;
             return Ok(RoundPlan::Replay { end });
         }
-        if position < self.prompt.len() {
-            let end = self
-                .layout
-                .chunk_end(position, self.prompt.len(), allowance)?;
+        if position < prompt_end {
+            let end = self.prompt_chunk_end(position, prompt_end, allowance)?;
             return Ok(RoundPlan::Prefill { end });
         }
         if self.generated.is_empty()
-            || position != self.prompt.len() + self.generated.len() - 1
+            || position != prompt_end + self.generated.len() - 1
             || position >= self.options.context_limit
         {
             return Err("generation history and numerical continuation disagree".into());
@@ -861,12 +911,9 @@ impl Generation {
             RoundPlan::Replay { end } => {
                 let position = self.resident_position;
                 let tokens = self
-                    .prompt
-                    .iter()
-                    .chain(&self.generated)
-                    .skip(position)
+                    .remaining_tokens_from(position)
+                    .into_iter()
                     .take(end - position)
-                    .copied()
                     .collect();
                 let mut replay_requirements = requirements;
                 if self.method.suppresses_head_work() {
@@ -889,11 +936,11 @@ impl Generation {
                 let position = self.resident_position;
                 if !self.suppresses_prefill_head()
                     && !self.skips_prefill_window(end)
-                    && (end < self.prompt.len() || end - position > 1)
+                    && (end < self.prompt_end() || end - position > 1)
                 {
                     let effects = self.method.prepare_prefill(
                         request,
-                        self.prompt[position],
+                        self.prompt_token(position),
                         self.priming_horizon(end),
                     )?;
                     if !effects.operations.is_empty() {
@@ -1487,17 +1534,18 @@ impl Generation {
                     } else {
                         position + 1
                     };
-                    self.prompt[start..end].to_vec()
+                    self.prompt_slice(start, end).to_vec()
                 } else {
-                    self.prompt[position + 1..(end + 1).min(self.prompt.len())].to_vec()
+                    self.prompt_slice(position + 1, (end + 1).min(self.prompt_end()))
+                        .to_vec()
                 },
                 boundary: successor_dependent,
                 position: priming.position,
                 draft_from: self.priming_horizon(end).saturating_sub(priming.skipped),
             })
             .filter(|prime| prime.boundary || !prime.tokens.is_empty());
-        let finishing = end == self.prompt.len();
-        let tokens = self.prompt[position..end].to_vec();
+        let finishing = end == self.prompt_end();
+        let tokens = self.prompt_slice(position, end).to_vec();
         let forced = if finishing {
             self.forced_tokens(1)?
         } else {
@@ -1564,7 +1612,16 @@ impl Generation {
         };
         // The last chunk ends the prompt, the one that selects.
         let mut planned = Vec::new();
-        for chunk in self.layout.group_chunks(position, chunk_rows, stop, chunks)? {
+        let local_start = position
+            .checked_sub(self.hydrated_shift)
+            .ok_or("planned prefill precedes hydrated shift")?;
+        let local_stop = stop.map(|s| s.saturating_sub(self.hydrated_shift));
+        for local_chunk in self
+            .layout
+            .group_chunks(local_start, chunk_rows, local_stop, chunks)?
+        {
+            let chunk = (local_chunk.start + self.hydrated_shift)
+                ..(local_chunk.end + self.hydrated_shift);
             let next = self.prefill_round(chunk.start, chunk.end, drafter)?.forward().clone();
             drafter = match &next.prime {
                 Some(prime) => Some(DevicePriming {
@@ -1663,16 +1720,15 @@ impl Generation {
         if allowance == 0 {
             return Err("reconciliation allowance must be positive".into());
         }
-        let end = self
-            .layout
-            .chunk_end(pending.start, pending.end, allowance)?;
+        let end = if pending.start < self.prompt_end() {
+            self.prompt_chunk_end(pending.start, pending.end.min(self.prompt_end()), allowance)?
+        } else {
+            pending.start.saturating_add(allowance).min(pending.end)
+        };
         let tokens = self
-            .prompt
-            .iter()
-            .chain(&self.generated)
-            .skip(pending.start)
+            .remaining_tokens_from(pending.start)
+            .into_iter()
             .take(end - pending.start)
-            .copied()
             .collect();
         let mut replay_requirements = self.method_factory.requires();
         if self.method.suppresses_head_work() {
@@ -2200,7 +2256,54 @@ impl Generation {
     /// compute the row it next samples from (the last prompt row before its
     /// first token, the last accepted row after that).
     pub fn resume_bound(&self) -> usize {
-        self.prompt.len().max(self.accepted_position)
+        self.prompt_end().max(self.accepted_position)
+    }
+
+    /// Become resident on a freshly-hydrated MongrelKV binary prefix covering
+    /// logical positions `[0, hydrated_end)` with `hydrated_shift` binary KV tokens
+    /// inserted ahead of the unprefilled continuation prompt suffix. All user
+    /// continuation suffix tokens `self.prompt[(hydrated_end - hydrated_shift)..]`
+    /// prefill at logical positions `[hydrated_end, hydrated_end + suffix_len)`.
+    pub fn resume_hydrated(
+        &mut self,
+        hydrated_end: usize,
+        hydrated_shift: usize,
+    ) -> Result<(), String> {
+        if self.resident {
+            return Err("only a non-resident generation can resume".into());
+        }
+        if hydrated_shift == 0 || hydrated_end < hydrated_shift {
+            return Err("invalid hydrated prefix span".into());
+        }
+        let consumed_prompt = hydrated_end - hydrated_shift;
+        if consumed_prompt >= self.prompt.len() || !self.layout.boundary(consumed_prompt) {
+            return Err(
+                "MongrelKV hydrated prefix leaves no continuation prompt token at a legal boundary"
+                    .into(),
+            );
+        }
+        let total_prompt = self
+            .prompt
+            .len()
+            .checked_add(hydrated_shift)
+            .ok_or("hydrated prompt length overflows")?;
+        if total_prompt > self.options.context_limit {
+            return Err(format!(
+                "hydrated prefix ({hydrated_shift}) + prompt ({}) exceeds context limit ({})",
+                self.prompt.len(),
+                self.options.context_limit
+            ));
+        }
+        self.hydrated_shift = hydrated_shift;
+        self.method = self.method_factory.create(None)?;
+        if hydrated_end > self.reconciliation_target {
+            self.reconciliation_target = hydrated_end;
+            self.accepted_position = self.accepted_position.max(hydrated_end);
+            self.cached_tokens = self.cached_tokens.max(hydrated_end);
+        }
+        self.resident_position = hydrated_end;
+        self.resident = true;
+        Ok(())
     }
 
     /// Become resident on numerical state the executor has just installed:
@@ -2217,7 +2320,10 @@ impl Generation {
             Some((position, checkpoint)) => {
                 if position == 0
                     || position >= self.resume_bound()
-                    || (position < self.prompt.len() && !self.layout.boundary(position))
+                    || (position < self.prompt_end()
+                        && !self
+                            .layout
+                            .boundary(position.saturating_sub(self.hydrated_shift)))
                 {
                     return Err(
                         "resumed prefix is not an exact boundary of the request path".into(),
@@ -2230,7 +2336,7 @@ impl Generation {
         if position > self.reconciliation_target {
             self.reconciliation_target = position;
             self.accepted_position = self.accepted_position.max(position);
-            self.cached_tokens = self.cached_tokens.max(position.min(self.prompt.len()));
+            self.cached_tokens = self.cached_tokens.max(position.min(self.prompt_end()));
         }
         self.resident_position = position;
         self.resident = true;
