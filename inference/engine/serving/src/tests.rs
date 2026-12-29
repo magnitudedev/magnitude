@@ -975,14 +975,17 @@ fn responses_output_items_replay_as_input() {
     )
     .unwrap()
     .projection;
-    let emitted = serde_json::to_value(responses::from_result(
-        "resp_test",
-        1,
-        "test-model",
-        &projection,
-        &output,
-        &completion,
-    ))
+    let emitted = serde_json::to_value(
+        responses::from_result(
+            "resp_test",
+            1,
+            "test-model",
+            &projection,
+            &output,
+            &completion,
+        )
+        .unwrap(),
+    )
     .unwrap();
     let mut input = emitted["output"].as_array().unwrap().clone();
     input.push(json!({ "type": "function_call_output", "call_id": "call_1", "output": "result" }));
@@ -1439,14 +1442,17 @@ fn empty_canonical_output_uses_each_protocols_native_empty_shape() {
     )
     .unwrap()
     .projection;
-    let responses = serde_json::to_value(responses::from_result(
-        "resp_test",
-        1,
-        "test-model",
-        &projection,
-        &output,
-        &completion,
-    ))
+    let responses = serde_json::to_value(
+        responses::from_result(
+            "resp_test",
+            1,
+            "test-model",
+            &projection,
+            &output,
+            &completion,
+        )
+        .unwrap(),
+    )
     .unwrap();
     assert_eq!(responses["output"], json!([]));
     let anthropic =

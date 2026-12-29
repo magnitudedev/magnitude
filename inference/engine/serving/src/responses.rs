@@ -570,6 +570,37 @@ fn response_suffix(id: &str) -> &str {
     id.strip_prefix("resp_").unwrap_or(id)
 }
 
+enum CompactionOutcome<'a> {
+    Completed { summary: &'a str },
+    IncompleteMaxOutputTokens,
+    EmptySummary,
+}
+
+/// Single-owner conclusion policy for `compaction_trigger` responses, shared by
+/// non-streaming [`from_result`] and streaming [`StreamProjector::finish`].
+///
+/// - `Termination::OutputLimit` is always incomplete (whether truncated mid-summary or
+///   inside reasoning) and must never emit a `compaction` item.
+/// - Reasoning (`<think>`) is never substituted for missing summary text.
+/// - A natural stop with no non-whitespace summary text is a server failure rather than
+///   an empty `"mag_cmp_v1:"` compaction item.
+fn conclude_compaction<'a>(
+    text: Option<&'a str>,
+    completion: &Completion,
+) -> CompactionOutcome<'a> {
+    if completion.termination == Termination::OutputLimit {
+        return CompactionOutcome::IncompleteMaxOutputTokens;
+    }
+    match text.filter(|text| !text.trim().is_empty()) {
+        Some(summary) => CompactionOutcome::Completed { summary },
+        None => CompactionOutcome::EmptySummary,
+    }
+}
+
+fn empty_compaction_summary_error() -> ApiError {
+    ApiError::server("compaction produced no summary text").with_code("empty_compaction_summary")
+}
+
 pub fn from_result(
     id: &str,
     created_at: u64,
@@ -577,23 +608,18 @@ pub fn from_result(
     projection: &ResponseProjection,
     output: &Output,
     completion: &Completion,
-) -> ResponseObject {
+) -> Result<ResponseObject, ApiError> {
     let suffix = response_suffix(id);
     let mut items = Vec::new();
     let incomplete = if projection.compaction {
-        let summary = output
-            .text
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .or_else(|| {
-                output
-                    .reasoning
-                    .as_deref()
-                    .filter(|text| !text.trim().is_empty())
-            })
-            .unwrap_or("");
-        items.push(compaction_item(format!("cmp_{suffix}"), summary));
-        false
+        match conclude_compaction(output.text.as_deref(), completion) {
+            CompactionOutcome::Completed { summary } => {
+                items.push(compaction_item(format!("cmp_{suffix}"), summary));
+                false
+            }
+            CompactionOutcome::IncompleteMaxOutputTokens => true,
+            CompactionOutcome::EmptySummary => return Err(empty_compaction_summary_error()),
+        }
     } else {
         if let Some(reasoning) = &output.reasoning {
             items.push(reasoning_item(
@@ -621,7 +647,7 @@ pub fn from_result(
         completion.termination == Termination::OutputLimit
     };
     let usage = completion.usage;
-    ResponseObject {
+    Ok(ResponseObject {
         id: id.to_owned(),
         object: "response",
         created_at,
@@ -659,7 +685,7 @@ pub fn from_result(
             total_tokens: usage.input_tokens.saturating_add(usage.output_tokens),
         },
         metadata: projection.metadata.clone(),
-    }
+    })
 }
 
 /// Request fields echoed on every response object.
@@ -832,15 +858,6 @@ impl StreamProjector {
     async fn observe(&mut self, event: OutputEvent) -> Result<(), ProjectionError> {
         if self.projection.compaction {
             match event {
-                OutputEvent::ReasoningDelta(text) => match &mut self.reasoning {
-                    Some(reasoning) => reasoning.text.push_str(&text),
-                    None => {
-                        self.reasoning = Some(ProjectedText {
-                            output_index: 0,
-                            text,
-                        });
-                    }
-                },
                 OutputEvent::TextDelta(text) => match &mut self.message {
                     Some(message) => message.text.push_str(&text),
                     None => {
@@ -851,6 +868,7 @@ impl StreamProjector {
                     }
                 },
                 OutputEvent::Started
+                | OutputEvent::ReasoningDelta(_)
                 | OutputEvent::ToolCallStarted { .. }
                 | OutputEvent::ToolInputDelta { .. }
                 | OutputEvent::ToolCallFinished { .. } => {}
@@ -984,39 +1002,49 @@ impl StreamProjector {
     /// complete response, is not part of `output`.
     async fn finish(mut self, completion: &Completion) -> Result<(), Disconnected> {
         if self.projection.compaction {
-            let summary = self
-                .message
-                .take()
-                .map(|m| m.text)
-                .filter(|text| !text.trim().is_empty())
-                .or_else(|| {
-                    self.reasoning
-                        .take()
-                        .map(|r| r.text)
-                        .filter(|text| !text.trim().is_empty())
-                })
-                .unwrap_or_default();
-            let item = serde_json::to_value(compaction_item(self.compaction_id(), &summary))
-                .expect("compaction output item is serializable");
-            self.send(
-                "response.output_item.added",
-                json_object! { "output_index": 0, "item": item },
-            )
-            .await?;
-            self.send(
-                "response.output_item.done",
-                json_object! { "output_index": 0, "item": item },
-            )
-            .await?;
-            let items = vec![item];
-            let mut completed = self.base("completed", Value::Array(items.clone()));
-            completed["usage"] = usage_value(completion);
-            self.send(
-                "response.completed",
-                json_object! { "response": completed },
-            )
-            .await?;
-            let _ = self.concluded.send(items);
+            let text = self.message.take().map(|m| m.text);
+            self.reasoning = None;
+            match conclude_compaction(text.as_deref(), completion) {
+                CompactionOutcome::Completed { summary } => {
+                    let item =
+                        serde_json::to_value(compaction_item(self.compaction_id(), summary))
+                            .expect("compaction output item is serializable");
+                    self.send(
+                        "response.output_item.added",
+                        json_object! { "output_index": 0, "item": item },
+                    )
+                    .await?;
+                    self.send(
+                        "response.output_item.done",
+                        json_object! { "output_index": 0, "item": item },
+                    )
+                    .await?;
+                    let items = vec![item];
+                    let mut completed = self.base("completed", Value::Array(items.clone()));
+                    completed["usage"] = usage_value(completion);
+                    self.send(
+                        "response.completed",
+                        json_object! { "response": completed },
+                    )
+                    .await?;
+                    let _ = self.concluded.send(items);
+                }
+                CompactionOutcome::IncompleteMaxOutputTokens => {
+                    let mut incomplete = self.base("incomplete", Value::Array(Vec::new()));
+                    incomplete["incomplete_details"] =
+                        serde_json::json!({ "reason": "max_output_tokens" });
+                    incomplete["usage"] = usage_value(completion);
+                    self.send(
+                        "response.incomplete",
+                        json_object! { "response": incomplete },
+                    )
+                    .await?;
+                }
+                CompactionOutcome::EmptySummary => {
+                    let error = empty_compaction_summary_error();
+                    self.fail(&error.body).await;
+                }
+            }
             return Ok(());
         }
         let tool_calls = std::mem::take(&mut self.tool_calls);
@@ -1915,7 +1943,7 @@ pub async fn responses(
         &adapted.projection,
         &output,
         &completion,
-    ))
+    )?)
     .into_response();
     Ok(with_request_id(response, &id))
 }
@@ -2232,6 +2260,15 @@ impl WebsocketHistory {
             .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
         {
             self.latest = Some((id, output));
+            return;
+        }
+        // Defense-in-depth: never leave an unresolved `compaction_trigger` in `self.latest`
+        // if the response did not produce a `compaction` item.
+        if input
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction_trigger"))
+        {
+            self.latest = None;
             return;
         }
         input.extend(output);
@@ -2830,7 +2867,8 @@ mod websocket_tests {
         ] {
             assert_eq!(response_suffix(id), expected_suffix);
 
-            let response = from_result(id, 0, "local-model", &projection, &output, &completion);
+            let response = from_result(id, 0, "local-model", &projection, &output, &completion)
+                .expect("non-compaction response succeeds");
             assert_eq!(response.output.len(), 2);
             let serialized = serde_json::to_value(&response.output).unwrap();
             assert_eq!(serialized[0]["id"], format!("rs_{expected_suffix}"));
@@ -2898,7 +2936,8 @@ mod websocket_tests {
             &adapted.projection,
             &output,
             &completion,
-        );
+        )
+        .expect("normal compaction succeeds");
         assert_eq!(response.status, "completed");
         assert_eq!(response.output.len(), 1);
         let emitted = serde_json::to_value(&response.output[0]).unwrap();
@@ -3000,5 +3039,310 @@ mod websocket_tests {
         assert_eq!(next.input.len(), 2);
         assert_eq!(next.input[0]["type"], "compaction");
         assert_eq!(next.input[1]["role"], "user");
+    }
+
+    fn compaction_projection() -> ResponseProjection {
+        let request: ResponseCreateRequest = serde_json::from_value(serde_json::json!({
+            "model": "local-model",
+            "max_output_tokens": 32,
+            "input": [
+                { "role": "user", "content": "Remember token OMEGA_9." },
+                { "type": "compaction_trigger" }
+            ]
+        }))
+        .unwrap();
+        let adapted = adapt(request).unwrap_or_else(|error| panic!("{}", error.body.message));
+        assert!(adapted.projection.compaction);
+        adapted.projection
+    }
+
+    #[tokio::test]
+    async fn compaction_output_limit_mid_summary_returns_incomplete_with_empty_output() {
+        use magnitude_chat::output::{GenerationTimings, TokenUsage};
+
+        let projection = compaction_projection();
+        let completion = Completion {
+            usage: TokenUsage {
+                input_tokens: 120,
+                cached_input_tokens: 40,
+                output_tokens: 32,
+                reasoning_output_tokens: 12,
+            },
+            termination: Termination::OutputLimit,
+            timings: GenerationTimings::default(),
+        };
+        let output = Output {
+            reasoning: Some("thinking".into()),
+            text: Some("Partial summary cut off mid-sent".into()),
+            tool_calls: Vec::new(),
+        };
+
+        // Non-streaming: incomplete, empty output, accurate usage, no compaction item.
+        let response = from_result(
+            "resp_icn_trunc",
+            0,
+            "local-model",
+            &projection,
+            &output,
+            &completion,
+        )
+        .expect("output limit returns incomplete response object");
+        assert_eq!(response.status, "incomplete");
+        assert_eq!(
+            response.incomplete_details.as_ref().map(|d| d.reason),
+            Some("max_output_tokens")
+        );
+        assert!(response.output.is_empty());
+        assert_eq!(response.usage.input_tokens, 120);
+        assert_eq!(response.usage.output_tokens, 32);
+        assert_eq!(response.usage.output_tokens_details.reasoning_tokens, 12);
+
+        // Streaming: response.incomplete, empty output, no compaction item, concluded dropped.
+        let (tx, rx) = mpsc::channel(16);
+        let (concluded_tx, concluded_rx) = oneshot::channel();
+        let mut projector = StreamProjector::new(
+            "resp_icn_trunc".into(),
+            0,
+            "local-model".into(),
+            tx,
+            projection,
+            concluded_tx,
+        );
+        assert!(projector.created().await.is_ok());
+        assert!(projector.in_progress().await.is_ok());
+        assert!(
+            projector
+                .observe(OutputEvent::TextDelta("Partial summary cut off mid-sent".into()))
+                .await
+                .is_ok()
+        );
+        assert!(projector.finish(&completion).await.is_ok());
+        assert!(
+            concluded_rx.await.is_err(),
+            "incomplete compaction must drop concluded sender"
+        );
+
+        let mut events = ResponseEvents::new(rx);
+        let mut collected = Vec::new();
+        while let Some(event) = events.recv().await {
+            collected.push(event);
+        }
+        let types: Vec<&str> = collected
+            .iter()
+            .map(|e| e["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            ["response.created", "response.in_progress", "response.incomplete"]
+        );
+        let last = collected.last().unwrap();
+        assert_eq!(last["response"]["status"], "incomplete");
+        assert_eq!(
+            last["response"]["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert_eq!(last["response"]["output"], serde_json::json!([]));
+        assert_eq!(last["response"]["usage"]["output_tokens"], 32);
+    }
+
+    #[tokio::test]
+    async fn compaction_output_limit_inside_think_never_leaks_cot() {
+        use magnitude_chat::output::{GenerationTimings, TokenUsage};
+
+        let projection = compaction_projection();
+        let secret_cot = "INTERNAL_CHAIN_OF_THOUGHT_SECRET_42";
+        let completion = Completion {
+            usage: TokenUsage {
+                input_tokens: 100,
+                cached_input_tokens: 0,
+                output_tokens: 32,
+                reasoning_output_tokens: 32,
+            },
+            termination: Termination::OutputLimit,
+            timings: GenerationTimings::default(),
+        };
+        let output = Output {
+            reasoning: Some(secret_cot.into()),
+            text: None,
+            tool_calls: Vec::new(),
+        };
+
+        let response = from_result(
+            "resp_icn_cot",
+            0,
+            "local-model",
+            &projection,
+            &output,
+            &completion,
+        )
+        .expect("output limit inside think returns incomplete response object");
+        assert_eq!(response.status, "incomplete");
+        assert_eq!(
+            response.incomplete_details.as_ref().map(|d| d.reason),
+            Some("max_output_tokens")
+        );
+        assert!(response.output.is_empty());
+        let wire = serde_json::to_string(&response).unwrap();
+        assert!(!wire.contains(secret_cot));
+        assert!(!wire.contains(LOCAL_COMPACTION_PREFIX));
+
+        let (tx, rx) = mpsc::channel(16);
+        let (concluded_tx, concluded_rx) = oneshot::channel();
+        let mut projector = StreamProjector::new(
+            "resp_icn_cot".into(),
+            0,
+            "local-model".into(),
+            tx,
+            projection,
+            concluded_tx,
+        );
+        assert!(projector.created().await.is_ok());
+        assert!(projector.in_progress().await.is_ok());
+        assert!(
+            projector
+                .observe(OutputEvent::ReasoningDelta(secret_cot.into()))
+                .await
+                .is_ok()
+        );
+        assert!(projector.finish(&completion).await.is_ok());
+        assert!(concluded_rx.await.is_err());
+
+        let mut events = ResponseEvents::new(rx);
+        let mut collected = Vec::new();
+        while let Some(event) = events.recv().await {
+            let serialized = event.to_string();
+            assert!(!serialized.contains(secret_cot));
+            assert!(!serialized.contains(LOCAL_COMPACTION_PREFIX));
+            collected.push(event);
+        }
+        assert_eq!(collected.last().unwrap()["type"], "response.incomplete");
+        assert_eq!(
+            collected.last().unwrap()["response"]["output"],
+            serde_json::json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_natural_without_summary_text_fails_with_empty_compaction_summary() {
+        use magnitude_chat::output::{GenerationTimings, TokenUsage};
+
+        let projection = compaction_projection();
+        let completion = Completion {
+            usage: TokenUsage::default(),
+            termination: Termination::Natural,
+            timings: GenerationTimings::default(),
+        };
+
+        for (label, text, reasoning) in [
+            ("reasoning_only", None, Some("private thoughts".to_owned())),
+            ("whitespace_only", Some("  \n\t ".to_owned()), Some("private thoughts".to_owned())),
+            ("completely_empty", None, None),
+        ] {
+            let output = Output {
+                reasoning: reasoning.clone(),
+                text: text.clone(),
+                tool_calls: Vec::new(),
+            };
+            let err = from_result(
+                "resp_icn_empty",
+                0,
+                "local-model",
+                &projection,
+                &output,
+                &completion,
+            )
+            .expect_err(&format!("{label}: must fail instead of emitting empty compaction"));
+            assert_eq!(err.status.as_u16(), 500, "{label}");
+            assert_eq!(err.body.code, "empty_compaction_summary", "{label}");
+
+            let (tx, rx) = mpsc::channel(16);
+            let (concluded_tx, concluded_rx) = oneshot::channel();
+            let mut projector = StreamProjector::new(
+                "resp_icn_empty".into(),
+                0,
+                "local-model".into(),
+                tx,
+                projection.clone(),
+                concluded_tx,
+            );
+            assert!(projector.created().await.is_ok());
+            assert!(projector.in_progress().await.is_ok());
+            if let Some(r) = reasoning {
+                assert!(projector.observe(OutputEvent::ReasoningDelta(r)).await.is_ok());
+            }
+            if let Some(t) = text {
+                assert!(projector.observe(OutputEvent::TextDelta(t)).await.is_ok());
+            }
+            assert!(projector.finish(&completion).await.is_ok());
+            assert!(
+                concluded_rx.await.is_err(),
+                "{label}: failed compaction must drop concluded sender"
+            );
+
+            let mut events = ResponseEvents::new(rx);
+            let mut collected = Vec::new();
+            while let Some(event) = events.recv().await {
+                assert!(!event.to_string().contains(LOCAL_COMPACTION_PREFIX));
+                collected.push(event);
+            }
+            let last = collected.last().unwrap();
+            assert_eq!(last["type"], "response.failed", "{label}");
+            assert_eq!(last["response"]["status"], "failed", "{label}");
+            assert_eq!(
+                last["response"]["error"]["code"], "empty_compaction_summary",
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn websocket_history_stays_uncorrupted_after_incomplete_compaction() {
+        let mut history = WebsocketHistory::default();
+        let initial = history
+            .resolve(serde_json::json!({
+                "type": "response.create",
+                "model": "local-model",
+                "input": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap();
+        history.record(
+            "resp-1".to_owned(),
+            initial.input,
+            vec![serde_json::json!({
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "hi", "annotations": [] }]
+            })],
+        );
+
+        // Simulated incomplete compaction on WS: `concluded` channel closes -> evict("resp-1").
+        let compact = history
+            .resolve(serde_json::json!({
+                "type": "response.create",
+                "model": "local-model",
+                "previous_response_id": "resp-1",
+                "input": [{ "type": "compaction_trigger" }]
+            }))
+            .unwrap();
+        assert_eq!(compact.previous.as_deref(), Some("resp-1"));
+        history.evict(compact.previous.as_deref());
+        assert!(history.latest.is_none());
+
+        // Defense-in-depth: even if `record()` is called with a `compaction_trigger` input and
+        // non-compaction output (e.g. `generate: false` warmup), `self.latest` never retains an
+        // unresolved `compaction_trigger`.
+        history.record("resp-2".to_owned(), compact.input, Vec::new());
+        assert!(history.latest.is_none());
+        let Err(err) = history.resolve(serde_json::json!({
+            "type": "response.create",
+            "model": "local-model",
+            "previous_response_id": "resp-2",
+            "input": [{ "role": "user", "content": "follow up" }]
+        })) else {
+            panic!("unresolved compaction_trigger must never be recorded as reusable history");
+        };
+        assert_eq!(err.body.code, "previous_response_not_found");
     }
 }
