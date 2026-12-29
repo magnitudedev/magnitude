@@ -173,7 +173,8 @@ export const buildWindowsDesktopInstaller = (options: {
   const scriptPath = join(stage, "desktop.nsi")
   const signed = (yield* windowsSigning).mode === "artifact-signing"
   if (signed) yield* fs.copyFile(windowsSigningScript, join(stage, "sign.ps1"))
-  yield* fs.writeFileString(scriptPath, script + (signed
+  // A UTF-8 BOM prevents makensis from treating translated text as the builder’s legacy code page.
+  yield* fs.writeFileString(scriptPath, "\uFEFF" + script + (signed
     ? '\n!uninstfinalize \'pwsh.exe -NoProfile -ExecutionPolicy Bypass -File sign.ps1 -Path "%1"\' = 0\n'
     : ""))
   const code = yield* Command.make(options.makensis, `/DTARGET_ARCH=${targetArch}`, scriptPath).pipe(Command.workingDirectory(stage), Command.stdout("inherit"), Command.stderr("inherit"), Command.exitCode)
