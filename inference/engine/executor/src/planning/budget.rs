@@ -3534,18 +3534,21 @@ mod elastic_bank_budget_tests {
             },
             runtime: seismic::RuntimeStatus::default(),
         };
+        let expected_wsl2_elastic =
+            crate::memory::headroom::discrete_cuda_elastic_headroom(wsl2_vram);
+        assert_eq!(expected_wsl2_elastic, wsl2_vram / 32);
         let wsl2_stable = MemoryBudget::stable(&wsl2_topo, wsl2_cuda, &wsl2_status).unwrap();
         assert_eq!(wsl2_stable.device.capacity, wsl2_vram);
         assert_eq!(wsl2_stable.device.available, wsl2_vram);
-        assert_eq!(wsl2_stable.elastic_bank_reserve_bytes(), 512 * MIB);
+        assert_eq!(wsl2_stable.elastic_bank_reserve_bytes(), expected_wsl2_elastic);
         assert_eq!(
             wsl2_stable.for_elastic_bank().device.available,
-            wsl2_vram - 512 * MIB
+            wsl2_vram - expected_wsl2_elastic
         );
         let wsl2_live = MemoryBudget::live_status(&wsl2_topo, wsl2_cuda, &wsl2_status).unwrap();
         assert_eq!(wsl2_live.device.capacity, wsl2_vram);
         assert_eq!(wsl2_live.device.available, wsl2_vram);
-        assert_eq!(wsl2_live.elastic_bank_reserve_bytes(), 512 * MIB);
+        assert_eq!(wsl2_live.elastic_bank_reserve_bytes(), expected_wsl2_elastic);
         assert!(!wsl2_live.live_below_capacity());
 
         // Helper for native Windows 11 WDDM discrete GPUs (matched DXGI adapter).
