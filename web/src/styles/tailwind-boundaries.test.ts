@@ -81,4 +81,28 @@ describe("Tailwind styling boundary", () => {
     expect(stylesheet).toContain('@import "tailwindcss" source(none)')
     expect(stylesheet).toContain('@source "../"')
   })
+
+  it("gates chat status shimmer gradients behind prefers-reduced-motion: no-preference", () => {
+    const stylesheet = readFileSync(
+      join(sourceRoot, "styles/tailwind.css"),
+      "utf8"
+    )
+
+    const shimmerMotionBlock = stylesheet.match(
+      /@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[^}]*\.chat-status-shimmer[\s\S]*?\n\}/
+    )?.[0]
+    expect(shimmerMotionBlock).toBeDefined()
+    expect(shimmerMotionBlock).toContain("[data-theme=dark] .chat-status-shimmer")
+    expect(shimmerMotionBlock).toContain("background-clip: text")
+    expect(shimmerMotionBlock).toContain("-webkit-text-fill-color: transparent")
+
+    // Outside the no-preference media block, shimmer rules must not attach a gradient or transparent text fill
+    // (otherwise higher-specificity dark-mode gradients survive a reduced-motion reset as an unclipped box).
+    const outsideMotionBlock = stylesheet.replace(shimmerMotionBlock!, "")
+    const shimmerRules = outsideMotionBlock.match(/[^\n]*\.chat-status-shimmer[^\n]*/g) ?? []
+    for (const rule of shimmerRules) {
+      expect(rule).not.toContain("background-image:")
+      expect(rule).not.toContain("-webkit-text-fill-color: transparent")
+    }
+  })
 })
