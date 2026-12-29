@@ -19844,6 +19844,8 @@ impl ShardedMeshExecutor {
 
                         match seq.compile_whole_step(g.whole_step_hold.as_ref()) {
                             Ok(Ok(compiled)) => {
+                                // Whole-step capture bypasses the device's ordinary graph counter.
+                                self.preparations += 1;
                                 g.compiled_whole_step = Some(CachedWholeStep {
                                     key: keys[r_idx].clone(),
                                     compiled: std::sync::Arc::new(compiled),

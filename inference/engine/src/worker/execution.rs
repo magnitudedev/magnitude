@@ -6879,6 +6879,15 @@ mod tests {
     ///    until the drafter succeeds and the request finishes cleanly.
     #[test]
     fn sharded_owner_recovers_from_multi_round_output_slot_and_drafter_head_vram_refusals() {
+        exercise_sharded_pressure(false, 4);
+    }
+
+    #[test]
+    fn sharded_timing_reaches_the_adaptive_controller_after_pressure() {
+        exercise_sharded_pressure(true, 16);
+    }
+
+    fn exercise_sharded_pressure(adaptive: bool, max_tokens: usize) {
         use magnitude_artifacts::InputLayout;
         use magnitude_family_contracts::PreparedModelInput;
         use magnitude_generation::{
@@ -6953,6 +6962,10 @@ mod tests {
         }
 
         impl ShardedExecutorOps for MultiRoundPressureDrafterHarness {
+            fn launch_epoch(&self) -> MeshLaunchEpoch {
+                self.inner.launch_epoch()
+            }
+
             fn is_quarantined(&self) -> bool {
                 self.inner.is_quarantined()
             }
@@ -7140,12 +7153,10 @@ mod tests {
         let harness = Box::new(MultiRoundPressureDrafterHarness::new(
             fixture.build_executor(false, 256),
         ));
-        let method = Arc::new(
-            Mtp::new("test-mtp-pressure", 2)
-                .unwrap()
-                .adaptive()
-                .with_deferred_prefill_priming(32),
-        );
+        let method = Mtp::new("test-mtp-pressure", 2)
+            .unwrap()
+            .with_deferred_prefill_priming(32);
+        let method = Arc::new(if adaptive { method.adaptive() } else { method });
         let service = ServiceLimits {
             prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
             decode_tokens: 16,
@@ -7166,7 +7177,7 @@ mod tests {
         let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
         let opts = Options {
             vocabulary: 32,
-            max_tokens: 16,
+            max_tokens,
             context_limit: 256,
             output_capacity: 32,
             sampling: Sampling::Greedy,
@@ -7215,7 +7226,7 @@ mod tests {
             }
         }
         assert_eq!(finished, Some(FinishReason::Length));
-        assert_eq!(emitted.len(), 16);
+        assert_eq!(emitted.len(), max_tokens);
         let exec = owner.executor.as_ref().unwrap();
         assert_eq!(
             exec.reclaim_pressure_calls, 4,
@@ -7223,11 +7234,14 @@ mod tests {
         );
         assert!(exec.drafter_steps >= 1, "drafter must run after recovery");
 
-        // A rate needs both a neural draft and its target verification, and
-        // a plain price needs a separate one-row target observation.
-        let stats = owner.method.draft_runtime_stats().unwrap();
-        assert!(stats.draft_tps.is_some(), "missing draft rate: {stats:?}");
-        assert!(stats.plain_seconds.is_some(), "missing plain price: {stats:?}");
+        let stats = owner.method.draft_runtime_stats();
+        if adaptive {
+            let stats = stats.unwrap();
+            assert!(stats.draft_tps.is_some(), "missing draft rate: {stats:?}");
+            assert!(stats.plain_seconds.is_some(), "missing plain price: {stats:?}");
+        } else {
+            assert!(stats.is_none());
+        }
     }
 
     #[test]
