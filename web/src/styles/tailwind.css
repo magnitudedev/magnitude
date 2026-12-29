@@ -164,22 +164,28 @@
   --color-red-700: var(--magnitude-red-700);
   --color-red-800: var(--magnitude-red-800);
 
-  --font-sans: "Inter Variable", Inter, system-ui, sans-serif;
-  --font-heading: "Martian Mono Variable", "Martian Mono", ui-monospace,
-    monospace;
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
-    "Liberation Mono", monospace;
+  --font-sans: var(--magnitude-font-sans);
+  --font-heading: var(--magnitude-font-heading);
+  --font-mono: var(--magnitude-font-mono);
 
   --animate-pulse-dot: pulse-dot 1.2s ease-in-out infinite;
   --animate-blink: blink 1s step-end infinite;
   --animate-shimmer: shimmer 1.5s infinite;
 }
 
-/* Preserve the original Latin faces and use a bundled variable-weight Korean glyph fallback. */
+:root {
+  --magnitude-font-sans: "Inter Variable", Inter, system-ui, sans-serif;
+  --magnitude-font-heading: "Martian Mono Variable", "Martian Mono", ui-monospace,
+    monospace;
+  --magnitude-font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+    "Liberation Mono", monospace;
+}
+
+/* Tailwind inline utilities must reference locale-dependent runtime tokens. Preserve the original Latin faces. */
 :root[lang="ko"] {
-  --font-sans: "Inter Variable", Inter, "Noto Sans KR Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", system-ui, sans-serif;
-  --font-heading: "Martian Mono Variable", "Martian Mono", "Noto Sans KR Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", ui-monospace, monospace;
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "Noto Sans KR Variable", "Malgun Gothic", "Noto Sans Mono CJK KR", "Noto Sans CJK KR", monospace;
+  --magnitude-font-sans: "Inter Variable", Inter, "Noto Sans KR Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", system-ui, sans-serif;
+  --magnitude-font-heading: "Martian Mono Variable", "Martian Mono", "Noto Sans KR Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", ui-monospace, monospace;
+  --magnitude-font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "Noto Sans KR Variable", "Malgun Gothic", "Noto Sans Mono CJK KR", "Noto Sans CJK KR", monospace;
 }
 
 @layer base {
