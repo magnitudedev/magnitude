@@ -1479,13 +1479,17 @@ impl HostRecords {
         false
     }
 
-    /// The experts the tier lacks that `skip` does not pass over, in layer
-    /// and expert order.
-    pub fn lacking_unskipped<'a>(&'a self, skip: impl Fn(Staged) -> bool + 'a) -> impl Iterator<Item = Staged> + 'a {
-        self.lacking.iter().copied().filter(move |&staged| !skip(staged))
+    pub fn writes_back(&self, staged: Staged) -> bool {
+        self.writing_back.contains_key(&staged)
     }
 
-    /// Up to `count` experts the tier lacks that `skip` does not pass over,
+    /// The experts the tier lacks, but those writing back, that `skip` does
+    /// not pass over, in layer and expert order.
+    pub fn lacking_unskipped<'a>(&'a self, skip: impl Fn(Staged) -> bool + 'a) -> impl Iterator<Item = Staged> + 'a {
+        self.lacking.iter().copied().filter(move |&staged| !self.writes_back(staged) && !skip(staged))
+    }
+
+    /// Up to `count` of the experts [`Self::lacking_unskipped`] names,
     /// ordered round-robin across layers so partial-tier and overflow idle
     /// warming distributes coverage evenly across all layers rather than
     /// saturating early layers while leaving later layers cold.
@@ -1501,7 +1505,7 @@ impl HostRecords {
             let mut progressed = false;
             for iter in &mut by_layer {
                 for &staged in iter.by_ref() {
-                    if !skip(staged) {
+                    if !self.writes_back(staged) && !skip(staged) {
                         out.push(staged);
                         progressed = true;
                         break;

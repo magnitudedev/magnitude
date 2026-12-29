@@ -1213,13 +1213,21 @@ fn a_shrink_writes_back_what_the_tiers_cover_would_read_again() {
         if !written {
             continue;
         }
-        for (_, record, ..) in queued {
-            directory.back_copy(0, record, 7);
-            directory.written_back(0, record, true);
+        for copied in [true, false] {
+            let mut directory = banked(tier, price);
+            assert!(!shrink(&mut directory), "the shrink waits for the copies");
+            assert!(!directory.cover_pending(), "the copies bring what the bank gives up");
+            assert!(directory.cover_order(8, |_| false).is_empty());
+            assert!(matches!(directory.claim_cover(0, 7, 0, Taking::Out), Claim::Short), "no read of the file overtakes a copy");
+            for (_, record, ..) in directory.backs_queued() {
+                directory.back_copy(0, record, 7);
+                directory.written_back(0, record, copied);
+            }
+            assert!(shrink(&mut directory), "the copies ended, the shrink evicts");
+            assert_eq!(directory.records(), [6]);
+            let lacked: &[Staged] = if copied { &[] } else { &[(0, 6), (0, 7)] };
+            assert_eq!(directory.cover_order(8, |_| false), lacked, "copied: {copied}, the file alone holds what no copy brought");
         }
-        assert!(shrink(&mut directory), "the copies ended, the shrink evicts");
-        assert_eq!(directory.records(), [6]);
-        assert!(!directory.cover_pending(), "the file holds no expert alone");
     }
 }
 

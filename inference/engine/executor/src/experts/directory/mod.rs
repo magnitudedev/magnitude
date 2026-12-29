@@ -1566,6 +1566,11 @@ impl Directory {
             && (self.bank.held(layer, expert).is_some() || self.bank.placing((layer, expert)))
     }
 
+    fn unread_ahead(&self, layer: usize, expert: usize) -> bool {
+        let host = &self.host[self.bank.group(layer)];
+        host.writes_back((layer, expert)) || !host.covers() && self.in_bank(layer, expert)
+    }
+
     /// Claim a read-ahead landing of `layer`'s `expert` named for `step`
     /// with the ledger's probability `p` (design §3.7): [`Self::claim_landing`]
     /// with the candidate's rank from `Reuse::expected_with` (replacing
@@ -1589,7 +1594,7 @@ impl Directory {
         path_cost_uses: f64,
     ) -> Claim {
         let (group, tier) = (self.bank.group(layer), self.host_tier());
-        if !self.host[group].covers() && self.in_bank(layer, expert) {
+        if self.unread_ahead(layer, expert) {
             return Claim::Short;
         }
         let reuse = Reuse::of(&self.ranking);
@@ -1633,7 +1638,7 @@ impl Directory {
             return Claim::Short;
         }
         let (group, tier) = (self.bank.group(layer), self.host_tier());
-        if !self.host[group].covers() && self.in_bank(layer, expert) {
+        if self.unread_ahead(layer, expert) {
             return Claim::Short;
         }
         let reuse = Reuse::of(&self.ranking);
@@ -1761,11 +1766,14 @@ impl Directory {
     ///   `reserve + pool` or strictly enough unheld `Kept::Banked` duplicates
     ///   exist so `refill_tier` never evicts a `Kept::Alone` resident.
     pub fn claim_cover(&mut self, layer: usize, expert: usize, keep: usize, taking: Taking) -> Claim {
+        if self.unread_ahead(layer, expert) {
+            return Claim::Short;
+        }
         let group = self.bank.group(layer);
         if self.host[group].covers() {
             return self.host[group].claim((layer, expert), keep, taking, (|_, _| (), |_, _| false));
         }
-        if self.in_bank(layer, expert) || !self.host[group].can_accept_disjoint_cover() {
+        if !self.host[group].can_accept_disjoint_cover() {
             return Claim::Short;
         }
         let reserve = self.host[group].reserve();
@@ -1881,7 +1889,7 @@ impl Directory {
             && self.host.iter().enumerate().any(|(group, tier)| {
                 eligible(group)
                     && if tier.covers() {
-                        tier.lacked() > 0
+                        tier.lacking_unskipped(|_| false).next().is_some()
                     } else {
                         self.group_disjoint_covers(group)
                             && tier.can_accept_disjoint_cover()
