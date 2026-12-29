@@ -636,9 +636,6 @@ struct HeadGraphParts<P> {
     step_inputs: Vec<StepInputs>,
     /// The complete output head, when drafting.
     projection: Option<readout::ProjectionPorts>,
-    /// Selections `[steps * slots, 2]` when selecting; otherwise the entry
-    /// rows' block input, exported so the graph has a result.
-    output: WorkflowTensor,
     selected: SelectedPorts,
 }
 
@@ -649,7 +646,7 @@ enum SelectedPorts {
     /// A drafting graph's proposals, with each selection's probability
     /// under the logits it was selected from, `[steps * slots]` in the
     /// selections' order.
-    Proposals { confidence: WorkflowTensor },
+    Proposals { tokens: WorkflowTensor, confidence: WorkflowTensor },
     /// A front graph's chain.
     Chain(FrontPorts),
 }
@@ -686,7 +683,6 @@ impl<P> HeadGraphParts<P> {
             parks: self.parks,
             step_inputs: self.step_inputs,
             projection: self.projection,
-            output: self.output,
             selected: self.selected,
         })
     }
@@ -1385,7 +1381,7 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
             &mut parks,
             &mut step_inputs,
         )? {
-            HeadPass::Causal(ports, attended) => {
+            HeadPass::Causal(ports) => {
                 return Ok(HeadGraphParts {
                     plan: graph,
                     tokens,
@@ -1399,7 +1395,6 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
                     parks,
                     step_inputs,
                     projection: None,
-                    output: attended,
                     selected: SelectedPorts::Causal,
                 });
             }
@@ -1422,7 +1417,7 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
         Selecting::Proposals { confidence, rows, .. } => {
             graph.export(&confidence)?;
             constants.extend(rows);
-            SelectedPorts::Proposals { confidence }
+            SelectedPorts::Proposals { tokens: output, confidence }
         }
         // A front graph's chain, from the target step's token rows and
         // selections and its own selections on the same rows.
@@ -1481,7 +1476,6 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
         parks,
         step_inputs,
         projection,
-        output,
         selected,
     })
 }
@@ -1547,9 +1541,8 @@ struct HeadPassContext<'r, 'a, G: GraphDraft + 'a> {
 
 /// One pass of a head graph ([`head_pass`]).
 enum HeadPass {
-    /// A causal-only graph's one pass: its ports and its attended rows, the
-    /// graph's exported result.
-    Causal(PassPorts, WorkflowTensor),
+    /// A causal-only pass updates history without producing selections.
+    Causal(PassPorts),
     /// A drafting pass: its ports, its features and the rows the next pass
     /// is conditioned by.
     Drafted { ports: PassPorts, features: WorkflowTensor, chained: WorkflowTensor },
@@ -1627,17 +1620,15 @@ fn head_pass<'a, G: GraphDraft + 'a>(
         shared_planes,
     )?;
     let (Some(output_norm), Some(out_rows)) = (context.output_norm, context.out_rows) else {
-        graph.export(&attended)?;
-        return Ok(HeadPass::Causal(
-            PassPorts {
-                controls,
-                planes: state.planes,
-                indexer: state.indexer,
-                selection: None,
-                landed,
-            },
-            attended,
-        ));
+        // The attention pass already enqueued the history writes. Exporting
+        // its residual would place the full projection in host-visible memory.
+        return Ok(HeadPass::Causal(PassPorts {
+            controls,
+            planes: state.planes,
+            indexer: state.indexer,
+            selection: None,
+            landed,
+        }));
     };
     let feed_forward_site = match (streams, &context.sites) {
         (Some(streams), Some(sites)) => Some(mix_site(
@@ -3512,8 +3503,8 @@ impl NativeHeadProgram {
         };
         let selected = match &graph.selected {
             SelectedPorts::Causal => HeadSelected::Causal,
-            SelectedPorts::Proposals { confidence } => HeadSelected::Proposals(HeadSelections {
-                tokens: exported(&graph.output, "selections")?,
+            SelectedPorts::Proposals { tokens, confidence } => HeadSelected::Proposals(HeadSelections {
+                tokens: exported(tokens, "selections")?,
                 confidence: Some(exported(confidence, "confidence")?),
             }),
             SelectedPorts::Chain(chain) => HeadSelected::Chain(FrontOutput {
@@ -3808,7 +3799,7 @@ mod composition_tests {
         }
 
         // Independent equality witness: real sealed NativeGraphLayouts.
-        let (laid_resources, _) = certify_head_family::<NativeGraphLayout>(
+        let (laid_resources, layouts) = certify_head_family::<NativeGraphLayout>(
             BackendName::Cpu,
             &load,
             &definition.decoder,
@@ -3818,6 +3809,17 @@ mod composition_tests {
         )
         .unwrap();
         assert_eq!(composed_resources, laid_resources);
+        // Priming only updates history. A residual in the exported arena
+        // would send every entry row through host-visible memory.
+        assert!(classes.iter().any(|class| class.steps() == 0));
+        for class in &classes {
+            let bytes = layouts[class].storage_bytes().output;
+            if class.steps() == 0 {
+                assert_eq!(bytes, 0, "unexpected priming output for {class:?}");
+            } else {
+                assert!(bytes > 0, "missing selections for {class:?}");
+            }
+        }
         // Verify single-slot device-conditioned drafting classes (`device: true,
         // prefix: false, steps: 1..=proposals`) are sealed and certified.
         for steps in 1..=max_steps {
