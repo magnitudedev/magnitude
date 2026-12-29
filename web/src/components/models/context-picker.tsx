@@ -612,7 +612,7 @@ export function LiveContextDialog({
       >
         <DialogContent initialFocus={false} className="sm:max-w-xl">
           <DialogTitle className="pr-8 font-heading text-base font-semibold">
-            Context for {model.presentation.displayName}
+            {trUi("Context for {model}", { model: model.presentation.displayName })}
           </DialogTitle>
           {failed ? (
             <p className="text-xs text-red-600 dark:text-red-400">

@@ -856,6 +856,7 @@ function UncheckedCard({ repository, name, lab, gated, retrying, retry, huggingF
 
 /** Quiet collapsible disclosure for search results whose architecture or format doesn't run in Magnitude yet. */
 function UnsupportedResultsDisclosure({ items }: { items: readonly UnsupportedSearchResult[] }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(false)
   if (items.length === 0) return null
   return (
@@ -867,7 +868,7 @@ function UnsupportedResultsDisclosure({ items }: { items: readonly UnsupportedSe
       >
         {open ? <CaretDownIcon aria-hidden="true" className="size-3" /> : <CaretRightIcon aria-hidden="true" className="size-3" />}
         <span>
-          {items.length} {items.length === 1 ? "result doesn’t" : "results don’t"} run in Magnitude yet
+          {trUi(items.length === 1 ? "{count} result doesn’t run in Magnitude yet" : "{count} results don’t run in Magnitude yet", { count: items.length })}
         </span>
       </button>
       {open && (
@@ -1047,12 +1048,12 @@ export function ExploreView({
   const searchPickCards = filteredPicks.length > 0
     ? <div className="space-y-2">{filteredPicks.map(({ model, note }) => card(model, note, false, true))}</div>
     : null
-  const renderFilteredEmpty = (more: ExploreMore, itemLabel: string) => {
+  const renderFilteredEmpty = (more: ExploreMore, itemLabel: "models" | "results") => {
     const summary = describePerformanceFilter(performanceFilter, trUi)
     return (
       <div className={cn(cardClass, "flex flex-col items-center gap-2.5 px-6 py-8 text-center")}>
         <p className="text-[13px] font-medium text-slate-800 dark:text-slate-200">
-          No loaded {itemLabel} match {summary}
+          {trUi("No loaded {items} match {summary}", { items: trUi(itemLabel), summary })}
         </p>
         <p className="max-w-md text-xs text-slate-500">
           {trUi("Try lowering the speed threshold, resetting filters, or checking more models from Hugging Face.")}
@@ -1063,7 +1064,7 @@ export function ExploreView({
           </Button>
           {(more?._tag === "Auto" || more?._tag === "Manual") && (
             <Button size="sm" variant="ghost" onClick={more.onMore}>
-              {trUi("Check more")}{" "}{itemLabel}
+              {trUi("Check more {items}", { items: trUi(itemLabel) })}
             </Button>
           )}
         </div>

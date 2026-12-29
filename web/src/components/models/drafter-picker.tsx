@@ -110,7 +110,7 @@ function CandidateRow({ candidate, checked, recommended, onSelect }: { candidate
       <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs text-slate-500">
         <span>{candidate.label}</span>
         {candidate.reference._tag === "HuggingFace" && <>·<RepositoryLink repository={candidate.reference.repository}>{candidate.reference.repository}</RepositoryLink></>}
-        {memory > 0 && <>· <span>+{formatStorageSize(memory)} memory</span></>}
+        {memory > 0 && <>· <span>{trUi("+{size} memory", { size: formatStorageSize(memory) })}</span></>}
       </span>
       {usable && candidate.lineage === "Fingerprint" && <span className="mt-1 flex items-center gap-1 text-xs text-orange-700 dark:text-orange-300"><WarningIcon className="size-3.5 shrink-0" />{trUi("Not trained for this model. It may guess right less often.")}</span>}
       {Option.isSome(rejection) && (
@@ -186,7 +186,7 @@ export function DrafterSection({ target, selection, onSelect }: { target: Drafte
       title={trUi("A drafter is a small model that drafts tokens ahead to speed up replies.")}
       className="group inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
       <LightningIcon weight="fill" className={cn("size-3.5", Option.isNone(chosen) ? "text-slate-400" : "text-orange-500")} />
-      <span>{Option.isSome(chosen) && "Using "}<span className="font-medium text-slate-800 underline decoration-slate-300 decoration-dotted underline-offset-2 group-hover:text-blue-700 group-hover:decoration-blue-700 dark:text-slate-200 dark:decoration-slate-600 dark:group-hover:text-blue-400">{Option.match(chosen, { onNone: () => "No drafter", onSome: drafterTitle })}</span></span>
+      <span>{Option.isSome(chosen) && trUi("Using ")}<span className="font-medium text-slate-800 underline decoration-slate-300 decoration-dotted underline-offset-2 group-hover:text-blue-700 group-hover:decoration-blue-700 dark:text-slate-200 dark:decoration-slate-600 dark:group-hover:text-blue-400">{Option.match(chosen, { onNone: () => trUi("No drafter"), onSome: drafterTitle })}</span></span>
       {download > 0 && <span className="text-slate-500">· {formatStorageSize(download)}</span>}
       <CaretDownIcon className={cn("size-3 text-slate-400 transition-transform group-hover:text-slate-600", open && "rotate-180")} />
     </button>

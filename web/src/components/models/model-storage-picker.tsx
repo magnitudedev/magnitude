@@ -118,7 +118,7 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
       {current.source === "Configured" && <button type="button" role="menuitem" onClick={() => applyPath(Option.none())}
         className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-slate-600 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-300 dark:hover:bg-slate-800">
         <ArrowCounterClockwiseIcon aria-hidden="true" className="size-3.5 text-slate-500 dark:text-slate-400" />
-        Use default ({compactStoragePath(current.defaultPath)})
+        {trUi("Use default ({path})", { path: compactStoragePath(current.defaultPath) })}
       </button>}
     </div>}
   </div>

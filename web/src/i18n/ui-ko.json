@@ -1313,5 +1313,18 @@
   " of {context}": " / {context}",
   "Existing ({count})": "기존 모델 ({count})",
   "Pick #{rank}": "추천 {rank}위",
-  "What would you like to work on in {folder}?": "{folder}에서 어떤 작업을 하고 싶으신가요?"
+  "What would you like to work on in {folder}?": "{folder}에서 어떤 작업을 하고 싶으신가요?",
+  "Close {name}": "{name} 닫기",
+  "Use default ({path})": "기본값 사용 ({path})",
+  "Hidden ({count})": "숨김 ({count})",
+  "{count} result doesn’t run in Magnitude yet": "Magnitude에서 아직 실행할 수 없는 결과 {count}개",
+  "{count} results don’t run in Magnitude yet": "Magnitude에서 아직 실행할 수 없는 결과 {count}개",
+  "No loaded {items} match {summary}": "{summary}에 맞는 불러온 {items}이(가) 없습니다",
+  "Check more {items}": "{items} 더 확인",
+  "models": "모델",
+  "results": "검색 결과",
+  "Finetune of {model}": "{model}의 미세 조정 모델",
+  "Explore finetunes & uncensored versions": "미세 조정 및 검열 제한 없는 버전 탐색",
+  "+{size} memory": "+{size} 메모리",
+  "Using ": "사용 중: "
 }

@@ -89,7 +89,7 @@ export function SidePanel({ platform, sidebarHidden }: { platform: string | unde
               </button>
               <span className="workspace-tab-end">
                 {dirty && <i aria-label={trUi("Unsaved changes")} />}
-                <button className="workspace-icon" aria-label={"Close " + name} onClick={() => requestClose(tab.id)}><XIcon /></button>
+                <button className="workspace-icon" aria-label={trUi("Close {name}", { name })} onClick={() => requestClose(tab.id)}><XIcon /></button>
               </span>
             </div>
           })}

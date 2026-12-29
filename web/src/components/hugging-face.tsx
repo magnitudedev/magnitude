@@ -1,4 +1,4 @@
-import { useUiText } from "../i18n/draft"
+import { useUiText, type UiTranslator } from "../i18n/draft"
 import { useState } from "react"
 import { Cause, Effect, Exit, Option } from "effect"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
@@ -21,6 +21,12 @@ import type { CandidateNotice } from "./candidate-errors"
 const failureNotice = (cause: Cause.Cause<unknown>, title: string): NoticeContent => Option.match(Cause.failureOption(cause), {
   onSome: error => ({ title, description: error instanceof HuggingFaceSignInFailed ? error.message : "Couldn’t reach the Magnitude service. Try again." }),
   onNone: () => ({ title, description: "Try again." }),
+})
+
+const localizeSignInNotice = (notice: NoticeContent, trUi: UiTranslator): NoticeContent => ({
+  ...notice,
+  title: notice.title === "Couldn’t start signing in to Hugging Face" || notice.title === "Couldn’t cancel signing in" || notice.title === "Couldn’t sign out of Hugging Face" ? trUi(notice.title) : notice.title,
+  description: notice.description === "Couldn’t reach the Magnitude service. Try again." || notice.description === "Try again." ? trUi(notice.description) : notice.description,
 })
 
 /** A device sign-in this window started: the code to enter, the page to enter it on, and when the code expires. */
@@ -122,7 +128,7 @@ export function HuggingFaceRowView({ account, pending, notice, deviceCode, onSig
     alert={Result.isFailure(account) ? <ErrorNotice title={trUi("Couldn’t read your Hugging Face account")} description={trUi("Check the service in Settings, then try again.")} /> : undefined} />
   const current = account.value
   const code = visibleDeviceCode(current, deviceCode, Date.now())
-  return <SettingsRow label={huggingFaceLabel} hint={<AccountHint account={current} />} alert={notice && <ErrorNotice {...notice} />}
+  return <SettingsRow label={huggingFaceLabel} hint={<AccountHint account={current} />} alert={notice && <ErrorNotice {...localizeSignInNotice(notice, trUi)} />}
     control={current._tag === "SignedOut" ? <Button size="sm" variant="outline" disabled={pending} onClick={onSignIn}>{trUi("Sign in")}</Button>
       : current._tag === "SigningIn" ? <Button size="sm" variant="outline" disabled={pending} onClick={onCancel}>{trUi("Cancel")}</Button>
       : <Button size="sm" variant="outline" disabled={pending} onClick={onSignOut}>{trUi("Sign out")}</Button>}>
@@ -178,13 +184,14 @@ export function HuggingFaceAccessActions({ error, account, starting, onSignIn, o
 }
 
 function HuggingFaceAccessNotice({ notice, error, onRetry }: { notice: CandidateNotice; error: HuggingFaceAccessRequired; onRetry: (() => void) | undefined }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const account = useAtomValue(client.HuggingFace.GetHuggingFaceAccount({})).result
   const { signIn, starting, failure, deviceCode, copyCode, openVerification } = useHuggingFaceSignIn()
   const code = error.access === "SignIn" && Result.isSuccess(account) ? visibleDeviceCode(account.value, deviceCode, Date.now()) : Option.none<DeviceCode>()
   return <ErrorNotice {...notice} actions={<HuggingFaceAccessActions error={error} account={Result.isSuccess(account) ? Option.some(account.value) : Option.none()}
     starting={starting} onSignIn={signIn} onRetry={onRetry} />}>
-    {error.access === "SignIn" && failure && <p className="mt-1 text-xs leading-5">{failure.title}. {failure.description}</p>}
+    {error.access === "SignIn" && failure && <p className="mt-1 text-xs leading-5">{localizeSignInNotice(failure, trUi).title}. {localizeSignInNotice(failure, trUi).description}</p>}
     {Option.isSome(code) && <DeviceCodePanel key={code.value.attemptId} code={code.value} onCopy={copyCode} onOpen={openVerification} />}
   </ErrorNotice>
 }

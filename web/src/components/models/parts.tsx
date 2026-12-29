@@ -373,7 +373,7 @@ export function QuantLadder({ quants, selected, recommended, owned, limit, onSel
           {owned.has(quant.key) || Boolean(quant.onThisComputer) ? <Badge>{trUi("Downloaded")}</Badge> : recommended === quant.key && <Badge tone="blue">{trUi("Best")}</Badge>}</span>
         <span className="w-full truncate text-[11px] text-slate-500">{quantSource(quant)}</span>
         {tightOnly ? (
-          <span className="w-full truncate text-[11px] text-slate-500">Fits at {formatContext(quant.tightFitContext!.tokens)}</span>
+          <span className="w-full truncate text-[11px] text-slate-500">{trUi("Fits at {context}", { context: formatContext(quant.tightFitContext!.tokens) })}</span>
         ) : quant.fits && quant.servedContext !== null && limit !== null && quant.servedContext < limit && (
           <span className="w-full truncate text-[11px] text-slate-500">{formatContext(quant.servedContext)}{" "}{trUi("context")}</span>
         )}

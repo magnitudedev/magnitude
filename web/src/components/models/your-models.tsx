@@ -356,11 +356,12 @@ export function Hidden({ models, onUnhide, onDelete, defaultOpen = false }: {
   onDelete?: (model: OwnedModel) => void
   defaultOpen?: boolean
 }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(defaultOpen)
   if (models.length === 0) return null
   return <div className="mt-3">
     <button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)} className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200">
-      {open ? <CaretDownIcon className="size-3" /> : <CaretRightIcon className="size-3" />}Hidden ({models.length})
+      {open ? <CaretDownIcon className="size-3" /> : <CaretRightIcon className="size-3" />}{trUi("Hidden ({count})", { count: models.length })}
     </button>
     {open && <div className="mt-2 divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white dark:divide-slate-750 dark:border-slate-750 dark:bg-slate-850">
       {models.map(model => <HiddenRow key={model.modelId} model={model} onUnhide={onUnhide} onDelete={onDelete} />)}
