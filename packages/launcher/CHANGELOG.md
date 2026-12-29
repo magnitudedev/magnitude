@@ -1,5 +1,34 @@
 # @magnitudedev/cli
 
+## 0.3.59
+
+### Patch Changes
+
+- [`62efd88`](https://github.com/magnitudedev/magnitude/commit/62efd889afc17a66330daf9b56f317e96c973ed1) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Update `muse-glimmer-1.5-30b` in the release model catalog to ship the Magnitude Elastic (`EQ2`, `EQ3`, `EQ4`) quantization-aware distilled quants from `magnitudedev/Muse-Glimmer-1.5-30B-Magnitude`:
+
+  - Replace `magnitudedev/Muse-Glimmer-1.5-30B-GGUF` (`IQ2_XXS`, `IQ3_XXS`) and `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`INT4-Q4_K`) target variants with `gguf:eq2` (`EQ2`), `gguf:eq3` (`EQ3`), and `gguf:eq4` (`EQ4`), sharing `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` and Meta's `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` DFlash2 speculative drafter.
+  - Refresh `inference/catalog/models.lock.json` to pin `magnitudedev/Muse-Glimmer-1.5-30B-Magnitude` (`210099b7e775da3285f553360ec5b9f8058c2b86`) and remove the unreferenced `magnitudedev/Muse-Glimmer-1.5-30B-GGUF` pin.
+
+- [`8fc428c`](https://github.com/magnitudedev/magnitude/commit/8fc428c2082c6a78ceb24e255775a67b934a1b31) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Stop pinning `agent.reasoning_overrides` for reasoning-capable models in Hermes so Hermes's global `agent.reasoning_effort` and user-authored per-model overrides apply cleanly, while keeping `"none"` overrides only for non-reasoning models.
+
+- [`ede91b3`](https://github.com/magnitudedev/magnitude/commit/ede91b312b1ca987f03350fbacc6c5fe691dbb84) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Defer `GatheredTable` second-level scale port registration until a scaled reader requests it, preventing unbound absent-scale constant ports in `stored_rows` (`NGramInput` / PLE / Engram) and `draft_rows` (`native_head`) graphs on Metal when all projections carry real scales and packing bounds (fixes [#985](https://github.com/magnitudedev/magnitude/issues/985)).
+
+- [`7bb1086`](https://github.com/magnitudedev/magnitude/commit/7bb1086f287a7651f2ec64a1ad727de8841d0b75) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a VRAM fit regression ([#986](https://github.com/magnitudedev/magnitude/issues/986)) where WSL2 CUDA GPUs were misclassified as Windows WDDM and a static `vram / 8` WDDM reserve haircut rejected 16 GB CUDA workloads that fit within physical VRAM and live DXGI headroom.
+
+- [`78da831`](https://github.com/magnitudedev/magnitude/commit/78da8315e27a5fed5418871399554cb955a06a12) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix multi-GPU (`P>=2`) CUDA out-of-memory during long prompts with MTP drafters by gating multi-place prompt chains when a drafter is active, switching prefill collective receive staging to `ranks - 1` buffers with automatic zero-VRAM `HostMapped` fallback and quiescent reclamation, enriching CUDA peer allocation errors with exact requested/free VRAM bytes, and surfacing byte-measured OOM refusals as `InsufficientMemory` / `ContextExceedsMemory` instead of `Overloaded`.
+
+- [`0609ff1`](https://github.com/magnitudedev/magnitude/commit/0609ff1568eacab4482dd95486a39c36b054ba45) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a cold-start deadlock on CPU hosts (including fresh Docker containers) where an immediate `models load` paused background catalog assessments while waiting on standing-figure measurements that were waiting for those paused assessments to settle.
+
+- [`49f252d`](https://github.com/magnitudedev/magnitude/commit/49f252d5b78ebf2cea361ac915fb8005d2c7599e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Unify catalog assessment and foreground model-load lock ordering to eliminate `IdleDrip` load stalls, ensure `release_packages` waits for worker retirement before deleting model files, serialize same-repo downloads without starving unrelated repositories or blocking cancellation, drain in-flight expert copy batches cleanly on shutdown, and bound per-volume IO thread-pool admission.
+
+- [`49f252d`](https://github.com/magnitudedev/magnitude/commit/49f252d5b78ebf2cea361ac915fb8005d2c7599e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix multi-GPU (`P>=2`) `--vram-max` enforcement by embedding sharded ranks in the process memory ledger and accounting for live untracked device footprint, and wire sharded admission pressure relief so out-of-memory requests return retryable `503` responses.
+
+- [`49f252d`](https://github.com/magnitudedev/magnitude/commit/49f252d5b78ebf2cea361ac915fb8005d2c7599e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix cold-start readiness races so `/inference/*` returns `503 Retry-After: 1` until the inference router is live and `/api/*` never falls through to SPA HTML; reject truncated compaction summaries instead of leaking raw thinking tokens as completed; recover cleanly when staying on the same model after an oversized user message ([#964](https://github.com/magnitudedev/magnitude/issues/964)); and prevent Desktop from becoming un-quittable if stop cleanup fails without an active window.
+
+- [`49f252d`](https://github.com/magnitudedev/magnitude/commit/49f252d5b78ebf2cea361ac915fb8005d2c7599e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a Vulkan long-context (`>=32K`) prefill slowdown on large streamed MoE models where host staging growth could evict pageable CPU overflow cache instead of pinned GPU-visible host bank slots, eliminating allocation-refusal storms and restoring full prefill throughput.
+
+- [`49f252d`](https://github.com/magnitudedev/magnitude/commit/49f252d5b78ebf2cea361ac915fb8005d2c7599e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix per-token expert-bank growth-refusal warning storms on tight-VRAM Windows (WDDM CUDA) GPUs by tracking per-pool block headroom accurately and avoiding futile retry loops when idle cache yields no space.
+
 ## 0.3.58
 
 ### Patch Changes
