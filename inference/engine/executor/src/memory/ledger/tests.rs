@@ -8179,3 +8179,125 @@ fn reserve_resuming_credits_in_place_prefix_transfer_without_double_counting() {
     drop(slot);
     drop(state_pool);
 }
+
+/// Regression test for Bug #10 Part 2: `Ledger::backing_exact` for
+/// `PoolClass::Records(_)` must NEVER credit non-fungible spare granules from
+/// another heterogeneous expert pool (e.g. Pool A's 384 MiB `bank_spare`)
+/// toward new physical blocks required by Pool B (`exact_alloc > 0`), and must
+/// enforce `limit = min(budget, cap)` on BOTH `physical_resident + exact_alloc`
+/// and `held_now + exact_alloc` (matching `State::entry_take`).
+#[test]
+fn backing_exact_does_not_credit_non_fungible_records_spare_across_heterogeneous_pools() {
+    use seismic::memory::Wiring::Pageable;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 16 * GIB;
+    const BANK_RESERVE: u64 = 512 * MIB;
+    const BANK_CEILING: u64 = TOTAL - BANK_RESERVE; // 15.5 GiB
+    const BLOCK: u64 = 64 * MIB;
+
+    let scope = Ledgers::new();
+    let sample0 = Sample::scripted(scope.changes(), host_sample(64 * GIB, 32 * GIB));
+    let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape()).read_granted(
+        &sample0,
+        DeviceGrant::Own {
+            capacity: TOTAL,
+            free: TOTAL,
+            cache_reserve: BANK_RESERVE,
+            reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::Fixed,
+        },
+    );
+    let ledger = ledgers.device().clone();
+    let t0 = Instant::now();
+    ledger.read(
+        ledger.sampled(t0),
+        Reading::device(TOTAL, TOTAL, NOW)
+            .with_cache_reserve(BANK_RESERVE)
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::Fixed),
+    );
+    assert_eq!(ledger.estimate().budget(), TOTAL);
+    assert_eq!(ledger.estimate().bank_hold_ceiling(), BANK_CEILING);
+
+    let records_pool = ledger
+        .pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(BLOCK).unwrap())
+        .blocks;
+
+    // 1. Hold 5 GiB committed + 10 GiB bank cache + 384 MiB non-fungible
+    //    `bank_spare` from Pool A -> `physical_resident = 15.375 GiB` (only
+    //    128 MiB below `bank_budget = 15.5 GiB`), while `held_now = 15 GiB`.
+    let base_committed = 5 * GIB;
+    let base_claim = ledger
+        .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::Load, base_committed))
+        .expect("base committed fits");
+    ledger
+        .change(|_| base_claim.entry().take(&base_claim.entry().change(), base_committed, Pageable))
+        .expect("base committed allocates");
+
+    let initial_bank = 10 * GIB;
+    let pool_a_spare = 384 * MIB;
+    let bank_claim = ledger
+        .change(|k| ledger.backing(&k.claims(), PoolClass::PRIMARY_RECORDS, initial_bank))
+        .expect("initial bank fits");
+    let bank_cached = bank_claim.into_backed_cache(CacheKind::Bank, Reclaim::Unbacked);
+    ledger
+        .change(|_| records_pool.take(&records_pool.change(), initial_bank + pool_a_spare, Pageable))
+        .expect("initial records blocks fit");
+    assert_eq!(ledger.estimate().bank_spare(), pool_a_spare);
+    assert_eq!(ledger.estimate().physical_resident(), BANK_CEILING - 128 * MIB);
+
+    // 2. Pool B needs 256 MiB of brand-new physical blocks (`bytes = 256 MiB`,
+    //    `exact_alloc = 256 MiB`). Legacy `backing()` would credit Pool A's
+    //    384 MiB `own_spare`, take the `external == 0` fast path, and then
+    //    explode inside `State::entry_take`! `backing_exact` must refuse
+    //    upfront because `physical_resident + 256 MiB > bank_budget (15.5 GiB)`.
+    assert!(
+        ledger
+            .change(|k| {
+                ledger.backing_exact(&k.claims(), PoolClass::PRIMARY_RECORDS, 256 * MIB, 256 * MIB)
+            })
+            .is_err(),
+        "backing_exact must not credit non-fungible Pool A spare toward Pool B's 256 MiB new blocks"
+    );
+
+    // 3. A 128 MiB new block for Pool B fits (`physical_resident + 128 MiB == BANK_CEILING`)
+    //    and succeeds cleanly, and `records_pool.take(128 MiB)` then succeeds too.
+    let ok_claim = ledger
+        .change(|k| {
+            ledger.backing_exact(&k.claims(), PoolClass::PRIMARY_RECORDS, 128 * MIB, 128 * MIB)
+        })
+        .expect("128 MiB new block fits within bank_budget");
+    drop(ok_claim);
+
+    // 4. With `exact_alloc == 0` (reusing Pool B's own spare granules) while
+    //    `held_now <= limit && physical_resident <= limit`, `backing_exact`
+    //    takes the fast path cleanly. Conversely, if an unbacked committed
+    //    claim pushes `held_now` to `BANK_CEILING - 64 MiB`, even when
+    //    `physical_resident` still has 128 MiB of room, a 128 MiB `exact_alloc`
+    //    is refused because `held_now + exact_alloc > bank_budget`.
+    let zero_alloc = ledger
+        .change(|k| {
+            ledger.backing_exact(&k.claims(), PoolClass::PRIMARY_RECORDS, 64 * MIB, 0)
+        })
+        .expect("exact_alloc == 0 with held_now <= limit and physical_resident <= limit uses own spare");
+    drop(zero_alloc);
+
+    let unbacked = ledger
+        .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::Arena, 64 * MIB))
+        .expect("unbacked committed claim fits");
+    assert_eq!(ledger.estimate().held_now(), BANK_CEILING - 64 * MIB);
+    assert_eq!(ledger.estimate().physical_resident(), BANK_CEILING - 128 * MIB);
+    assert!(
+        ledger
+            .change(|k| {
+                ledger.backing_exact(&k.claims(), PoolClass::PRIMARY_RECORDS, 128 * MIB, 128 * MIB)
+            })
+            .is_err(),
+        "backing_exact must enforce bank_budget on held_now + exact_alloc as well as physical_resident + exact_alloc"
+    );
+
+    drop(unbacked);
+    drop(bank_cached);
+    ledger.change(|_| records_pool.freed(&records_pool.change(), initial_bank + pool_a_spare, Pageable));
+    drop(base_claim);
+}

@@ -2935,7 +2935,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 if preempted_stop {
                     self.growth_refused[tier.index()] = None;
                 } else {
-                    let est = self.resources.ledgers().of(tier).estimate();
+                    let ledger = self.resources.ledgers().of(tier);
+                    let est = ledger.estimate();
+                    let idle_bytes_in_store = self.idle_class.bytes_in(&ledger.store());
                     let slots = match tier {
                         crate::planning::BankTier::Host => bank.host_slots(),
                         crate::planning::BankTier::Bank => bank.slots(),
@@ -2945,6 +2947,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         &est,
                         tier,
                         slots,
+                        idle_bytes_in_store,
                         std::time::Instant::now(),
                     ));
                 }
@@ -2955,8 +2958,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     if *to > refusal.ceiling_slots {
                         self.growth_refused[tier.index()] = None;
                     } else {
-                        let est = self.resources.ledgers().of(tier).estimate();
-                        refusal.note_partial_below_ceiling(&est, tier, now);
+                        let ledger = self.resources.ledgers().of(tier);
+                        let est = ledger.estimate();
+                        let idle_bytes_in_store = self.idle_class.bytes_in(&ledger.store());
+                        refusal.note_partial_below_ceiling(&est, tier, idle_bytes_in_store, now);
                     }
                 }
                 if let Some(pause) = self.pending_grow_seconds[tier.index()].take() {

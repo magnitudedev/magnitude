@@ -198,6 +198,37 @@ impl Stores {
             .expect("invariant violated: bank record charge overflows")
     }
 
+    /// Exact physical bytes of brand-new pool blocks required to grow each
+    /// group `g` from `self.present(g)` to `records(g)`, using each distinct
+    /// pool's own `free_granules()` so non-fungible spare granules in pool A
+    /// are never credited toward new physical blocks required by pool B.
+    pub(super) fn new_block_bytes(&self, records: impl Fn(usize) -> u64) -> u64 {
+        let mut need_per_pool = vec![0u64; self.pools.len()];
+        for group in 0..self.groups.len() {
+            let have = self.present(group);
+            let want = records(group);
+            if want > have {
+                need_per_pool[self.group_pool[group]] =
+                    need_per_pool[self.group_pool[group]].saturating_add(want - have);
+            }
+        }
+        self.pools
+            .iter()
+            .zip(need_per_pool)
+            .map(|((pool, block), need)| {
+                let extra = need.saturating_sub(pool.free_granules() as u64);
+                if extra == 0 {
+                    0
+                } else {
+                    block
+                        .charge(pool.granule(), extra)
+                        .expect("invariant violated: bank new-block charge overflows")
+                }
+            })
+            .try_fold(0u64, u64::checked_add)
+            .expect("invariant violated: bank new-block charge overflows")
+    }
+
     /// The tensor kernels bind as group `group`'s region `region`: its
     /// store's view, its record table, which every record held now or
     /// later is reached through.
@@ -1062,6 +1093,18 @@ impl ExpertBank {
         self.host().map_or(0, |tier| tier.stores.charged())
     }
 
+    /// Exact physical bytes of brand-new pool blocks required to grow `tier`
+    /// to `to` slots (counting each pool's own `free_granules()` separately).
+    pub(super) fn new_block_bytes(&self, tier: BankTier, to: u64) -> u64 {
+        let counts = &self.counts;
+        match tier {
+            BankTier::Bank => self.stores.new_block_bytes(|g| counts.records_at(g, to)),
+            BankTier::Host => self.host().map_or(0, |host| {
+                host.stores.new_block_bytes(|g| counts.host_records(g, to))
+            }),
+        }
+    }
+
     /// What `tier`'s records commit by slots.
     fn tier_counts(&self, tier: BankTier) -> RecordsAt {
         let counts = self.counts.clone();
@@ -1168,7 +1211,17 @@ impl ExpertBank {
             return Ok(from);
         }
         let bytes = charge(target).saturating_sub(charge(from));
-        let Ok(claim) = ledger.change(|keeping| ledger.backing(&keeping.claims(), ledger.records_class(), bytes)) else {
+        let mut exact_alloc = self.new_block_bytes(BankTier::Bank, target);
+        if exact_alloc > 0
+            && self.pool_releasing(BankTier::Bank).is_none()
+            && ledger.estimate().bank_spare() > 0
+            && self.return_free_blocks(BankTier::Bank, exact_alloc)? > 0
+        {
+            exact_alloc = self.new_block_bytes(BankTier::Bank, target);
+        }
+        let Ok(claim) = ledger.change(|keeping| {
+            ledger.backing_exact(&keeping.claims(), ledger.records_class(), bytes, exact_alloc)
+        }) else {
             return Ok(from);
         };
         self.cache.grow(BankHolding::Experts, claim);
@@ -1411,11 +1464,24 @@ impl ExpertBank {
                         continue;
                     }
                     let ledger = ledgers.of(tier);
+                    let mut exact_alloc = self.new_block_bytes(tier, want);
+                    if exact_alloc > 0
+                        && self.pool_releasing(tier).is_none()
+                        && ledger.estimate().bank_spare() > 0
+                        && self.return_free_blocks(tier, exact_alloc)? > 0
+                    {
+                        exact_alloc = self.new_block_bytes(tier, want);
+                    }
                     let Ok(claim) = ledger.change(|keeping| match tier {
-                        BankTier::Host => ledger.backing_pinned(&keeping.claims(), bytes),
-                        BankTier::Bank => {
-                            ledger.backing(&keeping.claims(), ledger.records_class(), bytes)
+                        BankTier::Host => {
+                            ledger.backing_pinned_exact(&keeping.claims(), bytes, exact_alloc)
                         }
+                        BankTier::Bank => ledger.backing_exact(
+                            &keeping.claims(),
+                            ledger.records_class(),
+                            bytes,
+                            exact_alloc,
+                        ),
                     }) else {
                         continue;
                     };
