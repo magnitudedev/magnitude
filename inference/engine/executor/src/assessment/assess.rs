@@ -222,6 +222,31 @@ impl ExecutionFit {
         self.short_context_resident
     }
 
+    /// Whether this fit preserves healthy streamed expert-bank residency by
+    /// keeping full-context KV/state demand within 20% (`1/5`) of total device
+    /// allocation capacity (`breakdown.context_bytes <= device_capacity / 5`).
+    ///
+    /// Always `true` when the fit already runs resident at short contexts
+    /// ([`Self::runs_resident_at_short_context`]) or carries no allocation
+    /// domain capacity (synthetic tests). Monotone in `fit_context_tokens`
+    /// because `device_capacity` is constant across context rungs while
+    /// `breakdown.context_bytes` is non-decreasing, keeping `served_tier`
+    /// bisection exact and `O(log R)`.
+    pub fn preserves_streamed_bank_residency(&self) -> bool {
+        if self.runs_resident_at_short_context() {
+            return true;
+        }
+        let device_capacity: u64 = self
+            .domains
+            .iter()
+            .filter(|d| d.role == crate::platform::DomainRole::Allocation)
+            .fold(0u64, |acc, d| acc.saturating_add(d.capacity_bytes));
+        if device_capacity == 0 {
+            return true;
+        }
+        u128::from(self.breakdown.context_bytes) * 5 <= u128::from(device_capacity)
+    }
+
     /// How the fit holds its routed experts ([`Residency::of_bank`]).
     pub fn residency(&self) -> Residency {
         Residency::of_bank(self.bank.as_ref())

@@ -998,9 +998,10 @@ pub(super) struct Read {
     /// Live untracked bytes held by THIS process on a discrete device store
     /// beside ledger-tracked `in_use` (e.g. CUDA primary context, cuBLAS/NCCL
     /// pools, or unledgered device allocations), queried via `Footprints`
-    /// (NVML) or inferred from per-process WDDM `others` when `user_cap` is set.
-    /// Subtracted from `user_cap` via [`Self::effective_user_cap`] so total
-    /// process VRAM (`in_use + own_untracked`) never overshoots `--vram-max`.
+    /// (NVML on non-Windows, DXGI `CurrentUsage` on Windows WDDM) when
+    /// `user_cap` is set. Subtracted from `user_cap` via
+    /// [`Self::effective_user_cap`] so total process VRAM
+    /// (`in_use + own_untracked`) never overshoots `--vram-max`.
     own_untracked: u64,
     /// Growth is admissible at the reading: the store reads no paging
     /// signals, or a baseline judges harm and no growth step's window λ_h
@@ -1496,6 +1497,16 @@ impl Estimate {
         self.budget().saturating_sub(self.committed.saturating_add(self.guarantee()))
     }
 
+    /// Room available for resident admission on a live Windows WDDM discrete
+    /// store (`headroom(false).resident_budget - committed - guarantee`),
+    /// preserving `wddm_local_cache_reserve` below live `DXGI.Budget` while
+    /// bounding directly by `effective_user_cap` without double-taxing it.
+    pub fn wddm_resident_room(&self) -> u64 {
+        self.headroom(false)
+            .resident_budget
+            .saturating_sub(self.committed.saturating_add(self.guarantee()))
+    }
+
     /// The boundary B: the most the process may hold, where it stands. Never
     /// falls below `self.committed` (matching `Boundary::cap`), so mandatory
     /// committed admissions between readings stay above floor while optional
@@ -1558,6 +1569,7 @@ impl Estimate {
         )
         .expect("a store's bytes fit u64");
         self.read.policy.compute(StoreHeadroomInput {
+            mode: crate::platform::FitMode::Live,
             total: self.read.total,
             capacity: self.read.capacity,
             budget,
@@ -3035,9 +3047,10 @@ impl State {
         // deduct this process's own untracked VRAM (CUDA primary context,
         // cuBLAS/NCCL pools, unledgered buffers) from `user_cap` so total
         // process VRAM (`in_use + own_untracked`) never overshoots the cap.
-        // NVML `ProcessFootprint::Observed` isolates our own PID from external
-        // processes; on Windows WDDM where `cuMemGetInfo` is per-process and
-        // NVML is unavailable, fall back to `others`.
+        // `ProcessFootprint::Observed` (NVML on Linux, DXGI `CurrentUsage` on
+        // Windows WDDM) isolates our own PID from external processes; when
+        // truly unobserved, fall back to `0` so external desktop/browser VRAM
+        // (`others`) is never double-subtracted from `user_cap`.
         let own_untracked = if reading.user_cap().is_some()
             && matches!(store, seismic::StoreIdentity::DeviceMemory(_))
         {
@@ -3045,7 +3058,6 @@ impl State {
                 seismic::ProcessFootprint::Observed(own_fp) => {
                     own_fp.saturating_sub(in_use).min(others)
                 }
-                seismic::ProcessFootprint::Unobserved if policy.is_wddm_local() => others,
                 seismic::ProcessFootprint::Unobserved => 0,
             }
         } else {

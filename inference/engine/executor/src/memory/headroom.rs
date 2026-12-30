@@ -315,6 +315,30 @@ pub(crate) fn remaining_pinned_os_reserve(sample: &HostSample) -> u64 {
     host_os_working_set_reserve(sample.raw_total()).saturating_sub(sample.os_reserve_applied())
 }
 
+/// Safe elastic-bank ceiling below an explicit `user_cap` (`--vram-max` /
+/// per-GPU limit, already adjusted to `effective_user_cap = raw_cap - own_untracked`)
+/// on [`StoreReserveKind::Discrete`] stores:
+/// - `WddmLocal`: keep only `unit` (one pool block slack, or `0` before a pool
+///   opens) below `cap` rather than subtracting a second full 1 GiB
+///   `wddm_local_cache_reserve`, because `phys_safe` already keeps
+///   `wddm_local_cache_reserve` below live `DXGI.Budget`.
+/// - `Fixed` (Linux / Windows TCC): enforce `fixed_reserve.min(cap / 4)` below
+///   `cap` itself so spare physical VRAM above `cap` never absorbs the elastic
+///   reserve.
+fn discrete_user_cap_safe(
+    policy: DiscreteCacheReservePolicy,
+    cap: u64,
+    fixed_reserve: u64,
+    unit: u64,
+) -> u64 {
+    match policy {
+        DiscreteCacheReservePolicy::WddmLocal => cap.saturating_sub(unit),
+        DiscreteCacheReservePolicy::Fixed => {
+            policy.safe_occupancy(cap, fixed_reserve.min(cap / 4))
+        }
+    }
+}
+
 /// Safe elastic-bank ceiling below an explicit `user_cap` (`--ram-max` /
 /// `memoryLimits.host.maxBytes`) on [`StoreReserveKind::UnwiredUnified`]
 /// stores: keeps `cache_reserve.min(cap / 4) + unit` free below `cap` itself
@@ -521,6 +545,9 @@ pub enum StoreReserveKind {
 /// Instantaneous store figures fed into [`StoreReservePolicy::compute`].
 #[derive(Clone, Copy, Debug)]
 pub struct StoreHeadroomInput {
+    /// Whether this calculation evaluates static catalog capacity
+    /// (`FitMode::Stable`) or live headroom (`FitMode::Live` / runtime ledger).
+    pub mode: FitMode,
     /// Physical store total (`Reading::total`, or device capacity for static/status).
     pub total: u64,
     /// Structural capacity (after wired execution reserve on Metal).
@@ -1082,14 +1109,32 @@ impl StoreReservePolicy {
                 fixed_reserve,
             } => {
                 let phys_safe = policy.safe_occupancy(input.budget, fixed_reserve);
+                // On live Windows WDDM readings (`FitMode::Live` / live ledger
+                // `Estimate`), DXGI `Budget` is a soft VidMm target with zero
+                // hard enforcement — allocating up to `DXGI.Budget` triggers
+                // silent Shared GPU Memory paging. Enforce `phys_safe`
+                // (`DXGI.Budget - wddm_local_cache_reserve`) on BOTH
+                // `resident_budget` and `elastic_bank_budget` on live readings,
+                // while keeping `FitMode::Stable` static `resident_budget`
+                // equal to physical usable VRAM (#986).
+                //
+                // When an explicit `--vram-max` (`user_cap`, already adjusted
+                // to `effective_user_cap = raw_cap - own_untracked`) is set on
+                // `WddmLocal`, bound `resident_budget` directly by `cap`
+                // (`phys_safe.min(cap)`) and keep only `unit` slack below `cap`
+                // for `elastic_bank_budget` (via `discrete_user_cap_safe`)
+                // instead of subtracting a second full 1 GiB reserve from `cap`.
+                let resident_budget = if policy == DiscreteCacheReservePolicy::WddmLocal
+                    && input.mode == FitMode::Live
+                {
+                    clamp_cap(phys_safe)
+                } else {
+                    resident_budget
+                };
                 let elastic_bank_budget = match input.user_cap {
                     Some(cap) => {
-                        // A discrete user VRAM cap (`--vram-max` / per-GPU limit)
-                        // bounds total process VRAM. Callers pass the effective
-                        // cap (`raw_cap - own_untracked`), so enforce the discrete
-                        // elastic reserve below `cap` itself rather than letting
-                        // spare physical VRAM above `cap` absorb it.
-                        let cap_safe = policy.safe_occupancy(cap, fixed_reserve.min(cap / 4));
+                        let cap_safe =
+                            discrete_user_cap_safe(policy, cap, fixed_reserve, input.unit);
                         phys_safe.min(cap_safe)
                     }
                     None => phys_safe,
@@ -1195,7 +1240,8 @@ impl StoreReservePolicy {
                     .saturating_sub(demand);
                 if let Some(user_cap) = input.user_cap {
                     // `user_cap` is already the effective cap (`raw_cap - own_untracked`).
-                    let cap_safe = policy.safe_occupancy(user_cap, fixed_reserve.min(user_cap / 4));
+                    let cap_safe =
+                        discrete_user_cap_safe(policy, user_cap, fixed_reserve, input.unit);
                     live = live.min(cap_safe.saturating_sub(used_and_demand));
                 }
                 apply_cap(live)
@@ -1213,6 +1259,7 @@ mod tests {
 
     fn base_input(total: u64, budget: u64, immediate_budget: u64) -> StoreHeadroomInput {
         StoreHeadroomInput {
+            mode: FitMode::Live,
             total,
             capacity: total,
             budget,
@@ -1469,6 +1516,7 @@ mod tests {
         let others = 2 * GIB;
         let budget = total - others;
         let input = StoreHeadroomInput {
+            mode: FitMode::Live,
             total,
             capacity: total,
             budget,
@@ -1503,10 +1551,9 @@ mod tests {
             max_allocation_bytes: total,
         }
         .compute(input);
-        assert_eq!(
-            wddm.elastic_bank_budget,
-            budget - wddm_local_cache_reserve(budget)
-        );
+        let expected_wddm_safe = budget - wddm_local_cache_reserve(budget);
+        assert_eq!(wddm.resident_budget, expected_wddm_safe);
+        assert_eq!(wddm.elastic_bank_budget, expected_wddm_safe);
     }
 
     #[test]
@@ -1580,14 +1627,84 @@ mod tests {
                 physical_vram,
                 "WDDM static_capacity must preserve physical usable VRAM ({physical_vram})"
             );
-            let h = policy.compute(base_input(physical_vram, physical_vram, physical_vram));
+            let mut stable_input = base_input(physical_vram, physical_vram, physical_vram);
+            stable_input.mode = FitMode::Stable;
+            let h = policy.compute(stable_input);
             assert_eq!(h.resident_budget, physical_vram);
             assert_eq!(
                 h.elastic_bank_budget,
                 physical_vram - wddm_local_cache_reserve(physical_vram),
                 "WddmLocal elastic bank must still reserve wddm_local_cache_reserve"
             );
+            let live_h = policy.compute(base_input(physical_vram, physical_vram, physical_vram));
+            assert_eq!(
+                live_h.resident_budget,
+                physical_vram - wddm_local_cache_reserve(physical_vram),
+                "WddmLocal live resident_budget must enforce wddm_local_cache_reserve"
+            );
+            assert_eq!(live_h.elastic_bank_budget, live_h.resident_budget);
         }
+    }
+
+    #[test]
+    fn wddm_local_live_unifies_resident_and_elastic_without_double_taxing_user_cap() {
+        let total = 16 * GIB;
+        let dxgi_budget = 14 * GIB + 512 * MIB;
+        let phys_safe = dxgi_budget - wddm_local_cache_reserve(dxgi_budget); // 13.5 GiB
+        let unit = 64 * MIB;
+        let policy = StoreReservePolicy {
+            kind: StoreReserveKind::Discrete {
+                policy: DiscreteCacheReservePolicy::WddmLocal,
+                fixed_reserve: 0,
+            },
+            max_allocation_bytes: total,
+        };
+
+        // 1. Live without user_cap: both resident and elastic share `phys_safe`.
+        let mut live_input = base_input(total, dxgi_budget, dxgi_budget);
+        live_input.unit = unit;
+        let uncapped = policy.compute(live_input);
+        assert_eq!(uncapped.resident_budget, phys_safe);
+        assert_eq!(uncapped.elastic_bank_budget, phys_safe);
+        assert_eq!(uncapped.elastic_bank_hold_ceiling, phys_safe);
+
+        // 2. Live with tight `user_cap` (10 GiB < phys_safe = 13.5 GiB):
+        //    `resident_budget` is bounded directly by `cap`, and `elastic_bank_budget`
+        //    subtracts only `unit` (64 MiB), NEVER a second full 1 GiB reserve.
+        let tight_cap = 10 * GIB;
+        live_input.user_cap = Some(tight_cap);
+        let tight = policy.compute(live_input);
+        assert_eq!(tight.resident_budget, tight_cap);
+        assert_eq!(tight.elastic_bank_budget, tight_cap - unit);
+        assert_eq!(tight.elastic_bank_hold_ceiling, tight_cap - unit);
+
+        // 3. Live with loose `user_cap` (14 GiB > phys_safe = 13.5 GiB):
+        //    `phys_safe` still governs both resident and elastic budgets.
+        live_input.user_cap = Some(14 * GIB);
+        let loose = policy.compute(live_input);
+        assert_eq!(loose.resident_budget, phys_safe);
+        assert_eq!(loose.elastic_bank_budget, phys_safe);
+
+        // 4. `live_incremental_headroom` matches `compute` under tight `user_cap`
+        //    without deducting a second full 1 GiB reserve from `user_cap`.
+        let live_room = policy.live_incremental_headroom(LiveIncrementalInput {
+            immediate_supply: 0,
+            pressure: None,
+            allow_pressure_veto: false,
+            unit,
+            rise: 0,
+            allocated: 8 * GIB,
+            credited: 0,
+            competing_unbacked: 0,
+            extra_demand: 0,
+            newly_evicted: 0,
+            wired_room: None,
+            grant: None,
+            cap: None,
+            user_cap: Some(tight_cap),
+            discrete_live: Some((dxgi_budget, dxgi_budget - 8 * GIB)),
+        });
+        assert_eq!(live_room, (tight_cap - unit) - 8 * GIB);
     }
 
     /// Setting a discrete `--vram-max` user cap below physical VRAM (e.g.
@@ -1603,6 +1720,7 @@ mod tests {
 
         for cap in [12 * GIB, 8 * GIB] {
             let input = StoreHeadroomInput {
+                mode: FitMode::Live,
                 total,
                 capacity: cap,
                 budget,
