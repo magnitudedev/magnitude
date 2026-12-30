@@ -1036,26 +1036,18 @@ pub(crate) enum Described {
 /// Effective `max_group_threads` reported to Seismic declarations, tuner, and
 /// launch validation.
 ///
-/// Qualcomm Adreno X2-90 (`QUALCOMM_PROPRIETARY`, fixed Wave64,
-/// `maxComputeWorkgroupSubgroups = 16`, `maxComputeWorkGroupInvocations = 1024`)
-/// cannot sustain 16 concurrent Wave64 waves (1024 threads) for real
-/// 25-32-register kernels requiring `barrier()` co-residency: `vkQueueSubmit2`
-/// either fails with `VK_ERROR_INITIALIZATION_FAILED` or deadlocks the GPU
-/// without TDR recovery (Issue #688). Cap `max_group_threads` to 512 (8 Wave64
-/// waves) on `QUALCOMM_PROPRIETARY` when `subgroup_width` is fixed Wave64 or
-/// `max_compute_workgroup_subgroups <= 16`, while keeping the hardware Vulkan
-/// floor check against the raw `max_compute_work_group_invocations`.
-fn effective_max_group_threads(
-    driver_id: vk::DriverId,
-    raw_invocations: u32,
-    subgroup_width: Option<SubgroupWidth>,
-    max_compute_workgroup_subgroups: u32,
-) -> u32 {
+/// Qualcomm Adreno (`QUALCOMM_PROPRIETARY`) reports
+/// `maxComputeWorkGroupInvocations = 1024`, but cannot sustain 1024 concurrent
+/// threads (whether 16 Wave64 waves on driver 32.0.172.2 or 32 Wave32 waves on
+/// driver 32.0.187.1) for real register-heavy kernels requiring `barrier()`
+/// co-residency: `vkQueueSubmit2` either fails with
+/// `VK_ERROR_INITIALIZATION_FAILED` or stalls/TDRs the GPU (Issue #688). Cap
+/// `max_group_threads` unconditionally to 512 on `QUALCOMM_PROPRIETARY` while
+/// keeping the hardware Vulkan floor check against the raw
+/// `max_compute_work_group_invocations`.
+fn effective_max_group_threads(driver_id: vk::DriverId, raw_invocations: u32) -> u32 {
     const QUALCOMM_SAFE_GROUP_THREADS: u32 = 512;
-    if driver_id == vk::DriverId::QUALCOMM_PROPRIETARY
-        && (subgroup_width == Some(SubgroupWidth::Fixed64)
-            || max_compute_workgroup_subgroups <= 16)
-    {
+    if driver_id == vk::DriverId::QUALCOMM_PROPRIETARY {
         raw_invocations.min(QUALCOMM_SAFE_GROUP_THREADS)
     } else {
         raw_invocations
@@ -1242,8 +1234,6 @@ pub(crate) fn describe(
         max_compute_work_group_invocations: effective_max_group_threads(
             v12.driver_id,
             base.limits.max_compute_work_group_invocations,
-            subgroup_width,
-            v13.max_compute_workgroup_subgroups,
         ),
         max_compute_shared_memory_size: base.limits.max_compute_shared_memory_size,
         max_compute_work_group_count: base.limits.max_compute_work_group_count,
@@ -2150,86 +2140,72 @@ mod tests {
         assert!(reason.contains("gemv bfly row 0"), "{reason}");
     }
 
-    /// Regression for Issue #688: Qualcomm Adreno X2-90 (`QUALCOMM_PROPRIETARY`,
-    /// fixed Wave64, `maxComputeWorkgroupSubgroups = 16`) reports 1024 raw
-    /// invocations (so it still satisfies the Vulkan floor) while capping
-    /// effective `max_group_threads` to 512 so neither defaults nor the tuner
-    /// launch 1024-thread workgroups that exceed Wave64 SP register residency.
+    /// Regression for Issue #688: Qualcomm Adreno X2-90 (`QUALCOMM_PROPRIETARY`)
+    /// reports 1024 raw invocations (so it still satisfies the Vulkan floor)
+    /// while unconditionally capping effective `max_group_threads` to 512 —
+    /// both on Wave64 (`32.0.172.2`, `maxComputeWorkgroupSubgroups = 16`) and
+    /// Wave32 (`32.0.187.1`, `maxComputeWorkgroupSubgroups = 32`) — so neither
+    /// defaults nor the tuner launch 1024-thread workgroups that exceed SP
+    /// register residency.
     #[test]
     fn qualcomm_adreno_caps_effective_max_group_threads_to_512() {
         assert_eq!(
-            effective_max_group_threads(
-                vk::DriverId::QUALCOMM_PROPRIETARY,
-                1024,
-                Some(SubgroupWidth::Fixed64),
-                16,
-            ),
+            effective_max_group_threads(vk::DriverId::QUALCOMM_PROPRIETARY, 1024),
             512
         );
         assert_eq!(
-            effective_max_group_threads(
-                vk::DriverId::QUALCOMM_PROPRIETARY,
-                1024,
-                Some(SubgroupWidth::Required32),
-                16,
-            ),
-            512
-        );
-        assert_eq!(
-            effective_max_group_threads(
-                vk::DriverId::QUALCOMM_PROPRIETARY,
-                256,
-                Some(SubgroupWidth::Fixed64),
-                16,
-            ),
+            effective_max_group_threads(vk::DriverId::QUALCOMM_PROPRIETARY, 256),
             256
         );
         // Non-Qualcomm drivers keep their reported invocation limit unchanged.
-        for (driver, width, subgroups) in [
-            (vk::DriverId::NVIDIA_PROPRIETARY, SubgroupWidth::Required32, 32),
-            (vk::DriverId::AMD_PROPRIETARY, SubgroupWidth::Required32, 32),
-            (vk::DriverId::MESA_RADV, SubgroupWidth::Fixed64, 16),
-            (vk::DriverId::INTEL_PROPRIETARY_WINDOWS, SubgroupWidth::Required32, 32),
+        for driver in [
+            vk::DriverId::NVIDIA_PROPRIETARY,
+            vk::DriverId::AMD_PROPRIETARY,
+            vk::DriverId::MESA_RADV,
+            vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
         ] {
             assert_eq!(
-                effective_max_group_threads(driver, 1024, Some(width), subgroups),
+                effective_max_group_threads(driver, 1024),
                 1024,
                 "{driver:?} must not be capped"
             );
         }
 
-        let queried = Queried {
-            device_type: DeviceType::Integrated,
-            amd_compute_units: None,
-            nv_shader_sm_count: None,
-            subgroup_width: Some(SubgroupWidth::Fixed64),
-            min_subgroup_size: 64,
-            max_subgroup_size: 64,
-            max_compute_work_group_invocations: effective_max_group_threads(
-                vk::DriverId::QUALCOMM_PROPRIETARY,
-                1024,
-                Some(SubgroupWidth::Fixed64),
-                16,
-            ),
-            max_compute_shared_memory_size: 32768,
-            max_compute_work_group_count: [65535; 3],
-            shader_float16: false,
-            shader_rounding_mode_rte_float16: false,
-            shader_signed_zero_inf_nan_preserve_float16: false,
-            shader_rounding_mode_rte_float32: true,
-            cooperative_matrix: false,
-            cooperative_matrix_f16_16x16x16: false,
-            integer_dot_product_4x8_mixed_signedness_accelerated: false,
-            shader_buffer_float32_atomic_add: false,
-            shader_shared_int64_atomics: false,
-            shader_denorm_preserve_float32: true,
-            shader_fma: ShaderFma::default(),
-            shader_subgroup_uniform_control_flow: true,
-            shader_maximal_reconvergence: true,
-        };
-        let properties = seismic_lang::device::vulkan::describe(&queried, &Probed::default())
-            .expect("Adreno X2-90 properties describe cleanly");
-        assert_eq!(properties.max_group_threads.get(), 512);
-        assert_eq!(properties.subgroup_width.get(), 64);
+        for (width, min_sg, max_sg, expected_width) in [
+            (SubgroupWidth::Fixed64, 64, 64, 64),
+            (SubgroupWidth::Required32, 32, 64, 32),
+        ] {
+            let queried = Queried {
+                device_type: DeviceType::Integrated,
+                amd_compute_units: None,
+                nv_shader_sm_count: None,
+                subgroup_width: Some(width),
+                min_subgroup_size: min_sg,
+                max_subgroup_size: max_sg,
+                max_compute_work_group_invocations: effective_max_group_threads(
+                    vk::DriverId::QUALCOMM_PROPRIETARY,
+                    1024,
+                ),
+                max_compute_shared_memory_size: 32768,
+                max_compute_work_group_count: [65535; 3],
+                shader_float16: false,
+                shader_rounding_mode_rte_float16: false,
+                shader_signed_zero_inf_nan_preserve_float16: false,
+                shader_rounding_mode_rte_float32: true,
+                cooperative_matrix: false,
+                cooperative_matrix_f16_16x16x16: false,
+                integer_dot_product_4x8_mixed_signedness_accelerated: false,
+                shader_buffer_float32_atomic_add: false,
+                shader_shared_int64_atomics: false,
+                shader_denorm_preserve_float32: true,
+                shader_fma: ShaderFma::default(),
+                shader_subgroup_uniform_control_flow: true,
+                shader_maximal_reconvergence: true,
+            };
+            let properties = seismic_lang::device::vulkan::describe(&queried, &Probed::default())
+                .expect("Adreno X2-90 properties describe cleanly");
+            assert_eq!(properties.max_group_threads.get(), 512);
+            assert_eq!(properties.subgroup_width.get(), expected_width);
+        }
     }
 }
