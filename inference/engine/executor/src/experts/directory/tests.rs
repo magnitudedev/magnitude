@@ -512,6 +512,7 @@ fn the_directory_keeps_the_host_tier_disjoint_from_the_bank() {
     assert!(directory.settle_changes(), "the banked copy waits to be given up");
     directory.promote();
     assert!(!directory.in_tier(0, 3) && directory.in_tier(0, 4) && alone(&directory) == 1, "each expert in one place");
+    assert!(directory.retire_graces(past(1), &played()));
     // A shrink evicts 3: only the file holds it.
     let last_read = |_: usize, expert: usize| Some(expert as Step);
     let evicted = directory.evictions(0, 0, last_read);

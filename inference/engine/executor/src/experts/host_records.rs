@@ -1025,7 +1025,9 @@ impl HostRecords {
     /// Whether the prompt group whose last step is `last` reads `staged`
     /// from these records (its tier copy, `Directory::hold_for_pass`): kept
     /// or landing in a record whose entry may be mapped for a step through
-    /// `last`, or read by a posted read no record has taken yet. A cut-in's
+    /// `last`, graced in one not lent, which the copy takes back
+    /// ([`Self::hold_or_revive`]), or read by a posted read no record has
+    /// taken yet. A cut-in's
     /// landing is mapped from its own step on (`Park::unresolved`), past
     /// every step of the group it runs inside, which a copy would hold until
     /// that group is past: the group reads it from the file instead, so the
@@ -1034,7 +1036,9 @@ impl HostRecords {
         match (self.kept.get(&staged), self.landing.get(&staged)) {
             (Some(&record), _) => self.records[record as usize].whole().is_some_and(|whole| whole.from.step() <= last),
             (None, Some(&record)) => matches!(self.records[record as usize], Host::Landing { from, .. } if from.step() <= last),
-            (None, None) if self.inbound.claimed(staged) => self.graced_record(staged).is_none(),
+            (None, None) if self.inbound.claimed(staged) => self.graced_record(staged).is_none_or(|record| {
+                record >= self.lent && matches!(self.records[record as usize], Host::Graced { whole, .. } if whole.from.step() <= last)
+            }),
             (None, None) => self.writes_back(staged),
         }
     }
@@ -4389,6 +4393,7 @@ mod tests {
         });
         assert_eq!(tier.located((0, 10)), Located::Graced(0));
         assert_eq!(tier.located((0, 11)), Located::Graced(1));
+        assert!(tier.serves((0, 11), 6) && !tier.serves((0, 10), 6));
         // Plain `hold` returns None while `claim` returns `Claim::Kept` — the
         // exact mismatch that previously livelocked `serve_async_dma`.
         assert_eq!(tier.hold((0, 11)), None);

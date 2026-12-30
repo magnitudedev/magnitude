@@ -2457,7 +2457,7 @@ impl Directory {
     /// the record, none where the tier keeps no copy that group reads.
     pub fn hold_for_pass(&mut self, layer: usize, expert: usize, last: Step) -> Option<HostRecord> {
         let tier = self.tier(layer);
-        tier.serves((layer, expert), last).then(|| tier.hold((layer, expert))).flatten().map(HostRecord)
+        tier.serves((layer, expert), last).then(|| tier.hold_or_revive((layer, expert))).flatten().map(HostRecord)
     }
 
     /// Hold the tier record keeping `layer`'s `expert` whole for a pull
