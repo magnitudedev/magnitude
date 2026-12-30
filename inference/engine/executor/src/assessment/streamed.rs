@@ -302,10 +302,15 @@ mod tests {
         let recorded = seismic::fixtures::recorded::rtx3090();
         let storage = std::env::temp_dir();
         let empty = seismic::measure::HeldStore::default();
+        let mut checked_tier_copy = false;
         for backend in [seismic::BackendName::Cuda, seismic::BackendName::Vulkan] {
             let Some(executor) = recorded.executors().iter().find(|executor| executor.backend() == backend) else {
                 continue;
             };
+            let tier_copy_available = matches!(
+                TierCopyCosts::priced(&recorded, executor, &empty),
+                Priced::Pending(_)
+            );
             for store in [&empty as &dyn RecordStore<PointKey>, &PoisonedConvertStore] {
                 let (figures, _) = StreamedFigures::stored(&recorded, executor, &storage, store);
                 let Priced::Pending(pending) = figures else {
@@ -316,13 +321,17 @@ mod tests {
                     "discrete {backend:?} must not request Convert: {:?}",
                     pending.outstanding().standing
                 );
-                assert!(
-                    pending.outstanding().standing.contains(&PointRequest::TierCopy),
-                    "discrete {backend:?} must require TierCopy before streamed estimation: {:?}",
-                    pending.outstanding().standing
-                );
+                if tier_copy_available {
+                    checked_tier_copy = true;
+                    assert!(
+                        pending.outstanding().standing.contains(&PointRequest::TierCopy),
+                        "discrete {backend:?} must require TierCopy before streamed estimation: {:?}",
+                        pending.outstanding().standing
+                    );
+                }
             }
         }
+        assert!(checked_tier_copy, "at least one discrete backend must be able to require TierCopy");
 
         let unified = seismic::fixtures::recorded::m4_pro();
         let metal = unified.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Metal).unwrap();
@@ -395,21 +404,42 @@ mod tests {
             }
         }
 
-        let recorded = seismic::fixtures::recorded::rtx3090();
-        let cuda = recorded.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Cuda).unwrap();
+        let (recorded, backends): (_, &[seismic::BackendName]) = if cfg!(target_os = "macos") {
+            (
+                seismic::fixtures::recorded::m4_pro_without_unified_memory(),
+                &[seismic::BackendName::Metal],
+            )
+        } else {
+            (
+                seismic::fixtures::recorded::rtx3090(),
+                &[seismic::BackendName::Cuda, seismic::BackendName::Vulkan],
+            )
+        };
         let storage = std::env::temp_dir();
+        let empty = seismic::measure::HeldStore::default();
+        let mut tested = 0usize;
+        for &backend in backends {
+            let Some(executor) = recorded.executors().iter().find(|executor| executor.backend() == backend) else {
+                continue;
+            };
+            if !matches!(TierCopyCosts::priced(&recorded, executor, &empty), Priced::Pending(_)) {
+                continue;
+            }
+            tested += 1;
 
-        let (pending_figures, _) = StreamedFigures::stored(&recorded, cuda, &storage, &FakeStore { unobtainable_tier_copy: false });
-        let Priced::Pending(pending) = pending_figures else {
-            panic!("missing TierCopy must keep discrete StreamedFigures pending: {pending_figures:?}");
-        };
-        assert_eq!(pending.outstanding().standing, vec![PointRequest::TierCopy]);
+            let (pending_figures, _) = StreamedFigures::stored(&recorded, executor, &storage, &FakeStore { unobtainable_tier_copy: false });
+            let Priced::Pending(pending) = pending_figures else {
+                panic!("{backend:?}: missing TierCopy must keep discrete StreamedFigures pending: {pending_figures:?}");
+            };
+            assert_eq!(pending.outstanding().standing, vec![PointRequest::TierCopy]);
 
-        let (degraded_figures, _) = StreamedFigures::stored(&recorded, cuda, &storage, &FakeStore { unobtainable_tier_copy: true });
-        let Priced::Measured(figures) = degraded_figures else {
-            panic!("Unobtainable TierCopy must degrade gracefully to Measured(tier_copy: None): {degraded_figures:?}");
-        };
-        assert_eq!(figures.tier_copy, None);
+            let (degraded_figures, _) = StreamedFigures::stored(&recorded, executor, &storage, &FakeStore { unobtainable_tier_copy: true });
+            let Priced::Measured(figures) = degraded_figures else {
+                panic!("{backend:?}: Unobtainable TierCopy must degrade gracefully to Measured(tier_copy: None): {degraded_figures:?}");
+            };
+            assert_eq!(figures.tier_copy, None);
+        }
+        assert!(tested > 0, "at least one discrete backend must exercise TierCopy requirement and degradation");
     }
 
 }

@@ -8667,14 +8667,33 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
     };
     domain.open_group(&mut bindings, &[warm_op]).unwrap();
     domain.close_group().unwrap();
+    let prefix_holder: std::rc::Rc<std::cell::RefCell<Option<crate::memory::ledger::Cached>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let prefix_weak = std::rc::Rc::downgrade(&prefix_holder);
+    let prefix_reclaimer: std::sync::Arc<dyn crate::memory::ledger::CacheReclaimer> =
+        crate::memory::ledger::LocalReclaimer::new(move |_need, boundary| {
+        if boundary == crate::memory::ledger::ReliefBoundary::InFlight {
+            return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+        }
+        let Some(slot) = prefix_weak.upgrade() else {
+            return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+        };
+        let freed = slot.borrow_mut().take().map_or(0, |c| c.bytes());
+        Ok(if freed > 0 {
+            crate::memory::ledger::ReclaimOutcome::Reclaimed(freed)
+        } else {
+            crate::memory::ledger::ReclaimOutcome::AtFloor
+        })
+    });
     let prefix_cache = ledger
-        .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+        .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Backed(std::sync::Arc::downgrade(&prefix_reclaimer)))
         .expect("prefix cache fits");
     prefix_cache.value(Value::recompute(
         10.0,
         1,
         std::num::NonZeroU64::new(prefix_bytes).unwrap(),
     ));
+    *prefix_holder.borrow_mut() = Some(prefix_cache);
     let filler_bytes = ledger.estimate().bank_free();
     let filler = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
@@ -8740,11 +8759,19 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
         "yielding optional drafter alone should spare retained Prefix"
     );
 
-    // 2b. Deeper WDDM squeeze after drafter is yielded: reclaims `GraphSlots`
-    //     and `Prefix`, and keeps `drafter_fits_without_pressure() == false`.
-    let held_after_drafter = ledger.estimate().held_now();
+    // 2b. Deeper WDDM squeeze after drafter is yielded: reclaims any remaining
+    //     `Spare`, `GraphSlots`, and `Prefix`, and keeps
+    //     `drafter_fits_without_pressure() == false`.
+    let est_after_drafter = ledger.estimate();
+    let held_after_drafter = est_after_drafter.held_now();
+    let spare_after_drafter = est_after_drafter.cache_of(CacheKind::Spare);
+    let gs_actual = est_after_drafter.cache_of(CacheKind::GraphSlots);
     let deep_squeeze = held_after_drafter
-        .saturating_sub(gs_bytes.saturating_add(prefix_bytes))
+        .saturating_sub(
+            spare_after_drafter
+                .saturating_add(gs_actual.max(gs_bytes))
+                .saturating_add(prefix_bytes),
+        )
         .saturating_add(wddm_reserve);
     let after_yield = Instant::now().max(start) + Duration::from_secs(2);
     read_wddm(after_yield, deep_squeeze);
@@ -8768,7 +8795,8 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
     );
 
     drop(filler);
-    drop(prefix_cache);
+    drop(prefix_holder);
+    drop(prefix_reclaimer);
     drop(head_fixture);
     drop(directory);
 }

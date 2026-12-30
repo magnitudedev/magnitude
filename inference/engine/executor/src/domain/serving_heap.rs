@@ -1886,9 +1886,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             //    optional drafter, reclaim yielding `GraphSlots` / `Prefix`.
             let device = self.resources.ledgers().device();
             if remaining_over > 0 && (gs_yields || prefix_yields) {
+                let boundary = if has_bank {
+                    crate::memory::ledger::ReliefBoundary::BankIdle
+                } else {
+                    crate::memory::ledger::ReliefBoundary::Idle
+                };
                 reclaimed = reclaimed.saturating_add(device.reclaim_kinds(
                     remaining_over,
-                    crate::memory::ledger::ReliefBoundary::BankIdle,
+                    boundary,
                     |ck| {
                         (gs_yields && ck == CacheKind::GraphSlots)
                             || (prefix_yields && ck == CacheKind::Prefix)
