@@ -531,6 +531,7 @@ pub(super) struct Directory {
     /// yet retired: its group, the host record it took, its expert and the
     /// point of its seeding step ([`Self::seed`], [`Self::retire`]).
     seeding: Vec<(usize, u32, Staged, Point)>,
+    copied: Vec<Staged>,
 }
 
 /// What writing a released expert back into the host tier costs and saves,
@@ -1122,6 +1123,7 @@ impl Directory {
             back_link_measured: false,
             backs: HashMap::new(),
             seeding: Vec::new(),
+            copied: Vec::new(),
         }
     }
 
@@ -3042,9 +3044,11 @@ impl Directory {
     /// `written` or not: written, its tier record is mapped and keeps the
     /// expert alone ([`Self::landed`], ranked beside its last read, which
     /// feeds the host tier's tier-1 move); else the landing ends unlanded
-    /// and only the file holds it. The release drains as any from now.
-    pub fn written_back(&mut self, group: usize, record: BankRecord, written: bool) {
-        let Back { staged: (layer, expert), tier: HostRecord(tier), .. } = self.bank.backed(group, record);
+    /// and only the file holds it. The bank's entry ends after the tier's is
+    /// mapped, so no step finds the expert in neither, and the release drains
+    /// as any from now.
+    pub fn written_back(&mut self, group: usize, record: BankRecord, written: bool, steps: &Steps) {
+        let Back { staged: (layer, expert), tier: HostRecord(tier), .. } = self.bank.back(group, record);
         let (grant, read) = self.backs.remove(&(group, record.index())).expect("a write-back holds its landing's grant");
         let kept = if self.in_bank(layer, expert) {
             Kept::Banked
@@ -3057,6 +3061,32 @@ impl Directory {
             self.time.lock().moved(group, tier);
             // A want its tier lacked is promotable from now.
             self.stirred |= self.wanted[layer].contains(&expert);
+        }
+        steps.unbegun(|at| self.bank.backed(group, record, at.into()));
+    }
+
+    fn bank_copy(&mut self, staged @ (layer, _): Staged, progress: Point, steps: &Steps) {
+        if self.group_keeps_exits(self.bank.group(layer)) && !self.reads_bank(staged, progress, steps) {
+            self.copied.push(staged);
+        } else {
+            self.tier(layer).banked(staged);
+        }
+    }
+
+    fn reads_bank(&self, (layer, expert): Staged, progress: Point, steps: &Steps) -> bool {
+        steps.served(0, self.bank.map_from(layer, expert), self.last_visits[layer], progress)
+    }
+
+    fn settle_copies(&mut self, progress: Point, steps: &Steps) {
+        for staged @ (layer, expert) in std::mem::take(&mut self.copied) {
+            if self.bank.held(layer, expert).is_none() {
+                continue;
+            }
+            if self.reads_bank(staged, progress, steps) {
+                self.tier(layer).banked(staged);
+            } else {
+                self.copied.push(staged);
+            }
         }
     }
 
@@ -3291,7 +3321,7 @@ impl Directory {
             .map(|((layer, expert), record, tier)| {
                 let group = self.bank.group(layer);
                 self.time.lock().moved(group, Tier::COMPUTE);
-                self.tier(layer).banked((layer, expert));
+                self.bank_copy((layer, expert), progress, steps);
                 self.tier(layer).unhold(tier.0);
                 self.resettle(layer, expert);
                 ((layer, expert), record)
@@ -3978,7 +4008,7 @@ impl Directory {
                         });
                         if promoted {
                             self.time.lock().moved(group, Tier::COMPUTE);
-                            self.tier(layer).banked(staged);
+                            self.bank_copy(staged, progress, steps);
                             self.resettle(layer, expert);
                             promoted_any = true;
                             continue;
@@ -4039,7 +4069,7 @@ impl Directory {
                                 assert!(promoted, "pre-validated demand landing promotion must succeed");
                                 self.left_bank(victim.0, victim.1, None);
                                 self.time.lock().moved(group, Tier::COMPUTE);
-                                self.tier(layer).banked(staged);
+                                self.bank_copy(staged, progress, steps);
                                 self.resettle(layer, expert);
                                 if let Some(slot_a) = reclaimed_slot {
                                     reclaimed_host_slots.push((group, slot_a as usize));
@@ -4075,7 +4105,7 @@ impl Directory {
                                     });
                                     self.left_bank(victim.0, victim.1, None);
                                     self.time.lock().moved(group, Tier::COMPUTE);
-                                    self.tier(layer).banked(staged);
+                                    self.bank_copy(staged, progress, steps);
                                     self.resettle(layer, expert);
                                     promoted_any = true;
                                     continue;
@@ -4102,7 +4132,7 @@ impl Directory {
                                 });
                                 self.left_bank(victim.0, victim.1, None);
                                 self.time.lock().moved(group, Tier::COMPUTE);
-                                self.tier(layer).banked(staged);
+                                self.bank_copy(staged, progress, steps);
                                 self.resettle(layer, expert);
                                 promoted_any = true;
                                 continue;
@@ -4888,7 +4918,7 @@ impl Directory {
             if self.placer == crate::planning::Placer::Tier {
                 if committed {
                     if self.bank.held(layer, expert).is_some() {
-                        self.host[group].banked((layer, expert));
+                        self.bank_copy((layer, expert), progress, steps);
                     }
                 } else {
                     self.host[group].evicted((layer, expert), None);
@@ -4896,6 +4926,7 @@ impl Directory {
             }
             self.resettle(layer, expert);
         }
+        self.settle_copies(progress, steps);
         self.retire_graces(progress, steps);
     }
 
@@ -5045,7 +5076,7 @@ impl Directory {
             let held = held.map(|(held, _)| held);
             let victim = self.bank.fill(point, scratch_group, (layer, expert), record, exit);
             assert_eq!(victim, held.map(|held| (held.layer, held.expert)), "a seed evicts what its record holds");
-            if self.placer == crate::planning::Placer::Tier {
+            if self.placer == crate::planning::Placer::Tier && !self.group_keeps_exits(group) {
                 self.host[group].banked((layer, expert));
             }
             self.record_eviction(&mut evicted, held.map(|Ranked { rank, layer, expert }| ((layer, expert), rank.last())));

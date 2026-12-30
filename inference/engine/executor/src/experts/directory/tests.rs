@@ -295,7 +295,7 @@ fn lent_vram_promotion_retains_host_copy_so_prefill_lease_has_zero_writebacks_or
     assert_eq!(backs.len(), lent_experts.len(), "hot 0..lent experts must queue D2H WriteBacks on lease");
     for (i, (group, bank_rec, _, _)) in backs.into_iter().enumerate() {
         directory.back_copy(group, bank_rec, i as u64 + 1);
-        directory.written_back(group, bank_rec, true);
+        directory.written_back(group, bank_rec, true, &steps);
     }
     directory.drain(Point::whole(4, 1, 4), &steps);
     assert!(directory.lease(0, ScratchGroup::at(4, 1), false, None), "lease completes once 0..lent WriteBacks drain");
@@ -1117,7 +1117,7 @@ fn a_released_victim_is_written_back_where_it_pays() {
         directory.back_copy(0, record, 7);
         assert_eq!(directory.backing(), [(0, record, 7)]);
         assert!(!directory.drain(past(64), &played()), "the release holds its bytes until the copy ends");
-        directory.written_back(0, record, true);
+        directory.written_back(0, record, true, &played());
         assert!(directory.in_tier(0, 1) && directory.host(0).holds_alone((0, 1)));
         assert_eq!(directory.located(0, 1), Located::Kept(tier.0));
         assert!(directory.drain(past(64), &played()), "the copy ended, the release drains");
@@ -1153,7 +1153,7 @@ fn a_demand_for_an_expert_with_a_pending_write_back_reads_from_file_and_supersed
     assert_eq!(directory.located(0, 1), Located::Kept(demand_tier.0));
     // Superseded write-back finishes later: returns `back_tier` to ready and drains cleanly.
     directory.back_copy(0, record, 7);
-    directory.written_back(0, record, true);
+    directory.written_back(0, record, true, &steps);
     assert_eq!(directory.located(0, 1), Located::Kept(demand_tier.0), "demand landing stays kept");
     assert!(directory.drain(past(164), &steps), "superseded write-back's release drains cleanly");
 }
@@ -1182,10 +1182,34 @@ fn every_exit_of_a_banked_expert_is_priced() {
         assert_eq!(directory.held(0, 1), None, "it left the bank");
         assert!(!shrink(&mut directory), "and waits while the write-back runs");
         directory.back_copy(0, record, 7);
-        directory.written_back(0, record, true);
+        directory.written_back(0, record, true, &played());
         assert!(directory.in_tier(0, 1));
         assert!(shrink(&mut directory), "its released record is evicted once the copy ended");
         assert_eq!(directory.records(), [1]);
+    }
+}
+
+#[test]
+fn a_seeded_expert_keeps_its_copy_until_no_step_before_its_entry_reads_it() {
+    for keeps in [false, true] {
+        let steps = steps();
+        steps.begin_through(4);
+        let bank_maps = vec![StampedMap::new(cpu_words(&[8, magnitude_kernels::constants::MAP_WORDS], 0))];
+        let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[8], -1))];
+        let placement = Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] };
+        let mut directory = Directory::new(&[8], &[0], &[8], HostTier { records: vec![6], lent: vec![0], reserve: 1, placement });
+        directory.commit_group_home_experts(0, &std::array::from_fn::<_, 7, _>(|expert| ((0, expert), expert)));
+        directory.set_back_link_measured(keeps);
+        let record = directory.land(0, 7, 0).unwrap();
+        directory.landed(0, record, 7, Some(1));
+        let (seeds, _) = directory.seed(at(1, 0), crate::experts::watcher::ScratchGroup::at(1, 1), 0, &[(7, 10, 1)], &[], |_| true);
+        assert_eq!((seeds.len(), directory.alone(0)), (1, usize::from(keeps)));
+        let mut retire = |progress| directory.retire(progress, |_, _| crate::experts::watcher::low_word(1), |_| Ending::Ended, &steps);
+        retire(at(2, 1));
+        assert_eq!((directory.resolve(0, 7, 4), directory.resolve(0, 7, 5)), (None, Some(BankRecord(7))));
+        assert_eq!(directory.alone(0), usize::from(keeps), "steps 3 and 4 read the copy alone");
+        directory.retire(past(4), |_, _| crate::experts::watcher::low_word(1), |_| Ending::Ended, &steps);
+        assert_eq!(directory.alone(0), 0, "the bank serves every step left");
     }
 }
 
@@ -1225,7 +1249,7 @@ fn a_shrink_writes_back_what_the_tiers_cover_would_read_again() {
             assert!(matches!(directory.claim_cover(0, 7, 0, Taking::Out), Claim::Short), "no read of the file overtakes a copy");
             for (_, record, ..) in directory.backs_queued() {
                 directory.back_copy(0, record, 7);
-                directory.written_back(0, record, copied);
+                directory.written_back(0, record, copied, &played());
             }
             assert_eq!(directory.tier_serves(0, 7, 200), copied, "copied: {copied}, a copy that failed leaves the expert to the file");
             assert!(shrink(&mut directory), "the copies ended, the shrink evicts");
@@ -2227,7 +2251,7 @@ fn replenish_demand_free_writes_back_victims_without_leaking_host_records() {
     assert_eq!(backs.len(), 1, "evicted hot victim must have its WriteBack queued");
     let (group, bank_rec, (_, victim), _tier_rec) = backs[0];
     directory.back_copy(group, bank_rec, 1);
-    directory.written_back(group, bank_rec, true);
+    directory.written_back(group, bank_rec, true, &steps);
     directory.drain(at(4, 1), &steps);
 
     assert_eq!(directory.held_count(0), 1);
@@ -4834,7 +4858,7 @@ fn finish_demand_landings_batch_swaps_disjoint_vram_only_victim_into_vacated_hos
 
     // 6. Complete D2H WriteBack and drain: victim lands in Host slot A, VRAM slot C returns to Free!
     directory.back_copy(wb_group, wb_bank_rec, 1);
-    directory.written_back(wb_group, wb_bank_rec, true);
+    directory.written_back(wb_group, wb_bank_rec, true, &steps);
     steps.end_played(step_cur);
     assert!(directory.drain(past(step_cur), &steps), "slot C must drain to Free after WriteBack completes");
     assert_eq!(directory.located(0, 0), Located::Kept(slot_a), "victim must now reside in Host slot A");
@@ -4926,7 +4950,7 @@ fn lent_slot_experts_marked_banked_during_decode_and_written_back_on_lease() {
 
     // Complete WriteBack + drain, then re-call `lease_bank_records` -> slot transitions to `Record::Lent`!
     directory.back_copy(wb_group, wb_rec, 1);
-    directory.written_back(wb_group, wb_rec, true);
+    directory.written_back(wb_group, wb_rec, true, &steps);
     assert!(directory.drain(past(10), &steps));
     directory.lease_bank_records(0, scratch, &[true; 2]);
     assert!(directory.leased(0), "all 0..lent slots must now be leased");
@@ -5101,7 +5125,7 @@ fn swap_on_promote_respects_active_zero_copy_reader_and_prompt_lease_on_releasin
     // 4. Delayed D2H WriteBack now executes (`C -> A`), completes, and drains:
     directory.back_copy(wb_group, wb_rec, 42);
     host_bytes[wb_tier.0 as usize] = vram_bytes[slot_c]; // D2H copies `0xCC` into A
-    directory.written_back(wb_group, wb_rec, true);
+    directory.written_back(wb_group, wb_rec, true, &steps);
     steps.end_played(reader_step);
     assert!(directory.drain(past(reader_step), &steps));
 

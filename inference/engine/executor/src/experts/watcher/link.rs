@@ -106,14 +106,14 @@ impl LinkMover {
             match copier.copies.completed(batch) {
                 Ok(false) => {}
                 Ok(true) => {
-                    core.directory.written_back(group, record, true);
+                    core.directory.written_back(group, record, true, &core.steps);
                     if let Some(ref copy) = copy {
                         shared.telemetry.moved(copy.back.transfer_seconds(bytes[group] as f64), 1);
                     }
                     moved = true;
                 }
                 Err(error) => {
-                    core.directory.written_back(group, record, false);
+                    core.directory.written_back(group, record, false, &core.steps);
                     shared.end_serving(format!("a release's write-back into the host tier: {error}"));
                     moved = true;
                 }
@@ -294,7 +294,7 @@ impl LinkMover {
                 Ok(true) => moved = true,
                 Ok(false) => break,
                 Err(error) => {
-                    core.directory.written_back(group, record, false);
+                    core.directory.written_back(group, record, false, &core.steps);
                     shared.end_serving(format!("a release's write-back into the host tier: {error}"));
                     return true;
                 }

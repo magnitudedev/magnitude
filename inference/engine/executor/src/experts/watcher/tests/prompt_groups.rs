@@ -3363,7 +3363,7 @@ fn issue_696_stress_1000_lease_unlease_hit_demand_writeback_cycles() {
             let _ = dir.lease_bank_records(0, group, &r);
             for (g, rec, _, _) in dir.backs_queued() {
                 dir.back_copy(g, rec, cycle);
-                dir.written_back(g, rec, true);
+                dir.written_back(g, rec, true, &steps);
             }
             if dir.leased(0) {
                 break;
