@@ -523,8 +523,10 @@ impl Engine {
         self.domain.execution_limits().max_prefill_rows
     }
 
-    pub fn launch_rows(&self, reads: &[UnreadPrompt]) -> usize {
-        self.domain.fitting_prompt_rows(self.prefill_rows(), reads).max(1)
+    pub fn launch_rows(&mut self, reads: &[UnreadPrompt]) -> usize {
+        let prefill_rows = self.prefill_rows();
+        let bindings = self.bindings.as_mut().expect("no flight holds the state bindings");
+        self.domain.fitting_prompt_rows(bindings, prefill_rows, reads).max(1)
     }
 
     /// [`between_steps`] after a step, on the clock from the load's open.

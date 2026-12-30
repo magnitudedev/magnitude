@@ -984,9 +984,16 @@ fn a_prompt_reads_in_narrower_launches_before_its_state_takes_a_resident_banks_s
         let _others = crate::domain::fixtures::take_committed_pageable(&domain, room - opened.guarantee() - widest);
 
         let reads = |prompt_rows| [crate::domain::UnreadPrompt { request, prompt_rows }];
-        assert!(domain.prompt_growth_bytes(&reads(PROMPT_ROWS), LAUNCH_ROWS) > 0, "{backend:?}: the prompt grows its state");
-        assert_eq!(domain.fitting_prompt_rows(LAUNCH_ROWS, &reads(0)), LAUNCH_ROWS, "{backend:?}: nothing left to read");
-        let narrower = domain.fitting_prompt_rows(LAUNCH_ROWS, &reads(PROMPT_ROWS));
+        assert!(
+            domain.prompt_growth_bytes(&mut bindings, &reads(PROMPT_ROWS), LAUNCH_ROWS).unwrap() > 0,
+            "{backend:?}: the prompt grows its state"
+        );
+        assert_eq!(
+            domain.fitting_prompt_rows(&mut bindings, LAUNCH_ROWS, &reads(0)),
+            LAUNCH_ROWS,
+            "{backend:?}: nothing left to read"
+        );
+        let narrower = domain.fitting_prompt_rows(&mut bindings, LAUNCH_ROWS, &reads(PROMPT_ROWS));
         assert!(
             narrower > magnitude_kernels::constants::VERIFY_ROWS as usize && narrower < LAUNCH_ROWS,
             "{backend:?}: {narrower} rows leave the state its room"
@@ -1009,30 +1016,35 @@ fn a_prompt_reads_in_narrower_launches_before_its_state_takes_a_resident_banks_s
         domain.open_group(&mut bindings, &[launch(LAUNCH_ROWS, 0)]).unwrap();
         let wide = domain.group_class.as_ref().unwrap().arena_bytes;
         assert_eq!(
-            domain.fitting_prompt_rows(LAUNCH_ROWS, &reads(PROMPT_ROWS)),
+            domain.fitting_prompt_rows(&mut bindings, LAUNCH_ROWS, &reads(PROMPT_ROWS)),
             narrower,
             "{backend:?}: the wide class held gives the state no room"
         );
         let mut position = 0;
-        loop {
-            domain.provision(&mut bindings, &[launch(narrower, position)], None).unwrap();
-            assert_eq!(domain.family.expert_bank().unwrap().slots(), slots, "{backend:?}: the bank kept its slots");
-            if domain.group_class.as_ref().unwrap().arena_bytes < wide {
-                break;
-            }
+        let mut closed_wide = false;
+        while position < PROMPT_ROWS {
+            let fitting = domain.fitting_prompt_rows(&mut bindings, LAUNCH_ROWS, &reads(PROMPT_ROWS));
+            let rows = fitting.min(PROMPT_ROWS - position);
+            domain.provision(&mut bindings, &[launch(rows, position)], None).unwrap();
+            assert_eq!(
+                domain.family.expert_bank().unwrap().slots(),
+                slots,
+                "{backend:?}: the bank kept its slots at row {position}"
+            );
+            closed_wide |= domain.group_class.as_ref().is_some_and(|class| class.arena_bytes < wide);
             let state = domain.take_target_state(request).unwrap();
-            let advance = magnitude_state::OwnedStateAdvance::begin(state, narrower).ok().unwrap();
+            let advance = magnitude_state::OwnedStateAdvance::begin(state, rows).ok().unwrap();
             let magnitude_state::OwnedAdvanceResolution::Committed(state) = advance.commit_all().ok().unwrap() else {
                 panic!("{backend:?}: a chunk's rows all commit");
             };
             domain.put_target_state(request, state);
-            position += narrower;
-            assert!(position + narrower <= PROMPT_ROWS, "{backend:?}: the wide class closes before the prompt's state outgrows its room");
+            position += rows;
         }
+        assert!(closed_wide, "{backend:?}: the wide class gave the prompt's state its room");
 
         fake_bank(&domain).set_all_whole(false);
         assert_eq!(
-            domain.fitting_prompt_rows(LAUNCH_ROWS, &reads(PROMPT_ROWS)),
+            domain.fitting_prompt_rows(&mut bindings, LAUNCH_ROWS, &reads(PROMPT_ROWS)),
             LAUNCH_ROWS,
             "{backend:?}: a partial bank gives its slots to the wider launch"
         );

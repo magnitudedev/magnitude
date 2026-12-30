@@ -3571,7 +3571,7 @@ impl<F: ProgramFamily> Service<F> {
         let mut budget = match selection.phase() {
             Phase::Prefill => self
                 .domain
-                .fitting_prompt_rows(self.scheduler.limits().prefill_tokens(), &reads),
+                .fitting_prompt_rows(bindings, self.scheduler.limits().prefill_tokens(), &reads),
             Phase::Decode if chaining => self.domain.chained_rows(),
             Phase::Decode => self.scheduler.limits().decode_tokens,
         };
@@ -3696,7 +3696,7 @@ impl<F: ProgramFamily> Service<F> {
             // state on the device; re-check the largest prefill row bucket
             // that fits in the remaining device room before lowering its chunk.
             if was_non_resident && matches!(selection.phase(), Phase::Prefill) {
-                budget = budget.min(self.domain.fitting_prompt_rows(budget, &reads));
+                budget = budget.min(self.domain.fitting_prompt_rows(bindings, budget, &reads));
             }
             let start = match reservation {
                 Reservation::Returned(request) => Start::Returned(request),
@@ -4108,7 +4108,7 @@ impl<F: ProgramFamily> Service<F> {
                     .collect::<Vec<_>>();
                 let mut chunk_rows = self
                     .domain
-                    .fitting_prompt_rows(self.scheduler.limits().prefill_tokens().max(1), &reads)
+                    .fitting_prompt_rows(&mut bindings, self.scheduler.limits().prefill_tokens().max(1), &reads)
                     .max(1);
                 if let Some(cap) = shrink_cap {
                     chunk_rows = chunk_rows.min(cap.max(1));

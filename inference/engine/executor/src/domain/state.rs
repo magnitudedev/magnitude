@@ -908,6 +908,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     reserved = true;
                     break;
                 }
+                if choice == GrowthChoice::Preferred
+                    && self.whole_bank_resident()
+                    && history_alloc.saturating_add(recurrent_alloc) > self.state_growth_room()
+                {
+                    break;
+                }
                 // Before `state_slabs.reserve` synchronously reclaims warm
                 // `IdleClass` (`GraphSlots`) or retained KV `Prefix` cache:
                 // 1. Shrink elastic `CacheKind::Bank` slots above `floor` first
@@ -1521,30 +1527,51 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         })
     }
 
-    fn prompt_growth_bytes(&self, reads: &[UnreadPrompt], rows: usize) -> u64 {
+    fn prompt_growth_bytes(
+        &self,
+        bindings: &mut StateBindings,
+        reads: &[UnreadPrompt],
+        rows: usize,
+    ) -> Result<u64, DomainError> {
         let rule = crate::memory::ledger::RequestRows::of(&self.execution);
         let method = self.execution.policy().method();
         let ledger = self.resources.ledgers().device();
-        let launch_and_queued_rows = rows.saturating_mul(2);
-        let mut left = launch_and_queued_rows;
-        let mut growth = 0u64;
+        let (mut launched, mut queued) = (rows, rows);
+        let mut reserved = 0u64;
+        let (mut demands, mut queued_demands) = (Vec::new(), Vec::new());
         for read in reads {
             let (Some(state), Some(resident)) = (self.target_state(read.request), self.resident(read.request)) else {
                 continue;
             };
-            let next = read.prompt_rows.saturating_sub(state.position()).min(left);
-            if next == 0 {
+            let unread = read.prompt_rows.saturating_sub(state.position());
+            let own = unread.min(launched);
+            if own == 0 {
                 continue;
             }
-            left -= next;
-            let reach = rule.reach(claimed_through(state.position(), next, method));
-            growth = growth.saturating_add(ledger.extend_demand_bytes(&self.request_slot, &resident.claim, reach));
+            let ahead = (unread - own).min(queued);
+            launched -= own;
+            queued -= ahead;
+            let reach = rule.reach(claimed_through(state.position(), own + ahead, method));
+            reserved = reserved.saturating_add(ledger.extend_demand_bytes(&self.request_slot, &resident.claim, reach));
+            demands.extend(state.demands(own));
+            queued_demands.extend(state.queued_demands(own, ahead));
         }
-        if growth == 0 {
-            return 0;
+        if demands.is_empty() {
+            return Ok(0);
         }
-        let block_rounding = self.state_pools().map(seismic::Pool::block_bytes).sum::<u64>();
-        growth.saturating_add(block_rounding)
+        let (history, recurrent) = store_growth_alloc_bytes(
+            bindings.store(false),
+            self.domain.device().native_allocations().granularity.max(1),
+            &demands,
+            &queued_demands,
+            1 + usize::from(queued < rows),
+            GrowthChoice::Minimum,
+        )?;
+        let est = ledger.estimate();
+        let (held, physical) = (est.held_now(), est.physical_resident());
+        let held_after = held.saturating_add(reserved.saturating_sub(est.releasable_spare()));
+        let physical_after = physical.saturating_add(history).saturating_add(recurrent);
+        Ok(held_after.max(physical_after).saturating_sub(held.max(physical)))
     }
 
     /// Largest sealed prefill row count `<= max_rows` whose mandatory 1-place
@@ -1559,7 +1586,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &self,
         max_rows: usize,
         device_room: u64,
-        reads: &[UnreadPrompt],
+        state_growth: &mut dyn FnMut(usize) -> Result<u64, DomainError>,
     ) -> usize {
         let floor_rows = (magnitude_kernels::constants::VERIFY_ROWS as usize).min(max_rows);
         if max_rows <= floor_rows {
@@ -1578,7 +1605,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     (self.idle_class.held_arena_bytes(), cached)
                 })
             });
-        let fits = |rows: usize| -> bool {
+        let mut fits = |rows: usize| -> bool {
             if rows <= floor_rows {
                 return true;
             }
@@ -1587,7 +1614,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if arena > max_allocation {
                 return false;
             }
-            let growth = self.prompt_growth_bytes(reads, rows);
+            let Ok(growth) = state_growth(rows) else {
+                return false;
+            };
             if held.is_some_and(|(held_arena, held_bytes)| {
                 held_arena >= arena && (growth == 0 || held_bytes.saturating_add(growth) <= device_room)
             }) {
@@ -1657,22 +1686,37 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// by `admission_reserve_ceiling()` (`bank_hold_ceiling()` on discrete
     /// GPUs) so prefill rows step down instead of evicting the resident bank.
     pub fn fitting_prefill_rows(&self, max_rows: usize) -> usize {
-        self.fitting_prompt_rows(max_rows, &[])
+        let spare = self.resources.ledgers().device().estimate().releasable_spare();
+        self.fitting_rows(max_rows, spare, &mut |_| Ok(0))
     }
 
-    pub fn fitting_prompt_rows(&self, max_rows: usize, reads: &[UnreadPrompt]) -> usize {
+    pub fn fitting_prompt_rows(
+        &self,
+        bindings: &mut StateBindings,
+        max_rows: usize,
+        reads: &[UnreadPrompt],
+    ) -> usize {
+        if !self.whole_bank_resident() || reads.is_empty() {
+            return self.fitting_prefill_rows(max_rows);
+        }
+        let spare_the_growth_fills = 0;
+        self.fitting_rows(max_rows, spare_the_growth_fills, &mut |rows| self.prompt_growth_bytes(bindings, reads, rows))
+    }
+
+    fn fitting_rows(
+        &self,
+        max_rows: usize,
+        spare: u64,
+        state_growth: &mut dyn FnMut(usize) -> Result<u64, DomainError>,
+    ) -> usize {
         use crate::memory::ledger::CacheKind;
-        let reads = match self.whole_bank_resident() {
-            true => reads,
-            false => &[],
-        };
         let est = self.resources.ledgers().device().estimate();
         let mut base_reclaimable = est
             .cache_of(CacheKind::GraphSlots)
             .saturating_add(est.cache_of(CacheKind::Table))
             .saturating_add(est.cache_of(CacheKind::Drafter))
             .saturating_add(est.cache_of(CacheKind::Vision))
-            .saturating_add(est.releasable_spare());
+            .saturating_add(spare);
         if !self.whole_bank_resident() {
             base_reclaimable = base_reclaimable.saturating_add(est.cache_of(CacheKind::Bank));
         }
@@ -1696,14 +1740,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         let floor_rows = (magnitude_kernels::constants::VERIFY_ROWS as usize).min(max_rows);
         let preserving_hot_prefix = base_reclaimable.saturating_add(est.yielding_prefix());
-        let rows = self.fitting_prefill_rows_for_room(max_rows, room_for(preserving_hot_prefix), reads);
+        let rows = self.fitting_prefill_rows_for_room(max_rows, room_for(preserving_hot_prefix), state_growth);
         if rows > floor_rows || rows >= max_rows {
             return rows;
         }
         let all_reclaimable = base_reclaimable
             .saturating_add(est.releasable_prefix())
             .saturating_add(est.prefix_unlocked_spare());
-        self.fitting_prefill_rows_for_room(max_rows, room_for(all_reclaimable), reads)
+        self.fitting_prefill_rows_for_room(max_rows, room_for(all_reclaimable), state_growth)
     }
 
     /// When `operations` is a single prefill forward requiring a mandatory
@@ -1740,7 +1784,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             est.free()
         };
         let room = est_room.min(available_device_bytes);
-        let smaller = self.fitting_prefill_rows_for_room(current_rows - 1, room, &[]);
+        let smaller = self.fitting_prefill_rows_for_room(current_rows - 1, room, &mut |_| Ok(0));
         (smaller < current_rows).then_some(smaller.max(1))
     }
 
@@ -1896,6 +1940,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         hard_room
     }
 
+    fn state_growth_room(&self) -> u64 {
+        let spare_the_growth_fills = self.resources.ledgers().device().estimate().releasable_spare();
+        self.multi_place_device_room(false, false).saturating_sub(spare_the_growth_fills)
+    }
+
     /// Physically reclaimable host-store room available to an optional
     /// multi-place `GroupClass` (`places > 1`) via `Ledger::claim_units`.
     /// On split-store discrete GPUs with a live host-aperture reading
@@ -1971,7 +2020,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let costs_a_bank_slot = needs_prefill_arena
                 && arena_bytes > needed_1place_arena
                 && self.whole_bank_resident()
-                && self.min_chained_state_demand_bytes(bindings, operations, 1)? > self.multi_place_device_room(false, false);
+                && self.min_chained_state_demand_bytes(bindings, operations, 1)? > self.state_growth_room();
             if !needs_prefill_arena || arena_bytes >= needed_1place_arena && !costs_a_bank_slot {
                 return Ok(());
             }
@@ -2115,10 +2164,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // Never permanently yield a 2-3x decode drafter just to keep an
                 // oversized multi-place prefill `IdleClass`: resize `IdleClass`
                 // down cleanly to `target_places` / `needed_target_arena`.
+                let state_room_keeping_idle = if self.whole_bank_resident() {
+                    self.state_growth_room().saturating_sub(idle_device_bytes_now)
+                } else {
+                    dev_room_keeping_idle
+                };
                 oversized_under_pressure = oversized
                     && (target_places < chunks
                         || self.min_chained_state_demand_bytes(bindings, operations, target_places)?
-                            > dev_room_keeping_idle);
+                            > state_room_keeping_idle);
             }
         }
         // Release a warm `IdleClass` when:
