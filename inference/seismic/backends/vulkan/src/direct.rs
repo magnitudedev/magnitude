@@ -295,7 +295,7 @@ fn begin(
         unsafe { device.inner.device.begin_command_buffer(command, &info) },
         "vkBeginCommandBuffer",
         0,
-        &device.inner.memory,
+        &device.inner,
         ExecutionError::SubmissionFailed,
     )
 }
@@ -378,7 +378,7 @@ impl DirectGraphBuilder {
             unsafe { self.device.inner.device.end_command_buffer(command) },
             "vkEndCommandBuffer",
             0,
-            &self.device.inner.memory,
+            &self.device.inner,
             ExecutionError::SubmissionFailed,
         );
         drop(recording);
@@ -1115,9 +1115,11 @@ impl<T: Timing> DirectBatch<T> {
         open: impl FnOnce(&Device, &mut Recording) -> Result<T, ExecutionError>,
     ) -> Result<Self, ExecutionError> {
         // Apply backpressure before allocating driver command buffers when the
-        // host hold behind a shut gate is full.
+        // host hold behind a shut gate is full or unretired GPU submissions
+        // hit the in-flight submission window.
         if wait_held_room {
             device.wait_held_room()?;
+            device.wait_in_flight_room()?;
         }
         let mut recording = device.recording()?;
         let command = device.command(&mut recording, vk::CommandBufferLevel::PRIMARY)?;

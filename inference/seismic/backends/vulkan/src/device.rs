@@ -14,6 +14,7 @@ use seismic_memory::entry::{Charge, Entry};
 use seismic_native_target::GateOpening;
 use std::ffi::CStr;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -25,23 +26,80 @@ pub(crate) fn call<T>(result: Result<T, vk::Result>, what: &str) -> Result<T, Ex
     })
 }
 
+/// Lock-free snapshot of queue/recording state logged alongside Vulkan
+/// capacity/object refusals so no `VK_ERROR_OUT_OF_*` or
+/// `VK_ERROR_TOO_MANY_OBJECTS` failure is ever silent.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SubmissionDiagnostics {
+    pub(crate) in_flight_submissions: u64,
+    pub(crate) retired_len: usize,
+    pub(crate) timestamp_slabs: usize,
+}
+
+fn is_refusal_vk_result(error: vk::Result) -> bool {
+    matches!(
+        error,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+            | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+            | vk::Result::ERROR_MEMORY_MAP_FAILED
+            | vk::Result::ERROR_TOO_MANY_OBJECTS
+    )
+}
+
+fn log_vk_error(
+    error: vk::Result,
+    what: &str,
+    required: u64,
+    memory: &Memory,
+    diagnostics: Option<SubmissionDiagnostics>,
+) {
+    if is_refusal_vk_result(error) {
+        let budget = memory.memory_budget();
+        let diag = diagnostics.unwrap_or_default();
+        tracing::warn!(
+            call = what,
+            vk_result = ?error,
+            required,
+            objects = memory.objects(),
+            object_limit = memory.object_limit(),
+            in_flight_submissions = diag.in_flight_submissions,
+            retired_len = diag.retired_len,
+            timestamp_slabs = diag.timestamp_slabs,
+            heap_budget = budget.heap_budget_bytes,
+            heap_usage = budget.heap_usage_bytes,
+            "Vulkan call refused",
+        );
+    } else {
+        tracing::debug!(
+            call = what,
+            vk_result = ?error,
+            required,
+            objects = memory.objects(),
+            object_limit = memory.object_limit(),
+            "Vulkan call returned error",
+        );
+    }
+}
+
 /// Map a Vulkan call that allocates, maps, or backs device/host memory or
-/// command objects: device loss stays `DeviceLost`, memory/object exhaustion
-/// maps to `DeviceRefused`, and any other error goes through `fallback`.
+/// command objects on an open logical device: device loss stays `DeviceLost`,
+/// memory/object exhaustion maps to `DeviceRefused` (logging full submission
+/// and heap diagnostics at `warn`), and any other error goes through `fallback`.
 pub(crate) fn memory_call<T>(
     result: Result<T, vk::Result>,
     what: &str,
     required: u64,
-    memory: &Memory,
+    inner: &Inner,
     fallback: fn(String) -> ExecutionError,
 ) -> Result<T, ExecutionError> {
     memory_call_with_reading(
         result,
         what,
         required,
-        memory,
+        &inner.memory,
+        Some(inner.submission_diagnostics()),
         || {
-            let budget = memory.memory_budget();
+            let budget = inner.memory.memory_budget();
             seismic_compiler::errors::RefusalReading::HeapBudget {
                 budget: budget.heap_budget_bytes,
                 usage: budget.heap_usage_bytes,
@@ -67,6 +125,7 @@ pub(crate) fn memory_call_on_heap<T>(
         what,
         required,
         memory,
+        None,
         || memory.heap_refusal_reading(heap),
         fallback,
     )
@@ -77,6 +136,7 @@ fn memory_call_with_reading<T>(
     what: &str,
     required: u64,
     memory: &Memory,
+    diagnostics: Option<SubmissionDiagnostics>,
     device_oom_reading: impl FnOnce() -> seismic_compiler::errors::RefusalReading,
     fallback: fn(String) -> ExecutionError,
 ) -> Result<T, ExecutionError> {
@@ -84,14 +144,7 @@ fn memory_call_with_reading<T>(
         if error == vk::Result::ERROR_DEVICE_LOST {
             memory.invalidate_instance();
         }
-        tracing::debug!(
-            call = what,
-            vk_result = ?error,
-            required,
-            objects = memory.objects(),
-            object_limit = memory.object_limit(),
-            "Vulkan memory call returned error",
-        );
+        log_vk_error(error, what, required, memory, diagnostics);
         classify_vk_error(
             error,
             what,
@@ -470,6 +523,10 @@ impl<P: Copy + Eq> TimestampSlabs<P> {
         }
     }
 
+    fn len(&self) -> usize {
+        self.slabs.len()
+    }
+
     fn drain_all(&mut self, mut destroy: impl FnMut(P)) {
         for slab in self.slabs.drain(..) {
             destroy(slab.pool);
@@ -541,18 +598,40 @@ pub(crate) const ARGUMENT_CHUNK_BYTES: u64 = 256 << 10;
 /// behind a park applies backpressure instead of exhausting driver pools.
 pub(crate) const MAX_HELD_SUBMISSIONS: usize = 512;
 
+/// Maximum unretired GPU submissions allowed in flight on the compute queue
+/// before opening a new batch waits for the oldest excess submission to finish
+/// and retire its command buffer, query slice, and driver DMA resources.
+/// Large enough to keep normal measured multi-layer steps pipelined with zero
+/// host stalls, small enough to never exhaust WDDM/Vulkan driver submission
+/// rings or overflow a single 512-slot timestamp query slab.
+pub(crate) const MAX_IN_FLIGHT_SUBMISSIONS: u64 = 128;
+
+/// Timeline value to wait on before opening a new submission when `unblocked`
+/// (highest GPU-handed submission not parked behind any host gate) is at least
+/// `limit` ahead of `completed`. Returns `None` when within budget.
+fn in_flight_wait_target(unblocked: u64, completed: u64, limit: u64) -> Option<u64> {
+    if limit == 0 || unblocked.saturating_sub(completed) < limit {
+        return None;
+    }
+    Some(unblocked.saturating_sub(limit - 1))
+}
+
 pub(crate) struct Queue {
     raw: vk::Queue,
     /// The device timeline value the next submission takes.
     next: u64,
+    /// Highest timeline value handed to `vkQueueSubmit2` whose host gates are
+    /// all raised (guaranteed to complete on the GPU without waiting on any
+    /// host thread).
+    last_unblocked_handed: u64,
     /// Submissions taken but not yet given to the queue, in order, behind
     /// the one [`Self::waiting`] (`Device::submit_with`).
     held: std::collections::VecDeque<Held>,
     /// The gates of the last submission handed to the queue, while the host
-    /// has not raised them all, and its stamps: the one submission waiting
-    /// on the host in the driver, with nothing behind it
-    /// ([`Inner::release`]).
-    waiting: Option<(Vec<(vk::Semaphore, u64)>, Handed)>,
+    /// has not raised them all, its stamps, and its device timeline value:
+    /// the one submission waiting on the host in the driver, with nothing
+    /// behind it ([`Inner::release`]).
+    waiting: Option<(Vec<(vk::Semaphore, u64)>, Handed, u64)>,
     /// The queue refused the submission of this value: it and every later
     /// one fail with its refusal's error.
     refused: Option<(u64, Refusal)>,
@@ -744,10 +823,11 @@ fn release_queue(
     mut notify: impl FnMut(),
     mut refuse: impl FnMut(&mut Queue, u64, ExecutionError),
 ) {
-    if let Some((gates, _)) = &queue.waiting {
+    if let Some((gates, _, _)) = &queue.waiting {
         match raised(gates) {
             Ok(true) => {
-                let (_, stamps) = queue.waiting.take().expect("a waiting submission");
+                let (_, stamps, value) = queue.waiting.take().expect("a waiting submission");
+                queue.last_unblocked_handed = queue.last_unblocked_handed.max(value);
                 stamps
                     .opened
                     .set((Instant::now(), opening))
@@ -782,9 +862,10 @@ fn release_queue(
             return;
         }
         if !gates_raised {
-            queue.waiting = Some((held.waits, held.handed));
+            queue.waiting = Some((held.waits, held.handed, held.value));
             return;
         }
+        queue.last_unblocked_handed = queue.last_unblocked_handed.max(held.value);
     }
 }
 
@@ -990,12 +1071,32 @@ impl Inner {
         self.lose_locked(&mut queue, error)
     }
 
+    /// Lock-free snapshot of in-flight submissions and recording pool pressure
+    /// safe to call under `self.queue` or `self.recording`.
+    pub(crate) fn submission_diagnostics(&self) -> SubmissionDiagnostics {
+        let handed = self.handed_value.load(Ordering::Relaxed);
+        let completed = self.last_completed.load(Ordering::Relaxed);
+        SubmissionDiagnostics {
+            in_flight_submissions: handed.saturating_sub(completed),
+            retired_len: self.retired_len.load(Ordering::Relaxed),
+            timestamp_slabs: self.timestamp_slabs_len.load(Ordering::Relaxed),
+        }
+    }
+
     /// Classify one Vulkan error code with this logical device's memory budget
     /// and object limits: device loss stays `DeviceLost`, memory/object
     /// exhaustion (`ERROR_OUT_OF_DEVICE_MEMORY`, `ERROR_OUT_OF_HOST_MEMORY`,
     /// `ERROR_MEMORY_MAP_FAILED`, `ERROR_TOO_MANY_OBJECTS`) maps to
-    /// `DeviceRefused`, and any other error maps to `SubmissionFailed`.
+    /// `DeviceRefused` (logging diagnostics at `warn`), and any other error
+    /// maps to `SubmissionFailed`.
     pub(crate) fn classify(&self, error: vk::Result, what: &str) -> ExecutionError {
+        log_vk_error(
+            error,
+            what,
+            0,
+            &self.memory,
+            Some(self.submission_diagnostics()),
+        );
         classify_vk_error(
             error,
             what,
@@ -1331,6 +1432,7 @@ impl Inner {
         self.vk_locked("vkQueueSubmit2", |device| unsafe {
             device.queue_submit2(raw, &[submit], vk::Fence::null())
         })?;
+        self.handed_value.fetch_max(held.value, Ordering::Relaxed);
         held.handed
             .handed
             .set((handing, Instant::now()))
@@ -1437,6 +1539,11 @@ pub(crate) struct Inner {
     /// pipelines report their statistics (`DeviceInfo::pipeline_statistics`).
     pub(crate) executables: Option<ash::khr::pipeline_executable_properties::Device>,
     recording: Mutex<Recording>,
+    /// Lock-free mirrors for diagnostics and fast-path in-flight throttling.
+    handed_value: AtomicU64,
+    last_completed: AtomicU64,
+    retired_len: AtomicUsize,
+    timestamp_slabs_len: AtomicUsize,
     /// Device memory recorded graphs took (their command memory), measured
     /// while each is recorded: what each recording's own measure leaves to
     /// the others recorded beside it (`DirectGraphBuilder`). The driver's
@@ -1705,7 +1812,8 @@ impl Device {
             .ok_or(OpenError::Missing)?;
         let properties = description.properties(probed).map_err(OpenError::Floor)?;
         let Description { handle, info, .. } = description;
-        let inner = Arc::new(Inner::create(handle.instance, handle.physical, info, properties)?);
+        let (instance, physical) = handle.snapshot();
+        let inner = Arc::new(Inner::create(instance, physical, info, properties)?);
         // The logical device's tables are written once, before it is
         // registered: no other open finds it until they are.
         let device = Self::opening(inner, stores)?;
@@ -2186,9 +2294,11 @@ impl Device {
     /// The timeline value every completed submission has reached; the
     /// device's loss where it cannot say.
     fn completed(&self) -> Result<u64, ExecutionError> {
-        self.inner.vk("vkGetSemaphoreCounterValue", |device| unsafe {
+        let value = self.inner.vk("vkGetSemaphoreCounterValue", |device| unsafe {
             device.get_semaphore_counter_value(self.inner.timeline)
-        })
+        })?;
+        self.inner.last_completed.fetch_max(value, Ordering::Relaxed);
+        Ok(value)
     }
 
     /// Whether the submission that took `value` completed, without waiting:
@@ -2241,6 +2351,45 @@ impl Device {
         )
     }
 
+    /// Enforce [`MAX_IN_FLIGHT_SUBMISSIONS`] on unblocked GPU submissions
+    /// before opening a new batch, waiting on older timeline values so an
+    /// un-gated submission burst can never exhaust driver queue/CB/DMA-packet
+    /// limits or accumulate unbounded live timestamp query slices.
+    pub(crate) fn wait_in_flight_room(&self) -> Result<(), ExecutionError> {
+        self.inner.check_lost()?;
+        let (unblocked, target_opt) = {
+            let queue = self.queue();
+            if let Some((_, refusal)) = &queue.refused {
+                return Err(refusal.error().clone());
+            }
+            let unblocked = queue.last_unblocked_handed;
+            let cached_completed = self.inner.last_completed.load(Ordering::Relaxed);
+            (
+                unblocked,
+                in_flight_wait_target(unblocked, cached_completed, MAX_IN_FLIGHT_SUBMISSIONS),
+            )
+        };
+        if target_opt.is_none() {
+            return Ok(());
+        }
+        let completed = self.completed()?;
+        let Some(raw_target) =
+            in_flight_wait_target(unblocked, completed, MAX_IN_FLIGHT_SUBMISSIONS)
+        else {
+            return Ok(());
+        };
+        let target = self.queue().wait_target(raw_target);
+        if target == 0 {
+            return Ok(());
+        }
+        self.inner
+            .wait_timeline_bounded(self.inner.timeline, target, false, || {
+                self.inner.handed_value.load(Ordering::Relaxed)
+            })?;
+        self.inner.last_completed.fetch_max(target, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// The recording lock, without retiring what completed submissions
     /// used: for recording that takes nothing they free.
     pub(crate) fn locked(&self) -> MutexGuard<'_, Recording> {
@@ -2284,7 +2433,7 @@ impl Device {
                     },
                     "vkResetCommandBuffer",
                     0,
-                    &self.inner.memory,
+                    &self.inner,
                     ExecutionError::SubmissionFailed,
                 )?;
                 return Ok(command);
@@ -2298,7 +2447,7 @@ impl Device {
             unsafe { self.inner.device.allocate_command_buffers(&info) },
             "vkAllocateCommandBuffers",
             0,
-            &self.inner.memory,
+            &self.inner,
             ExecutionError::SubmissionFailed,
         )
         .map(|commands| commands[0])
@@ -2319,10 +2468,13 @@ impl Device {
                 unsafe { self.inner.device.create_query_pool(&info, None) },
                 "vkCreateQueryPool",
                 0,
-                &self.inner.memory,
+                &self.inner,
                 ExecutionError::SubmissionFailed,
             )
         })?;
+        self.inner
+            .timestamp_slabs_len
+            .store(recording.timestamp_slabs.len(), Ordering::Relaxed);
         Ok(QuerySlice::Slab { pool, first })
     }
 
@@ -2348,7 +2500,7 @@ impl Device {
             unsafe { self.inner.device.create_query_pool(&info, None) },
             "vkCreateQueryPool",
             0,
-            &self.inner.memory,
+            &self.inner,
             ExecutionError::SubmissionFailed,
         )
         .map(|pool| QuerySlice::Dedicated { pool, count: queries })
@@ -2378,12 +2530,17 @@ impl Device {
     }
 
     pub(crate) fn retire(&self, retired: Retired) {
-        self.inner
+        let mut recording = self
+            .inner
             .recording
             .lock()
-            .expect("recording lock is never poisoned")
+            .expect("recording lock is never poisoned");
+        recording
             .retired
             .push((retired, Arc::downgrade(&self.opened)));
+        self.inner
+            .retired_len
+            .store(recording.retired.len(), Ordering::Relaxed);
     }
 
     /// Settle the charge of the driver's own memory for the device (the
@@ -2472,26 +2629,176 @@ pub struct HeapBudget {
     pub usage: u64,
 }
 
+/// Identity used to relocate a physical device on a fresh `VkInstance` when a
+/// driver hot-swap (such as a live Windows GPU driver update) poisons the
+/// cached instance so `VK_EXT_memory_budget` silently reports `budget == 0`
+/// for every heap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeviceHandleIdentity {
+    uuid: [u8; 16],
+    luid: Option<[u8; 8]>,
+    pci: Option<seismic_topology::PciLocation>,
+}
+
+#[derive(Clone)]
+struct DeviceHandleTarget {
+    instance: Arc<Instance>,
+    physical: vk::PhysicalDevice,
+}
+
+fn match_refreshed_identity<T>(
+    identity: DeviceHandleIdentity,
+    candidates: &[T],
+    ident_of: impl Fn(&T) -> DeviceHandleIdentity,
+) -> Option<&T> {
+    candidates
+        .iter()
+        .find(|candidate| ident_of(candidate).uuid == identity.uuid)
+        .or_else(|| {
+            identity.luid.and_then(|luid| {
+                candidates
+                    .iter()
+                    .find(|candidate| ident_of(candidate).luid == Some(luid))
+            })
+        })
+        .or_else(|| {
+            identity.pci.and_then(|pci| {
+                candidates
+                    .iter()
+                    .find(|candidate| ident_of(candidate).pci == Some(pci))
+            })
+        })
+}
+
+fn query_heap_budgets_with_refresh<T: Clone>(
+    slot: &RwLock<T>,
+    mut query: impl FnMut(&T) -> Vec<HeapBudget>,
+    mut refresh: impl FnMut(&T) -> Option<T>,
+) -> Vec<HeapBudget> {
+    let current = slot
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let budgets = query(&current);
+    if !budgets.iter().all(|heap| heap.budget == 0) {
+        return budgets;
+    }
+    let mut guard = slot.write().unwrap_or_else(PoisonError::into_inner);
+    let recheck = query(&guard);
+    if !recheck.iter().all(|heap| heap.budget == 0) {
+        return recheck;
+    }
+    if let Some(refreshed) = refresh(&guard) {
+        let updated = query(&refreshed);
+        *guard = refreshed;
+        return updated;
+    }
+    recheck
+}
+
 /// An unopened physical device. It holds its instance, so the handle is
-/// valid for as long as it is held.
+/// valid for as long as it is held, and self-heals onto a fresh `VkInstance`
+/// if a live driver upgrade poisons the cached instance.
 #[derive(Clone)]
 pub struct DeviceHandle {
-    pub(crate) instance: Arc<Instance>,
-    pub(crate) physical: vk::PhysicalDevice,
+    target: Arc<RwLock<DeviceHandleTarget>>,
+    identity: DeviceHandleIdentity,
 }
 
 impl DeviceHandle {
+    pub(crate) fn new(
+        instance: Arc<Instance>,
+        physical: vk::PhysicalDevice,
+        uuid: [u8; 16],
+        luid: Option<[u8; 8]>,
+        pci: Option<seismic_topology::PciLocation>,
+    ) -> Self {
+        Self {
+            target: Arc::new(RwLock::new(DeviceHandleTarget { instance, physical })),
+            identity: DeviceHandleIdentity { uuid, luid, pci },
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> (Arc<Instance>, vk::PhysicalDevice) {
+        let guard = self.target.read().unwrap_or_else(PoisonError::into_inner);
+        (Arc::clone(&guard.instance), guard.physical)
+    }
+
     /// Every heap's `VK_EXT_memory_budget` budget and usage, in heap order,
     /// read without a logical device. The extension is in the floor, so
-    /// every device meeting it reports budgets.
+    /// every device meeting it reports budgets. If every heap reports
+    /// `budget == 0` (the signature of a poisoned `VkInstance` after a live
+    /// Windows GPU driver hot-swap), invalidates the stale instance, creates a
+    /// fresh `VkInstance`, relocates this physical device, swaps it in, and
+    /// re-queries once.
     pub fn heap_budgets(&self) -> Vec<HeapBudget> {
-        heap_budgets(&self.instance, self.physical)
+        query_heap_budgets_with_refresh(
+            &self.target,
+            |target| heap_budgets(&target.instance, target.physical),
+            |stale| {
+                tracing::warn!(
+                    uuid = %device_info::hex(&self.identity.uuid),
+                    luid = ?self.identity.luid,
+                    pci = ?self.identity.pci,
+                    "Vulkan DeviceHandle observed all heaps reporting budget == 0; refreshing onto a fresh VkInstance"
+                );
+                crate::instance::invalidate(&stale.instance);
+                match crate::discover_fresh() {
+                    Ok(descriptions) => {
+                        if let Some(matched) =
+                            match_refreshed_identity(self.identity, &descriptions, |d| {
+                                DeviceHandleIdentity {
+                                    uuid: d.info.uuid,
+                                    luid: d.info.luid,
+                                    pci: d.info.pci,
+                                }
+                            })
+                        {
+                            let (instance, physical) = matched.handle.snapshot();
+                            let refreshed = DeviceHandleTarget { instance, physical };
+                            let updated = heap_budgets(&refreshed.instance, refreshed.physical);
+                            let total_budget: u64 = updated.iter().map(|h| h.budget).sum();
+                            if total_budget > 0 {
+                                tracing::info!(
+                                    uuid = %device_info::hex(&matched.info.uuid),
+                                    driver_info = %matched.info.driver_info,
+                                    total_budget,
+                                    "Vulkan DeviceHandle recovered non-zero heap budgets on a fresh VkInstance"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    uuid = %device_info::hex(&matched.info.uuid),
+                                    "Vulkan DeviceHandle still observed budget == 0 after refreshing VkInstance"
+                                );
+                            }
+                            Some(refreshed)
+                        } else {
+                            tracing::warn!(
+                                uuid = %device_info::hex(&self.identity.uuid),
+                                discovered = descriptions.len(),
+                                "Vulkan DeviceHandle could not relocate physical device on fresh VkInstance"
+                            );
+                            None
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            uuid = %device_info::hex(&self.identity.uuid),
+                            %error,
+                            "Vulkan DeviceHandle failed to create fresh VkInstance while recovering zero heap budgets"
+                        );
+                        None
+                    }
+                }
+            },
+        )
     }
 }
 
 impl std::fmt::Debug for DeviceHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("DeviceHandle").field(&self.physical).finish()
+        let (_, physical) = self.snapshot();
+        f.debug_tuple("DeviceHandle").field(&physical).finish()
     }
 }
 
@@ -2813,6 +3120,7 @@ impl Inner {
             queue: Mutex::new(Queue {
                 raw: queue,
                 next: 1,
+                last_unblocked_handed: 0,
                 held: std::collections::VecDeque::new(),
                 waiting: None,
                 refused: None,
@@ -2831,6 +3139,10 @@ impl Inner {
                 timestamp_slabs: TimestampSlabs::new(TIMESTAMP_SLAB_QUERIES),
                 retired: Vec::new(),
             }),
+            handed_value: AtomicU64::new(0),
+            last_completed: AtomicU64::new(0),
+            retired_len: AtomicUsize::new(0),
+            timestamp_slabs_len: AtomicUsize::new(0),
             graphs: std::sync::atomic::AtomicU64::new(0),
             tables,
             instance,
@@ -2938,6 +3250,10 @@ impl Inner {
         recording.timestamp_slabs.reclaim_overflow(|pool| unsafe {
             self.device.destroy_query_pool(pool, None);
         });
+        self.retired_len
+            .store(recording.retired.len(), Ordering::Relaxed);
+        self.timestamp_slabs_len
+            .store(recording.timestamp_slabs.len(), Ordering::Relaxed);
         let chunk_cap = free_chunk_cap(recording.retired.len());
         for opened in &deferred.opens {
             let excess_chunks = {
@@ -3545,6 +3861,7 @@ mod reconcile_tests {
         Queue {
             raw: vk::Queue::null(),
             next: held.last().map_or(1, |h| h.value + 1),
+            last_unblocked_handed: 0,
             held: held.into(),
             waiting: None,
             refused: None,
@@ -3591,7 +3908,7 @@ mod reconcile_tests {
     fn release_queue_clears_waiting_when_raised_query_fails_with_non_device_lost() {
         let gate = (vk::Semaphore::from_raw(0x5678), 1);
         let mut queue = test_queue(vec![test_held(2, Vec::new())]);
-        queue.waiting = Some((vec![gate], Handed::default()));
+        queue.waiting = Some((vec![gate], Handed::default(), 1));
         let mut refused_value = None;
 
         release_queue(
@@ -3639,7 +3956,7 @@ mod reconcile_tests {
     fn release_queue_notifies_when_waiting_clears_with_empty_held() {
         let gate = (vk::Semaphore::from_raw(0xdef0), 1);
         let mut queue = test_queue(Vec::new());
-        queue.waiting = Some((vec![gate], Handed::default()));
+        queue.waiting = Some((vec![gate], Handed::default(), 1));
         let mut notified = 0usize;
 
         release_queue(
@@ -3667,7 +3984,7 @@ mod reconcile_tests {
 
         // Parked in `queue.waiting` with empty `queue.held` blocks until opened via `release_queue`.
         let gate = (vk::Semaphore::from_raw(0x1111), 1);
-        queue.lock().unwrap().waiting = Some((vec![gate], Handed::default()));
+        queue.lock().unwrap().waiting = Some((vec![gate], Handed::default(), 1));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let waiter = {
             let (queue, handover, lost) = (Arc::clone(&queue), Arc::clone(&handover), Arc::clone(&lost));
@@ -3696,7 +4013,7 @@ mod reconcile_tests {
         waiter.join().unwrap();
 
         // Parked queue wakes with DeviceLost on device loss.
-        queue.lock().unwrap().waiting = Some((vec![gate], Handed::default()));
+        queue.lock().unwrap().waiting = Some((vec![gate], Handed::default(), 1));
         let (lost_tx, lost_rx) = std::sync::mpsc::channel();
         let waiter = {
             let (queue, handover, lost) = (Arc::clone(&queue), Arc::clone(&handover), Arc::clone(&lost));
@@ -4273,6 +4590,169 @@ mod reconcile_tests {
         assert!(
             wall >= QUERY_RESULT_GRACE_LIMIT && wall < Duration::from_millis(250),
             "bounded grace poll took {wall:?}"
+        );
+    }
+
+    #[test]
+    fn in_flight_wait_target_enforces_sliding_window() {
+        assert_eq!(in_flight_wait_target(0, 0, 128), None);
+        assert_eq!(in_flight_wait_target(127, 0, 128), None);
+        assert_eq!(in_flight_wait_target(128, 0, 128), Some(1));
+        assert_eq!(in_flight_wait_target(200, 72, 128), Some(73));
+        assert_eq!(in_flight_wait_target(200, 73, 128), None);
+        assert_eq!(in_flight_wait_target(10, 20, 128), None);
+    }
+
+    #[test]
+    fn release_queue_tracks_last_unblocked_handed_across_host_gates() {
+        let gate = (vk::Semaphore::from_raw(0x7777), 1);
+        let mut queue = test_queue(vec![
+            test_held(1, Vec::new()),
+            test_held(2, vec![gate]),
+            test_held(3, Vec::new()),
+        ]);
+
+        // Submission 1 is unblocked -> last_unblocked_handed advances to 1.
+        // Submission 2 has an unraised host gate -> parked in `waiting`, does NOT
+        // advance `last_unblocked_handed`. Submission 3 stays in `held`.
+        release_queue(
+            &mut queue,
+            GateOpening::Signalled,
+            |gates| Ok(gates.is_empty()),
+            |_| Ok(()),
+            || {},
+            |_, _, _| panic!("unexpected refusal"),
+        );
+        assert_eq!(queue.last_unblocked_handed, 1);
+        assert!(queue.waiting.is_some());
+        assert_eq!(queue.held.len(), 1);
+
+        // Gate opens -> submission 2 unblocks and submission 3 submits ->
+        // last_unblocked_handed advances to 3.
+        release_queue(
+            &mut queue,
+            GateOpening::Signalled,
+            |_| Ok(true),
+            |_| Ok(()),
+            || {},
+            |_, _, _| panic!("unexpected refusal"),
+        );
+        assert_eq!(queue.last_unblocked_handed, 3);
+        assert!(queue.waiting.is_none());
+        assert!(queue.held.is_empty());
+    }
+
+    #[test]
+    fn device_handle_heap_budgets_refreshes_once_when_all_heaps_report_zero() {
+        let healthy = vec![HeapBudget {
+            budget: 16 << 30,
+            usage: 2 << 30,
+        }];
+        let poisoned = vec![
+            HeapBudget { budget: 0, usage: 0 },
+            HeapBudget { budget: 0, usage: 0 },
+        ];
+
+        // 1. Healthy handle takes fast read path without refreshing.
+        let slot = RwLock::new("healthy_v1");
+        let mut refreshes = 0usize;
+        let out = query_heap_budgets_with_refresh(
+            &slot,
+            |&state| {
+                assert_eq!(state, "healthy_v1");
+                healthy.clone()
+            },
+            |_| {
+                refreshes += 1;
+                Some("unexpected")
+            },
+        );
+        assert_eq!(out, healthy);
+        assert_eq!(refreshes, 0);
+
+        // 2. Poisoned handle (all heaps budget == 0) refreshes once, swaps in
+        //    the new target, and returns non-zero budgets; subsequent queries
+        //    stay on the refreshed handle with zero further refreshes.
+        let slot = RwLock::new("stale_v1");
+        let mut refreshes = 0usize;
+        let out = query_heap_budgets_with_refresh(
+            &slot,
+            |&state| match state {
+                "stale_v1" => poisoned.clone(),
+                "fresh_v2" => healthy.clone(),
+                other => panic!("unexpected state {other}"),
+            },
+            |&stale| {
+                assert_eq!(stale, "stale_v1");
+                refreshes += 1;
+                Some("fresh_v2")
+            },
+        );
+        assert_eq!(out, healthy);
+        assert_eq!(refreshes, 1);
+        assert_eq!(*slot.read().unwrap(), "fresh_v2");
+
+        let out_again = query_heap_budgets_with_refresh(
+            &slot,
+            |&state| {
+                assert_eq!(state, "fresh_v2");
+                healthy.clone()
+            },
+            |_| {
+                refreshes += 1;
+                Some("should_not_refresh")
+            },
+        );
+        assert_eq!(out_again, healthy);
+        assert_eq!(refreshes, 1);
+    }
+
+    #[test]
+    fn match_refreshed_identity_prefers_uuid_then_luid_then_pci() {
+        let pci_a = seismic_topology::PciLocation {
+            domain: 0,
+            bus: 0,
+            device: 2,
+        };
+        let pci_b = seismic_topology::PciLocation {
+            domain: 0,
+            bus: 1,
+            device: 0,
+        };
+        let id = DeviceHandleIdentity {
+            uuid: [1; 16],
+            luid: Some([2; 8]),
+            pci: Some(pci_a),
+        };
+        let by_uuid = DeviceHandleIdentity {
+            uuid: [1; 16],
+            luid: Some([9; 8]),
+            pci: Some(pci_b),
+        };
+        let by_luid = DeviceHandleIdentity {
+            uuid: [8; 16],
+            luid: Some([2; 8]),
+            pci: Some(pci_b),
+        };
+        let by_pci = DeviceHandleIdentity {
+            uuid: [7; 16],
+            luid: Some([6; 8]),
+            pci: Some(pci_a),
+        };
+
+        assert_eq!(
+            match_refreshed_identity(id, &[("luid", by_luid), ("uuid", by_uuid)], |x| x.1)
+                .map(|x| x.0),
+            Some("uuid")
+        );
+        assert_eq!(
+            match_refreshed_identity(id, &[("pci", by_pci), ("luid", by_luid)], |x| x.1)
+                .map(|x| x.0),
+            Some("luid")
+        );
+        assert_eq!(
+            match_refreshed_identity(id, &[("pci", by_pci)], |x| x.1).map(|x| x.0),
+            Some("pci")
         );
     }
 }

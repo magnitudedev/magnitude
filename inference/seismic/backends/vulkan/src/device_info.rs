@@ -1382,7 +1382,7 @@ pub(crate) fn describe(
         "described Vulkan physical device"
     );
     Ok(Described::Device(Description {
-        handle: DeviceHandle { instance: instance.clone(), physical },
+        handle: DeviceHandle::new(instance.clone(), physical, info.uuid, info.luid, info.pci),
         info,
         floor,
     }))
