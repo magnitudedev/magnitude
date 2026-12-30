@@ -1203,13 +1203,14 @@ fn a_seeded_expert_keeps_its_copy_until_no_step_before_its_entry_reads_it() {
         let record = directory.land(0, 7, 0).unwrap();
         directory.landed(0, record, 7, Some(1));
         let (seeds, _) = directory.seed(at(1, 0), crate::experts::watcher::ScratchGroup::at(1, 1), 0, &[(7, 10, 1)], &[], |_| true);
-        assert_eq!((seeds.len(), directory.alone(0)), (1, usize::from(keeps)));
-        let mut retire = |progress| directory.retire(progress, |_, _| crate::experts::watcher::low_word(1), |_| Ending::Ended, &steps);
-        retire(at(2, 1));
+        assert_eq!((seeds.len(), directory.held_count(0), directory.alone(0)), (1, 7, usize::from(keeps)));
+        let retire = |directory: &mut Directory, progress| directory.retire(progress, |_, _| crate::experts::watcher::low_word(1), |_| Ending::Ended, &steps);
+        let settled = |directory: &Directory| (directory.held_count(0), directory.alone(0), directory.host(0).banked_count());
+        retire(&mut directory, at(2, 1));
         assert_eq!((directory.resolve(0, 7, 4), directory.resolve(0, 7, 5)), (None, Some(BankRecord(7))));
-        assert_eq!(directory.alone(0), usize::from(keeps), "steps 3 and 4 read the copy alone");
-        directory.retire(past(4), |_, _| crate::experts::watcher::low_word(1), |_| Ending::Ended, &steps);
-        assert_eq!(directory.alone(0), 0, "the bank serves every step left");
+        assert_eq!(settled(&directory), (8, 0, usize::from(!keeps)), "steps 3 and 4 read the copy of what the bank holds");
+        retire(&mut directory, past(4));
+        assert_eq!(settled(&directory), (8, 0, 1), "the bank serves every step left");
     }
 }
 

@@ -533,7 +533,6 @@ pub(super) struct Directory {
     /// yet retired: its group, the host record it took, its expert and the
     /// point of its seeding step ([`Self::seed`], [`Self::retire`]).
     seeding: Vec<(usize, u32, Staged, Point)>,
-    copied: Vec<Staged>,
 }
 
 /// What writing a released expert back into the host tier costs and saves,
@@ -1145,7 +1144,6 @@ impl Directory {
             back_link_measured: false,
             backs: HashMap::new(),
             seeding: Vec::new(),
-            copied: Vec::new(),
         }
     }
 
@@ -1678,7 +1676,7 @@ impl Directory {
         let admit = (store_rank(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at), move |kept: Kept, victim: Rank| {
             let victim_uses = match kept {
                 Kept::Banked => 0.0,
-                Kept::Alone => victim.expected().uses(),
+                Kept::Copied | Kept::Alone => victim.expected().uses(),
             };
             cand_uses > victim_uses + path_cost
         });
@@ -3093,7 +3091,7 @@ impl Directory {
 
     fn bank_copy(&mut self, staged @ (layer, _): Staged, progress: Point, steps: &Steps) {
         if self.group_keeps_exits(self.bank.group(layer)) && !self.reads_bank(staged, progress, steps) {
-            self.copied.push(staged);
+            self.tier(layer).copied(staged);
         } else {
             self.tier(layer).banked(staged);
         }
@@ -3104,14 +3102,10 @@ impl Directory {
     }
 
     fn settle_copies(&mut self, progress: Point, steps: &Steps) {
-        for staged @ (layer, expert) in std::mem::take(&mut self.copied) {
-            if self.bank.held(layer, expert).is_none() {
-                continue;
-            }
-            if self.reads_bank(staged, progress, steps) {
-                self.tier(layer).banked(staged);
-            } else {
-                self.copied.push(staged);
+        for group in 0..self.host.len() {
+            let settled = self.host[group].copies().filter(|&staged| self.reads_bank(staged, progress, steps)).collect::<Vec<_>>();
+            for staged in settled {
+                self.host[group].banked(staged);
             }
         }
     }
