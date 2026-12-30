@@ -1040,6 +1040,8 @@ fn plan_only_fixture_with_bank(
             release_group_retired: false,
             prefill_arena_bytes: 0,
             prefill_arena_bytes_per_row: 0,
+            holds_prefill_arena: false,
+            prefill_arena: std::cell::RefCell::new(None),
             head_bound: std::cell::Cell::new(false),
             pressed,
             clock,
@@ -1252,6 +1254,8 @@ fn fixture_over_with_state_block_granules(
             release_group_retired: false,
             prefill_arena_bytes: 0,
             prefill_arena_bytes_per_row: 0,
+            holds_prefill_arena: false,
+            prefill_arena: std::cell::RefCell::new(None),
             head_bound: std::cell::Cell::new(has_head),
             pressed,
             clock,
@@ -1950,6 +1954,8 @@ pub struct TestFamily {
     /// arena (`row_class(rows) * prefill_arena_bytes_per_row` for
     /// `rows > VERIFY_ROWS`), overriding `prefill_arena_bytes`.
     pub prefill_arena_bytes_per_row: u64,
+    pub holds_prefill_arena: bool,
+    prefill_arena: std::cell::RefCell<Option<seismic::Tensor>>,
     /// Whether the synthetic test family's drafter head is currently bound.
     pub(crate) head_bound: std::cell::Cell<bool>,
     /// What other programs hold of each store its reader reads ([`press`]).
@@ -2938,8 +2944,26 @@ impl ProgramFamily for TestFamily {
         self.in_gap().map_err(|detail| crate::resources::AllocationError::Plan(crate::error::InvariantError { context: "a group's places", detail }))
     }
 
+    fn hold_group_for(
+        &self,
+        charges: &seismic::Charges,
+        places: std::num::NonZeroUsize,
+        max_rows: Option<u64>,
+        quiet: super::Quiet,
+    ) -> Result<(), crate::resources::AllocationError> {
+        self.hold_group(charges, places, quiet)?;
+        let bytes = self.prefill_arena_bytes_for(places.get(), max_rows);
+        if self.holds_prefill_arena && bytes > 0 {
+            let arena = seismic::Tensor::from_host(charges, seismic::Element::i32(), &[bytes / 4], &vec![0; bytes as usize])
+                .map_err(crate::resources::AllocationError::Tensor)?;
+            *self.prefill_arena.borrow_mut() = Some(arena);
+        }
+        Ok(())
+    }
+
     fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
         self.in_gap()?;
+        self.prefill_arena.borrow_mut().take();
         Ok(self.release_group_retired.then(|| Box::new(|| {}) as Box<dyn FnOnce() + Send>))
     }
 

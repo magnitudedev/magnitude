@@ -959,7 +959,10 @@ fn a_prompt_reads_in_narrower_launches_before_its_state_takes_a_resident_banks_s
             1,
         );
         let (mut domain, mut bindings) = banked_of(fixture, backend, 4, 3);
-        domain.with_family_mut(|family| family.prefill_arena_bytes_per_row = 256 * 1024);
+        domain.with_family_mut(|family| {
+            family.prefill_arena_bytes_per_row = 256 * 1024;
+            family.holds_prefill_arena = true;
+        });
         fake_bank(&domain).set_all_whole(true);
         let request = crate::RequestId(92);
         domain.install_input(request, magnitude_family_contracts::PreparedModelInput::continuation_only()).unwrap();
