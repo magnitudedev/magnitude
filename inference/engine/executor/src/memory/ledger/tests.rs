@@ -8155,6 +8155,13 @@ fn reserve_resuming_credits_in_place_prefix_transfer_without_double_counting() {
 }
 
 #[test]
+fn a_plan_of_wider_launches_holds_no_more_rows_ahead_for_a_request() {
+    let reach = |launch_rows| RequestRows::from_plan_parts(16384, launch_rows, crate::PlannedMethod::Plain).reach(1024);
+    assert_eq!(reach(256), 1024 + 256);
+    assert_eq!([1024, 2048, 4096].map(reach), [reach(512); 3]);
+}
+
+#[test]
 fn a_request_draws_on_the_spare_slabs_of_its_own_pool_and_frees_none_of_them() {
     struct Asked(Mutex<Vec<u64>>);
     impl CacheReclaimer for Asked {
