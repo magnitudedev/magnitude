@@ -411,8 +411,24 @@ impl DeferredRetirement {
 pub(crate) enum RetiredCommand {
     /// A batch's primary buffer, pooled for reuse.
     Primary(vk::CommandBuffer),
-    /// A graph's secondary buffer, freed.
-    Secondary(vk::CommandBuffer),
+    /// A graph's secondary buffer and the sharded secondary pool it belongs to.
+    Secondary {
+        pool: vk::CommandPool,
+        command: vk::CommandBuffer,
+    },
+}
+
+/// Maximum live secondary command buffers allocated from one dedicated graph
+/// `VkCommandPool`. Sharding long-lived graph secondary command buffers apart
+/// from the transient primary-CB pool prevents any single `VkCommandPool` from
+/// hitting driver-internal per-pool memory limits (such as Intel `igvk64.dll`
+/// returning `VK_ERROR_OUT_OF_HOST_MEMORY` on `vkBeginCommandBuffer` /
+/// `vkEndCommandBuffer` when hundreds of secondary CBs share one pool).
+const SECONDARY_POOL_CAPACITY: usize = 64;
+
+struct SecondaryPool {
+    pool: vk::CommandPool,
+    live: usize,
 }
 
 /// Maximum 2-query slots per slab (`TIMESTAMP_SLAB_QUERIES / 2 = 512`),
@@ -539,6 +555,9 @@ impl<P: Copy + Eq> TimestampSlabs<P> {
 pub(crate) struct Recording {
     pub(crate) pool: vk::CommandPool,
     free_commands: Vec<vk::CommandBuffer>,
+    /// Sharded command pools dedicated to long-lived `DirectGraph` secondary
+    /// command buffers (`SECONDARY_POOL_CAPACITY` live CBs per pool).
+    secondary_pools: Vec<SecondaryPool>,
     /// Dedicated variable-size query pools for `Timed` batches.
     free_queries: Vec<(vk::QueryPool, u32)>,
     /// Shared slab query pools (`TIMESTAMP_SLAB_QUERIES` each), retaining one
@@ -2453,6 +2472,48 @@ impl Device {
         .map(|commands| commands[0])
     }
 
+    /// Allocate one secondary command buffer for a recorded `DirectGraph` from
+    /// a dedicated sharded `VkCommandPool` (at most [`SECONDARY_POOL_CAPACITY`]
+    /// live secondary CBs per pool, separate from `recording.pool`).
+    pub(crate) fn secondary_command(
+        &self,
+        recording: &mut Recording,
+    ) -> Result<(vk::CommandPool, vk::CommandBuffer), ExecutionError> {
+        let pool_index = if let Some(idx) = recording
+            .secondary_pools
+            .iter()
+            .position(|entry| entry.live < SECONDARY_POOL_CAPACITY)
+        {
+            idx
+        } else {
+            let create_info = vk::CommandPoolCreateInfo::default()
+                .queue_family_index(self.inner.info.queue_family);
+            let pool = memory_call(
+                unsafe { self.inner.device.create_command_pool(&create_info, None) },
+                "vkCreateCommandPool (secondary)",
+                0,
+                &self.inner,
+                ExecutionError::SubmissionFailed,
+            )?;
+            recording.secondary_pools.push(SecondaryPool { pool, live: 0 });
+            recording.secondary_pools.len() - 1
+        };
+        let pool = recording.secondary_pools[pool_index].pool;
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::SECONDARY)
+            .command_buffer_count(1);
+        let command = memory_call(
+            unsafe { self.inner.device.allocate_command_buffers(&info) },
+            "vkAllocateCommandBuffers (secondary)",
+            0,
+            &self.inner,
+            ExecutionError::SubmissionFailed,
+        )?[0];
+        recording.secondary_pools[pool_index].live += 1;
+        Ok((pool, command))
+    }
+
     /// A 2-query timestamp slice sub-allocated from a shared slab query pool
     /// (`TIMESTAMP_SLAB_QUERIES` queries per slab), avoiding per-submission
     /// `vkCreateQueryPool` / `vkDestroyQueryPool` driver BO churn.
@@ -3135,6 +3196,7 @@ impl Inner {
             recording: Mutex::new(Recording {
                 pool: vk::CommandPool::null(),
                 free_commands: Vec::new(),
+                secondary_pools: Vec::new(),
                 free_queries: Vec::new(),
                 timestamp_slabs: TimestampSlabs::new(TIMESTAMP_SLAB_QUERIES),
                 retired: Vec::new(),
@@ -3198,10 +3260,18 @@ impl Inner {
                 deferred.wait_owners.append(&mut retired._wait_owners);
                 match retired.command {
                     Some(RetiredCommand::Primary(command)) => recording.free_commands.push(command),
-                    Some(RetiredCommand::Secondary(command)) => unsafe {
-                        self.device
-                            .free_command_buffers(recording.pool, &[command])
-                    },
+                    Some(RetiredCommand::Secondary { pool, command }) => {
+                        unsafe {
+                            self.device.free_command_buffers(pool, &[command]);
+                        }
+                        if let Some(entry) = recording
+                            .secondary_pools
+                            .iter_mut()
+                            .find(|entry| entry.pool == pool)
+                        {
+                            entry.live = entry.live.saturating_sub(1);
+                        }
+                    }
                     None => {}
                 }
                 match retired.queries {
@@ -3250,6 +3320,14 @@ impl Inner {
         recording.timestamp_slabs.reclaim_overflow(|pool| unsafe {
             self.device.destroy_query_pool(pool, None);
         });
+        let mut sec_idx = recording.secondary_pools.len();
+        while recording.secondary_pools.len() > 1 && sec_idx > 0 {
+            sec_idx -= 1;
+            if recording.secondary_pools[sec_idx].live == 0 {
+                let empty = recording.secondary_pools.remove(sec_idx);
+                unsafe { self.device.destroy_command_pool(empty.pool, None) };
+            }
+        }
         self.retired_len
             .store(recording.retired.len(), Ordering::Relaxed);
         self.timestamp_slabs_len
@@ -3503,6 +3581,9 @@ impl Drop for Inner {
             recording.timestamp_slabs.drain_all(|pool| {
                 device.destroy_query_pool(pool, None);
             });
+            for secondary in recording.secondary_pools.drain(..) {
+                device.destroy_command_pool(secondary.pool, None);
+            }
             device.destroy_command_pool(recording.pool, None);
             if let Some(side) = self.side.as_mut() {
                 let side = side.get_mut().expect("side queue lock is never poisoned");

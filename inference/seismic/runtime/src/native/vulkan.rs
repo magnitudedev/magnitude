@@ -377,6 +377,60 @@ pub(super) fn encode(
                             Ok(())
                         },
                         |divided| {
+                            let all_measured = divided.measured
+                                || divided
+                                    .launches
+                                    .iter()
+                                    .all(|key| replays.costs.estimate_one(*key).is_some());
+                            if !all_measured {
+                                // Cold unmeasured discovery: execute directly into
+                                // primary command buffers without allocating
+                                // throwaway 1-launch secondary command buffers
+                                // (which would otherwise blow up `VkCommandPool` on
+                                // deep single-graph encoders like 27-layer Vision
+                                // and immediately be discarded once costs are
+                                // learned). Harvest on first repeat or batch cap so
+                                // repeated layers inside the same graph coalesce
+                                // right away.
+                                needs_harvest = true;
+                                divided.stale = false;
+                                let stamps = keys.stamps(list, calls);
+                                let mut launch_index = 0usize;
+                                let mut mark_idx = 0usize;
+                                each_scheduled_launch_call(
+                                    list,
+                                    calls.start,
+                                    &divided.schedule,
+                                    |launch, repeating, barrier| {
+                                        while !stamps.is_empty()
+                                            && divided.marks.get(mark_idx) == Some(&launch_index)
+                                        {
+                                            queued.stamp_one(stamps[mark_idx])?;
+                                            mark_idx += 1;
+                                        }
+                                        let kind = CostKey {
+                                            launch: launch.kind(),
+                                            repeating,
+                                        };
+                                        let mut estimate = replays.costs.estimate_one(kind);
+                                        if estimate.is_none()
+                                            && queued.should_harvest_before_unmeasured(&[(kind, 1)])
+                                            && queued.harvest_unmeasured()?
+                                        {
+                                            estimate = replays.costs.estimate_one(kind);
+                                        }
+                                        let emit_barrier = barrier || launch_index == 0;
+                                        queued.add_direct(launch, emit_barrier, kind, estimate)?;
+                                        launch_index += 1;
+                                        Ok(())
+                                    },
+                                )?;
+                                while !stamps.is_empty() && mark_idx < divided.marks.len() {
+                                    queued.stamp_one(stamps[mark_idx])?;
+                                    mark_idx += 1;
+                                }
+                                return Ok(());
+                            }
                             if divided.refresh(device, list, calls.start, &replays.costs, watchdog, ind_deps)? {
                                 replays.graphs.count_recorded(&shaped.key);
                             }
@@ -904,6 +958,16 @@ impl<'a> Queued<'a> {
         Ok(())
     }
 
+    /// Stamp one mark in the open batch (an empty one when none is open).
+    fn stamp_one(&mut self, stamp: &super::spans::Stamp) -> Result<(), CallError> {
+        if self.open.is_none() {
+            self.open(None)?;
+        }
+        let (batch, ..) = self.open.as_mut().expect("a batch is open");
+        batch.stamp(vulkan_stamps(stamp), stamp.mark);
+        Ok(())
+    }
+
     /// Stamp a boundary's marks in the open batch (an empty one when none is
     /// open), once the work queued before them completes (`spans`).
     fn stamps(&mut self, stamps: &[super::spans::Stamp]) -> Result<(), CallError> {
@@ -954,6 +1018,40 @@ impl<'a> Queued<'a> {
                 .filter(|operation| operation.action == TimelineAction::Wait)
                 .cloned(),
         );
+        Ok(())
+    }
+
+    /// Queue one launch directly into the open primary batch (used during cold
+    /// unmeasured discovery so no throwaway 1-launch secondary command buffers
+    /// are allocated while learning `CostKey`s).
+    fn add_direct(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        barrier_before: bool,
+        kind: CostKey,
+        estimate: Option<f64>,
+    ) -> Result<(), CallError> {
+        let joins = self
+            .open
+            .as_ref()
+            .is_some_and(|(_, queued, _)| fits_submission(*queued, estimate, self.watchdog));
+        if !joins {
+            self.commit()?;
+            self.open(Some(estimate))?;
+        } else if let (Some((QueueBatch::Unmeasured(_), ..)), Some(estimate)) = (&self.open, estimate) {
+            self.costs.accrue(estimate);
+        }
+        let (batch, queued, kinds) = self.open.as_mut().expect("a batch is open");
+        batch
+            .launch_with_barrier(launch, barrier_before)
+            .map_err(CallError::Execution)?;
+        *queued = queued
+            .zip(estimate)
+            .map(|(queued, estimate)| queued + estimate);
+        match kinds.iter_mut().find(|(seen, _)| *seen == kind) {
+            Some((_, count)) => *count += 1,
+            None => kinds.push((kind, 1)),
+        }
         Ok(())
     }
 
@@ -1405,6 +1503,17 @@ impl QueueBatch {
         match self {
             Self::Measured(batch) => batch.stamp(stamps, mark),
             Self::Unmeasured(batch) => batch.stamp(stamps, mark),
+        }
+    }
+
+    fn launch_with_barrier(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        barrier_before: bool,
+    ) -> Result<(), ExecutionError> {
+        match self {
+            Self::Measured(batch) => batch.launch_with_barrier(launch, barrier_before),
+            Self::Unmeasured(batch) => batch.launch_with_barrier(launch, barrier_before),
         }
     }
 
@@ -1871,6 +1980,17 @@ fn each_scheduled_launch(
     schedule: &[LevelLaunch],
     mut visit: impl FnMut(&DirectLaunch<'_>, bool, bool) -> Result<(), ExecutionError>,
 ) -> Result<(), CallError> {
+    each_scheduled_launch_call(list, base, schedule, |launch, repeating, barrier| {
+        visit(launch, repeating, barrier).map_err(CallError::Execution)
+    })
+}
+
+fn each_scheduled_launch_call(
+    list: &impl DispatchList,
+    base: usize,
+    schedule: &[LevelLaunch],
+    mut visit: impl FnMut(&DirectLaunch<'_>, bool, bool) -> Result<(), CallError>,
+) -> Result<(), CallError> {
     let mut buffers = Vec::new();
     let mut typed = Vec::new();
     for &LevelLaunch { offset, ordinal, barrier, .. } in schedule {
@@ -1902,7 +2022,7 @@ fn each_scheduled_launch(
             groups: launch.groups,
             grid: launch.grid.map(|buffer| typed[dispatch.kernel.argument(buffer)]),
         };
-        visit(&direct, dispatch.rounds > 1, barrier).map_err(CallError::Execution)?;
+        visit(&direct, dispatch.rounds > 1, barrier)?;
     }
     Ok(())
 }
