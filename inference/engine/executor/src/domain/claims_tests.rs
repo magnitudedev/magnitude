@@ -992,11 +992,11 @@ fn a_prompt_reads_in_narrower_launches_before_its_state_takes_a_resident_banks_s
             "{backend:?}: {narrower} rows leave the state its room"
         );
 
-        let launch = |rows: usize| crate::Operation::Forward {
+        let launch = |rows: usize, position: usize| crate::Operation::Forward {
             request,
             kind: crate::WorkKind::Prefill,
             tokens: vec![crate::TokenId(1); rows],
-            position: 0,
+            position,
             conditioning: None,
             demand: crate::batching::Demand::NONE,
             select: Vec::new(),
@@ -1006,16 +1006,29 @@ fn a_prompt_reads_in_narrower_launches_before_its_state_takes_a_resident_banks_s
             prime: None,
         };
         let slots = domain.family.expert_bank().unwrap().slots();
-        domain.open_group(&mut bindings, &[launch(LAUNCH_ROWS)]).unwrap();
+        domain.open_group(&mut bindings, &[launch(LAUNCH_ROWS, 0)]).unwrap();
         let wide = domain.group_class.as_ref().unwrap().arena_bytes;
         assert_eq!(
             domain.fitting_prompt_rows(LAUNCH_ROWS, &reads(PROMPT_ROWS)),
             narrower,
             "{backend:?}: the wide class held gives the state no room"
         );
-        domain.provision(&mut bindings, &[launch(narrower)], None).unwrap();
-        assert!(domain.group_class.as_ref().unwrap().arena_bytes < wide, "{backend:?}: the wide class closed");
-        assert_eq!(domain.family.expert_bank().unwrap().slots(), slots, "{backend:?}: the bank kept its slots");
+        let mut position = 0;
+        loop {
+            domain.provision(&mut bindings, &[launch(narrower, position)], None).unwrap();
+            assert_eq!(domain.family.expert_bank().unwrap().slots(), slots, "{backend:?}: the bank kept its slots");
+            if domain.group_class.as_ref().unwrap().arena_bytes < wide {
+                break;
+            }
+            let state = domain.take_target_state(request).unwrap();
+            let advance = magnitude_state::OwnedStateAdvance::begin(state, narrower).ok().unwrap();
+            let magnitude_state::OwnedAdvanceResolution::Committed(state) = advance.commit_all().ok().unwrap() else {
+                panic!("{backend:?}: a chunk's rows all commit");
+            };
+            domain.put_target_state(request, state);
+            position += narrower;
+            assert!(position + narrower <= PROMPT_ROWS, "{backend:?}: the wide class closes before the prompt's state outgrows its room");
+        }
 
         fake_bank(&domain).set_all_whole(false);
         assert_eq!(
