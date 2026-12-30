@@ -15,7 +15,8 @@ use magnitude_executor::platform::{DeviceRequest, ReleaseRate};
 use magnitude_executor::{
     ChainEntry, Demand, DomainError, DraftForm, ExecutionPath, ExecutorDomain, FeatureReader, FeatureRows, FeatureSpan, FrontGrant,
     FrontPass, HeadPhase, NumericalProfile, Operation, Outcome, PhysicalDecision, Priming, ProgramFamily, RequestId,
-    ReservedResources, ResumeState, Sampling, SelectSpec, Selected, Shaping, StateBindings, TokenId, TuningSettings, WorkKind,
+    ReservedResources, ResumeState, Sampling, SelectSpec, Selected, Shaping, StateBindings, TokenId, TuningSettings, UnreadPrompt,
+    WorkKind,
 };
 use magnitude_family_contracts::PreparedModelInput;
 use magnitude_generation::{RoundState, drafted_chain};
@@ -522,6 +523,10 @@ impl Engine {
         self.domain.execution_limits().max_prefill_rows
     }
 
+    pub fn launch_rows(&self, reads: &[UnreadPrompt]) -> usize {
+        self.domain.fitting_prompt_rows(self.prefill_rows(), reads).max(1)
+    }
+
     /// [`between_steps`] after a step, on the clock from the load's open.
     pub(crate) fn between_steps(&mut self) -> Result<(), String> {
         let now = u64::try_from(self.opened.elapsed().as_nanos()).map_err(|_| "the run outlasts the clock")?;
@@ -731,15 +736,15 @@ impl Engine {
         &mut self,
         sequence: &Sequence,
         rest: &[TokenId],
+        rows: usize,
         select: bool,
     ) -> Result<(), String> {
         if self.domain.chain_holder().is_some() {
             return Ok(());
         }
-        let prefill_rows = self.prefill_rows();
         self.domain.plan_prompt(None, true, true, |chunks| {
             let grouped = InputLayout::new(rest.len(), Vec::new())?
-                .group_chunks(prefill_rows.min(rest.len()), prefill_rows, None, chunks)?;
+                .group_chunks(rows.min(rest.len()), rows, None, chunks)?;
             Ok(grouped
                 .into_iter()
                 .map(|chunk| {
@@ -1008,13 +1013,14 @@ impl Engine {
 
     /// [`Self::prefill`], of any sequence.
     fn run_prompt(&mut self, sequence: &mut Sequence, tokens: &[TokenId], select: bool) -> Result<(), String> {
-        let prefill_rows = self.prefill_rows();
-        let chunks = tokens.chunks(prefill_rows).collect::<Vec<_>>();
-        for (index, chunk) in chunks.iter().enumerate() {
-            let closing = select && index + 1 == chunks.len();
-            self.plan_prompt(sequence, &tokens[index * prefill_rows..], select)?;
-            let operation = Self::prompt_chunk(sequence, sequence.position, chunk.to_vec(), closing);
+        let mut rest = tokens;
+        while !rest.is_empty() {
+            let rows = self.launch_rows(&[UnreadPrompt { request: sequence.request, prompt_rows: sequence.position + rest.len() }]);
+            self.plan_prompt(sequence, rest, rows, select)?;
+            let (chunk, after) = rest.split_at(rows.min(rest.len()));
+            let operation = Self::prompt_chunk(sequence, sequence.position, chunk.to_vec(), select && after.is_empty());
             self.step(vec![operation], &mut [&mut *sequence], None)?;
+            rest = after;
         }
         Ok(())
     }
