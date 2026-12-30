@@ -17,7 +17,10 @@ fn a_full_front_window_drops_nothing_and_reads_the_most_urgent_first() {
     harness.front_at(&step, 0, &skipped.map(|expert| expert as i32));
     // Each lands before the one ranked after it is read.
     eventually("a held skip was never read", || {
-        let landed = skipped.map(|expert| harness.in_tier(0, expert).is_some());
+        let mut landed = [false; 3];
+        for (at, expert) in skipped.into_iter().enumerate().rev() {
+            landed[at] = harness.in_tier(0, expert).is_some();
+        }
         assert!(landed.windows(2).all(|pair| pair[0] || !pair[1]), "a skip landed before one ranked ahead of it: {landed:?}");
         landed.iter().all(|&landed| landed)
     });
