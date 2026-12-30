@@ -1,8 +1,9 @@
 import { MagnitudeHealthResponseSchema } from "@magnitudedev/acn-protocol"
 export { MachineFormFactor, MachineIdentity, MachineIdentityObservation } from "@magnitudedev/acn-protocol"
 import { Schema } from "effect"
-import { ApplicationUpdateState, LoginStartupState } from "@magnitudedev/acn-protocol"
+import { AccentHue, ApplicationUpdateState, LoginStartupState } from "@magnitudedev/acn-protocol"
 export {
+  AccentHue,
   ApplicationUpdateState,
   ApplicationUpdateAvailableVersions,
   ApplicationUpdateDowngradeMode,
@@ -24,6 +25,10 @@ export {
 
 export const AppearancePreference = Schema.Literal("system", "light", "dark")
 export type AppearancePreference = typeof AppearancePreference.Type
+
+/** The viewer's accent hue, or null for Magnitude's own blue. */
+export const AccentPreference = Schema.NullOr(AccentHue)
+export type AccentPreference = typeof AccentPreference.Type
 
 export const ApplicationUpdateAction = Schema.Literal("status", "check", "download", "install", "discard", "pin", "unpin")
 export type ApplicationUpdateAction = typeof ApplicationUpdateAction.Type

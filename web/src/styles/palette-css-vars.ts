@@ -1,17 +1,15 @@
 import {
-  blue,
+  accentPalette,
   green,
   indigo,
   orange,
   red,
   rose,
-  slate,
   violet,
 } from "@magnitudedev/client-common"
+import type { AccentPreference } from "@magnitudedev/sdk/desktop-host"
 
-const palette = {
-  blue,
-  slate,
+const fixedPalette = {
   green,
   rose,
   violet,
@@ -20,9 +18,9 @@ const palette = {
   red,
 } as const
 
-export const paletteCssVars = (): Readonly<Record<string, string>> =>
+export const paletteCssVars = (accent: AccentPreference): Readonly<Record<string, string>> =>
   Object.fromEntries(
-    Object.entries(palette).flatMap(([family, shades]) =>
+    Object.entries({ ...accentPalette(accent), ...fixedPalette }).flatMap(([family, shades]) =>
       Object.entries(shades).map(([shade, value]) => [
         `--magnitude-${family}-${shade}`,
         value,
@@ -30,9 +28,9 @@ export const paletteCssVars = (): Readonly<Record<string, string>> =>
     )
   )
 
-export const injectPaletteCssVars = (): void => {
+export const injectPaletteCssVars = (accent: AccentPreference): void => {
   const root = document.documentElement
-  for (const [name, value] of Object.entries(paletteCssVars())) {
+  for (const [name, value] of Object.entries(paletteCssVars(accent))) {
     root.style.setProperty(name, value)
   }
 }

@@ -84,6 +84,7 @@ import { ModelLocationsRow, ModelLocationsView } from "./components/model-locati
 import { HuggingFaceRow } from "./components/hugging-face"
 import { ModelIdleTimeoutRow } from "./components/model-idle-timeout"
 import { ChatFontSizeRow, UiZoomRow } from "./components/display-settings"
+import { AccentColorRow } from "./components/accent-color-row"
 import { HostNotices } from "./components/host-notices"
 import { ModelsScreen } from "./components/models/models-screen"
 import { MachineCard, MachineStrip } from "./components/models/parts"
@@ -749,7 +750,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             actionLabel="Try again"
           >
             {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /><ModelIdleTimeoutRow /></SettingsGroup></>}
-            {tab === "appearance" && <><SettingsGroup label="Theme"><ThemeRow /></SettingsGroup><SettingsGroup label="Display"><UiZoomRow /><ChatFontSizeRow /></SettingsGroup><SettingsGroup label="Layout"><ChatWidthRow /><ResetLayoutRow /></SettingsGroup></>}
+            {tab === "appearance" && <><SettingsGroup label="Theme"><ThemeRow /><AccentColorRow /></SettingsGroup><SettingsGroup label="Display"><UiZoomRow /><ChatFontSizeRow /></SettingsGroup><SettingsGroup label="Layout"><ChatWidthRow /><ResetLayoutRow /></SettingsGroup></>}
             {tab === "chat" && <ChatModelSettings initialModel={shortcut ?? undefined} onOpenModels={() => { onClose(); navigate("models") }} />}
             {tab === "skills" && <SkillsSettings onOpenChat={() => navigate("chat")} />}
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}

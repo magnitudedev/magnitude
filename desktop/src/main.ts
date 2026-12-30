@@ -1,4 +1,4 @@
-import { windowChrome, windowsTitleBarOverlay } from "./window-chrome"
+import { windowChrome, windowControlColors, windowsTitleBarOverlay } from "./window-chrome"
 import { raiseWindow } from "./window-raise"
 import { absorbStandaloneInstallation, makeMacCliRegistration } from "@magnitudedev/daemon-management/desktop-native"
 import { ApplicationUpdateControlFailed } from "@magnitudedev/sdk/desktop-host"
@@ -22,7 +22,6 @@ import { makeTrayOwnerLayer, NativeTrayFactory, NativeTrayFailed, TrayOwner, typ
 import { CommandExecutor, FetchHttpClient } from "@effect/platform"
 import { NodeContext } from "@effect/platform-node"
 import { NodeSqliteDriverLayer } from "@magnitudedev/storage/sqlite/node"
-import { slate } from "@magnitudedev/client-common"
 import { DESKTOP_APP_ORIGIN, handleAppProtocol, resolveRendererDir } from "./app-protocol"
 import { developmentRelaunchExitCode, rendererServedByDevServer } from "./development-relaunch"
 import { relaunchLinuxPackage } from "./linux-relaunch"
@@ -47,7 +46,7 @@ import {
 import { ProcessGroupController } from "@magnitudedev/utils/process-groups"
 import { ProcessGroupControllerLive } from "@magnitudedev/utils/process-groups/native"
 import { nativeWindowsPrivatePipesLayer, WindowsPipeName } from "@magnitudedev/utils/windows-native"
-import { DEFAULT_UI_ZOOM, snapUiZoom, stepUiZoom, type ApplicationSnapshot, type OwnedServiceState, type UiZoom } from "@magnitudedev/sdk/desktop-host"
+import { DEFAULT_UI_ZOOM, snapUiZoom, stepUiZoom, type AccentPreference, type ApplicationSnapshot, type OwnedServiceState, type UiZoom } from "@magnitudedev/sdk/desktop-host"
 import { HostError, InferenceHostRpcs, ModelTrayPresentation, type HostNotice, type Page } from "./desktop-rpc"
 import type { QuitFailureDecision } from "@magnitudedev/client-common/application/contracts"
 import { makeElectronRpcServerLayer } from "./electron-rpc"
@@ -155,6 +154,8 @@ const program = Effect.scoped(Effect.gen(function* () {
   const initialAppearance = yield* appearance.read.pipe(Effect.catchAll(error =>
     Effect.logWarning(error.message).pipe(Effect.as("system" as const))))
   nativeTheme.themeSource = initialAppearance
+  let accent: AccentPreference = yield* appearance.readAccent.pipe(Effect.catchAll(error =>
+    Effect.logWarning(error.message).pipe(Effect.as(null))))
   const uiZoom = yield* makeUiZoomPreferences(dataDir).pipe(Effect.provide(NodeContext.layer))
   const initialUiZoom = yield* uiZoom.read.pipe(Effect.catchAll(error =>
     Effect.logWarning(error.message).pipe(Effect.as(DEFAULT_UI_ZOOM))))
@@ -355,13 +356,23 @@ const program = Effect.scoped(Effect.gen(function* () {
     }) })),
   ) })
   let window: BrowserWindow | undefined
+  const applyTitleBar = (target: BrowserWindow, zoom: UiZoom) => {
+    if (process.platform === "win32") target.setTitleBarOverlay(windowsTitleBarOverlay(nativeTheme.shouldUseDarkColors, zoom, accent))
+  }
   const applyWindowZoom = (target: BrowserWindow | undefined, zoom: UiZoom) => {
     if (!target || target.isDestroyed()) return
     target.webContents.setZoomFactor(zoom)
-    if (process.platform === "win32") {
-      target.setTitleBarOverlay(windowsTitleBarOverlay(nativeTheme.shouldUseDarkColors, zoom))
-    }
+    applyTitleBar(target, zoom)
   }
+  const applyWindowColors = (target: BrowserWindow | undefined) => {
+    if (!target || target.isDestroyed()) return
+    target.setBackgroundColor(windowControlColors(nativeTheme.shouldUseDarkColors, accent).color)
+    applyTitleBar(target, Runtime.runSync(runtime)(SubscriptionRef.get(currentZoom)))
+  }
+  const setAccent = (next: AccentPreference) => Effect.sync(() => {
+    accent = next
+    applyWindowColors(window)
+  })
   const persistUiZoom = (compute: (current: UiZoom) => UiZoom, skipIfUnchanged = false): Effect.Effect<UiZoom, HostError> =>
     preferenceWrites.withPermits(1)(Effect.gen(function* () {
       const current = yield* SubscriptionRef.get(currentZoom)
@@ -603,6 +614,9 @@ const program = Effect.scoped(Effect.gen(function* () {
       Effect.sync(() => { nativeTheme.themeSource = preference }))),
     SetAppearance: ({ preference }) => preferenceWrites.withPermits(1)(appearance.write(preference)).pipe(Effect.tapError(Effect.logError), Effect.mapError(connectionError),
       Effect.tap(() => Effect.sync(() => { nativeTheme.themeSource = preference })), Effect.as({})),
+    GetAccent: () => appearance.readAccent.pipe(Effect.tapError(() => setAccent(null)), Effect.mapError(connectionError), Effect.tap(setAccent)),
+    SetAccent: ({ accent: next }) => preferenceWrites.withPermits(1)(appearance.writeAccent(next).pipe(Effect.tapError(Effect.logError), Effect.mapError(connectionError),
+      Effect.zipRight(setAccent(next)))).pipe(Effect.as({})),
     GetUiZoom: () => uiZoom.read.pipe(
       Effect.tapError(() => SubscriptionRef.set(currentZoom, DEFAULT_UI_ZOOM).pipe(
         Effect.zipRight(Effect.sync(() => applyWindowZoom(window, DEFAULT_UI_ZOOM))),
@@ -639,15 +653,10 @@ const program = Effect.scoped(Effect.gen(function* () {
   yield* Effect.addFinalizer(() => Effect.sync(() => app.removeListener("child-process-gone", childProcessGone)))
   createWindow = () => {
     const initialWindowZoom = Runtime.runSync(runtime)(SubscriptionRef.get(currentZoom))
-    const value = new BrowserWindow({ ...windowChrome(process.platform, nativeTheme.shouldUseDarkColors, initialWindowZoom), width: 1120, height: 800, minWidth: 800, minHeight: 600, show: false, title: "Magnitude", icon: app.isPackaged ? join(process.resourcesPath, "application-icon.png") : join(root, "assets/brand/application-icon.png"), backgroundColor: nativeTheme.shouldUseDarkColors ? slate[925] : slate[50], webPreferences: { preload: join(here, "../preload/preload.mjs"), contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false } })
+    const value = new BrowserWindow({ ...windowChrome(process.platform, nativeTheme.shouldUseDarkColors, initialWindowZoom, accent), width: 1120, height: 800, minWidth: 800, minHeight: 600, show: false, title: "Magnitude", icon: app.isPackaged ? join(process.resourcesPath, "application-icon.png") : join(root, "assets/brand/application-icon.png"), backgroundColor: windowControlColors(nativeTheme.shouldUseDarkColors, accent).color, webPreferences: { preload: join(here, "../preload/preload.mjs"), contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false } })
     value.webContents.setZoomFactor(initialWindowZoom)
     const isCurrentWindow = () => window === value
-    const syncWindowAppearance = () => {
-      value.setBackgroundColor(nativeTheme.shouldUseDarkColors ? slate[925] : slate[50])
-      if (process.platform === "win32") {
-        value.setTitleBarOverlay(windowsTitleBarOverlay(nativeTheme.shouldUseDarkColors, Runtime.runSync(runtime)(SubscriptionRef.get(currentZoom))))
-      }
-    }
+    const syncWindowAppearance = () => applyWindowColors(value)
     nativeTheme.on("updated", syncWindowAppearance)
     value.once("closed", () => {
       nativeTheme.removeListener("updated", syncWindowAppearance)

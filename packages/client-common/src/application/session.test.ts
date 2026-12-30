@@ -73,7 +73,7 @@ describe("host actions", () => {
       Layer.provideMerge(ApplicationRouterMemory),
       Layer.provide(Layer.succeed(ApplicationHost, {
         window: Option.none(),
-        appearance: { read: Effect.succeed("system" as const), save: () => Effect.void },
+        appearance: { read: Effect.succeed("system" as const), save: () => Effect.void, readAccent: Effect.succeed(null), saveAccent: () => Effect.void },
         zoom: Option.none(),
         shell: Option.some({
           actions: Stream.concat(Stream.fromIterable(actions), Stream.execute(Deferred.succeed(delivered, undefined))),

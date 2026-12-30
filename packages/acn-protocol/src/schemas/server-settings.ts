@@ -208,6 +208,10 @@ export const UiZoom = Schema.transform(
   },
 )
 
+/** The viewer's accent color, as an OKLCH hue in whole degrees. */
+export const AccentHue = Schema.Int.pipe(Schema.between(0, 359))
+export type AccentHue = typeof AccentHue.Type
+
 /** Reading text size presets for Chat (both Desktop and Browser). */
 export const CHAT_FONT_SIZES = ["small", "default", "large", "xlarge"] as const
 export const ChatFontSize = Schema.Literal(...CHAT_FONT_SIZES)

@@ -14,6 +14,7 @@ export * from './state/agent-client-context'
 // Utils
 export * from './utils/format-bytes'
 export * from './utils/palette'
+export * from './utils/accent-palette'
 export * from './utils/model-presentation'
 export * from './utils/model-load'
 export * from './utils/local-model-radar'

@@ -38,6 +38,8 @@ const api: DesktopApi = {
   presentModel: value => command(client => client.PresentModel(Schema.decodeUnknownSync(ModelTrayPresentation)(value))),
   getAppearance: () => runtime.runPromise(Effect.flatMap(HostClient, client => client.GetAppearance({}))),
   setAppearance: preference => command(client => client.SetAppearance({ preference })),
+  getAccent: () => query(client => client.GetAccent({})),
+  setAccent: accent => command(client => client.SetAccent({ accent })),
   getUiZoom: () => query(client => client.GetUiZoom({})),
   setUiZoom: zoom => query(client => client.SetUiZoom({ zoom })),
   watchUiZoom: (value, error) => observe(client => client.WatchUiZoom({}), value, error),

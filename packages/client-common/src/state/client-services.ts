@@ -51,6 +51,8 @@ export const hostlessApplication: ApplicationHost = {
   appearance: {
     read: Effect.succeed("system"),
     save: () => Effect.fail(new ApplicationHostFailed({ message: "Appearance can't be saved here." })),
+    readAccent: Effect.succeed(null),
+    saveAccent: () => Effect.fail(new ApplicationHostFailed({ message: "Appearance can't be saved here." })),
   },
   zoom: Option.none(),
   shell: Option.none(),
