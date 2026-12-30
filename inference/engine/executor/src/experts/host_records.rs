@@ -1025,9 +1025,7 @@ impl HostRecords {
     /// Whether the prompt group whose last step is `last` reads `staged`
     /// from these records (its tier copy, `Directory::hold_for_pass`): kept
     /// or landing in a record whose entry may be mapped for a step through
-    /// `last`, graced in one not lent, which the copy takes back
-    /// ([`Self::hold_or_revive`]), or read by a posted read no record has
-    /// taken yet. A cut-in's
+    /// `last`, or read by a posted read no record has taken yet. A cut-in's
     /// landing is mapped from its own step on (`Park::unresolved`), past
     /// every step of the group it runs inside, which a copy would hold until
     /// that group is past: the group reads it from the file instead, so the
@@ -2698,9 +2696,8 @@ impl HostRecords {
 
     /// The bank evicted `staged`, last read at `read`: a record keeping a
     /// copy it has yet to give up ([`Self::surrender`]) holds it alone
-    /// from now, ranked beside that read, and one still graced after giving
-    /// it up is taken back whole ([`Self::regain`]); without one only the
-    /// file holds it, or the write-back the eviction took a landing for.
+    /// from now, ranked beside that read; without one only the file holds
+    /// it, or the write-back the eviction took a landing for.
     pub fn evicted(&mut self, staged: Staged, read: Option<Step>) {
         let alone = |whole: Whole| Whole { kept: Kept::Alone, read: whole.read.max(read), ..whole };
         if let Some(&record) = self.kept.get(&staged) {

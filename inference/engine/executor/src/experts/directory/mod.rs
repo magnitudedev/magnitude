@@ -3046,9 +3046,7 @@ impl Directory {
     /// `written` or not: written, its tier record is mapped and keeps the
     /// expert alone ([`Self::landed`], ranked beside its last read, which
     /// feeds the host tier's tier-1 move); else the landing ends unlanded
-    /// and only the file holds it. The bank's entry ends after the tier's is
-    /// mapped, so no step finds the expert in neither, and the release drains
-    /// as any from now.
+    /// and only the file holds it. The release drains as any from now.
     pub fn written_back(&mut self, group: usize, record: BankRecord, written: bool, steps: &Steps) {
         let Back { staged: (layer, expert), tier: HostRecord(tier), .. } = self.bank.back(group, record);
         let (grant, read) = self.backs.remove(&(group, record.index())).expect("a write-back holds its landing's grant");
@@ -4684,8 +4682,7 @@ impl Directory {
             // A stale same-layer expert from a previous request (`has_stale_decode_pool`)
             // that is not in `pinned` was never routed once in the current prompt:
             // allow replacing it directly during prefill seeding without requiring
-            // a D2H write-back so `request 2+` starts decode with warm VRAM,
-            // unless RAM keeps every exit of the group.
+            // a D2H write-back so `request 2+` starts decode with warm VRAM.
             let keeps_exits = self.group_keeps_exits(group);
             let stale_unrouted_same_layer = |record: usize| {
                 !keeps_exits && matches!(

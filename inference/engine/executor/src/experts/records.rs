@@ -26,8 +26,7 @@
 //!   first step not yet begun (a lease's, from its group's first), and,
 //!   where its exit writes it back, copied into the host tier from the
 //!   record ([`Back`]: queued, [`BankRecords::back_copy`] posts it,
-//!   [`BankRecords::backed`] ends it, written or failed, and unmaps the
-//!   expert, which steps read from the record until then);
+//!   [`BankRecords::backed`] ends it, written or failed);
 //!   `Releasing → Free`: [`BankRecords::drain`], once every step its entry
 //!   was mapped for, from its mapping's step to that one, has passed its
 //!   layer or ended, and its write-back, if any, has ended: nothing
@@ -76,8 +75,7 @@ pub(super) enum Record {
     /// Released for the reserve: its expert of `layer`, mapped from step
     /// `from`, is unmapped from step `until` on, and it is free once every
     /// step of `[from, until)` has passed the layer or ended and its
-    /// write-back into the host tier (`back`), if it has one, has ended;
-    /// `until` is [`ALWAYS`] while its entry stays mapped beside the copy.
+    /// write-back into the host tier (`back`), if it has one, has ended.
     Releasing { layer: usize, from: Step, until: Step, back: Option<Back> },
     /// Taken by a prompt group's seed of the expert placed at the point,
     /// until its step ends.
@@ -807,9 +805,8 @@ impl BankRecords {
 
     /// The expert held record `record` of `group` holds leaves the bank
     /// by `exit`, its one exit's (`Directory::exit`), unmapped from
-    /// `until`, none where its entry stays until its write-back ends. Its
-    /// bytes stay in the record only where its exit writes it back
-    /// ([`Self::release_from`]). The expert.
+    /// `until`. Its bytes stay in the record only where its exit writes it
+    /// back ([`Self::release_from`]). The expert.
     fn unhold(&mut self, group: usize, record: usize, until: Option<UnmapStep>, exit: &Exit) -> Staged {
         let Record::Held(staged) = self.groups[group].contents[record] else {
             panic!("record {record} of group {group} is left from {:?}", self.groups[group].contents[record]);
@@ -949,11 +946,8 @@ impl BankRecords {
     /// shrink): written back into the tier record its exit took, if it
     /// took one, it is free once every step its entry was mapped for has
     /// passed its layer or ended and its write-back has ended
-    /// ([`Self::drain`]). One written back stays mapped until its copy ends
-    /// ([`Self::backed`]), its bytes whole there: a step that misses it
-    /// meanwhile would read the file. A record a lease may lend unmaps at
-    /// once: no step of the group reads it. Never a lent record, whose lease
-    /// leaves what it holds instead ([`Self::lease`]). Its expert.
+    /// ([`Self::drain`]). Never a lent record, whose lease leaves what it
+    /// holds instead ([`Self::lease`]). Its expert.
     pub fn release(&mut self, group: usize, BankRecord(record): BankRecord, until: UnmapStep, exit: Exit) -> Staged {
         let record = record as usize;
         assert!(self.usable(group, record), "a release of lent record {record}");
@@ -1146,9 +1140,8 @@ impl BankRecords {
     }
 
     /// The write-back of releasing `record` of group `group` ended, written
-    /// or failed (a queued one whose copy never began among them): an entry
-    /// still naming the record is unmapped from `at`, the first step not yet
-    /// begun, and the record drains as any release from now.
+    /// or failed (a queued one whose copy never began among them): the
+    /// record drains as any release from now.
     pub fn backed(&mut self, group: usize, BankRecord(record): BankRecord, at: UnmapStep) {
         let record = record as usize;
         let Record::Releasing { layer, from, until, back: Some(Back { staged: (_, expert), .. }) } = self.groups[group].contents[record] else {
