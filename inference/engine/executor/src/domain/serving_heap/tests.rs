@@ -8592,3 +8592,207 @@ fn grow_expert_bank_clamped_fallback_ignores_non_fungible_bank_spare_and_reclaim
         drop(filler);
     }
 }
+
+/// Dense (non-banked) resident models on Windows WDDM (`WddmLocal`) must also
+/// run over-ceiling relief in `follow_cache_targets()` when DWM/apps squeeze
+/// live DXGI headroom below `wddm_local_cache_reserve`: yielding any
+/// runtime-yieldable optional `Drafter` before touching warm `GraphSlots` or
+/// `Prefix`, and then reclaiming `GraphSlots` / `Prefix` if pressure persists.
+/// Non-WDDM dense models (e.g. Linux `Fixed`) must not falsely evict caches
+/// when sitting inside `budget()`.
+#[test]
+fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter() {
+    use crate::domain::ReservationLane;
+    use crate::domain::family::ProgramFamily;
+    use crate::domain::fixtures::{limits, loaded, unbanked_dflash_fixture};
+    use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, Value};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 16 * GIB;
+
+    let (directory, _, mut head_fixture, _) = loaded::drafted("wddm-dense-resident-relief");
+    let (mut domain, mut bindings) = unbanked_dflash_fixture(limits(64, 1, false), 5);
+    assert!(
+        domain.family.expert_bank().is_none(),
+        "precondition: dense resident fixture must carry no expert bank"
+    );
+
+    let ledger = domain.resources.ledgers().device().clone();
+    let start = Instant::now() + Duration::from_secs(1);
+    let read_wddm = |at: Instant, live_budget: u64| {
+        let alloc = ledger.estimate().allocated();
+        let free = live_budget.saturating_sub(alloc);
+        ledger.read(
+            ledger.sampled(at),
+            Reading::device(TOTAL, free, NO_LAG)
+                .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal),
+        );
+    };
+    read_wddm(start + Duration::from_millis(100), TOTAL);
+    read_wddm(start + Duration::from_millis(200), TOTAL);
+
+    // Attach and bind a real non-zero-byte runtime-yieldable drafter.
+    domain.detach_reclaimers();
+    head_fixture.detach_reclaimers();
+    std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+    domain.family.head_bound.set(false);
+    domain.attach_reclaimers();
+    domain.bind_component(ReservationLane::Head).unwrap();
+    let drafter_bytes = domain
+        .head_component
+        .resident_device_bytes(&ledger.store());
+    assert!(drafter_bytes > 0);
+    assert!(domain.drafter_is_runtime_yieldable());
+
+    // Populate warm `IdleClass` (`GraphSlots`) and `Prefix` caches, plus
+    // committed weights bringing total holdings right to the WDDM safe ceiling.
+    let gs_bytes = (drafter_bytes / 2).max(4096);
+    let prefix_bytes = (drafter_bytes / 2).max(4096);
+    domain.with_family_mut(|f| {
+        f.prefill_arena_bytes = gs_bytes;
+    });
+    let warm_op = crate::operation::Operation::Forward {
+        request: crate::operation::RequestId::admitted(),
+        kind: crate::operation::WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); 64],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        front: Vec::new(),
+        prime: None,
+        chain: None,
+        committed: 64,
+    };
+    domain.open_group(&mut bindings, &[warm_op]).unwrap();
+    domain.close_group().unwrap();
+    let prefix_holder: std::rc::Rc<std::cell::RefCell<Option<crate::memory::ledger::Cached>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let prefix_weak = std::rc::Rc::downgrade(&prefix_holder);
+    let prefix_reclaimer: std::sync::Arc<dyn crate::memory::ledger::CacheReclaimer> =
+        crate::memory::ledger::LocalReclaimer::new(move |_need, boundary| {
+        if boundary == crate::memory::ledger::ReliefBoundary::InFlight {
+            return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+        }
+        let Some(slot) = prefix_weak.upgrade() else {
+            return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+        };
+        let freed = slot.borrow_mut().take().map_or(0, |c| c.bytes());
+        Ok(if freed > 0 {
+            crate::memory::ledger::ReclaimOutcome::Reclaimed(freed)
+        } else {
+            crate::memory::ledger::ReclaimOutcome::AtFloor
+        })
+    });
+    let prefix_cache = ledger
+        .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Backed(std::sync::Arc::downgrade(&prefix_reclaimer)))
+        .expect("prefix cache fits");
+    prefix_cache.value(Value::recompute(
+        10.0,
+        1,
+        std::num::NonZeroU64::new(prefix_bytes).unwrap(),
+    ));
+    *prefix_holder.borrow_mut() = Some(prefix_cache);
+    let filler_bytes = ledger.estimate().bank_free();
+    let filler = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
+        .expect("filler fits bank_budget");
+    ledger
+        .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
+        .expect("filler allocates");
+    read_wddm(start + Duration::from_millis(300), TOTAL);
+    assert_eq!(ledger.estimate().bank_reserve_excess(), 0);
+    assert!(domain.idle_class.held_places().is_some());
+
+    // 1. Negative control: non-WDDM (`Fixed` 512 MiB elastic reserve) dense
+    //    model sitting above `bank_hold_ceiling` but inside `budget()` must NOT
+    //    evict `Drafter`, `GraphSlots`, or `Prefix`.
+    let held_now = ledger.estimate().held_now();
+    ledger.read(
+        ledger.sampled(start + Duration::from_millis(350)),
+        Reading::device(
+            TOTAL,
+            (held_now + 256 * MIB).saturating_sub(ledger.estimate().allocated()),
+            NO_LAG,
+        )
+        .with_cache_reserve(512 * MIB)
+        .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::Fixed),
+    );
+    assert_eq!(
+        domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
+        Followed::Holds
+    );
+    assert!(
+        !domain.drafter_is_runtime_yielded(),
+        "non-WDDM dense model inside budget() must not yield drafter"
+    );
+    assert!(
+        domain.idle_class.held_places().is_some(),
+        "non-WDDM dense model inside budget() must not evict IdleClass"
+    );
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
+
+    // 2a. WDDM DWM squeeze (`drafter_bytes / 2` over ceiling): yields the
+    //     optional drafter FIRST while keeping warm `IdleClass` and `Prefix`.
+    let wddm_reserve = crate::memory::supply::wddm_local_cache_reserve(TOTAL);
+    let mild_squeeze = held_now
+        .saturating_sub((drafter_bytes / 2).max(1))
+        .saturating_add(wddm_reserve);
+    read_wddm(start + Duration::from_millis(400), mild_squeeze);
+    assert!(ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling());
+    assert_eq!(
+        domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
+        Followed::Holds
+    );
+    assert!(
+        domain.drafter_is_runtime_yielded(),
+        "dense WDDM model must yield optional drafter under WDDM over-ceiling pressure"
+    );
+    assert!(
+        domain.idle_class.held_places().is_some(),
+        "yielding optional drafter alone should spare warm IdleClass"
+    );
+    assert_eq!(
+        ledger.estimate().cache_of(CacheKind::Prefix),
+        prefix_bytes,
+        "yielding optional drafter alone should spare retained Prefix"
+    );
+
+    // 2b. Deeper WDDM squeeze after drafter is yielded: reclaims any remaining
+    //     `Spare`, `GraphSlots`, and `Prefix`, and keeps
+    //     `drafter_fits_without_pressure() == false`.
+    let est_after_drafter = ledger.estimate();
+    let held_after_drafter = est_after_drafter.held_now();
+    let spare_after_drafter = est_after_drafter.cache_of(CacheKind::Spare);
+    let gs_actual = est_after_drafter.cache_of(CacheKind::GraphSlots);
+    let deep_squeeze = held_after_drafter
+        .saturating_sub(
+            spare_after_drafter
+                .saturating_add(gs_actual.max(gs_bytes))
+                .saturating_add(prefix_bytes),
+        )
+        .saturating_add(wddm_reserve);
+    let after_yield = Instant::now().max(start) + Duration::from_secs(2);
+    read_wddm(after_yield, deep_squeeze);
+    assert!(ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling());
+    assert_eq!(
+        domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
+        Followed::Holds
+    );
+    assert_eq!(
+        ledger.estimate().cache_of(CacheKind::Prefix),
+        0,
+        "dense WDDM model must reclaim Prefix under sustained WDDM squeeze"
+    );
+    assert!(
+        !domain.drafter_fits_without_pressure(),
+        "dense WDDM drafter restore probe must respect WDDM bank_hold_ceiling (zero oscillation)"
+    );
+
+    drop(filler);
+    drop(prefix_holder);
+    drop(prefix_reclaimer);
+    drop(head_fixture);
+    drop(directory);
+}

@@ -20,10 +20,12 @@ use std::path::Path;
 /// What a streamed estimate reads beside the executor's costs, each a
 /// standing request of the measurement job (`requests::standing`): the
 /// model store's read line; where a bank has a host tier (a discrete
-/// device), the host memory's seconds a byte with every CPU reading and a
-/// CPU site's lines at its reference form (`CpuForm::reference`); and where
-/// a bank has no host tier (unified memory), a stored byte's seconds
-/// through the device's convert (`ConvertForm::reference`).
+/// device), the host memory's seconds a byte with every CPU reading, a
+/// CPU site's lines at its reference form (`CpuForm::reference`), and the
+/// link's tier-copy and contention figures (`TierCopyCosts`, falling back
+/// gracefully to `None` only when recorded unobtainable); and where a bank
+/// has no host tier (unified memory), a stored byte's seconds through the
+/// device's convert (`ConvertForm::reference`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StreamedFigures {
     pub read: ReadLine,
@@ -86,24 +88,37 @@ impl StreamedFigures {
                     .derive(|costs| form.stored_byte_seconds(costs.record_seconds).map(Some)),
             },
         };
-        let (transfer, routed_zerocopy, sm_pull_bulk, transfer_stall_share, tier_copy) = if unified {
-            (None, None, None, None, None)
-        } else {
-            match TierCopyCosts::stored(topology, executor, &reading).ok() {
-                Some(costs) => {
-                    let sm_pull = costs
-                        .sm_pull_bulk_byte_seconds()
-                        .and_then(|spb| ReadLine::new(0.0, spb).ok());
-                    (Some(costs.transfer), costs.routed_zerocopy_byte_seconds, sm_pull, Some(costs.stall_share), Some(costs))
-                }
-                None => (None, None, None, None, None),
-            }
+        let tier_copy = match unified {
+            true => Priced::Measured(None),
+            false => match TierCopyCosts::priced(topology, executor, &reading) {
+                Priced::Measured(costs) => Priced::Measured(Some(costs)),
+                Priced::Pending(pending) => Priced::Pending(pending),
+                // Keep `TierCopy::Unobtainable` graceful on discrete GPUs where
+                // the link/stall probe cannot be measured: fall back cleanly to
+                // `None` rather than making all streamed estimates unavailable.
+                Priced::Unavailable(_) => Priced::Measured(None),
+            },
         };
-        let figures = match (read, memory, site, convert) {
-            (Priced::Measured(read), Priced::Measured(memory), Priced::Measured(site), Priced::Measured(convert)) => {
+        let figures = match (read, memory, site, convert, tier_copy) {
+            (
+                Priced::Measured(read),
+                Priced::Measured(memory),
+                Priced::Measured(site),
+                Priced::Measured(convert),
+                Priced::Measured(tier_copy),
+            ) => {
+                let (transfer, routed_zerocopy, sm_pull_bulk, transfer_stall_share) = match tier_copy {
+                    Some(costs) => {
+                        let sm_pull = costs
+                            .sm_pull_bulk_byte_seconds()
+                            .and_then(|spb| ReadLine::new(0.0, spb).ok());
+                        (Some(costs.transfer), costs.routed_zerocopy_byte_seconds, sm_pull, Some(costs.stall_share))
+                    }
+                    None => (None, None, None, None),
+                };
                 Priced::Measured(Self { read, memory, site, convert, transfer, routed_zerocopy, sm_pull_bulk, transfer_stall_share, tier_copy })
             }
-            (read, memory, site, convert) => {
+            (read, memory, site, convert, tier_copy) => {
                 let mut standing = Vec::new();
                 let mut unavailable = None;
                 for state in [
@@ -111,6 +126,7 @@ impl StreamedFigures {
                     memory.and_then(|_| Priced::Measured(())),
                     site.and_then(|_| Priced::Measured(())),
                     convert.and_then(|_| Priced::Measured(())),
+                    tier_copy.and_then(|_| Priced::Measured(())),
                 ] {
                     match state {
                         Priced::Measured(()) => {}
@@ -286,10 +302,15 @@ mod tests {
         let recorded = seismic::fixtures::recorded::rtx3090();
         let storage = std::env::temp_dir();
         let empty = seismic::measure::HeldStore::default();
+        let mut checked_tier_copy = false;
         for backend in [seismic::BackendName::Cuda, seismic::BackendName::Vulkan] {
             let Some(executor) = recorded.executors().iter().find(|executor| executor.backend() == backend) else {
                 continue;
             };
+            let tier_copy_available = matches!(
+                TierCopyCosts::priced(&recorded, executor, &empty),
+                Priced::Pending(_)
+            );
             for store in [&empty as &dyn RecordStore<PointKey>, &PoisonedConvertStore] {
                 let (figures, _) = StreamedFigures::stored(&recorded, executor, &storage, store);
                 let Priced::Pending(pending) = figures else {
@@ -300,8 +321,17 @@ mod tests {
                     "discrete {backend:?} must not request Convert: {:?}",
                     pending.outstanding().standing
                 );
+                if tier_copy_available {
+                    checked_tier_copy = true;
+                    assert!(
+                        pending.outstanding().standing.contains(&PointRequest::TierCopy),
+                        "discrete {backend:?} must require TierCopy before streamed estimation: {:?}",
+                        pending.outstanding().standing
+                    );
+                }
             }
         }
+        assert!(checked_tier_copy, "at least one discrete backend must be able to require TierCopy");
 
         let unified = seismic::fixtures::recorded::m4_pro();
         let metal = unified.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Metal).unwrap();
@@ -314,6 +344,102 @@ mod tests {
             "unified Metal must request Convert: {:?}",
             pending.outstanding().standing
         );
+        assert!(
+            !pending.outstanding().standing.contains(&PointRequest::TierCopy),
+            "unified Metal must not request TierCopy: {:?}",
+            pending.outstanding().standing
+        );
+    }
+
+    /// A discrete GPU keeps `StreamedFigures::stored` pending until `TierCopy`
+    /// is measured (never pricing host-RAM misses with `tier_copy == None`
+    /// before measurement), while degrading gracefully to `tier_copy == None`
+    /// if `TierCopy` is recorded `Unobtainable` on that hardware/driver.
+    #[test]
+    fn discrete_streamed_figures_require_tier_copy_and_degrade_when_unobtainable() {
+        use super::super::requests::PointRequest;
+        use seismic::measure::{Reason, Timing};
+
+        struct FakeStore {
+            unobtainable_tier_copy: bool,
+        }
+        impl RecordStore<PointKey> for FakeStore {
+            fn load(&self, key: &PointKey) -> Result<Option<Record>, StoreError> {
+                if key.configuration.contains_key("tier_copy") || key.configuration.contains_key("copy_stall") {
+                    return Ok(self.unobtainable_tier_copy.then(|| Record::Unobtainable {
+                        reason: Reason::new("transfer queue unavailable"),
+                    }));
+                }
+                if key.configuration.contains_key("storage") {
+                    let median = if key.point.contains_key("full") {
+                        (seismic_io::disk::FULL_DEPTH * seismic_io::disk::FULL_READ) as f64 / 5e9
+                    } else {
+                        1e-4 + seismic_io::disk::LONE_READ as f64 / 5e9
+                    };
+                    return Ok(Some(Record::Measured(Timing {
+                        median,
+                        interval: None,
+                        samples: 8,
+                    })));
+                }
+                if key.configuration.contains_key("host_memory") {
+                    let bytes = *key.point.get("bytes").unwrap_or(&0) as f64;
+                    return Ok(Some(Record::Measured(Timing {
+                        median: 1e-5 + bytes / 50e9,
+                        interval: None,
+                        samples: 8,
+                    })));
+                }
+                if key.configuration.contains_key("cpu_site") {
+                    if key.point.contains_key("row_at_most") {
+                        return Ok(None);
+                    }
+                    let median = if key.point.contains_key("workers") { 4.0 } else { 1e-4 };
+                    return Ok(Some(Record::Measured(Timing { median, interval: None, samples: 8 })));
+                }
+                Ok(None)
+            }
+            fn store(&self, _: &PointKey, _: &Record) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        let (recorded, backends): (_, &[seismic::BackendName]) = if cfg!(target_os = "macos") {
+            (
+                seismic::fixtures::recorded::m4_pro_without_unified_memory(),
+                &[seismic::BackendName::Metal],
+            )
+        } else {
+            (
+                seismic::fixtures::recorded::rtx3090(),
+                &[seismic::BackendName::Cuda, seismic::BackendName::Vulkan],
+            )
+        };
+        let storage = std::env::temp_dir();
+        let empty = seismic::measure::HeldStore::default();
+        let mut tested = 0usize;
+        for &backend in backends {
+            let Some(executor) = recorded.executors().iter().find(|executor| executor.backend() == backend) else {
+                continue;
+            };
+            if !matches!(TierCopyCosts::priced(&recorded, executor, &empty), Priced::Pending(_)) {
+                continue;
+            }
+            tested += 1;
+
+            let (pending_figures, _) = StreamedFigures::stored(&recorded, executor, &storage, &FakeStore { unobtainable_tier_copy: false });
+            let Priced::Pending(pending) = pending_figures else {
+                panic!("{backend:?}: missing TierCopy must keep discrete StreamedFigures pending: {pending_figures:?}");
+            };
+            assert_eq!(pending.outstanding().standing, vec![PointRequest::TierCopy]);
+
+            let (degraded_figures, _) = StreamedFigures::stored(&recorded, executor, &storage, &FakeStore { unobtainable_tier_copy: true });
+            let Priced::Measured(figures) = degraded_figures else {
+                panic!("{backend:?}: Unobtainable TierCopy must degrade gracefully to Measured(tier_copy: None): {degraded_figures:?}");
+            };
+            assert_eq!(figures.tier_copy, None);
+        }
+        assert!(tested > 0, "at least one discrete backend must exercise TierCopy requirement and degradation");
     }
 
 }

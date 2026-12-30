@@ -251,6 +251,11 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
         !control.contains("gl_StorageSemanticsNone, gl_SemanticsRelaxed"),
         "vulkan/lib/streaming/control.glsl must not use relaxed StorageSemanticsNone atomics"
     );
+    assert!(
+        !control.contains("atomicLoad(streaming_pair_t")
+            && !control.contains("atomicStore(streaming_pair_t"),
+        "vulkan/lib/streaming/control.glsl must not use 64-bit buffer atomics on streaming_pair_t (Issue #891)"
+    );
     let window = include_str!("../kernels/vulkan/lib/streaming/window.glsl");
     let routed_output = include_str!("../kernels/vulkan/routed_output.comp");
     for (file, source) in [
@@ -632,6 +637,12 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             entry.symbol
                         ));
                     }
+                    if saw_int64_atomics {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} unexpectedly emitted OpCapability Int64Atomics (Issue #891)",
+                            entry.symbol
+                        ));
+                    }
                     if is_indirect_streaming && saw_num_workgroups {
                         return Verdict::Failed(format!(
                             "[{label}] {} unexpectedly reads BuiltIn NumWorkgroups on vkCmdDispatchIndirect instead of SEISMIC_BUFFER_GRID",
@@ -805,6 +816,10 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
             &[("K", 8)],
         ),
         request("routed_copy", &[("U", w)], &[]),
+        request("routed_scratch_grids", &[], &[]),
+        request("routed_seed_commit", &[], &[("X", 64)]),
+        request("routed_pass_map", &[], &[]),
+        request("routed_stage_host", &[("UG", w), ("UU", w), ("UD", w)], &[("K", 8)]),
     ];
     let results = form_requests(
         &module,

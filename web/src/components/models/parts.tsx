@@ -399,7 +399,7 @@ export function QuantList({ quants, selected, recommended, owned, onSelect }: {
       const tightOnly = !quant.fits && !quant.measuring && quant.tightFitContext != null
       const selectable = (quant.fits || tightOnly) && !quant.measuring
       // The whole row chooses the size, from a button laid over it; only the icon beside the name opens Hugging Face.
-      return <div key={quant.key} className={cn("relative grid w-full grid-cols-[52px_minmax(0,1fr)_auto_96px_64px] items-center gap-3 px-3 py-2 text-left text-[13px]", active ? "bg-blue-50/60 dark:bg-slate-800" : "hover:bg-slate-50 dark:hover:bg-slate-800/50", !selectable && !quant.measuring && "opacity-40")}>
+      return <div key={quant.key} className={cn("relative isolate grid w-full grid-cols-[52px_minmax(0,1fr)_auto_96px_64px] items-center gap-3 px-3 py-2 text-left text-[13px]", active ? "bg-blue-50/60 dark:bg-slate-800" : "hover:bg-slate-50 dark:hover:bg-slate-800/50", !selectable && !quant.measuring && "opacity-40")}>
         <button type="button" aria-label={bits ? `${bits} ${source}` : source} aria-pressed={active} disabled={!selectable} onClick={() => onSelect(quant.key)}
           className="absolute inset-0 cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500 disabled:cursor-default" />
         <span className={cn("font-medium", active && "text-blue-700 dark:text-blue-400")}>{bits ?? "—"}</span>
@@ -1055,7 +1055,7 @@ export function ModelCardShell({ lab, title, badge, note, detail, quant, sizeLab
         : "border-slate-200 hover:border-slate-300 dark:border-slate-750 dark:hover:border-slate-700",
   )}>
     {/* The card opens from a button laid over it, so the repository link in its line is beside the button, not inside it. */}
-    <div className="relative grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-4 px-4 py-3 text-left [&_a]:relative [&_a]:z-10">
+    <div className="relative isolate grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-4 px-4 py-3 text-left [&_a]:relative [&_a]:z-10">
       <button type="button" aria-expanded={active} aria-label={title} onClick={onSelect} className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500" />
       <LabMark lab={lab} className="size-10" />
       <span className="min-w-0">

@@ -234,7 +234,7 @@ mod front_pass {
             flops: formats.map(|(format, _)| (format, 20e12)).to_vec(),
             history: Vec::new(),
             launch: 12.3e-6,
-            decode: Some(pricing::DecodeLine { fixed: 0.25e-12, row: 0.31e-12 }),
+            decode: Some(pricing::DecodeLine::new(0.25e-12, 0.31e-12)),
         };
         Figures { rates, composition: Ok(1.), step_pipelined: 0., step_round_trip: 0. }
     }

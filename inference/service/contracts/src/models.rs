@@ -258,6 +258,18 @@ mod schema {
         },
     }
 
+    impl StreamingResize {
+        /// Whether both endpoints of this resize lie within `0..=bound`
+        /// (overflow-safe).
+        pub(super) fn within(self, bound: u64) -> bool {
+            let peak = match self {
+                Self::Shrank { to, by, .. } => to.checked_add(by.get()),
+                Self::Grew { from, by, .. } => from.checked_add(by.get()),
+            };
+            peak.is_some_and(|peak| peak <= bound)
+        }
+    }
+
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
@@ -2885,6 +2897,10 @@ impl TryFrom<ModelStreamingStatusParts> for ModelStreamingStatus {
             host.as_ref().is_none_or(|h| h.ceiling_slots <= experts.get()),
             "a host tier holds at most every expert",
         )?;
+        OutOfBounds::check(
+            last_resize.is_none_or(|r| r.within(experts.get())),
+            "an expert bank resize stays within its experts",
+        )?;
         Ok(Self { experts, slots, floor_slots, ceiling_slots, tiers, host, disk_bytes, tables, last_resize })
     }
 }
@@ -2910,6 +2926,10 @@ impl TryFrom<StreamingTableStatusParts> for StreamingTableStatus {
             floor_records <= records && records <= ceiling_records.get(),
             "a table holds between its floor and its ceiling",
         )?;
+        OutOfBounds::check(
+            last_resize.is_none_or(|r| r.within(ceiling_records.get())),
+            "a table resize stays within its ceiling",
+        )?;
         Ok(Self { records, floor_records, ceiling_records, bytes, last_resize })
     }
 }
@@ -2932,6 +2952,10 @@ impl TryFrom<StreamingHostStatusParts> for StreamingHostStatus {
     fn try_from(parts: StreamingHostStatusParts) -> Result<Self, OutOfBounds> {
         let StreamingHostStatusParts { memory_domain_id, slots, ceiling_slots, bytes, last_resize } = parts;
         OutOfBounds::check(slots <= ceiling_slots, "a host tier holds at most its ceiling")?;
+        OutOfBounds::check(
+            last_resize.is_none_or(|r| r.within(ceiling_slots)),
+            "a host tier resize stays within its ceiling",
+        )?;
         Ok(Self { memory_domain_id, slots, ceiling_slots, bytes, last_resize })
     }
 }
@@ -3041,6 +3065,32 @@ mod model_streaming_status_tests {
             serde_json::json!({ "_tag": "Shrank", "cause": "reclaim", "to": 4, "by": 1, "atUnixMs": 1 }),
         ] {
             assert!(serde_json::from_value::<StreamingResize>(resize).is_err());
+        }
+        // Issue #1006: `last_resize` must stay within `experts` (no >100% raw 1D coordinates).
+        let status_with_resize = |resize: serde_json::Value| {
+            serde_json::json!({
+                "experts": 256, "slots": 200, "floorSlots": 26, "ceilingSlots": 256,
+                "tiers": [], "diskBytes": 0, "tables": [], "lastResize": resize
+            })
+        };
+        assert!(serde_json::from_value::<ModelStreamingStatus>(status_with_resize(
+            serde_json::json!({ "_tag": "Shrank", "to": 254, "by": 2, "atUnixMs": 1 })
+        ))
+        .is_ok());
+        assert!(serde_json::from_value::<ModelStreamingStatus>(status_with_resize(
+            serde_json::json!({ "_tag": "Grew", "from": 250, "by": 6, "atUnixMs": 1 })
+        ))
+        .is_ok());
+        for out_of_bounds in [
+            serde_json::json!({ "_tag": "Shrank", "to": 443, "by": 2, "atUnixMs": 1 }),
+            serde_json::json!({ "_tag": "Shrank", "to": 255, "by": 2, "atUnixMs": 1 }),
+            serde_json::json!({ "_tag": "Grew", "from": 250, "by": 7, "atUnixMs": 1 }),
+            serde_json::json!({ "_tag": "Grew", "from": u64::MAX, "by": 1, "atUnixMs": 1 }),
+        ] {
+            assert!(
+                serde_json::from_value::<ModelStreamingStatus>(status_with_resize(out_of_bounds)).is_err(),
+                "lastResize exceeding experts must be rejected"
+            );
         }
     }
 }

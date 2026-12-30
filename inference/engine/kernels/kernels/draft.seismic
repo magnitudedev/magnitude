@@ -183,8 +183,17 @@ native readout_project_rows for cuda from "cuda/readout_project_rows.cu":
     let RHT_PAIR = 4 + RHT_BIAS
     let RHT_TRELLIS = min(1, axis(OW, CODES) / 8)
     let RHT_TRELLIS_OP = RHT_TRELLIS * (1 - min(1, axis(OW, CODES_OFFSET) / 9)) * (1 - min(1, axis(OW, CODE_HIGH_BITS)))
-    let RHT_TRELLIS_BYTES = RHT_TRELLIS * (SHARED_ROW_TRELLIS_RAW_BYTES + RHT_TRELLIS_OP * (SHARED_ROW_TRELLIS_BYTES - SHARED_ROW_TRELLIS_RAW_BYTES))
-    let RHT_SHARED_RESERVE = 9216 + form(OW, GEMV_RECORDS) * 8192 + (1 - form(OW, GEMV_RECORDS)) * (RHT_TRELLIS_BYTES + (1 - RHT_TRELLIS) * form(OW, S8_ENTRIES) * 16384)
+    let RHT_TRELLIS_RAW = RHT_TRELLIS - RHT_TRELLIS_OP
+    let RHT_GRID = form(OW, S8_ENTRIES) * (1 - RHT_TRELLIS)
+    let RHT_IQ3XXS = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 32)) * (1 - min(1, axis(OW, CODE_HIGH_BITS)))
+    let RHT_IQ3S = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 32)) * min(1, axis(OW, CODE_HIGH_BITS))
+    let RHT_IQ2S = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 24)) * min(1, axis(OW, CODE_HIGH_BITS))
+    let RHT_IQ2XS = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(OW, CODE_HIGH_BITS))) * (1 - min(1, axis(OW, COEFF_CARRIED))) * form(OW, GEMV_RECORDS)
+    let RHT_IQ2XXS = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(OW, CODE_HIGH_BITS))) * min(1, axis(OW, COEFF_CARRIED)) * form(OW, GEMV_RECORDS)
+    let RHT_IQ1M = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 16)) * form(OW, GEMV_RECORDS)
+    let RHT_IQ1S = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 16)) * (1 - form(OW, GEMV_RECORDS))
+    let RHT_UNK = RHT_GRID * max(min(1, axis(OW, CODE_LOW_BITS) / 32), max(1 - min(1, axis(OW, CODE_LOW_BITS) / 8), min(1, axis(OW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(OW, CODE_HIGH_BITS))) * (1 - form(OW, GEMV_RECORDS))))
+    let RHT_SHARED_RESERVE = 9216 + SHARED_ROW_TABLES_BYTES(RHT_TRELLIS_OP, RHT_TRELLIS_RAW, RHT_IQ3XXS, RHT_IQ3S, RHT_IQ2S, RHT_IQ2XS, 0, RHT_IQ2XXS, 0, RHT_IQ1M, RHT_IQ1S, RHT_UNK)
     let RHT_SHARED_LIMIT = min(device.shared_bytes_per_group, device.shared_bytes_per_unit / 2) * (1 - RHT_BIAS) * (1 - min(1, operands(OW))) + device.shared_bytes_per_group * (1 - (1 - RHT_BIAS) * (1 - min(1, operands(OW))))
     where (RHT == 0 or operands(OW) == 0) and (COARSE == 0 or (axis(OW, CODES) == 8 and axis(OW, CODE_HIGH_BITS) > 0))
     project dense single (weight) gathered token_rows

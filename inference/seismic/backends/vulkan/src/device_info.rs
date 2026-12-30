@@ -1009,6 +1009,53 @@ pub(crate) fn explicit_layout_features(
         .workgroup_memory_explicit_layout16_bit_access(true)
 }
 
+/// The Vulkan 1.2 feature requirements of the device floor.
+///
+/// `shaderBufferInt64Atomics` is intentionally not required: Intel's
+/// proprietary Windows Vulkan driver (`igvk64.dll`) reports it false on
+/// Gen12 / Xe-LP (Iris Xe, Issue #891), no Vulkan kernel uses 64-bit buffer
+/// atomics, and `seal::contract` forbids `OpCapability Int64Atomics`.
+pub(crate) fn vulkan_1_2_floor_requirements(
+    f12: &vk::PhysicalDeviceVulkan12Features<'_>,
+) -> [(&'static str, bool); 8] {
+    let on = |flag: vk::Bool32| flag == vk::TRUE;
+    [
+        ("bufferDeviceAddress", on(f12.buffer_device_address)),
+        ("shaderInt8", on(f12.shader_int8)),
+        ("storageBuffer8BitAccess", on(f12.storage_buffer8_bit_access)),
+        ("scalarBlockLayout", on(f12.scalar_block_layout)),
+        ("timelineSemaphore", on(f12.timeline_semaphore)),
+        ("vulkanMemoryModel", on(f12.vulkan_memory_model)),
+        ("vulkanMemoryModelDeviceScope", on(f12.vulkan_memory_model_device_scope)),
+        ("shaderSubgroupExtendedTypes", on(f12.shader_subgroup_extended_types)),
+    ]
+}
+
+/// The `VkPhysicalDeviceVulkan12Features` chained into `vkCreateDevice`.
+///
+/// `shaderBufferInt64Atomics` is intentionally left disabled (`vk::FALSE`) to
+/// enforce by construction that no Vulkan kernel may depend on 64-bit buffer
+/// atomics (Issue #891).
+pub(crate) fn vulkan_1_2_features(
+    shader_float16: bool,
+    shared_int64_atomics: bool,
+) -> vk::PhysicalDeviceVulkan12Features<'static> {
+    vk::PhysicalDeviceVulkan12Features::default()
+        .buffer_device_address(true)
+        .shader_int8(true)
+        // Enabled wherever queried so probes opened with unrun `Probed`
+        // can validly test `OpCapability Float16`; `FormationTarget.float16`
+        // still decides whether formed kernels emit any fp16 operations.
+        .shader_float16(shader_float16)
+        .storage_buffer8_bit_access(true)
+        .scalar_block_layout(true)
+        .timeline_semaphore(true)
+        .vulkan_memory_model(true)
+        .vulkan_memory_model_device_scope(true)
+        .shader_subgroup_extended_types(true)
+        .shader_shared_int64_atomics(shared_int64_atomics)
+}
+
 fn text(raw: &[std::ffi::c_char]) -> String {
     // SAFETY: Vulkan fixed-size name arrays are NUL-terminated.
     unsafe { CStr::from_ptr(raw.as_ptr()) }
@@ -1309,24 +1356,18 @@ pub(crate) fn describe(
         | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE
         | vk::SubgroupFeatureFlags::CLUSTERED
         | vk::SubgroupFeatureFlags::QUAD;
-    let requirements = [
+    let requirements_prefix = [
         ("Vulkan 1.3", supports_vulkan_1_3(base.api_version)),
         ("a compute queue with timestamps", queue_family.is_some()),
-        ("bufferDeviceAddress", on(f12.buffer_device_address)),
         ("shaderInt64", on(core.shader_int64)),
         ("shaderInt16", on(core.shader_int16)),
-        ("shaderInt8", on(f12.shader_int8)),
         ("storageBuffer16BitAccess", on(f11.storage_buffer16_bit_access)),
-        ("storageBuffer8BitAccess", on(f12.storage_buffer8_bit_access)),
-        ("scalarBlockLayout", on(f12.scalar_block_layout)),
-        ("timelineSemaphore", on(f12.timeline_semaphore)),
+    ];
+    let v12_requirements = vulkan_1_2_floor_requirements(&f12);
+    let requirements_suffix = [
         ("synchronization2", on(f13.synchronization2)),
         ("maintenance4", on(f13.maintenance4)),
         ("pipelineCreationCacheControl", on(f13.pipeline_creation_cache_control)),
-        ("vulkanMemoryModel", on(f12.vulkan_memory_model)),
-        ("vulkanMemoryModelDeviceScope", on(f12.vulkan_memory_model_device_scope)),
-        ("shaderBufferInt64Atomics", on(f12.shader_buffer_int64_atomics)),
-        ("shaderSubgroupExtendedTypes", on(f12.shader_subgroup_extended_types)),
         ("shaderIntegerDotProduct", on(f13.shader_integer_dot_product)),
         ("subgroupSizeControl", on(f13.subgroup_size_control)),
         ("computeFullSubgroups", on(f13.compute_full_subgroups)),
@@ -1360,7 +1401,12 @@ pub(crate) fn describe(
         ("host staging memory", info.allocation.staging.is_some()),
         ("a nonzero allocation limit", info.limits.max_allocation_bytes > 0),
     ];
-    let floor = match requirements.iter().find(|(_, met)| !met) {
+    let floor = match requirements_prefix
+        .iter()
+        .chain(&v12_requirements)
+        .chain(&requirements_suffix)
+        .find(|(_, met)| !met)
+    {
         Some((missing, _)) => Err(format!("missing {missing}")),
         None => queries_answer.map(|_| ()).map_err(|unanswered| unanswered.to_string()),
     };
@@ -1954,6 +2000,67 @@ mod tests {
 
         let create_with_8bit = explicit_layout_features(true);
         assert_eq!(create_with_8bit.workgroup_memory_explicit_layout8_bit_access, vk::TRUE);
+    }
+
+    /// Regression for Issue #891: Intel's proprietary Windows Vulkan driver
+    /// (`igvk64.dll`) reports `shaderBufferInt64Atomics = false` on Gen12 /
+    /// Xe-LP (Iris Xe). It must satisfy the Vulkan 1.2 feature floor and
+    /// `vkCreateDevice` must leave `shader_buffer_int64_atomics` disabled.
+    #[test]
+    fn vulkan_1_2_floor_accepts_intel_iris_xe_without_buffer_int64_atomics() {
+        let iris_xe = vk::PhysicalDeviceVulkan12Features::default()
+            .buffer_device_address(true)
+            .shader_int8(true)
+            .storage_buffer8_bit_access(true)
+            .scalar_block_layout(true)
+            .timeline_semaphore(true)
+            .vulkan_memory_model(true)
+            .vulkan_memory_model_device_scope(true)
+            .shader_subgroup_extended_types(true)
+            .shader_buffer_int64_atomics(false)
+            .shader_shared_int64_atomics(false);
+        let missing = vulkan_1_2_floor_requirements(&iris_xe)
+            .into_iter()
+            .find(|(_, met)| !met);
+        assert_eq!(
+            missing, None,
+            "device without shaderBufferInt64Atomics must pass the Vulkan 1.2 floor"
+        );
+
+        let full = iris_xe.shader_buffer_int64_atomics(true);
+        assert!(vulkan_1_2_floor_requirements(&full).into_iter().all(|(_, met)| met));
+
+        for (expected, disabled) in [
+            ("bufferDeviceAddress", iris_xe.buffer_device_address(false)),
+            ("shaderInt8", iris_xe.shader_int8(false)),
+            ("storageBuffer8BitAccess", iris_xe.storage_buffer8_bit_access(false)),
+            ("scalarBlockLayout", iris_xe.scalar_block_layout(false)),
+            ("timelineSemaphore", iris_xe.timeline_semaphore(false)),
+            ("vulkanMemoryModel", iris_xe.vulkan_memory_model(false)),
+            ("vulkanMemoryModelDeviceScope", iris_xe.vulkan_memory_model_device_scope(false)),
+            ("shaderSubgroupExtendedTypes", iris_xe.shader_subgroup_extended_types(false)),
+        ] {
+            let missing = vulkan_1_2_floor_requirements(&disabled)
+                .into_iter()
+                .find(|(_, met)| !met)
+                .map(|(name, _)| name);
+            assert_eq!(
+                missing,
+                Some(expected),
+                "missing {expected} must fail the Vulkan 1.2 floor"
+            );
+        }
+
+        let create_iris_xe = vulkan_1_2_features(true, false);
+        assert_eq!(create_iris_xe.shader_buffer_int64_atomics, vk::FALSE);
+        assert_eq!(create_iris_xe.shader_shared_int64_atomics, vk::FALSE);
+        assert_eq!(create_iris_xe.shader_float16, vk::TRUE);
+        assert!(vulkan_1_2_floor_requirements(&create_iris_xe).into_iter().all(|(_, met)| met));
+
+        let create_with_shared = vulkan_1_2_features(false, true);
+        assert_eq!(create_with_shared.shader_buffer_int64_atomics, vk::FALSE);
+        assert_eq!(create_with_shared.shader_shared_int64_atomics, vk::TRUE);
+        assert_eq!(create_with_shared.shader_float16, vk::FALSE);
     }
 
     /// Regression for Issue #670: Qualcomm Adreno X2-90 exposes 11 memory types

@@ -47,7 +47,7 @@ pub mod synthetic;
 
 pub use assess::{
     assess_execution_fit, assess_execution_fit_with_priced_bank, decode_demand, draft_demand,
-    estimate_execution, launch_prices, lookahead, execution_memory_charge, execution_memory_charge_for_budget, PricedBankContext,
+    estimate_execution, estimate_execution_with_lookup, launch_prices, lookahead, execution_memory_charge, execution_memory_charge_for_budget, PricedBankContext,
     StructuralCharge, TargetLayoutCache, ContextBoundsCacheScope, prepare_execution_assessment, AssessmentRequest,
     ColdSource, DomainFit, ExecutionAssessment, ExecutionFit, ExecutionShortfall, ExpertShares,
     FileOnly, MemoryBreakdown, ModelPlacement, PreparedDemands, PreparedExecutionAssessment,
@@ -56,8 +56,8 @@ pub use assess::{
 pub use crate::programs::graph::sizing::SizingScope;
 pub use demand::{format_of, layout_of, Call, DecodeDemand, DraftDemand, DraftWidthDemand};
 pub use estimate::{
-    estimate_decode, estimate_decode_speculative, expert_pass, performance_depths,
-    PerformanceEstimate,
+    estimate_decode, estimate_decode_speculative, estimate_decode_speculative_with_target_io,
+    expert_pass, performance_depths, PerformanceEstimate,
 };
 pub use executor_costs::{
     ChainCost, CostWalk, Derived, ExecutorCosts, ExecutorCostsError, FormatRates, Held, HistoryCosts,

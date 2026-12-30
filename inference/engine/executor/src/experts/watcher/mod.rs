@@ -1373,6 +1373,7 @@ impl Watcher {
             logged_initial_lines: false,
             published: residency::Published::new(count, capacities),
             owed: resize::Owed::default(),
+            deferred_tier_views: Vec::new(),
         };
         residency.publish_held();
         residency.publish_policy();

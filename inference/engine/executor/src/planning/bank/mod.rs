@@ -739,13 +739,13 @@ impl ExpertBankPlan {
     ///
     /// On boundary-parked backends (`!parks_in_kernels()`, i.e. Vulkan),
     /// unified decode forces two `vkQueueSubmit2` cuts per layer (`land_gate`
-    /// and `completed_gen`). When the host tier covers every expert (no
-    /// mandatory 3-tier SSD file CE waves) AND measured copy-engine H2D cannot
-    /// beat direct SM pull even at maximum promotion reuse (`saved_reads = 1.0`
-    /// in `wall_model.rs`, i.e. `2.0 * sm_pull <= h2d` in s/byte), CE DMA
-    /// routes zero host-RAM misses (`TierServicePrices::ce_min_experts() > stage_slots`
-    /// for all reuse rates), so `RunStage::Whole` direct SM-pull is a strict
-    /// upgrade (zero submission cuts, zero VRAM-scratch double copy).
+    /// and `completed_gen`). When the host tier covers every expert through
+    /// `floor()` (no mandatory 3-tier SSD file CE waves) AND every group
+    /// routes decode misses directly via on-device SM pull
+    /// ([`Self::group_direct_tier_at`], i.e. `ce_min_experts() > selected`),
+    /// CE DMA can never fire on decode, so `RunStage::Whole` direct SM-pull is
+    /// a strict upgrade (single command buffer, zero submission cuts, zero
+    /// CPU `DecodeReactor` wakeups, #1006).
     pub fn decode_dma(&self, backend: seismic::BackendName) -> bool {
         self.decode_dma_at(backend, self.resident)
     }
@@ -767,13 +767,7 @@ impl ExpertBankPlan {
                 && self.host_cap.is_none_or(|cap| cap >= required_host);
             if host_covers_all {
                 if let Some(rates) = self.prefill_stage {
-                    let ce_s_per_b = rates.h2d.seconds_per_byte();
-                    let sm_s_per_b = rates.sm_pull.seconds_per_byte();
-                    if ce_s_per_b.is_finite()
-                        && sm_s_per_b.is_finite()
-                        && sm_s_per_b > 0.0
-                        && 2.0 * sm_s_per_b <= ce_s_per_b
-                    {
+                    if (0..self.groups().len()).all(|g| self.group_direct_tier_at(g, &rates)) {
                         return false;
                     }
                 }
@@ -790,25 +784,12 @@ impl ExpertBankPlan {
         self.structured.graph_cost()
     }
 
-    /// Whether unified `FusedInline` decode layers in `group` should read
-    /// host-RAM misses directly via in-place zero-copy (`direct_tier = true`,
-    /// skipping `DecodeReactor` CE DMA and `DecodeBack` once resolved) rather
-    /// than routing them through `routed_stage_host` + `DecodeReactor` CE DMA
-    /// (with zero-recopy O(1) VRAM admission).
-    ///
-    /// Uses the single-owner `TierServicePrices` crossover over measured `h2d`,
-    /// `sm_pull`, and round-trip latency: when CE DMA beats on-device reads
-    /// within a single decode pass (`ce_min <= selected`), `direct_tier` is
-    /// `false` so misses use faster CE DMA and admit directly into VRAM cache;
-    /// otherwise (small records like 2-bit quants, WDDM, or links where
-    /// on-device reads beat CE DMA), `direct_tier` stays `true`.
-    pub fn direct_tier_for_group(&self, group: usize) -> bool {
-        if !self.decode_dma(self.backend()) {
-            return true;
-        }
-        let Some(rates) = self.prefill_stage else {
-            return true;
-        };
+    /// Single-owner crossover check shared by [`Self::direct_tier_for_group`]
+    /// and [`Self::decode_dma_at`]: returns `true` when group `group` routes
+    /// host-RAM decode misses directly via on-device SM pull
+    /// (`TierServicePrices::ce_min_experts() > selected`) under `rates` rather
+    /// than via `DecodeReactor` CE DMA.
+    fn group_direct_tier_at(&self, group: usize, rates: &crate::planning::PrefillStageRates) -> bool {
         let record_bytes = self.group_granule(group);
         let selected = self
             .member_layers(group)
@@ -829,6 +810,28 @@ impl ExpertBankPlan {
             magnitude_cost_model::DECODE_STAGE_SLOTS_MAX,
         );
         prices.ce_min_experts() > selected
+    }
+
+    /// Whether unified `FusedInline` decode layers in `group` should read
+    /// host-RAM misses directly via in-place zero-copy (`direct_tier = true`,
+    /// skipping `DecodeReactor` CE DMA and `DecodeBack` once resolved) rather
+    /// than routing them through `routed_stage_host` + `DecodeReactor` CE DMA
+    /// (with zero-recopy O(1) VRAM admission).
+    ///
+    /// Uses the single-owner [`Self::group_direct_tier_at`] crossover over
+    /// measured `h2d`, `sm_pull`, and round-trip latency: when CE DMA beats
+    /// on-device reads within a single decode pass (`ce_min <= selected`),
+    /// `direct_tier` is `false` so misses use faster CE DMA and admit directly
+    /// into VRAM cache; otherwise (small records like 2-bit quants, WDDM, or
+    /// links where on-device reads beat CE DMA), `direct_tier` stays `true`.
+    pub fn direct_tier_for_group(&self, group: usize) -> bool {
+        if !self.decode_dma(self.backend()) {
+            return true;
+        }
+        let Some(rates) = self.prefill_stage else {
+            return true;
+        };
+        self.group_direct_tier_at(group, &rates)
     }
 
     /// Whether this bank can ever hold every expert at its home record
@@ -1639,6 +1642,29 @@ impl ExpertBankPlan {
             }
         }
         if count == 0 { 0 } else { (sum + count / 2) / count }
+    }
+
+    /// Project a finished raw 1D `ResidencyOrder` expert-bank resize into
+    /// mean per-layer target VRAM slots (`0..=self.widest()`, matching
+    /// `ExpertResidency::{slots, floor, ceiling}`). Returns `None` when the
+    /// resize did not change projected target VRAM slots (for example a step
+    /// that only resized draft/MTP slots), so the caller preserves the
+    /// previous target-slot resize and `by > 0` holds by construction (#1006).
+    pub fn project_target_resize(&self, resize: crate::BankResize) -> Option<crate::BankResize> {
+        match resize {
+            crate::BankResize::Shrank { to, by, at_unix_ms } => {
+                let proj_from = self.target_vram_slots(to.saturating_add(by.get()));
+                let proj_to = self.target_vram_slots(to);
+                let proj_by = std::num::NonZeroU64::new(proj_from.saturating_sub(proj_to))?;
+                Some(crate::BankResize::Shrank { to: proj_to, by: proj_by, at_unix_ms })
+            }
+            crate::BankResize::Grew { from, by, at_unix_ms } => {
+                let proj_from = self.target_vram_slots(from);
+                let proj_to = self.target_vram_slots(from.saturating_add(by.get()));
+                let proj_by = std::num::NonZeroU64::new(proj_to.saturating_sub(proj_from))?;
+                Some(crate::BankResize::Grew { from: proj_from, by: proj_by, at_unix_ms })
+            }
+        }
     }
 
     /// Precomputed O(1) lookup table mapping raw 1D bank coordinate

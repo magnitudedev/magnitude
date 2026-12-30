@@ -1,0 +1,21 @@
+Collapse `anyOf` containing an unconstrained `any` branch directly to `any`.
+
+In `common_chat_schema_builder::settle()`, a `KIND_ANY_OF` union containing a
+`KIND_ANY` child admits every JSON value (`ANY ∪ X = ANY`), such as Pydantic /
+JSON Schema `{"anyOf": [{}, {"type": "null"}]}` for `Optional[Any]`. Returning
+the settled `KIND_ANY` child directly avoids emitting redundant overlapping
+`value | null` GBNF alternations (#996).
+diff --git a/common/json-schema.cpp b/common/json-schema.cpp
+index c2d9fd293..33a9862c9 100644
+--- a/common/json-schema.cpp
++++ b/common/json-schema.cpp
+@@ -1307,6 +1307,9 @@ class common_chat_schema_builder {
+                 std::vector<common_chat_schema_ptr> nevers;
+                 for (auto & child : children) {
+                     auto settled = settle(std::move(child));
++                    if (settled->kind() == K::KIND_ANY) {
++                        return settled;
++                    }
+                     (settled->kind() == K::KIND_NEVER ? nevers : kept).push_back(std::move(settled));
+                 }
+                 if (kept.empty()) {

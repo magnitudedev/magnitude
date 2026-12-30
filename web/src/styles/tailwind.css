@@ -1135,7 +1135,7 @@
  --sidebar:clamp(214px,18vw,244px);
  --sidebar-inset:12px;
  --hover:color-mix(in srgb,var(--ink) 6%,transparent);
- main {background:var(--paper)}
+ main {background:var(--paper);isolation:isolate}
  [data-page-content]:has([data-ui-region="chat"]) {padding-top:0;max-width:none}
  [data-ui-region="chat"]>div:first-child {height:var(--bar);gap:5px;margin:0;padding:0;border:none}
  [data-ui-region="chat"]>div:first-child>:is(h1,input,.chat-title-bar) {margin-right:auto}
@@ -1301,7 +1301,7 @@
  .workspace-strip {gap:4px}
  /* Align page titles with New Chat below the window controls, even while scrolling. */
  .workspace-page-head {
-   position:sticky;top:0;z-index:3;background:var(--paper);padding-block:var(--bar) 10px
+   position:sticky;top:0;z-index:40;background:var(--paper);padding-block:var(--bar) 10px
  }
  main:has(.workspace-page-head) {scroll-padding-top:calc(var(--bar) + 48px)}
 }

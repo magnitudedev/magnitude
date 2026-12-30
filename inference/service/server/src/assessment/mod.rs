@@ -17,11 +17,10 @@ use futures_util::{StreamExt, future::BoxFuture, stream::BoxStream};
 use magnitude_service_contracts::InventoryError;
 use magnitude_service_contracts::models::{
     AssessmentEnvironmentId, ContextChoice, DrafterWithheldReason, ExploreCatalog, ExploreModel,
-    LocalModel,
-    LocalModelState, LocalModels, MeasurementState, ModelAssessmentDomainSnapshot,
+    LocalModel, LocalModelState, LocalModels, MeasurementState, ModelAssessmentDomainSnapshot,
     ModelAssessmentEntry, ModelAssessmentEntryState, ModelAssessmentSubject, ModelAssessments,
     ModelAssessmentsInvalidation, ModelAssessmentsSnapshot, ModelFailure as DomainModelFailure,
-    ModelId, ModelServingConfiguration, ServingProfile,
+    ModelId, ModelServingConfiguration, ServingProfile, VisionChoice,
 };
 use magnitude_service_models::{CachedModelAssessment, servable_model_bundle_key_for_bundle};
 
@@ -251,6 +250,7 @@ struct AssessmentTarget {
     work: Option<AssessmentWork>,
     drafter_withheld_reason: Option<DrafterWithheldReason>,
     context_choice: ContextChoice,
+    vision_choice: VisionChoice,
     schedule: CatalogScheduleKey,
 }
 
@@ -463,7 +463,19 @@ impl AssessmentPoolCurrent {
                 } else if matches!(entry.state, ModelAssessmentEntryState::Assessing)
                     && let Some(state) = previous_results.get(&entry.subject)
                 {
-                    entry.state = state.clone();
+                    let mut state = state.clone();
+                    let vision_disabled = target.vision_choice.is_disabled()
+                        || target
+                            .work
+                            .as_ref()
+                            .is_some_and(|work| !work.configuration.bundle.vision_enabled());
+                    if vision_disabled
+                        && let ModelAssessmentEntryState::Assessed { capabilities, .. } =
+                            &mut state
+                    {
+                        capabilities.vision = false;
+                    }
+                    entry.state = state;
                     revalidating.insert(entry.subject.clone());
                 }
                 entry
@@ -1038,6 +1050,7 @@ impl ManagedModelAssessments {
             .assessor
             .model_drafter_withheld_reason(subject.model_id());
         let context_choice = self.assessor.model_context_choice(subject.model_id());
+        let vision_choice = self.assessor.model_vision_choice(subject.model_id());
         let unresolved_key = AssessmentWorkKey(
             serde_json::to_string(&(&subject, &profile, "unresolved"))
                 .expect("assessment target identity is serializable"),
@@ -1052,6 +1065,7 @@ impl ManagedModelAssessments {
                 work: None,
                 drafter_withheld_reason,
                 context_choice,
+                vision_choice,
                 schedule,
             };
         }
@@ -1073,6 +1087,7 @@ impl ManagedModelAssessments {
                 work: None,
                 drafter_withheld_reason,
                 context_choice,
+                vision_choice,
                 schedule,
             };
         }
@@ -1090,6 +1105,7 @@ impl ManagedModelAssessments {
                     work: Some(work),
                     drafter_withheld_reason,
                     context_choice,
+                    vision_choice,
                     schedule,
                 }
             }
@@ -1109,6 +1125,7 @@ impl ManagedModelAssessments {
                 work: None,
                 drafter_withheld_reason: None,
                 context_choice,
+                vision_choice,
                 schedule,
             },
             Err(error) => {
@@ -1128,6 +1145,7 @@ impl ManagedModelAssessments {
                     work: None,
                     drafter_withheld_reason,
                     context_choice,
+                    vision_choice,
                     schedule,
                 }
             }
@@ -1768,6 +1786,7 @@ mod tests {
             work: None,
             drafter_withheld_reason: None,
             context_choice: ContextChoice::Auto,
+            vision_choice: VisionChoice::Auto,
             schedule: CatalogScheduleKey::default(),
         }
     }
@@ -2197,6 +2216,7 @@ mod tests {
                 work: Some(work),
                 drafter_withheld_reason: None,
                 context_choice: ContextChoice::Auto,
+                vision_choice: VisionChoice::Auto,
                 schedule: CatalogScheduleKey::default(),
             }
         };
@@ -2376,6 +2396,7 @@ mod tests {
                 work: None,
                 drafter_withheld_reason: None,
                 context_choice: ContextChoice::Auto,
+                vision_choice: VisionChoice::Auto,
                 schedule: CatalogScheduleKey::default(),
             }],
         ));
@@ -2392,6 +2413,7 @@ mod tests {
                 work: None,
                 drafter_withheld_reason: None,
                 context_choice: ContextChoice::Auto,
+                vision_choice: VisionChoice::Auto,
                 schedule: CatalogScheduleKey::default(),
             }],
         ));
@@ -2891,5 +2913,48 @@ mod tests {
                     }] if *performance == estimated)
             ));
         }
+    }
+
+    #[test]
+    fn replace_models_clamps_vision_capability_when_vision_choice_flips_to_disabled() {
+        use magnitude_service_contracts::models::ModelPerformance;
+
+        let mut current = assessment_pool_current();
+        let subject = assessment_subject("vision-clamp");
+        let auto_target = assessment_target(subject.clone(), "vision-auto");
+        let auto_key = auto_target.key.clone();
+        current.replace_models(1, &[auto_target]);
+
+        let mut vision_fit = fits(&subject, ModelPerformance::Pending);
+        vision_fit.capabilities.vision = true;
+        current.apply_outcome(&AssessmentOutcome {
+            key: auto_key,
+            result: Ok(vision_fit),
+        });
+
+        let ModelAssessmentDomainSnapshot::Available { entries, .. } = &current.snapshot.models
+        else {
+            panic!("models slice must be available");
+        };
+        assert!(matches!(
+            &entries[0].state,
+            ModelAssessmentEntryState::Assessed { capabilities, .. } if capabilities.vision
+        ));
+
+        // Flip vision_choice to Disabled with a new assessment work key: while revalidating, the
+        // carried-over Assessed state must immediately report capabilities.vision == false.
+        let mut disabled_target = assessment_target(subject.clone(), "vision-disabled");
+        disabled_target.vision_choice = VisionChoice::Disabled;
+        assert!(current.replace_models(2, &[disabled_target]));
+        assert!(current.revalidating.contains(&subject));
+
+        let ModelAssessmentDomainSnapshot::Available { entries, .. } = &current.snapshot.models
+        else {
+            panic!("models slice must be available");
+        };
+        assert!(matches!(
+            &entries[0].state,
+            ModelAssessmentEntryState::Assessed { capabilities, .. } if !capabilities.vision
+        ));
     }
 }

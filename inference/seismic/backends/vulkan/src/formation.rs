@@ -5192,6 +5192,70 @@ void main() {{ SEISMIC_KERNEL(); }}
         }
     }
 
+    /// Regression for Issue #891: `compile` must refuse any shader that emits
+    /// `OpCapability Int64Atomics` (e.g. 64-bit `atomicLoad`/`atomicStore` on
+    /// a buffer reference), while allowing `devicecoherent uint64_t` loads and
+    /// stores paired with Device-scope buffer memory barriers.
+    #[test]
+    fn compile_forbids_int64_atomics() {
+        const OP_CAPABILITY: u32 = 17;
+        let atomic_shader = "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform push_t { uint64_t a; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer pair_t { devicecoherent uint64_t v; };
+void probe() {
+    uint64_t x = atomicLoad(pair_t(a).v, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+    atomicStore(pair_t(a + 8ul).v, x, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+}
+void main() { SEISMIC_KERNEL(); }
+";
+        let rejected = compile(atomic_shader, "probe", ENVIRONMENT)
+            .expect_err("64-bit buffer atomics must fail the Vulkan contract");
+        let message = rejected.to_string();
+        assert!(
+            message.contains("Int64Atomics"),
+            "expected Int64Atomics violation, got: {message}"
+        );
+
+        let fence_shader = "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform push_t { uint64_t a; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer pair_t { devicecoherent uint64_t v; };
+void probe() {
+    uint64_t x = pair_t(a).v;
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    pair_t(a + 8ul).v = x;
+}
+void main() { SEISMIC_KERNEL(); }
+";
+        let module = compile(fence_shader, "probe", ENVIRONMENT)
+            .expect("devicecoherent uint64_t + device-scope memoryBarrier must compile cleanly");
+        validate(&module).expect("devicecoherent uint64_t module must pass spirv-val");
+        let instructions = seal::instructions(&module).expect("valid module");
+        assert!(
+            !instructions.iter().any(|i| {
+                i.opcode == OP_CAPABILITY && module[i.start + 1] == seal::CAPABILITY_INT64_ATOMICS
+            }),
+            "devicecoherent uint64_t module must not emit OpCapability Int64Atomics"
+        );
+    }
+
     /// Regression for Issue #688: when BOTH `inline_calls` and
     /// `merge_maximal_reconvergence_returns` are enabled (`QUALCOMM_PROPRIETARY`),
     /// `DeadBranchElim` + `MergeReturn` + `InlineExhaustive` +

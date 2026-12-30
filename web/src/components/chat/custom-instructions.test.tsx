@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server"
-import { act, create } from "react-test-renderer"
+import { act, create, type ReactTestRenderer } from "react-test-renderer"
 import { Option } from "effect"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { Result } from "@effect-atom/atom-react"
@@ -131,6 +131,40 @@ describe("CustomInstructionsRow", () => {
       expect(fake.setSpy).toHaveBeenCalledWith({ instructions: Option.none() })
     } finally {
       if (rendered) await act(async () => rendered!.unmount())
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("keeps a trailing space while typing goes on after an autosave", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+    vi.useFakeTimers()
+    const onSave = vi.fn()
+    const view = (instructions: Option.Option<string>, saving = false) => (
+      <CustomInstructionsRowView
+        settings={Result.success({ instructions, hasSystemPromptOverride: false })}
+        saving={saving}
+        errorMessage={undefined}
+        onSave={onSave}
+      />
+    )
+    let renderer!: ReactTestRenderer
+    const box = () => renderer.root.findByType("textarea")
+    try {
+      await act(async () => { renderer = create(view(Option.none())) })
+      await act(async () => box().props.onChange({ target: { value: "Always " } }))
+      await act(async () => { vi.runAllTimers() })
+      expect(onSave).toHaveBeenLastCalledWith(Option.some("Always"))
+      // The save settles first; the reread of the trimmed text arrives after it.
+      await act(async () => renderer.update(view(Option.none(), true)))
+      await act(async () => renderer.update(view(Option.none())))
+      await act(async () => renderer.update(view(Option.some("Always"))))
+      expect(box().props.value).toBe("Always ")
+      // Instructions changed elsewhere still replace what is shown.
+      await act(async () => renderer.update(view(Option.some("Be brief."))))
+      expect(box().props.value).toBe("Be brief.")
+    } finally {
+      await act(async () => renderer.unmount())
+      vi.useRealTimers()
       vi.unstubAllGlobals()
     }
   })

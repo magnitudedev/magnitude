@@ -117,4 +117,21 @@ describe("Tailwind styling boundary", () => {
       expect(rule).not.toContain("-webkit-text-fill-color: transparent")
     }
   })
+
+  it("isolates <main> stacking contexts and keeps sticky .workspace-page-head above in-page overlays", () => {
+    const stylesheet = readFileSync(
+      join(sourceRoot, "styles/tailwind.css"),
+      "utf8"
+    )
+
+    const mainRule = stylesheet.match(/\bmain\s*\{[^}]*\}/)?.[0]
+    expect(mainRule).toBeDefined()
+    expect(mainRule).toMatch(/\bisolation\s*:\s*isolate\b/)
+
+    const pageHeadRule = stylesheet.match(/\.workspace-page-head\s*\{[^}]*\}/)?.[0]
+    expect(pageHeadRule).toBeDefined()
+    const zIndexMatch = pageHeadRule!.match(/\bz-index\s*:\s*(\d+)\b/)
+    expect(zIndexMatch).not.toBeNull()
+    expect(Number(zIndexMatch![1])).toBeGreaterThanOrEqual(40)
+  })
 })

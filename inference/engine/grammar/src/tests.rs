@@ -1500,6 +1500,9 @@ fn irreducible_multi_entry_scc_renders_exact_language() {
             lex(2, 1, e),
             lex(3, 1, f),
         ],
+        key: None,
+        call_ancestors: Vec::new(),
+        flattened_rules: BTreeSet::new(),
     }]);
     let rendered = lark::render(&plan, &terms);
     let grammar = Grammar {
@@ -1515,4 +1518,227 @@ fn irreducible_multi_entry_scc_renders_exact_language() {
             "should reject {invalid}"
         );
     }
+}
+
+#[test]
+fn unfolding_recursive_dispatch_keeps_regular_siblings_word_level() {
+    // `value` is a non-self-recursive `Alt` dispatch rule in the `value`/`object`/`array`
+    // SCC. Unfolding it outside its SCC lets regular siblings (`null`, `boolean`, `string`)
+    // merge cleanly with its own regular alternatives without hiding behind a recursive call.
+    const PREAMBLE_VALUE_OR_NULL: &str = r#"root ::= text "[T]" tool-call
+text ::= | "[" t1 | [^\[] text
+t1 ::= | "[" t1 | "T" t2 | [^\[T] text
+t2 ::= | "[" t1 | [^\[\]] text
+tool-call ::= "probe_0[ARGS]{\"x\":" (value | null) "}"
+value ::= object | array | string | number | boolean | null
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+boolean ::= "true" | "false"
+null ::= "null"
+"#;
+
+    let report = check_language(
+        PREAMBLE_VALUE_OR_NULL,
+        &[
+            r#"[T]probe_0[ARGS]{"x":null}"#,
+            r#"plan [not a tag][T]probe_0[ARGS]{"x":true}"#,
+            r#"say [T ok[T]probe_0[ARGS]{"x":"hello"}"#,
+            r#"[T]probe_0[ARGS]{"x":42}"#,
+            r#"[T]probe_0[ARGS]{"x":[1,null,{"k":[false]}]}"#,
+            r#"[T]probe_0[ARGS]{"x":{"a":"b","c":[]}}"#,
+        ],
+        &[
+            r#"[T]probe_0[ARGS]{}"#,
+            r#"[T]probe_0[ARGS]{"x":}"#,
+            r#"[T]probe_0[ARGS]{"x":{"a":}}"#,
+            r#"[T]probe_0[ARGS]{"x":[1,]}"#,
+        ],
+    );
+    assert_eq!(report.scanners, 1, "{report:?}");
+    assert_eq!(report.character_lexemes, 0, "{report:?}");
+
+    // Also verify multiple regular siblings alongside `value` (as in 6-branch `anyOf`).
+    const MULTI_SIBLING: &str = r#"root ::= "{" "\"v\":" (value | null | boolean | string) "}"
+value ::= object | array | string | number | boolean | null
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+boolean ::= "true" | "false"
+null ::= "null"
+"#;
+
+    let report = check_language(
+        MULTI_SIBLING,
+        &[
+            r#"{"v":null}"#,
+            r#"{"v":false}"#,
+            r#"{"v":"abc"}"#,
+            r#"{"v":123}"#,
+            r#"{"v":[1,{"k":"v"}]}"#,
+        ],
+        &[r#"{"v":}"#, r#"{"v":tru}"#, r#"{"v":[}"#],
+    );
+    assert_eq!(report.character_lexemes, 0, "{report:?}");
+}
+
+#[test]
+fn overlapping_regular_and_recursive_branches_preserve_scanner_lexemes() {
+    // 1. Standalone `closed_obj | object` and `array<string> | array`.
+    const STANDALONE_CLOSED_OR_OPEN_OBJ: &str = r#"root ::= closed-obj | object
+closed-obj ::= "{" "\"a\"" ":" string "}"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+value ::= object | array | string | number | "null"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+"#;
+
+    let report = check_language(
+        STANDALONE_CLOSED_OR_OPEN_OBJ,
+        &[
+            r#"{"a":"x"}"#,
+            r#"{}"#,
+            r#"{"a":1,"b":[2,{"c":null}]}"#,
+            r#"{"other":"y"}"#,
+        ],
+        &[r#"{"a":}"#, r#"{"a":"x""#, r#"[]"#, r#""str""#],
+    );
+    assert_eq!(report.character_lexemes, 0, "{report:?}");
+
+    const STANDALONE_STR_ARRAY_OR_ARRAY: &str = r#"root ::= str-array | array
+str-array ::= "[" (string ("," string)*)? "]"
+array ::= "[" (value ("," value)*)? "]"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+value ::= object | array | string | number | "null"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+"#;
+
+    let report = check_language(
+        STANDALONE_STR_ARRAY_OR_ARRAY,
+        &[
+            r#"[]"#,
+            r#"["a","b"]"#,
+            r#"[1,"a",{"k":[null]}]"#,
+            r#"[[1,2]]"#,
+        ],
+        &[r#"["a",]"#, r#"["a""#, r#"{}"#, r#"123"#],
+    );
+    assert_eq!(report.character_lexemes, 0, "{report:?}");
+
+    // 2. Behind an `until`-style scanner preamble with structural tool rules
+    //    (conflict-driven unflattening keeps the scanner fused with its delimiter
+    //    while isolating the local `anyOf` overlap).
+    const SCANNED_STRUCTURAL_OVERLAP: &str = r#"root ::= text tool-call
+text ::= | "<" u1 | [^<] text
+u1 ::= | "<" u1 | "c" u2 | [^<c] text
+u2 ::= | "<" u1 | [^<>] text
+tool-call ::= "<c>" tool-0
+tool-0 ::= "probe:" tool-0-arg
+tool-0-arg ::= "{" "\"o\"" ":" (closed-obj | object) "," "\"a\"" ":" (str-array | array) "}"
+closed-obj ::= "{" "\"a\"" ":" string "}"
+str-array ::= "[" (string ("," string)*)? "]"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+value ::= object | array | string | number | "null"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+"#;
+
+    let report = check_language(
+        SCANNED_STRUCTURAL_OVERLAP,
+        &[
+            r#"<c>probe:{"o":{"a":"v"},"a":["x","y"]}"#,
+            r#"thinking <not-tag> <c ok<c>probe:{"o":{"k":[1,{"n":null}]},"a":[1,[]]}"#,
+            r#"<c>probe:{"o":{},"a":[]}"#,
+        ],
+        &[
+            r#"<c>probe:{"o":1,"a":[]}"#,
+            r#"<c>probe:{"o":{},"a":{}}"#,
+            r#"no delimiter"#,
+            r#"<c>probe:{"o":{"a":"v"}}"#,
+        ],
+    );
+    assert_eq!(report.scanners, 1, "{report:?}");
+    assert_eq!(
+        report.character_lexemes,
+        0,
+        "{report:?}\n{}",
+        compile(SCANNED_STRUCTURAL_OVERLAP).unwrap().grammar.lark()
+    );
+    assert!(
+        report.earley_rules < 20,
+        "scanner must not explode into character rules: {report:?}"
+    );
+
+    // 3. Directly behind an `until`-style scanner preamble with NO intermediate
+    //    structural rule (tests incremental step-down keeping `text "<c>"` fused).
+    const SCANNED_DIRECT_OVERLAP: &str = r#"root ::= text "<c>" (closed-obj | object)
+text ::= | "<" u1 | [^<] text
+u1 ::= | "<" u1 | "c" u2 | [^<c] text
+u2 ::= | "<" u1 | [^<>] text
+closed-obj ::= "{" "\"a\"" ":" string "}"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+value ::= object | array | string | number | "null"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+"#;
+
+    let report = check_language(
+        SCANNED_DIRECT_OVERLAP,
+        &[
+            r#"<c>{"a":"v"}"#,
+            r#"free <text> <c x<c>{"k":[1,{"z":null}]}"#,
+            r#"<c>{}"#,
+        ],
+        &[r#"<c>[]"#, r#"<c>{"a":}"#, r#"free text"#],
+    );
+    assert_eq!(report.scanners, 1, "{report:?}");
+    assert_eq!(report.character_lexemes, 0, "{report:?}");
+    assert!(
+        report.earley_rules < 20,
+        "direct scanner overlap must stay word-level: {report:?}"
+    );
+}
+
+/// Regression: production worker threads run under `seismic_threads`'s
+/// abort-on-panic hook (`Panics::ENDS`). `Regexes::ask` must enter
+/// `seismic_threads::recoverable` (not raw `std::panic::catch_unwind`) so any
+/// upstream `derivre 0.3.12` `trie_rec` panic during overlapping `anyOf` +
+/// unconstrained `additionalProperties` tool-schema compilation unwinds cleanly
+/// into a sound fallback instead of aborting the server process with `SIGABRT`.
+#[test]
+fn overlapping_anyof_compilation_survives_production_panic_policy() {
+    const OVERLAPPING_ANYOF_TOOL_GRAMMAR: &str = r#"root ::= text tool-call
+text ::= | "<" u1 | [^<] text
+u1 ::= | "<" u1 | "t" u2 | [^<t] text
+u2 ::= | "<" u1 | [^<>] text
+tool-call ::= "<t>" tool-0 "</t>"
+tool-0 ::= "{\"name\":\"query_records\",\"arguments\":" tool-0-arg "}"
+tool-0-arg ::= "{" "\"nullable_any\"" ":" (value | "null") "," "\"mixed_container\"" ":" (closed-obj | object | array | "null") "," "\"extra_meta\"" ":" nested-object "}"
+closed-obj ::= "{" "\"id\"" ":" string "," "\"tags\"" ":" str-array "}"
+str-array ::= "[" (string ("," string)*)? "]"
+nested-object ::= "{" (string ":" object ("," string ":" object)*)? "}"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+value ::= object | array | string | number | "true" | "false" | "null"
+string ::= "\"" ([^"\\] | "\\" ["\\/bfnrt])* "\""
+number ::= "-"? [0-9]+ ("." [0-9]+)?
+"#;
+
+    let compiled = seismic_threads::spawn("grammar-ends-policy", || {
+        compile(OVERLAPPING_ANYOF_TOOL_GRAMMAR)
+    })
+    .expect("spawn production-policy thread")
+    .join()
+    .expect("thread must not panic or abort on overlapping anyOf tool schema")
+    .expect("overlapping anyOf tool schema must compile cleanly");
+    assert!(
+        !compiled.grammar.lark().is_empty(),
+        "compiled grammar must be non-empty"
+    );
 }

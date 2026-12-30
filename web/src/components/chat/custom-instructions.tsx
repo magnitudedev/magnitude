@@ -45,7 +45,8 @@ export function CustomInstructionsRowView({
     if (savedText !== prevSaved.current) {
       prevSaved.current = savedText
       if (action !== "queued" && !saving) {
-        setDraft(null)
+        // Saved text is trimmed; a draft that differs only by that keeps its space or line break for the next word.
+        setDraft((shown) => shown?.trim() === savedText ? shown : null)
       }
     }
   }, [savedText, action, saving])

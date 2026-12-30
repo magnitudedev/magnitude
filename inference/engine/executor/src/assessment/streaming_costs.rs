@@ -1090,7 +1090,7 @@ impl TierCopyCosts {
                 | TierCopyError::Transfer(_)
                 | TierCopyError::ConcurrentHostRead { .. }
                 | TierCopyError::RoutedZeroCopy { .. },
-            ) => super::Priced::Pending(super::PendingPrices::load(super::PointRequest::TierCopy)),
+            ) => super::Priced::Pending(super::PendingPrices::standing(super::PointRequest::TierCopy)),
             Err(error) => super::Priced::Unavailable(error.to_string()),
         }
     }

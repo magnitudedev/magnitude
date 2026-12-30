@@ -15,7 +15,7 @@
 //!   (`HostLimit` / `HostBudget`) compaction/driver `cache_reserve`, immediate
 //!   non-swapping supply ceiling, and `Critical` optional elastic growth veto.
 //! - [`StoreReserveKind::Discrete`]: discrete GPU VRAM elastic-bank reserve
-//!   policy (`Fixed`, `WddmLocal`, `TtmSpill`).
+//!   policy (`Fixed`, `WddmLocal`).
 
 use crate::platform::FitMode;
 use seismic::{
@@ -71,80 +71,28 @@ pub(crate) fn streamable_resident_cushion(capacity: u64, reclaim_band: u64) -> u
     scaled.max(reclaim_band.saturating_mul(2)).min(capacity / 16)
 }
 
-/// Bounded elastic-bank VRAM headroom kept free on non-WDDM discrete CUDA
-/// devices (`DiscreteCacheReservePolicy::Fixed`).
+/// Bounded elastic-bank VRAM headroom kept free on non-WDDM discrete CUDA and
+/// Vulkan devices (`DiscreteCacheReservePolicy::Fixed`).
 ///
-/// Derived purely from physical device `capacity` rather than live
-/// `cuMemGetInfo` free VRAM so competing processes present at device-open time
-/// can never pollute `cache_reserve` and be double-subtracted alongside
-/// `others` (Issue #431), nor freeze stale headroom across external process
-/// exits or under-measure deferred contexts.
+/// Derived purely from physical device `capacity` rather than live free VRAM so
+/// competing processes present at device-open time can never pollute
+/// `cache_reserve` and be double-subtracted alongside `others` (Issue #431),
+/// nor freeze stale headroom across external process exits or under-measure
+/// deferred contexts. On Linux discrete Vulkan, `VK_EXT_memory_budget` already
+/// deducts `others` (`budget = capacity - others`) and per-epoch TTM
+/// VRAM→GTT eviction detection guards runtime spills, so a bounded 256–512 MiB
+/// cushion avoids withholding ~3 GiB of usable VRAM (#1006).
 ///
 /// Formula: `(capacity / 32).clamp(256 MiB, 512 MiB).min(capacity / 4)`
 /// (256 MiB @ 8 GiB, 384 MiB @ 12 GiB, 512 MiB @ 16–32 GiB). Leaves room for
-/// an external CUDA primary context to initialize and trigger Magnitude's live
-/// shrink path instead of failing immediately with `CUDA_ERROR_OUT_OF_MEMORY`
-/// (F-050).
+/// external contexts / driver allocations and triggers Magnitude's live shrink
+/// path instead of failing immediately with out-of-memory (F-050).
 ///
 /// Applied strictly to elastic bank cache sizing (`import_room`, `hold_room`,
 /// `target`), never to `budget()` / `room()` / resident model admission.
-pub(crate) fn discrete_cuda_elastic_headroom(capacity: u64) -> u64 {
+pub(crate) fn discrete_fixed_elastic_headroom(capacity: u64) -> u64 {
     const MIB: u64 = 1 << 20;
     (capacity / 32).clamp(256 * MIB, 512 * MIB).min(capacity / 4)
-}
-
-/// Elastic VRAM cache reserve for discrete devices whose memory manager needs
-/// projected-occupancy eviction / residency headroom (non-WDDM discrete Vulkan
-/// under AMDGPU/RADV TTM), evaluated at `projected_used` (live heap usage plus
-/// proposed elastic cache growth).
-///
-/// Below the 75% spill point (`projected_used <= 3 * capacity / 4`), reserves
-/// only the baseline `(capacity / 32).min(512 MiB)` (256 MiB at 8 GiB), so
-/// banks that fit comfortably below the spill point are never shrunk. Above
-/// the spill point, ramps smoothly at `2 * (projected_used - 3 * capacity / 4)`
-/// (capped at `2560 MiB`) so saturating elastic bank import leaves TTM
-/// residency, page-table, and submission headroom before one-shot import
-/// or post-startup settle fills VRAM. Both the reserve and `capacity - reserve`
-/// are continuous and strictly monotone in `capacity`.
-///
-/// Applied strictly to elastic bank cache sizing (`import_room`, `hold_room`,
-/// `target`), never to `budget()` / `room()` / resident model admission.
-pub(crate) fn discrete_device_cache_reserve(capacity: u64, projected_used: u64) -> u64 {
-    const MIB: u64 = 1 << 20;
-    let base = (capacity / 32).min(512 * MIB);
-    let spill_point = (capacity / 4).saturating_mul(3);
-    let extra = projected_used
-        .min(capacity)
-        .saturating_sub(spill_point)
-        .saturating_mul(2)
-        .min(2560 * MIB);
-    base.saturating_add(extra).min(capacity)
-}
-
-/// Largest owned VRAM occupancy `u <= process_budget` satisfying
-/// `u + discrete_device_cache_reserve(capacity, external_used + u) <= process_budget`.
-///
-/// Accounts for `external_used` held by other processes on the same heap so
-/// total heap occupancy (`external_used + u`) never violates the TTM spill
-/// margin. Continuous and strictly monotone in `capacity` and `process_budget`.
-pub(crate) fn discrete_device_safe_occupancy(
-    capacity: u64,
-    external_used: u64,
-    process_budget: u64,
-) -> u64 {
-    const MIB: u64 = 1 << 20;
-    let base = (capacity / 32).min(512 * MIB);
-    let max_with_base = process_budget.saturating_sub(base);
-    let spill_point = (capacity / 4).saturating_mul(3);
-    if external_used.saturating_add(max_with_base) <= spill_point {
-        return max_with_base;
-    }
-    let rhs = u128::from(max_with_base)
-        .saturating_add(u128::from(spill_point) * 2)
-        .saturating_sub(u128::from(external_used) * 2);
-    let ramp = u64::try_from(rhs / 3).unwrap_or(u64::MAX);
-    let capped = max_with_base.saturating_sub(2560 * MIB);
-    ramp.max(capped).min(max_with_base)
 }
 
 /// Elastic VRAM cache reserve for Windows WDDM discrete devices
@@ -170,18 +118,14 @@ pub(crate) fn wddm_local_cache_reserve(process_budget: u64) -> u64 {
 /// `MemoryBudget::for_elastic_bank`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DiscreteCacheReservePolicy {
-    /// Non-WDDM discrete CUDA (Linux / Windows TCC) and discrete Metal:
-    /// subtract only the measured fixed primary-context reserve.
+    /// Non-WDDM discrete CUDA and Vulkan (Linux / Windows TCC) and discrete
+    /// Metal: subtract only the bounded fixed elastic reserve.
     #[default]
     Fixed,
     /// Windows WDDM discrete CUDA and Vulkan: reserve
     /// [`wddm_local_cache_reserve`] below `process_budget` without
     /// double-counting `others`.
     WddmLocal,
-    /// Non-WDDM discrete Vulkan (Linux AMDGPU/RADV TTM): enforce
-    /// projected-occupancy eviction headroom around the 75% TTM spill point
-    /// ([`discrete_device_safe_occupancy`]).
-    TtmSpill,
 }
 
 impl DiscreteCacheReservePolicy {
@@ -189,24 +133,23 @@ impl DiscreteCacheReservePolicy {
     pub fn for_discrete_executor(executor: &Executor) -> Self {
         match executor.backend() {
             BackendName::Cuda | BackendName::Vulkan if executor.is_wddm() => Self::WddmLocal,
-            BackendName::Vulkan => Self::TtmSpill,
             _ => Self::Fixed,
         }
     }
 
     /// Single-owner fixed elastic headroom reserve for discrete `Fixed`
-    /// executors (non-WDDM discrete CUDA). Returns `0` for `WddmLocal`,
-    /// `TtmSpill`, and non-CUDA `Fixed` backends.
+    /// executors (non-WDDM discrete CUDA and Vulkan). Returns `0` for
+    /// `WddmLocal` and non-CUDA/Vulkan `Fixed` backends.
     ///
     /// Never subtracts `reserve_bytes` from the elastic headroom:
     /// `Reading::device_with_limits` and `Fit::placement` already shift `total`
     /// and `free_beyond_target` by `reserve_bytes`, so `budget()` already
     /// excludes `reserve_bytes`. Keeps the full capacity-derived elastic
-    /// cushion (`discrete_cuda_elastic_headroom(physical_vram)`), bounded only
+    /// cushion (`discrete_fixed_elastic_headroom(physical_vram)`), bounded only
     /// by a quarter of usable VRAM after `reserve_bytes` (matching
     /// `--vram-max`'s `fixed_reserve.min(cap / 4)` bound), so first-prefill
-    /// CUDA module/stack/driver spikes stay absorbed below `budget()` instead
-    /// of tripping `FloorShort` (#982).
+    /// module/stack/driver spikes stay absorbed below `budget()` instead
+    /// of tripping `FloorShort` (#982, #1006).
     pub fn fixed_elastic_reserve(
         self,
         executor: &Executor,
@@ -214,45 +157,35 @@ impl DiscreteCacheReservePolicy {
         reserve_bytes: u64,
     ) -> u64 {
         match (self, executor.backend()) {
-            (Self::Fixed, BackendName::Cuda) => {
+            (Self::Fixed, BackendName::Cuda | BackendName::Vulkan) => {
                 let usable = physical_vram.saturating_sub(reserve_bytes);
-                discrete_cuda_elastic_headroom(physical_vram).min(usable / 4)
+                discrete_fixed_elastic_headroom(physical_vram).min(usable / 4)
             }
             _ => 0,
         }
     }
 
     /// Single-owner elastic VRAM cache reserve attached to a live discrete
-    /// device grant (`DeviceGrant::Own`) for `(executor, capacity, used,
+    /// device grant (`DeviceGrant::Own`) for `(executor, capacity,
     /// reserve_bytes)`.
     pub fn own_cache_reserve(
         self,
         executor: &Executor,
         capacity: u64,
-        used: u64,
         reserve_bytes: u64,
     ) -> u64 {
         match self {
-            Self::TtmSpill => discrete_device_cache_reserve(capacity, used),
             Self::WddmLocal => wddm_local_cache_reserve(capacity),
             Self::Fixed => self.fixed_elastic_reserve(executor, capacity, reserve_bytes),
         }
     }
 
-    /// Largest safe elastic-bank VRAM occupancy under this policy given
-    /// physical store `total`, competing processes' usage `others`, this
-    /// process's `process_budget`, and any measured `fixed_reserve`.
-    pub fn safe_occupancy(
-        self,
-        total: u64,
-        others: u64,
-        process_budget: u64,
-        fixed_reserve: u64,
-    ) -> u64 {
+    /// Largest safe elastic-bank VRAM occupancy under this policy given this
+    /// process's `process_budget` and any `fixed_reserve`.
+    pub fn safe_occupancy(self, process_budget: u64, fixed_reserve: u64) -> u64 {
         match self {
             Self::Fixed => process_budget.saturating_sub(fixed_reserve),
             Self::WddmLocal => process_budget.saturating_sub(wddm_local_cache_reserve(process_budget)),
-            Self::TtmSpill => discrete_device_safe_occupancy(total, others, process_budget),
         }
     }
 }
@@ -380,6 +313,30 @@ pub(crate) fn remaining_pinned_os_reserve(sample: &HostSample) -> u64 {
         return 0;
     }
     host_os_working_set_reserve(sample.raw_total()).saturating_sub(sample.os_reserve_applied())
+}
+
+/// Safe elastic-bank ceiling below an explicit `user_cap` (`--vram-max` /
+/// per-GPU limit, already adjusted to `effective_user_cap = raw_cap - own_untracked`)
+/// on [`StoreReserveKind::Discrete`] stores:
+/// - `WddmLocal`: keep only `unit` (one pool block slack, or `0` before a pool
+///   opens) below `cap` rather than subtracting a second full 1 GiB
+///   `wddm_local_cache_reserve`, because `phys_safe` already keeps
+///   `wddm_local_cache_reserve` below live `DXGI.Budget`.
+/// - `Fixed` (Linux / Windows TCC): enforce `fixed_reserve.min(cap / 4)` below
+///   `cap` itself so spare physical VRAM above `cap` never absorbs the elastic
+///   reserve.
+fn discrete_user_cap_safe(
+    policy: DiscreteCacheReservePolicy,
+    cap: u64,
+    fixed_reserve: u64,
+    unit: u64,
+) -> u64 {
+    match policy {
+        DiscreteCacheReservePolicy::WddmLocal => cap.saturating_sub(unit),
+        DiscreteCacheReservePolicy::Fixed => {
+            policy.safe_occupancy(cap, fixed_reserve.min(cap / 4))
+        }
+    }
 }
 
 /// Safe elastic-bank ceiling below an explicit `user_cap` (`--ram-max` /
@@ -578,7 +535,7 @@ pub enum StoreReserveKind {
     /// Unwired unified GPU (Linux/Windows CUDA/Vulkan UMA `HostLimit` / `HostBudget`)
     /// with a non-zero OS/driver compaction reserve.
     UnwiredUnified { cache_reserve: u64, reclaim_band: u64 },
-    /// Discrete GPU VRAM (`Fixed`, `WddmLocal`, `TtmSpill`).
+    /// Discrete GPU VRAM (`Fixed`, `WddmLocal`).
     Discrete {
         policy: DiscreteCacheReservePolicy,
         fixed_reserve: u64,
@@ -588,6 +545,9 @@ pub enum StoreReserveKind {
 /// Instantaneous store figures fed into [`StoreReservePolicy::compute`].
 #[derive(Clone, Copy, Debug)]
 pub struct StoreHeadroomInput {
+    /// Whether this calculation evaluates static catalog capacity
+    /// (`FitMode::Stable`) or live headroom (`FitMode::Live` / runtime ledger).
+    pub mode: FitMode,
     /// Physical store total (`Reading::total`, or device capacity for static/status).
     pub total: u64,
     /// Structural capacity (after wired execution reserve on Metal).
@@ -685,10 +645,6 @@ pub struct LiveIncrementalInput {
     pub user_cap: Option<u64>,
     /// Live discrete `(live_budget, live_left)` query (for discrete stores).
     pub discrete_live: Option<(u64, u64)>,
-    /// Physical store total (for discrete `TtmSpill`).
-    pub total: u64,
-    /// Competing processes' occupancy (for discrete `TtmSpill`).
-    pub others: u64,
 }
 
 impl StoreReservePolicy {
@@ -1152,22 +1108,33 @@ impl StoreReservePolicy {
                 policy,
                 fixed_reserve,
             } => {
-                let phys_safe =
-                    policy.safe_occupancy(input.total, input.others, input.budget, fixed_reserve);
+                let phys_safe = policy.safe_occupancy(input.budget, fixed_reserve);
+                // On live Windows WDDM readings (`FitMode::Live` / live ledger
+                // `Estimate`), DXGI `Budget` is a soft VidMm target with zero
+                // hard enforcement — allocating up to `DXGI.Budget` triggers
+                // silent Shared GPU Memory paging. Enforce `phys_safe`
+                // (`DXGI.Budget - wddm_local_cache_reserve`) on BOTH
+                // `resident_budget` and `elastic_bank_budget` on live readings,
+                // while keeping `FitMode::Stable` static `resident_budget`
+                // equal to physical usable VRAM (#986).
+                //
+                // When an explicit `--vram-max` (`user_cap`, already adjusted
+                // to `effective_user_cap = raw_cap - own_untracked`) is set on
+                // `WddmLocal`, bound `resident_budget` directly by `cap`
+                // (`phys_safe.min(cap)`) and keep only `unit` slack below `cap`
+                // for `elastic_bank_budget` (via `discrete_user_cap_safe`)
+                // instead of subtracting a second full 1 GiB reserve from `cap`.
+                let resident_budget = if policy == DiscreteCacheReservePolicy::WddmLocal
+                    && input.mode == FitMode::Live
+                {
+                    clamp_cap(phys_safe)
+                } else {
+                    resident_budget
+                };
                 let elastic_bank_budget = match input.user_cap {
                     Some(cap) => {
-                        // A discrete user VRAM cap (`--vram-max` / per-GPU limit)
-                        // bounds total process VRAM. Callers pass the effective
-                        // cap (`raw_cap - own_untracked`), so enforce the discrete
-                        // elastic reserve below `cap` itself (with `others = 0` so
-                        // `own_untracked` is never double-counted) rather than
-                        // letting spare physical VRAM above `cap` absorb it.
-                        let cap_safe = policy.safe_occupancy(
-                            cap.min(input.total),
-                            0,
-                            cap,
-                            fixed_reserve.min(cap / 4),
-                        );
+                        let cap_safe =
+                            discrete_user_cap_safe(policy, cap, fixed_reserve, input.unit);
                         phys_safe.min(cap_safe)
                     }
                     None => phys_safe,
@@ -1265,21 +1232,16 @@ impl StoreReservePolicy {
                 fixed_reserve,
             } => {
                 let (live_budget, live_left) = input.discrete_live.unwrap_or((0, 0));
-                let safe = policy.safe_occupancy(input.total, input.others, live_budget, fixed_reserve);
+                let safe = policy.safe_occupancy(live_budget, fixed_reserve);
                 let reserve = live_budget.saturating_sub(safe);
                 let mut live = live_left
                     .saturating_sub(reserve)
                     .saturating_sub(input.rise)
                     .saturating_sub(demand);
                 if let Some(user_cap) = input.user_cap {
-                    // `user_cap` is already the effective cap (`raw_cap - own_untracked`);
-                    // pass `others = 0` so `own_untracked` is never double-counted.
-                    let cap_safe = policy.safe_occupancy(
-                        user_cap.min(input.total),
-                        0,
-                        user_cap,
-                        fixed_reserve.min(user_cap / 4),
-                    );
+                    // `user_cap` is already the effective cap (`raw_cap - own_untracked`).
+                    let cap_safe =
+                        discrete_user_cap_safe(policy, user_cap, fixed_reserve, input.unit);
                     live = live.min(cap_safe.saturating_sub(used_and_demand));
                 }
                 apply_cap(live)
@@ -1297,6 +1259,7 @@ mod tests {
 
     fn base_input(total: u64, budget: u64, immediate_budget: u64) -> StoreHeadroomInput {
         StoreHeadroomInput {
+            mode: FitMode::Live,
             total,
             capacity: total,
             budget,
@@ -1468,8 +1431,6 @@ mod tests {
             cap: None,
             user_cap: None,
             discrete_live: None,
-            total: 128 * GIB,
-            others: 68 * GIB,
         };
         let expected_base = 20 * GIB - cache_reserve - 64 * MIB - 128 * MIB - 256 * MIB - 512 * MIB;
         assert_eq!(policy.live_incremental_headroom(base_live), expected_base);
@@ -1550,11 +1511,12 @@ mod tests {
     }
 
     #[test]
-    fn discrete_policies_match_fixed_wddm_and_ttm_formulas() {
+    fn discrete_policies_match_fixed_and_wddm_formulas() {
         let total = 16 * GIB;
         let others = 2 * GIB;
         let budget = total - others;
         let input = StoreHeadroomInput {
+            mode: FitMode::Live,
             total,
             capacity: total,
             budget,
@@ -1589,32 +1551,49 @@ mod tests {
             max_allocation_bytes: total,
         }
         .compute(input);
-        assert_eq!(
-            wddm.elastic_bank_budget,
-            budget - wddm_local_cache_reserve(budget)
-        );
-
-        let ttm = StoreReservePolicy {
-            kind: StoreReserveKind::Discrete {
-                policy: DiscreteCacheReservePolicy::TtmSpill,
-                fixed_reserve: 0,
-            },
-            max_allocation_bytes: total,
-        }
-        .compute(input);
-        assert_eq!(
-            ttm.elastic_bank_budget,
-            discrete_device_safe_occupancy(total, others, budget)
-        );
+        let expected_wddm_safe = budget - wddm_local_cache_reserve(budget);
+        assert_eq!(wddm.resident_budget, expected_wddm_safe);
+        assert_eq!(wddm.elastic_bank_budget, expected_wddm_safe);
     }
 
     #[test]
-    fn discrete_cuda_elastic_headroom_scales_smoothly_across_vram_tiers() {
-        assert_eq!(discrete_cuda_elastic_headroom(8 * GIB), 256 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom(12 * GIB), 384 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom(16 * GIB), 512 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom(32 * GIB), 512 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom(512 * MIB), 128 * MIB);
+    fn discrete_fixed_elastic_headroom_scales_smoothly_across_vram_tiers() {
+        assert_eq!(discrete_fixed_elastic_headroom(8 * GIB), 256 * MIB);
+        assert_eq!(discrete_fixed_elastic_headroom(12 * GIB), 384 * MIB);
+        assert_eq!(discrete_fixed_elastic_headroom(16 * GIB), 512 * MIB);
+        assert_eq!(discrete_fixed_elastic_headroom(32 * GIB), 512 * MIB);
+        assert_eq!(discrete_fixed_elastic_headroom(512 * MIB), 128 * MIB);
+    }
+
+    /// Issue #1006 regression: non-WDDM Linux discrete Vulkan GPUs (e.g. AMD
+    /// RX 9070 XT 16 GB with ~17.1 GB capacity and ~1.3 GB desktop `others`)
+    /// share `DiscreteCacheReservePolicy::Fixed` (512 MiB bounded headroom)
+    /// with Linux discrete CUDA instead of a 3.07 GiB ramp, keeping
+    /// `safe_occupancy` at ~15.3 GB instead of ~12.7 GB.
+    #[test]
+    fn linux_discrete_vulkan_uses_fixed_512mib_headroom_reclaiming_vram() {
+        let topology = seismic::fixtures::recorded::rtx3090();
+        let vk = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Vulkan && !e.is_wddm())
+            .expect("Linux discrete Vulkan executor");
+        let policy = DiscreteCacheReservePolicy::for_discrete_executor(vk);
+        assert_eq!(policy, DiscreteCacheReservePolicy::Fixed);
+
+        let capacity_16g = 16 * GIB; // 17,179,869,184 B (16 GiB RX 9070 XT)
+        let others = 1_300_000_000u64; // ~1.3 GB desktop compositor
+        let process_budget = capacity_16g - others; // ~15.88 GB
+        let reserve = policy.fixed_elastic_reserve(vk, capacity_16g, 0);
+        assert_eq!(reserve, 512 * MIB);
+        assert_eq!(policy.own_cache_reserve(vk, capacity_16g, 0), 512 * MIB);
+
+        let safe = policy.safe_occupancy(process_budget, reserve);
+        assert_eq!(safe, process_budget - 512 * MIB);
+        assert!(
+            safe > 15_300_000_000,
+            "16 GB Linux discrete Vulkan safe_occupancy ({safe}) must reach ~15.3 GB, not ~12.7 GB"
+        );
     }
 
     /// Issue #986: WDDM `static_pre_cache_capacity` / `static_capacity` must
@@ -1648,14 +1627,84 @@ mod tests {
                 physical_vram,
                 "WDDM static_capacity must preserve physical usable VRAM ({physical_vram})"
             );
-            let h = policy.compute(base_input(physical_vram, physical_vram, physical_vram));
+            let mut stable_input = base_input(physical_vram, physical_vram, physical_vram);
+            stable_input.mode = FitMode::Stable;
+            let h = policy.compute(stable_input);
             assert_eq!(h.resident_budget, physical_vram);
             assert_eq!(
                 h.elastic_bank_budget,
                 physical_vram - wddm_local_cache_reserve(physical_vram),
                 "WddmLocal elastic bank must still reserve wddm_local_cache_reserve"
             );
+            let live_h = policy.compute(base_input(physical_vram, physical_vram, physical_vram));
+            assert_eq!(
+                live_h.resident_budget,
+                physical_vram - wddm_local_cache_reserve(physical_vram),
+                "WddmLocal live resident_budget must enforce wddm_local_cache_reserve"
+            );
+            assert_eq!(live_h.elastic_bank_budget, live_h.resident_budget);
         }
+    }
+
+    #[test]
+    fn wddm_local_live_unifies_resident_and_elastic_without_double_taxing_user_cap() {
+        let total = 16 * GIB;
+        let dxgi_budget = 14 * GIB + 512 * MIB;
+        let phys_safe = dxgi_budget - wddm_local_cache_reserve(dxgi_budget); // 13.5 GiB
+        let unit = 64 * MIB;
+        let policy = StoreReservePolicy {
+            kind: StoreReserveKind::Discrete {
+                policy: DiscreteCacheReservePolicy::WddmLocal,
+                fixed_reserve: 0,
+            },
+            max_allocation_bytes: total,
+        };
+
+        // 1. Live without user_cap: both resident and elastic share `phys_safe`.
+        let mut live_input = base_input(total, dxgi_budget, dxgi_budget);
+        live_input.unit = unit;
+        let uncapped = policy.compute(live_input);
+        assert_eq!(uncapped.resident_budget, phys_safe);
+        assert_eq!(uncapped.elastic_bank_budget, phys_safe);
+        assert_eq!(uncapped.elastic_bank_hold_ceiling, phys_safe);
+
+        // 2. Live with tight `user_cap` (10 GiB < phys_safe = 13.5 GiB):
+        //    `resident_budget` is bounded directly by `cap`, and `elastic_bank_budget`
+        //    subtracts only `unit` (64 MiB), NEVER a second full 1 GiB reserve.
+        let tight_cap = 10 * GIB;
+        live_input.user_cap = Some(tight_cap);
+        let tight = policy.compute(live_input);
+        assert_eq!(tight.resident_budget, tight_cap);
+        assert_eq!(tight.elastic_bank_budget, tight_cap - unit);
+        assert_eq!(tight.elastic_bank_hold_ceiling, tight_cap - unit);
+
+        // 3. Live with loose `user_cap` (14 GiB > phys_safe = 13.5 GiB):
+        //    `phys_safe` still governs both resident and elastic budgets.
+        live_input.user_cap = Some(14 * GIB);
+        let loose = policy.compute(live_input);
+        assert_eq!(loose.resident_budget, phys_safe);
+        assert_eq!(loose.elastic_bank_budget, phys_safe);
+
+        // 4. `live_incremental_headroom` matches `compute` under tight `user_cap`
+        //    without deducting a second full 1 GiB reserve from `user_cap`.
+        let live_room = policy.live_incremental_headroom(LiveIncrementalInput {
+            immediate_supply: 0,
+            pressure: None,
+            allow_pressure_veto: false,
+            unit,
+            rise: 0,
+            allocated: 8 * GIB,
+            credited: 0,
+            competing_unbacked: 0,
+            extra_demand: 0,
+            newly_evicted: 0,
+            wired_room: None,
+            grant: None,
+            cap: None,
+            user_cap: Some(tight_cap),
+            discrete_live: Some((dxgi_budget, dxgi_budget - 8 * GIB)),
+        });
+        assert_eq!(live_room, (tight_cap - unit) - 8 * GIB);
     }
 
     /// Setting a discrete `--vram-max` user cap below physical VRAM (e.g.
@@ -1667,10 +1716,11 @@ mod tests {
         let total = 24 * GIB;
         let others = 400 * MIB;
         let budget = total - others;
-        let fixed_reserve = discrete_cuda_elastic_headroom(total);
+        let fixed_reserve = discrete_fixed_elastic_headroom(total);
 
         for cap in [12 * GIB, 8 * GIB] {
             let input = StoreHeadroomInput {
+                mode: FitMode::Live,
                 total,
                 capacity: cap,
                 budget,
@@ -1803,8 +1853,6 @@ mod tests {
             cap: None,
             user_cap: Some(16 * GIB),
             discrete_live: None,
-            total: 32 * GIB,
-            others: 10 * GIB,
         };
         assert_eq!(policy_32g.live_incremental_headroom(live_at_edge), 0);
 

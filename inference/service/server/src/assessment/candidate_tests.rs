@@ -8824,3 +8824,81 @@ async fn foreground_load_guard_pauses_background_scheduler_while_preparation_sch
         .expect("queued IdleDrip did not wake after ForegroundLoadGuard dropped")
         .expect("queued_drip join");
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn projector_acquisition_returns_none_when_projector_is_already_attached() {
+    use magnitude_service_contracts::models::{
+        AddedModel, HuggingFaceArtifactSelector, LocalModelPart,
+    };
+    use magnitude_service_models::ModelAcquisition as _;
+
+    let cache = tempfile::tempdir().expect("Hugging Face cache");
+    let repository_root = cache.path().join("models--community--Llama-Finetune-GGUF");
+    let snapshot = repository_root.join("snapshots").join(commit('c'));
+    std::fs::create_dir_all(&snapshot).unwrap();
+    for (name, gguf) in [
+        ("llama-Q8_0.gguf", llama(7, Encoding::Q8_0)),
+        ("mmproj-F16.gguf", projector()),
+    ] {
+        let blob = repository_root
+            .join("blobs")
+            .join(StubFile::new(name, &gguf).sha256());
+        write_sparse(&blob, &gguf);
+        std::os::unix::fs::symlink(&blob, snapshot.join(name)).unwrap();
+    }
+    std::fs::create_dir_all(repository_root.join("refs")).unwrap();
+    std::fs::write(repository_root.join("refs/main"), commit('c')).unwrap();
+
+    let added = AddedModel {
+        repository: HuggingFaceRepositoryId::new(COMMUNITY.to_owned()).unwrap(),
+        path: HuggingFaceArtifactSelector::new("llama-Q8_0.gguf".to_owned()).unwrap(),
+        revision: commit('c'),
+        projector: Some("mmproj-F16.gguf".to_owned()),
+    };
+    let model_id = added.model_id();
+    let fixture = live_fixture_reaching(
+        LocalModelsConfiguration {
+            added: vec![added],
+            ..location(
+                magnitude_service_contracts::models::ModelRootKind::HuggingFaceCache,
+                cache.path(),
+            )
+        },
+        false,
+        cpu_environment(),
+        LiveHub {
+            snapshots_read: vec![(COMMUNITY, commit('c'))],
+            reachable: false,
+            ..LiveHub::default()
+        },
+    )
+    .await;
+
+    let listed = fixture.local.list_local().await.expect("list local");
+    let local = listed
+        .models
+        .iter()
+        .find(|model| model.model_id == model_id)
+        .expect("installed added model");
+    assert!(
+        local
+            .projector
+            .as_ref()
+            .is_some_and(|p| p.path.ends_with("mmproj-F16.gguf")),
+        "projector must already be attached: {:?}",
+        local.projector
+    );
+
+    // Asking to acquire LocalModelPart::Projector again must be an idempotent no-op without
+    // touching the unreachable Hub.
+    let bundle = fixture
+        ._candidates
+        .bundle(model_id, Some(LocalModelPart::Projector))
+        .await
+        .expect("idempotent projector acquisition");
+    assert!(
+        bundle.is_none(),
+        "already-attached projector must return Ok(None), got {bundle:?}"
+    );
+}
