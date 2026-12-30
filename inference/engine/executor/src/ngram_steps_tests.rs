@@ -3718,6 +3718,27 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
             }
             assert!(!served.growth_waits(BankTier::Bank).unwrap());
             assert!(!served.growth_waits(BankTier::Host).unwrap());
+
+            let ceiling = bank.plan().ceiling;
+            assert_eq!(
+                served.grow(&tier_ledgers, crate::BankHolding::Experts, ceiling, crate::domain::GrowthMode::Serving, wake()).unwrap(),
+                crate::domain::BankStep::Begun(BankTier::Bank),
+            );
+            while served.advance(wake()).unwrap().is_none() {
+                assert!(std::time::Instant::now() < deadline, "Bank growth should settle promptly");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(bank.slots(), ceiling);
+            let evicted_into = bank.plan().host_saturation_at(floor).min(8);
+            assert!(bank.host_slots() < evicted_into);
+            let measuring = served.hold_traffic();
+            assert_eq!(
+                served.shrink(crate::BankHolding::Experts, floor, &mut || Ok(()), wake()).unwrap(),
+                crate::domain::BankStep::Begun(BankTier::Bank),
+            );
+            drop(measuring);
+            assert_eq!(bank.host_slots(), evicted_into, "the host tier takes the evicted experts before the bank shrinks");
+            assert!(served.advance(wake()).unwrap().is_some());
         }
     }
 

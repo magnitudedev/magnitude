@@ -870,7 +870,7 @@ fn whole_bank_with_a_whole_host_tier_yields_slots_before_the_prefill_floor() {
         assert_eq!(domain.fitting_prefill_rows(512), floor_rows, "{backend:?}");
         assert!(domain.protects_whole_bank(&prefill), "{backend:?}");
 
-        crate::domain::fixtures::fake_bank(&domain).set_host_whole(true);
+        crate::domain::fixtures::fake_bank(&domain).set_host_covers_floor(true);
         assert_eq!(domain.fitting_prefill_rows(512), 512, "{backend:?}");
         assert!(!domain.protects_whole_bank(&prefill), "{backend:?}");
         domain.open_group(&mut bindings, &prefill).unwrap();

@@ -56,9 +56,9 @@ impl BankShape {
 
     /// The shape of a host tier of at most `ceiling` host slots, growing by
     /// `block_bytes`: the slots useful for the experts the device bank
-    /// lacks now, `lacked`, and no fewer than its plan's, `planned`. A
-    /// device bank whole past its own plan gives those slots back to the
-    /// next requests, whose misses the tier serves.
+    /// lacked at its fewest slots, `lacked`, and no fewer than its plan's,
+    /// `planned`. A device bank grown back gives those slots to the next
+    /// requests again, whose misses the tier serves.
     pub fn host(block_bytes: u64, ceiling: u64, lacked: u64, planned: u64) -> Self {
         Self::new(block_bytes, 0, ceiling, lacked.max(planned))
     }

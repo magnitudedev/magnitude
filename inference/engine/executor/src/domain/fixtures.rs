@@ -2021,7 +2021,7 @@ pub struct FakeBank {
     /// Whether this fake bank reports `all_whole_published() == true`
     /// (`RunStage::Resident` whole-bank state).
     all_whole: std::sync::atomic::AtomicBool,
-    host_whole: std::sync::atomic::AtomicBool,
+    host_covers_floor: std::sync::atomic::AtomicBool,
     /// Test-controlled `structural_regime_epoch()` value.
     structural_epoch: std::sync::atomic::AtomicU64,
     /// Test-controlled `host_tier_regime_epoch()` value.
@@ -2194,7 +2194,7 @@ impl FakeBank {
             closed: std::sync::Mutex::new(Vec::new()),
             on_closed: None,
             all_whole: std::sync::atomic::AtomicBool::new(false),
-            host_whole: std::sync::atomic::AtomicBool::new(false),
+            host_covers_floor: std::sync::atomic::AtomicBool::new(false),
             structural_epoch: std::sync::atomic::AtomicU64::new(0),
             host_tier_epoch: std::sync::atomic::AtomicU64::new(0),
             streamed_shape: None,
@@ -2220,8 +2220,8 @@ impl FakeBank {
         self.all_whole.store(whole, std::sync::atomic::Ordering::Release);
     }
 
-    pub fn set_host_whole(&self, whole: bool) {
-        self.host_whole.store(whole, std::sync::atomic::Ordering::Release);
+    pub fn set_host_covers_floor(&self, covers: bool) {
+        self.host_covers_floor.store(covers, std::sync::atomic::Ordering::Release);
     }
 
     /// Set the `structural_regime_epoch()` reported by this fake bank.
@@ -2411,8 +2411,8 @@ impl ElasticBank for FakeBank {
         self.all_whole.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn host_holds_whole(&self) -> bool {
-        self.host_whole.load(std::sync::atomic::Ordering::Acquire)
+    fn host_covers_floor(&self) -> bool {
+        self.host_covers_floor.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn structural_regime_epoch(&self) -> u64 {

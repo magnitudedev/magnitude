@@ -667,6 +667,7 @@ impl ExpertBank {
             lines,
             scratch_tables,
             commitment: Mutex::new(Commitment::new(slots)),
+            least_slots: std::sync::atomic::AtomicU64::new(plan.slots),
             last_resize: Mutex::new(None),
             resize_thread: StorageThread::start("expert-bank-resize")?,
             rises: Arc::new(Mutex::new(())),

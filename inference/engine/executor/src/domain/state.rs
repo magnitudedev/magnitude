@@ -1622,7 +1622,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let floor_rows = magnitude_kernels::constants::VERIFY_ROWS as usize;
         rows > floor_rows
             && self.whole_bank_resident()
-            && self.family.expert_bank().is_some_and(|bank| bank.host_holds_whole())
+            && self.family.expert_bank().is_some_and(|bank| bank.host_covers_floor())
             && self.prefill_rows_beside(rows, true) <= floor_rows
     }
 

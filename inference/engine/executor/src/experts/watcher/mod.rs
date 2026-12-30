@@ -434,6 +434,11 @@ impl Shared {
         }
     }
 
+    pub(in crate::experts) fn backing_slot_held(&self) -> BackingSlot<'_> {
+        self.backing.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        BackingSlot(self)
+    }
+
     /// Begin backing a growth's slot, once the hold allows it: while the
     /// load's traffic is held and no step runs, the growth waits between
     /// its slots, until the hold ends, a step begins (serving never waits

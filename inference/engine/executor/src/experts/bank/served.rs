@@ -395,8 +395,8 @@ impl ElasticBank for ServedBank {
         self.bank.all_whole_published()
     }
 
-    fn host_holds_whole(&self) -> bool {
-        self.bank.host_slots() >= self.bank.plan.max_slots()
+    fn host_covers_floor(&self) -> bool {
+        self.bank.plan.host_admitted >= self.bank.counts.host_saturation_at(self.bank.counts.floor())
     }
 
     #[cfg(test)]
