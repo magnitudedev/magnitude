@@ -1338,7 +1338,6 @@ fn a_tier_keeps_the_copy_of_what_a_lent_record_holds() {
         directory.settle_coverage();
         directory.group_tier_settled(0)
     };
-    let retire = |directory: &mut Directory, progress| directory.retire(progress, |_, _| crate::experts::watcher::low_word(1), |_| Ending::Ended, &steps);
     assert!(!covered(&mut directory), "a lease unmaps what only a lent record keeps");
     let prompt = steps.begin_group(1, None);
     directory.lease_bank_records(0, crate::experts::watcher::ScratchGroup::at(prompt, 1), &[true; 2]);
@@ -1348,7 +1347,7 @@ fn a_tier_keeps_the_copy_of_what_a_lent_record_holds() {
         directory.written_back(0, record, true, &steps);
     }
     assert!(covered(&mut directory));
-    retire(&mut directory, at(prompt, 0));
+    assert!(directory.drain(at(prompt, 0), &steps));
     directory.lease_bank_records(0, crate::experts::watcher::ScratchGroup::at(prompt, 1), &[true; 2]);
     assert!(directory.leased(0));
     steps.end_played(prompt);
@@ -1366,7 +1365,7 @@ fn a_tier_keeps_the_copy_of_what_a_lent_record_holds() {
     directory.copy(promotion.group, promotion.record, tier, 0);
     steps.end_played(ended);
     directory.promoted(vec![(promotion.group, promotion.record)], at(ended, 0), &steps);
-    retire(&mut directory, past(ended));
+    directory.retire(past(ended), |_, _| crate::experts::watcher::low_word(1), |_| Ending::Ended, &steps);
     assert_eq!((directory.held_count(0), directory.alone(0), directory.host(0).banked_count()), (7, 1, 0), "the copy stays, held by the bank too");
     assert!(covered(&mut directory));
     let prompt = steps.begin_group(1, None);
