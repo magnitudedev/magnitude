@@ -434,7 +434,11 @@ impl Session {
             .validated(&self.loaded.definition)
             .map_err(|error| invalid(error.to_string()))?;
         let limit = self.loaded.definition.decoder.context_limit;
-        let required = input.tokens().len() as u64;
+        let required = (input.tokens().len() as u64).saturating_add(
+            mongrel_kv
+                .as_ref()
+                .map_or(0, |payload| u64::from(payload.n_tokens)),
+        );
         if required >= limit {
             return Err(RequestError::ContextLengthExceeded { required, limit });
         }

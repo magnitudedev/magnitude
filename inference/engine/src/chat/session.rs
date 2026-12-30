@@ -132,7 +132,13 @@ async fn run(
         forced_quantum: 0,
         method: ready.model.method.policy(),
     };
-    let prompt_tokens = input.tokens().len();
+    let prompt_tokens = input.tokens().len().saturating_add(
+        request
+            .controls
+            .mongrel_kv
+            .as_ref()
+            .map_or(0, |payload| payload.n_tokens as usize),
+    );
     let prepared = generation_options(
         &chat,
         prompt_tokens,

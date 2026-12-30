@@ -40,12 +40,36 @@ fn conformance_dir() -> PathBuf {
         }
     }
     let rel = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../mongrelkv/conformance");
-    assert!(
-        rel.join("vectors.json").is_file(),
-        "MongrelKV conformance suite not found at {} (set MONGRELKV_CONFORMANCE_DIR)",
+    if rel.join("vectors.json").is_file() {
+        return std::fs::canonicalize(rel).expect("canonicalize conformance dir");
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    if let Some(home) = cargo_home {
+        let checkouts = home.join("git/checkouts");
+        if let Ok(repos) = std::fs::read_dir(&checkouts) {
+            for repo in repos.flatten() {
+                let name = repo.file_name();
+                if !name.to_string_lossy().starts_with("mongrelkv-") {
+                    continue;
+                }
+                if let Ok(revs) = std::fs::read_dir(repo.path()) {
+                    for rev in revs.flatten() {
+                        let cand = rev.path().join("conformance");
+                        if cand.join("vectors.json").is_file() {
+                            return std::fs::canonicalize(cand)
+                                .expect("canonicalize cargo checkout conformance dir");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    panic!(
+        "MongrelKV conformance suite not found at {} or Cargo git checkouts (set MONGRELKV_CONFORMANCE_DIR)",
         rel.display()
     );
-    std::fs::canonicalize(rel).expect("canonicalize conformance dir")
 }
 
 fn load_vectors(dir: &Path) -> Value {

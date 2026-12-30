@@ -4832,15 +4832,46 @@ mod issue_520_qwen_vision_http {
 
     #[tokio::test]
     async fn mongrel_kv_http_api_security_isolation_and_http_400_fail_closed() {
-        let conformance = std::fs::canonicalize(
-            std::env::var_os("MONGRELKV_CONFORMANCE_DIR")
+        let conformance = (|| {
+            if let Some(env_dir) = std::env::var_os("MONGRELKV_CONFORMANCE_DIR") {
+                let p = std::path::PathBuf::from(env_dir);
+                if p.join("vectors.json").is_file() {
+                    return std::fs::canonicalize(p).expect("canonicalize MONGRELKV_CONFORMANCE_DIR");
+                }
+            }
+            let rel = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../mongrelkv/conformance");
+            if rel.join("vectors.json").is_file() {
+                return std::fs::canonicalize(rel).expect("canonicalize conformance dir");
+            }
+            let cargo_home = std::env::var_os("CARGO_HOME")
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../../../mongrelkv/conformance")
-                }),
-        )
-        .expect("canonicalize conformance dir");
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cargo"))
+                });
+            if let Some(home) = cargo_home {
+                if let Ok(repos) = std::fs::read_dir(home.join("git/checkouts")) {
+                    for repo in repos.flatten() {
+                        if !repo.file_name().to_string_lossy().starts_with("mongrelkv-") {
+                            continue;
+                        }
+                        if let Ok(revs) = std::fs::read_dir(repo.path()) {
+                            for rev in revs.flatten() {
+                                let cand = rev.path().join("conformance");
+                                if cand.join("vectors.json").is_file() {
+                                    return std::fs::canonicalize(cand)
+                                        .expect("canonicalize cargo checkout conformance dir");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            panic!(
+                "MongrelKV conformance fixtures missing at {} and Cargo git checkouts (set MONGRELKV_CONFORMANCE_DIR)",
+                rel.display()
+            );
+        })();
         assert!(
             conformance.join("positive/mkkv_v2_mixed_l23q8_restq4.mkkv").is_file(),
             "MongrelKV conformance fixtures missing at {}",

@@ -246,7 +246,7 @@ fn closes_prompt(round: &Round, operations: &[Operation]) -> bool {
         .members
         .get(request)
         .unwrap_or_else(|| panic!("a primed prefill of request {request:?} is not a member of its round"));
-    position + tokens.len() == member.state.generation().prompt().len()
+    position + tokens.len() == member.state.generation().prompt_end()
 }
 
 /// The selection bound `operations` spend: every selected target row, and one
@@ -571,6 +571,9 @@ struct Record {
     /// Optional verified MongrelKV binary page injection payload hydrated atomically
     /// when the request opens residency.
     mongrel_kv: Option<magnitude_state::mongrelkv::VerifiedMongrelKvPayload>,
+    /// Whether `pos_offset > 0` MongrelKV requests may reuse a warmed system-prompt prefix
+    /// (false when caller explicitly requested `PromptCache::Disabled`).
+    allow_mongrel_prefix_reuse: bool,
     /// The host's stream and its publication state; `None` once the host
     /// released the request or its terminal outcome was delivered.
     publication: Option<ActivePublication>,
@@ -2182,6 +2185,7 @@ impl<F: ProgramFamily> Service<F> {
                 "only a fresh generation can be admitted".into(),
             ));
         }
+        let allow_mongrel_prefix_reuse = !matches!(retention, PrefixRetention::Transient);
         let (reuse, mut cache_points, user_branch) = if mongrel_kv.is_some() {
             // Hydrated MongrelKV sequences shift logical positions by `n_tokens`,
             // which cannot be indexed by unshifted `PrefixPath` retention without
@@ -2283,6 +2287,7 @@ impl<F: ProgramFamily> Service<F> {
                     preemption_debt: 0,
                     prefix,
                     mongrel_kv,
+                    allow_mongrel_prefix_reuse,
                     publication: Some(ActivePublication::new(sender, output_capacity)),
                     retirement: receiver.retirement(),
                 },
@@ -3929,11 +3934,12 @@ impl<F: ProgramFamily> Service<F> {
         // (`ExecutorDomain::open_state`), so no prompt row waits on memory.
         // Later rows are reserved ahead at its steps' boundaries
         // (`ExecutorDomain::provision`).
+        let already_shifted = generation.prompt_end().saturating_sub(generation.prompt().len()) as u64;
         let rows = (generation.resume_bound() as u64).saturating_add(
             record
                 .mongrel_kv
                 .as_ref()
-                .map_or(0, |payload| u64::from(payload.n_tokens)),
+                .map_or(0, |payload| u64::from(payload.n_tokens).saturating_sub(already_shifted)),
         );
         // Short of memory, it is relieved as any claim is ([`relieve`]),
         // taking cache alone, its prefix looked up afresh at each try, as an
@@ -3950,6 +3956,7 @@ impl<F: ProgramFamily> Service<F> {
             pinned: std::rc::Rc::clone(&self.pinned_prefixes),
         };
         let mongrel_kv = record.mongrel_kv.clone();
+        let allow_mongrel_prefix_reuse = record.allow_mongrel_prefix_reuse;
         let open = |this: &mut Self, bindings: &mut StateBindings| {
                 let Some(unchained) = this.domain.unchained(bindings) else {
                     this.pinned_prefixes.borrow_mut().opening = None;
@@ -3981,7 +3988,7 @@ impl<F: ProgramFamily> Service<F> {
                 let mut inject_payload: Option<&magnitude_state::mongrelkv::VerifiedMongrelKvPayload> =
                     None;
                 if let Some(ref payload) = mongrel_kv {
-                    if payload.pos_offset > 0 {
+                    if payload.pos_offset > 0 && allow_mongrel_prefix_reuse {
                         let std_path = PrefixPath::new(
                             None,
                             generation.prompt(),
@@ -12214,6 +12221,7 @@ mod front_rows_tests {
             waiting_since: 0, solo_memory_wait_since: None, service_ns: 0, clock: RequestClock::Waiting, error: None, preemption_debt: 0,
             prefix: None,
             mongrel_kv: None,
+            allow_mongrel_prefix_reuse: false,
             retirement: PublicationQueue::bounded(1, |_| {}).unwrap().1.retirement(),
             publication: None,
         }

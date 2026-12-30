@@ -127,11 +127,6 @@ fn parse() -> Result<Options, String> {
     let mut tuning = TuningSettings::STANDARD;
     let mut tuning_trace = None;
     let mut mongrel_kv = magnitude_engine::mongrelkv::MongrelKvConfig::disabled();
-    if let Ok(key) = std::env::var("MAGNITUDE_MONGREL_KV_HMAC_KEY") {
-        if !key.is_empty() {
-            mongrel_kv.security_policy.manifest_hmac_key = Some(key.into_bytes());
-        }
-    }
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -253,6 +248,13 @@ fn parse() -> Result<Options, String> {
     };
     if context_tokens == Some(0) || output_capacity == 0 || prefill_tokens == Some(0) {
         return Err("context, output capacity, and prefill tokens must be positive".into());
+    }
+    if mongrel_kv.security_policy.manifest_hmac_key.is_none() {
+        if let Ok(key) = std::env::var("MAGNITUDE_MONGREL_KV_HMAC_KEY") {
+            if !key.is_empty() {
+                mongrel_kv.security_policy.manifest_hmac_key = Some(key.into_bytes());
+            }
+        }
     }
     mongrel_kv
         .validate_startup_policy()

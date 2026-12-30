@@ -2106,8 +2106,7 @@ impl Generation {
             finish = Some(FinishReason::Length);
         }
         let accepted_position = self
-            .prompt
-            .len()
+            .prompt_end()
             .checked_add(generated.len())
             .ok_or("accepted position exhausted")?
             .max(resident_position);
@@ -2295,7 +2294,9 @@ impl Generation {
             ));
         }
         self.hydrated_shift = hydrated_shift;
-        self.method = self.method_factory.create(None)?;
+        if !self.degrade_to_plain() {
+            self.method = self.method_factory.create(None)?;
+        }
         if hydrated_end > self.reconciliation_target {
             self.reconciliation_target = hydrated_end;
             self.accepted_position = self.accepted_position.max(hydrated_end);
@@ -3458,5 +3459,82 @@ mod seal_front_pass_real_pricing_tests {
             "chunk ending at planned prefix stop 1024 must demand features to fill 128-token window"
         );
         assert!(prime.is_some());
+    }
+
+    #[test]
+    fn resume_hydrated_disables_drafting_and_preserves_shifted_accepted_position() {
+        use crate::DFlash;
+        use magnitude_executor::{FeatureReader, FeatureRows, Sampling, Shaping};
+
+        struct DummyReader;
+        impl FeatureReader for DummyReader {
+            fn read(
+                &mut self,
+                span: &magnitude_executor::FeatureSpan,
+            ) -> Result<FeatureRows, String> {
+                FeatureRows::new(Arc::from(vec![0u8; span.count * 4]), span.count)
+                    .map_err(|error| error.to_string())
+            }
+        }
+
+        let prompt: Vec<TokenId> = (1..=16).map(TokenId).collect();
+        let options = Options {
+            max_tokens: 16,
+            output_capacity: 16,
+            context_limit: 128,
+            vocabulary: 4096,
+            stop_tokens: BTreeSet::new(),
+            suppressed_tokens: BTreeSet::new(),
+            sampling: Sampling::Greedy,
+            shaping: Shaping {
+                temperature: 0.0,
+                ..Shaping::default()
+            },
+            seed: 0,
+            forced_quantum: 0,
+            method: MethodChoice::DFlash { proposals: 3 },
+            end_of_generation: EndOfGeneration::default(),
+            reasoning_budget: None,
+        };
+        let method = Arc::new(
+            DFlash::new("dspark-hydrated-test", 3)
+                .unwrap()
+                .with_history_window(128),
+        );
+        let mut generation = Generation::new_with_method(
+            prompt,
+            InputLayout::new(16, Vec::new()).unwrap(),
+            options,
+            None,
+            method,
+        )
+        .unwrap();
+        assert_ne!(generation.method_choice(), MethodChoice::Plain);
+
+        // Hydrate 32 binary prefix tokens at pos_offset=0 ahead of the 16-token suffix (`prompt_end == 48`).
+        generation.resume_hydrated(32, 32).unwrap();
+        assert_eq!(generation.method_choice(), MethodChoice::Plain);
+        assert_eq!(generation.prompt_end(), 48);
+        assert_eq!(generation.resident_position(), 32);
+
+        let Ok(RoundStart::Target(started)) =
+            generation.start_round(RequestId(7), 64, FrontGrant::Plain)
+        else {
+            panic!("expected plain prefill round for hydrated continuation suffix");
+        };
+        assert!(started.round_forward().prime.is_none());
+        let tr = started
+            .prepare_round_transition(
+                RequestId(7),
+                &[TokenId(99)],
+                Vec::new(),
+                None,
+                &mut DummyReader,
+            )
+            .unwrap();
+        let (generation, _) = started.commit(tr);
+        assert_eq!(generation.resident_position(), 48);
+        assert_eq!(generation.causal_progress().accepted_position, 49);
+        assert!(generation.pending_reconciliation().is_some());
     }
 }
