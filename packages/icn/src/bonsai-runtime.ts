@@ -3,6 +3,7 @@
  * This adapter uses the pinned MIT-licensed llama.cpp runtime without changing weights.
  */
 import { spawn, type ChildProcess } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import { createWriteStream, existsSync, readFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { dirname, join } from "node:path"
@@ -44,6 +45,7 @@ export class BonsaiRuntime {
   private idle?: ReturnType<typeof setTimeout>
   private users = 0
   private readonly nativeOrigin: string
+  private readonly runtimeKey = randomBytes(32).toString("hex")
   private readonly onExit = () => { this.child?.kill() }
 
   constructor(
@@ -113,7 +115,7 @@ export class BonsaiRuntime {
       })
     })
     const args = ["--model", model.model, "--alias", modelId, "--host", "127.0.0.1", "--port", String(port),
-      "--ctx-size", String(model.context), "--parallel", "1", "--n-gpu-layers", "99", "--flash-attn", "on",
+      "--api-key", this.runtimeKey, "--ctx-size", String(model.context), "--parallel", "1", "--n-gpu-layers", "99", "--flash-attn", "on",
       "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--jinja", "--no-webui", "--reasoning-format", "deepseek",
       "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.05"]
     if (model.projector && existsSync(model.projector)) args.push("--mmproj", model.projector)
@@ -131,7 +133,7 @@ export class BonsaiRuntime {
         if (launchError) throw launchError
         if (this.child !== child || child.exitCode !== null || child.signalCode !== null) throw new Error(`Bonsai runtime exited; see ${this.logFile}`)
         try {
-          const health = await this.send(`${origin}/health`, { signal: AbortSignal.timeout(1000) })
+          const health = await this.send(`${origin}/health`, { headers: { authorization: `Bearer ${this.runtimeKey}` }, signal: AbortSignal.timeout(1000) })
           if (health.ok) { this.origin = origin; this.modelId = modelId; return origin }
         } catch { /* Runtime has not bound its port yet. */ }
         await pause(250)
@@ -182,7 +184,7 @@ export class BonsaiRuntime {
       request.signal.throwIfAborted()
       const started = performance.now()
       const response = await this.send(`${origin}/v1/chat/completions`, {
-        method: "POST", headers: { "content-type": "application/json" },
+        method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${this.runtimeKey}` },
         body: JSON.stringify(prepareBonsaiRequest(body)), signal: request.signal,
       })
       if (!response.body) { this.released(); return response }
