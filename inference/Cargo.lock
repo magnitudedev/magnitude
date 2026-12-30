@@ -2981,7 +2981,8 @@ dependencies = [
 
 [[package]]
 name = "mongrelkv"
-version = "0.1.0"
+version = "1.0.0"
+source = "git+https://github.com/visorcraft/MongrelKV?tag=v1.0.0#32055651dee1cbd1549d876656e5ef5a449c1d42"
 dependencies = [
  "crc32fast",
  "libc",
