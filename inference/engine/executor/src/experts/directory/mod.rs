@@ -524,6 +524,9 @@ pub(super) struct Directory {
     /// measured: no write-back is asked before.
     write_backs: Vec<Option<WriteBack>>,
     back_link_measured: bool,
+    /// Per group, whether its bank and its host tier kept every expert
+    /// between them ([`Self::group_covered`]) as last settled.
+    covered: Vec<bool>,
     /// Each release's write-back in flight, by its bank record (group,
     /// record): the grant of its tier record's landing, which maps it once
     /// written, and the step that last read its expert, which ranks it in
@@ -1142,6 +1145,7 @@ impl Directory {
             time,
             write_backs: vec![None; layers.len()],
             back_link_measured: false,
+            covered: vec![false; records.len()],
             backs: HashMap::new(),
             seeding: Vec::new(),
         }
@@ -1998,6 +2002,43 @@ impl Directory {
         self.host.iter().all(HostRecords::complete)
     }
 
+    /// Whether no decode miss reads the file: every group's host tier keeps
+    /// every expert of its layers, or keeps between it and the bank every
+    /// one, as last settled ([`Self::settle_coverage`]).
+    pub fn keeps_every_expert(&self) -> bool {
+        self.host.iter().zip(&self.covered).all(|(host, &covered)| covered || host.complete())
+    }
+
+    /// Settle which groups' banks and host tiers keep every expert between
+    /// them, as they are now.
+    pub fn settle_coverage(&mut self) {
+        for group in 0..self.host.len() {
+            self.covered[group] = self.group_covered(group);
+        }
+    }
+
+    /// Whether every step finds every expert of group `group` in the bank or
+    /// in the host tier, whatever a flight moves: each in a record no prompt
+    /// group borrows, or in a bank record that serves it until its copy
+    /// lands in the tier. An expert only a lent record keeps is lost to the
+    /// steps between the lease and its copy.
+    fn group_covered(&self, group: usize) -> bool {
+        if !self.group_keeps_exits(group) {
+            return false;
+        }
+        let (bank, host) = (&self.bank, &self.host[group]);
+        let serving_out = bank.serving_out(group).collect::<BTreeSet<_>>();
+        self.homes[group].iter().all(|&(_, layer)| {
+            (0..bank.experts(layer)).all(|expert| {
+                let staged = (layer, expert);
+                bank.held(layer, expert).is_some_and(|record| !bank.lends(group, record))
+                    || host.keeps_unlent(staged)
+                    || serving_out.contains(&staged)
+                    || !host.owns(staged)
+            })
+        })
+    }
+
     /// Bind the live per-layer `POLICY_WHOLE` flags (`Telemetry::whole_flags`)
     /// so mid-flight victim selection never evicts a published whole layer.
     pub fn bind_whole_layers(&mut self, whole: Arc<[AtomicBool]>) {
@@ -2017,10 +2058,11 @@ impl Directory {
     }
 
     /// Whether group `group`'s host tier keeps every expert of its layers
-    /// where no flight takes it ([`HostRecords::settled`]); false where the
-    /// bank has no tier.
+    /// where no flight takes it ([`HostRecords::settled`]), or every one the
+    /// bank does not ([`Self::settle_coverage`]); false where the bank has no
+    /// tier.
     pub fn group_tier_settled(&self, group: usize) -> bool {
-        self.host[group].settled()
+        self.covered[group] || self.host[group].settled()
     }
 
     /// Restrict every group's host tier to static EP-owned expert ranges
@@ -3094,18 +3136,30 @@ impl Directory {
             true => steps.unbegun(|at| at.next()),
             false => self.bank.map_from(layer, expert),
         });
-        match until.filter(|&until| !steps.served(0, until, self.last_visits[layer], progress)) {
+        match until.filter(|&until| self.lent_holds(staged) || !steps.served(0, until, self.last_visits[layer], progress)) {
             Some(until) => self.tier(layer).copied(staged, until),
             None => self.tier(layer).banked(staged),
         }
     }
 
+    /// Whether the bank holds `staged` in a record a prompt group borrows,
+    /// whose lease unmaps it: a tier that takes what the bank gives up keeps
+    /// its copy, so the lease neither waits for one nor leaves a step
+    /// without the expert.
+    fn lent_holds(&self, (layer, expert): Staged) -> bool {
+        let group = self.bank.group(layer);
+        self.bank.held(layer, expert).is_some_and(|record| self.bank.lends(group, record))
+    }
+
     fn settle_copies(&mut self, progress: Point, steps: &Steps) {
-        let last_visits = &self.last_visits;
-        for host in &mut self.host {
-            let settled = host.copies().filter(|&((layer, _), until)| steps.served(0, until, last_visits[layer], progress)).collect::<Vec<_>>();
+        for group in 0..self.host.len() {
+            let keeps_exits = self.group_keeps_exits(group);
+            let settled = self.host[group]
+                .copies()
+                .filter(|&(staged @ (layer, _), until)| steps.served(0, until, self.last_visits[layer], progress) && !(keeps_exits && self.lent_holds(staged)))
+                .collect::<Vec<_>>();
             for (staged, _) in settled {
-                host.banked(staged);
+                self.host[group].banked(staged);
             }
         }
     }

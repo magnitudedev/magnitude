@@ -717,7 +717,7 @@ impl HostRecords {
     /// Whether `staged` is owned by this rank's host tier (always `true` when
     /// unsharded).
     #[inline]
-    fn owns(&self, staged: Staged) -> bool {
+    pub fn owns(&self, staged: Staged) -> bool {
         self.unowned.is_empty() || !self.unowned.contains(&staged)
     }
 
@@ -1025,6 +1025,11 @@ impl HostRecords {
     /// The record keeping `staged` whole, if one does.
     pub fn kept_record(&self, staged: Staged) -> Option<u32> {
         self.kept.get(&staged).copied()
+    }
+
+    /// Whether a record no prompt group borrows keeps `staged` whole.
+    pub fn keeps_unlent(&self, staged: Staged) -> bool {
+        self.kept_record(staged).is_some_and(|record| record >= self.lent)
     }
 
     /// Whether a record keeps `staged` whole, alone or banked.

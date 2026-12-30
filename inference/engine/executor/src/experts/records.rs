@@ -1132,6 +1132,15 @@ impl BankRecords {
         self.set(group, record, Record::Releasing { layer, from, until, back: Some(Back { batch: Some(batch), ..back }) });
     }
 
+    /// The experts group `group`'s releasing records serve every step until
+    /// their write-backs end ([`Self::backed`]).
+    pub fn serving_out(&self, group: usize) -> impl Iterator<Item = Staged> + '_ {
+        self.releasing.iter().filter(move |&&(of, _)| of == group).filter_map(|&(group, record)| match self.groups[group].contents[record] {
+            Record::Releasing { until: ALWAYS, back: Some(back), .. } => Some(back.staged),
+            _ => None,
+        })
+    }
+
     pub fn back(&self, group: usize, BankRecord(record): BankRecord) -> Back {
         match self.groups[group].contents[record as usize] {
             Record::Releasing { back: Some(back), .. } => back,

@@ -1298,6 +1298,84 @@ fn a_shrink_writes_back_what_the_tiers_cover_would_read_again() {
 }
 
 #[test]
+fn a_bank_and_its_tier_keep_every_expert_between_them_while_a_copy_lands() {
+    for keeps in [false, true] {
+        let bank_maps = vec![StampedMap::new(cpu_words(&[8, magnitude_kernels::constants::MAP_WORDS], 0))];
+        let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[8], -1))];
+        let placement = Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] };
+        let mut directory = Directory::new(&[8], &[0], &[8], HostTier { records: vec![6], lent: vec![0], reserve: 1, placement });
+        directory.commit_group_home_experts(0, &std::array::from_fn::<_, 8, _>(|expert| ((0, expert), expert)));
+        directory.set_back_link_measured(keeps);
+        let covered = |directory: &mut Directory| {
+            directory.settle_coverage();
+            (directory.group_tier_settled(0), directory.keeps_every_expert())
+        };
+        assert_eq!(covered(&mut directory), (keeps, keeps), "a bank that drops what it gives up leaves it to the file");
+        if keeps {
+            assert!(!played().unbegun(|at| directory.evict(&[vec![6, 7]], |_, _| None, |_| at.into(), at)));
+            assert_eq!((directory.backs_queued().len(), covered(&mut directory)), (2, (true, true)), "the bank serves both until their copies land");
+            for (_, record, ..) in directory.backs_queued() {
+                directory.back_copy(0, record, 7);
+                directory.written_back(0, record, true, &played());
+            }
+            assert!(played().unbegun(|at| directory.evict(&[vec![6, 7]], |_, _| None, |_| at.into(), at)));
+            assert_eq!((directory.records(), covered(&mut directory)), (vec![6], (true, true)));
+        }
+    }
+}
+
+#[test]
+fn a_tier_keeps_the_copy_of_what_a_lent_record_holds() {
+    let steps = steps();
+    let bank_maps = vec![StampedMap::new(cpu_words(&[8, magnitude_kernels::constants::MAP_WORDS], 0))];
+    let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[8], -1))];
+    let placement = Placement::Tier { bank_maps, tier_maps, lent: (0, 2), stage_slots: vec![0] };
+    let mut directory = Directory::new(&[8], &[0], &[8], HostTier { records: vec![6], lent: vec![0], reserve: 1, placement });
+    directory.commit_group_home_experts(0, &std::array::from_fn::<_, 8, _>(|expert| ((0, expert), expert)));
+    directory.set_back_link_measured(true);
+    directory.price_copies(0, Some(0.0));
+    let covered = |directory: &mut Directory| {
+        directory.settle_coverage();
+        directory.group_tier_settled(0)
+    };
+    let retire = |directory: &mut Directory, progress| directory.retire(progress, |_, _| crate::experts::watcher::low_word(1), |_| Ending::Ended, &steps);
+    assert!(!covered(&mut directory), "a lease unmaps what only a lent record keeps");
+    let prompt = steps.begin_group(1, None);
+    directory.lease_bank_records(0, crate::experts::watcher::ScratchGroup::at(prompt, 1), &[true; 2]);
+    assert_eq!((directory.backs_queued().len(), covered(&mut directory)), (2, false), "no step finds either before its copy lands");
+    for (_, record, ..) in directory.backs_queued() {
+        directory.back_copy(0, record, 7);
+        directory.written_back(0, record, true, &steps);
+    }
+    assert!(covered(&mut directory));
+    retire(&mut directory, at(prompt, 0));
+    directory.lease_bank_records(0, crate::experts::watcher::ScratchGroup::at(prompt, 1), &[true; 2]);
+    assert!(directory.leased(0));
+    steps.end_played(prompt);
+    directory.end_prompt_group(0);
+
+    let ended = steps.begin_group(1, None);
+    log(&directory, ended, 0, &[0]);
+    assert!(directory.settle_changes());
+    let asked = steps.unbegun(|at| directory.promotions(at, usize::MAX));
+    let [promotion] = &asked.promotions[..] else {
+        panic!("the expert the bank lacks is promoted: {} promotions", asked.promotions.len());
+    };
+    assert!(directory.bank_lends(0, promotion.record.index()));
+    let tier = directory.hold_tier(0, 0).unwrap();
+    directory.copy(promotion.group, promotion.record, tier, 0);
+    steps.end_played(ended);
+    directory.promoted(vec![(promotion.group, promotion.record)], at(ended, 0), &steps);
+    retire(&mut directory, past(ended));
+    assert_eq!((directory.held_count(0), directory.alone(0), directory.host(0).banked_count()), (7, 1, 0), "the copy stays, held by the bank too");
+    assert!(covered(&mut directory));
+    let prompt = steps.begin_group(1, None);
+    directory.lease_bank_records(0, crate::experts::watcher::ScratchGroup::at(prompt, 1), &[true; 2]);
+    assert!(directory.leased(0) && directory.backs_queued().is_empty(), "the lease waits for no copy");
+    assert_eq!((directory.held_count(0), directory.alone(0), covered(&mut directory)), (6, 2, true));
+}
+
+#[test]
 fn an_expert_stays_in_the_bank_until_a_tier_record_can_take_it() {
     let scratch = crate::experts::watcher::ScratchGroup::at(65, 1);
     let banked = |lent: usize, tier: u32, full: bool| {
