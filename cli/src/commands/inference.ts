@@ -78,6 +78,7 @@ export const registerInferenceCommands = (program: Command): void => {
     .argument("<model>", "Model ID, Hugging Face link, or owner/repo[:QUANT]")
     .option("--drafter <drafter>", DRAFTER_HELP)
     .option("--context <context>", CONTEXT_HELP)
+    .option("--no-vision", "Disable vision (image input) and skip downloading the vision projector")
     .option("--force", "Download a Hugging Face version that needs more memory than this computer can provide")
     .option("--only <component>", "Download only one missing component of a recommended model: projector (image input) or drafter")
     .option("--json", JSON_HELP)
@@ -117,6 +118,13 @@ export const registerInferenceCommands = (program: Command): void => {
     .option("--json", JSON_HELP)
     .action((modelId, context, options) => loadRuntime().then(({ execute, manageModelContext }) =>
       execute(manageModelContext(modelId, context, options))))
+  models.command("vision")
+    .description("Enable or disable vision (image input) for a model")
+    .argument("<model-id>", "Canonical model ID from `magnitude models list`")
+    .argument("<state>", "on (use paired vision projector) or off (disable vision)")
+    .option("--json", JSON_HELP)
+    .action((modelId, state, options) => loadRuntime().then(({ execute, setModelVision }) =>
+      execute(setModelVision(modelId, state, options))))
   models.command("sampling")
     .description("Show or configure default sampling parameters for a model (shared by Chat, local API, and connected agents)")
     .argument("<model-id>", "Canonical model ID from `magnitude models list`")

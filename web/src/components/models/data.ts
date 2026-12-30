@@ -7,7 +7,7 @@ import { modelCommandNotice, modelRemovalNotice } from "../model-error"
 import type { DiscoveredModel } from "./onboarding"
 import type { OfferedModel } from "./expanding-model"
 import type { RunnableFamily } from "./explore-view"
-import type { OwnedModel, UnrunnableFile } from "./your-models"
+import type { OwnedModel, OwnedModelVision, UnrunnableFile } from "./your-models"
 import type { GpuSplitSlice, PlacementPhrase, PlacementTier, QuantAssessmentStatus, QuantView } from "./view"
 import { interconnectLabel } from "./parts"
 
@@ -84,7 +84,7 @@ const activeDevicesLabel = (model: LocalModel): string | null => {
 
 /** One quant as this machine would run it, from its assessment. */
 export const quantView = (
-  quant: { readonly key: string; readonly name: string; readonly repository: string | null; readonly sizeBytes: number; readonly downloadBytes: number; readonly drafterBytes?: number; readonly drafterTarget?: DrafterTarget; readonly customContext?: number | null; readonly onThisComputer?: string | null },
+  quant: { readonly key: string; readonly name: string; readonly repository: string | null; readonly sizeBytes: number; readonly downloadBytes: number; readonly drafterBytes?: number; readonly projectorBytes?: number; readonly drafterTarget?: DrafterTarget; readonly customContext?: number | null; readonly onThisComputer?: string | null },
   assessment: LocalModelAssessment | null,
   memory: ServingMemory,
   measuring = false,
@@ -111,6 +111,7 @@ export const quantView = (
     sizeBytes: quant.sizeBytes,
     downloadBytes: quant.downloadBytes,
     drafterBytes: quant.drafterBytes ?? 0,
+    projectorBytes: quant.projectorBytes ?? Math.max(0, quant.downloadBytes - quant.sizeBytes),
     drafterTarget: quant.drafterTarget ?? null,
     assessmentStatus,
     fits: fits !== null,
@@ -124,6 +125,7 @@ export const quantView = (
     servedContext: fits?.served.contextLength ?? null,
     customContext: quant.customContext ?? null,
     tightFitContext,
+    fitsWithoutVision: assessment?._tag === "DoesNotFit" && assessment.fitsWithoutVision === true,
     quality: null,
     missingDiskBytes: 0,
   }
@@ -133,27 +135,27 @@ export const quantView = (
  * What a quant's download brings beside the model itself, when it brings anything: its drafter, and a vision projector
  * the model's size leaves out; `"Includes 2.06 GB DFlash 2 drafter"`. None when it is the model alone.
  */
-export const downloadContents = (model: Pick<OfferedModel, "drafter">, quant: Pick<QuantView, "sizeBytes" | "downloadBytes" | "drafterBytes">): string | null => {
-  const projector = quant.downloadBytes - quant.sizeBytes
+export const downloadContents = (model: Pick<OfferedModel, "drafter">, quant: Pick<QuantView, "sizeBytes" | "downloadBytes" | "drafterBytes" | "projectorBytes">, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): string | null => {
+  const projector = quant.projectorBytes ?? Math.max(0, quant.downloadBytes - quant.sizeBytes)
   const parts = [
-    ...(quant.drafterBytes > 0 && model.drafter ? [`${formatStorageSize(quant.drafterBytes)} ${model.drafter.method} drafter`] : []),
-    ...(projector > 0 ? [`${formatStorageSize(projector)} vision projector`] : []),
+    ...(quant.drafterBytes > 0 && model.drafter ? [trUi("{size} {method} drafter", { size: formatStorageSize(quant.drafterBytes), method: model.drafter.method })] : []),
+    ...(projector > 0 ? [trUi("{size} vision projector", { size: formatStorageSize(projector) })] : []),
   ]
-  return parts.length === 0 ? null : `Includes ${parts.join(" and ")}`
+  return parts.length === 0 ? null : trUi("Includes {parts}", { parts: parts.length === 2 ? trUi("{first} and {second}", { first: parts[0]!, second: parts[1]! }) : parts[0]! })
 }
 
 /** A transfer in progress for a model: its first download or an update. */
-const transferStage = { queued: "Queued", resolving: "Preparing", checking_space: "Checking space", downloading: "Downloading", verifying: "Verifying", publishing: "Finishing" } as const
+const transferStage = { queued: "Queued…", resolving: "Preparing…", checking_space: "Checking space…", downloading: "Downloading…", verifying: "Verifying…", publishing: "Finishing…" } as const
 
 /**
  * A transfer as its row says it: a percentage only while bytes are downloading against a known total; before that
  * (queued, preparing, or resuming after a restart until the service reports the bytes already here) only its stage,
  * never a 0% that isn't so.
  */
-export const transferLabel = (progress: ModelTransferProgress): { readonly text: string; readonly fraction: number | null } =>
+export const transferLabel = (progress: ModelTransferProgress, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): { readonly text: string; readonly fraction: number | null } =>
   progress.stage === "downloading" && progress.totalBytes > 0
-    ? { text: `Downloading ${Math.round(progress.completedBytes / progress.totalBytes * 100)}%`, fraction: progress.completedBytes / progress.totalBytes }
-    : { text: `${transferStage[progress.stage]}…`, fraction: null }
+    ? { text: trUi("Downloading {percent}%", { percent: Math.round(progress.completedBytes / progress.totalBytes * 100) }), fraction: progress.completedBytes / progress.totalBytes }
+    : { text: trUi(transferStage[progress.stage]), fraction: null }
 
 export const transferOf = (model: LocalModel) => {
   const state = model.acquisitionState
@@ -172,7 +174,10 @@ export const onThisComputer = (model: LocalModel) => {
 export const quantOf = (model: LocalModel, memory: ServingMemory): QuantView => {
   const sizeBytes = localModelSizeBytes(model)
   const customContext = model.contextChoice?._tag === "Fixed" ? model.contextChoice.tokens : null
-  return quantView({ key: model.modelId, name: quantNameOf(model), repository: repositoryOf(model), sizeBytes, downloadBytes: sizeBytes, customContext }, assessmentOf(model), memory, model.servingState._tag === "Assessing")
+  const projectorBytes = Option.getOrUndefined(model.projectorBytes)
+    ?? Option.getOrUndefined(Option.flatMap(model.explore, explore => Option.map(explore.projector, projector => projector.sizeBytes)))
+    ?? 0
+  return quantView({ key: model.modelId, name: quantNameOf(model), repository: repositoryOf(model), sizeBytes, downloadBytes: sizeBytes, projectorBytes, customContext }, assessmentOf(model), memory, model.servingState._tag === "Assessing")
 }
 
 const directoryOf = (path: string) => path.replace(/[\\/][^\\/]*$/, "")
@@ -242,6 +247,37 @@ export const pinnedDrafterBlocksFit = (model: LocalModel): boolean => {
   return attached.verdict.memoryBytes > 0 && assessment.deficitBytes <= attached.verdict.memoryBytes
 }
 
+const visionOf = (model: LocalModel, trUi: UiTranslator): OwnedModelVision | null => {
+  const exploreProjectorBytes = Option.getOrNull(Option.flatMap(model.explore, explore => Option.map(explore.projector, projector => projector.sizeBytes)))
+  if (model.visionChoice._tag === "Disabled") {
+    const onDisk = Option.isSome(model.projectorBytes)
+    return {
+      state: "off",
+      onDisk,
+      sizeBytes: Option.getOrNull(model.projectorBytes) ?? exploreProjectorBytes,
+    }
+  }
+  if (Option.isSome(model.projectorBytes)) {
+    if (model.projectorRejected) return { state: "unsupported" }
+    return { state: "on", sizeBytes: model.projectorBytes.value }
+  }
+  if (Option.isSome(model.missingProjectorBytes)) {
+    if (model.acquisitionState._tag === "Updating") {
+      return { state: "downloading", text: transferLabel(model.acquisitionState.progress, trUi).text }
+    }
+    return { state: "missing", sizeBytes: model.missingProjectorBytes.value }
+  }
+  return null
+}
+
+export const visionBlocksFit = (model: LocalModel): boolean => {
+  if (model.visionChoice._tag !== "Auto") return false
+  const assessment = assessmentOf(model)
+  if (assessment?._tag !== "DoesNotFit") return false
+  if (Option.isSome(assessment.tightFitContext)) return false
+  return assessment.fitsWithoutVision === true
+}
+
 /** A model on this computer as the Your models list shows it. */
 export const ownedModel = (
   model: LocalModel,
@@ -284,6 +320,9 @@ export const ownedModel = (
     drafterWithheldNote: Option.getOrNull(drafterWithheldNote(model)),
     drafterBlocksFit: pinnedDrafterBlocksFit(model),
     drafterChoosable: true,
+    vision: visionOf(model, trUi),
+    visionPending: commandStatus?.pendingOperations.includes("vision") ?? false,
+    visionBlocksFit: visionBlocksFit(model),
     searchText: `${model.presentation.displayName} ${quant.repository ?? ""} ${quant.name}`,
     unsupported: unsupportedOf(assessment),
     assessmentFailure: model.servingState._tag === "Failed" ? (model.servingState.failure.message || "Couldn’t check how this model runs") : null,

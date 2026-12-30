@@ -144,9 +144,9 @@ describe("Explore models", () => {
         listDrafterCandidates: () => Effect.succeed({ candidates: [], entered: Option.none() }),
       },
     })
-    const expected = catalog ? { modelId: providerModelId, context: Option.none() } : {
+    const expected = catalog ? { modelId: providerModelId, context: Option.none(), vision: Option.none() } : {
       repository, revision: Option.none(), version: Option.some(quant.name), drafter: { _tag: "Auto" },
-      context: Option.none(), force: false,
+      context: Option.none(), vision: Option.none(), force: false,
     }
     const session = { clientWindow: Option.none() } as Parameters<typeof SessionProvider>[0]["session"]
     const Footer = ({ inspected }: { inspected: boolean }) => {

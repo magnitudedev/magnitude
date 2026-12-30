@@ -111,7 +111,10 @@ const assessed = (modelId: string, source: "Explore" | "Discovered"): LocalModel
     drafterWithheld: false,
     drafterChoice: { _tag: "Auto" },
     contextChoice: { _tag: "Auto" },
+    visionChoice: { _tag: "Auto" },
     recommendedDrafter: Option.none(),
+    projectorBytes: Option.none(),
+    projectorRejected: false,
     missingProjectorBytes: Option.none(),
     acquisitionState: source === "Explore"
       ? { _tag: "Installed", installation, residencyState: { _tag: "Unloaded" } }
@@ -196,6 +199,7 @@ describe("local provider offerings", () => {
           deficitBytes: 1,
           limitingResource: "system",
           tightFitContext: Option.none(),
+          fitsWithoutVision: false,
         },
       },
     }

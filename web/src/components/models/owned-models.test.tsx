@@ -333,7 +333,10 @@ describe("the user's models", () => {
       drafterWithheld: false,
       drafterChoice: { _tag: "Auto" },
       contextChoice: { _tag: "Auto" },
+      visionChoice: { _tag: "Auto" },
       recommendedDrafter: Option.none(),
+      projectorBytes: Option.none(),
+      projectorRejected: false,
       missingProjectorBytes: Option.none(),
       acquisitionState: baseModel.acquisitionState as never,
       servingState: {
@@ -387,7 +390,10 @@ describe("the user's models", () => {
       drafterWithheld: false,
       drafterChoice: { _tag: "Auto" },
       contextChoice: { _tag: "Auto" },
+      visionChoice: { _tag: "Auto" },
       recommendedDrafter: Option.none(),
+      projectorBytes: Option.none(),
+      projectorRejected: false,
       missingProjectorBytes: Option.none(),
       acquisitionState: {
         _tag: "Unavailable",
@@ -476,6 +482,7 @@ describe("the user's models", () => {
           limitingResource: "device",
           deficitBytes: 2 * 1024 ** 3,
           tightFitContext: Option.some({ tokens: 16_384, estimatedTokensPerSecond: Option.some(35) }),
+          fitsWithoutVision: false,
         },
       },
     }
@@ -529,6 +536,7 @@ describe("the user's models", () => {
           limitingResource: "device",
           deficitBytes: 1024 ** 3,
           tightFitContext: Option.none(),
+          fitsWithoutVision: false,
         },
       },
     }
@@ -567,6 +575,7 @@ describe("the user's models", () => {
           limitingResource: "device",
           deficitBytes: 8 * 1024 ** 3,
           tightFitContext: Option.none(),
+          fitsWithoutVision: false,
         },
       },
     }
@@ -589,5 +598,118 @@ describe("the user's models", () => {
     )
     expect(tooBigDetailsHtml).toContain("Doesn’t fit on this computer")
     expect(tooBigDetailsHtml).not.toContain("Doesn’t fit with this drafter")
+  })
+
+  it("renders Vision toggle states in Details and Turn off vision recovery on DoesNotFit", () => {
+    const assessed = baseModel.servingState._tag === "Assessed"
+      ? baseModel.servingState
+      : (() => { throw new Error("expected assessed") })()
+    const fitsAssessment = assessed.assessment._tag === "Fits"
+      ? assessed.assessment
+      : (() => { throw new Error("expected fits") })()
+
+    // 1. Text-only model: no Vision row.
+    const textOnlyView = ownedModel(baseModel, "Device")
+    expect(textOnlyView.vision).toBeNull()
+    const textHtml = renderToStaticMarkup(
+      <YourModels
+        models={[textOnlyView]}
+        defaultOpen={textOnlyView.modelId}
+        action={item => modelRowAction(item, baseModel, noopActions)}
+        onExploreQuants={() => {}}
+        onRemove={() => {}}
+        onDrafter={() => {}}
+        onVision={() => {}}
+      />,
+    )
+    expect(textHtml).not.toContain(">Vision<")
+
+    // 2. VLM with Vision On: shows On · size and Change… button (parallel to Context & Drafter).
+    const vlmOn: LocalModel = {
+      ...baseModel,
+      projectorBytes: Option.some(900 * 1024 ** 2),
+      visionChoice: { _tag: "Auto" },
+    }
+    const vlmOnView = ownedModel(vlmOn, "Device")
+    expect(vlmOnView.vision).toEqual({ state: "on", sizeBytes: 900 * 1024 ** 2 })
+    const vlmOnHtml = renderToStaticMarkup(
+      <YourModels
+        models={[vlmOnView]}
+        defaultOpen={vlmOnView.modelId}
+        action={item => modelRowAction(item, vlmOn, noopActions)}
+        onExploreQuants={() => {}}
+        onRemove={() => {}}
+        onDrafter={() => {}}
+        onVision={() => {}}
+      />,
+    )
+    expect(vlmOnHtml).toContain("Vision")
+    expect(vlmOnHtml).toContain("Change…")
+    expect(nestsControls(vlmOnHtml)).toBe(false)
+
+    // 3. VLM with Vision Off: shows Off and Change… button.
+    const vlmOff: LocalModel = {
+      ...vlmOn,
+      visionChoice: { _tag: "Disabled" },
+    }
+    const vlmOffView = ownedModel(vlmOff, "Device")
+    expect(vlmOffView.vision).toEqual({ state: "off", onDisk: true, sizeBytes: 900 * 1024 ** 2 })
+    const vlmOffHtml = renderToStaticMarkup(
+      <YourModels
+        models={[vlmOffView]}
+        defaultOpen={vlmOffView.modelId}
+        action={item => modelRowAction(item, vlmOff, noopActions)}
+        onExploreQuants={() => {}}
+        onRemove={() => {}}
+        onDrafter={() => {}}
+        onVision={() => {}}
+      />,
+    )
+    expect(vlmOffHtml).toContain("Vision")
+    expect(vlmOffHtml).toContain("Off")
+    expect(vlmOffHtml).toContain("Change…")
+    expect(nestsControls(vlmOffHtml)).toBe(false)
+
+    // 4. VLM DoesNotFit with fitsWithoutVision=true: offers Turn off vision in row & Details.
+    const vlmDoesNotFit: LocalModel = {
+      ...vlmOn,
+      servingState: {
+        ...assessed,
+        assessment: {
+          _tag: "DoesNotFit",
+          assessmentId: fitsAssessment.assessmentId,
+          environmentId: fitsAssessment.environmentId,
+          profile: { contextLength: 32_768 },
+          shortfall: { contextLength: 32_768 },
+          memoryDomains: [],
+          totalRequiredBytes: 0,
+          limitingResource: "device",
+          deficitBytes: 512 * 1024 ** 2,
+          tightFitContext: Option.none(),
+          fitsWithoutVision: true,
+        },
+      },
+    }
+    const dnfView = ownedModel(vlmDoesNotFit, "Device")
+    expect(dnfView.visionBlocksFit).toBe(true)
+    const dnfRowHtml = renderToStaticMarkup(
+      <>{modelRowAction(dnfView, vlmDoesNotFit, { ...noopActions, onDisableVision: () => {} })}</>,
+    )
+    expect(dnfRowHtml).toContain("Doesn’t fit with vision")
+    expect(dnfRowHtml).toContain("Turn off vision")
+    const dnfDetailsHtml = renderToStaticMarkup(
+      <YourModels
+        models={[dnfView]}
+        defaultOpen={dnfView.modelId}
+        action={item => modelRowAction(item, vlmDoesNotFit, { ...noopActions, onDisableVision: () => {} })}
+        onExploreQuants={() => {}}
+        onRemove={() => {}}
+        onDrafter={() => {}}
+        onVision={() => {}}
+      />,
+    )
+    expect(dnfDetailsHtml).toContain("Doesn’t fit with vision")
+    expect(dnfDetailsHtml).toContain("Turn off vision")
+    expect(nestsControls(dnfDetailsHtml)).toBe(false)
   })
 })

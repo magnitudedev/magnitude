@@ -8,6 +8,7 @@ import {
   type LocalModelPart,
   type LocalModelSyncOutcome,
   type ModelId,
+  type VisionChoice,
 } from "@magnitudedev/acn-protocol"
 import { IcnClient, IcnInstances } from "@magnitudedev/icn"
 import { LocalModels } from "./local-models"
@@ -19,6 +20,7 @@ export interface ModelCommandsApi {
   readonly sync: (
     modelId: ModelId,
     context?: Option.Option<ContextChoice>,
+    vision?: Option.Option<VisionChoice>,
   ) => Effect.Effect<{ readonly outcome: LocalModelSyncOutcome }, LocalInferenceError | ModelVersionNotRunnable>
   readonly downloadPart: (modelId: ModelId, part: LocalModelPart) =>
     Effect.Effect<{ readonly started: boolean }, LocalInferenceError>
@@ -154,7 +156,7 @@ export const ModelCommandsLive: Layer.Layer<
   }).pipe(Effect.mapError((cause) => modelCommandFailure("stop", cause)))
 
   return ModelCommands.of({
-    sync: (modelId, context) => canonical(modelId).pipe(Effect.flatMap((id) => custom.sync(id, context))),
+    sync: (modelId, context, vision) => canonical(modelId).pipe(Effect.flatMap((id) => custom.sync(id, context, vision))),
     downloadPart: (modelId, part) => canonical(modelId).pipe(Effect.flatMap((id) => custom.downloadPart(id, part))),
     cancelSync: (modelId) => canonical(modelId).pipe(Effect.flatMap(custom.cancelSync)),
     acknowledgeSyncFailure: (modelId) => canonical(modelId).pipe(Effect.flatMap(custom.acknowledgeSyncFailure)),

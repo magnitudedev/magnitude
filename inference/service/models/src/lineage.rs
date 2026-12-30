@@ -354,10 +354,7 @@ fn catalog_match(model: &RecommendableModel) -> CatalogLineageMatch {
 /// The catalog variant's target package.
 #[must_use]
 pub fn catalog_target(model: &RecommendableModel) -> &ModelPackage {
-    match &model.configuration.bundle {
-        ServableModelBundle::Standalone { package } => package,
-        ServableModelBundle::SpeculativeDecoding { target, .. } => target,
-    }
+    model.configuration.bundle.target_package()
 }
 
 /// A package's primary weights file: its only weights file, or a split file's first shard.
@@ -368,7 +365,7 @@ pub fn primary_weights(package: &ModelPackage) -> Option<PathBuf> {
 
 fn bundle_packages(bundle: &ServableModelBundle) -> Vec<&ModelPackage> {
     match bundle {
-        ServableModelBundle::Standalone { package } => vec![package],
+        ServableModelBundle::Standalone { package, .. } => vec![package],
         ServableModelBundle::SpeculativeDecoding {
             target,
             draft_source,

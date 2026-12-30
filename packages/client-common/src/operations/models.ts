@@ -185,6 +185,15 @@ const SetModelContext = mutation(
   }
 );
 
+const SetModelVision = mutation(
+  Rpcs.setModelVision,
+  (client) => client.models.setModelVision,
+  {
+    scope: ({ modelId }) => Mutation.MutationScope(`local-model:${modelId}`),
+    synchronize: () => synchronizeCatalog,
+  }
+);
+
 const GetModelSampling = query(
   Rpcs.getModelSampling,
   (client) => client.models.getModelSampling
@@ -263,6 +272,7 @@ export const Models = Group.make({
   AddHuggingFaceModel,
   SetModelDrafter,
   SetModelContext,
+  SetModelVision,
   GetModelSampling,
   SetModelSampling,
   HideModel,

@@ -2,6 +2,7 @@
 @import "@fontsource-variable/inter/wght-italic.css";
 @import "@fontsource-variable/martian-mono/wght.css";
 @import "@fontsource-variable/noto-sans-kr/wght.css";
+@import "katex/dist/katex.min.css";
 @import "tailwindcss" source(none);
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
@@ -468,6 +469,17 @@
 .chat-prose table { display: block; overflow-x: auto; border-collapse: collapse; }
 .chat-prose th, .chat-prose td { border-bottom: 1px solid var(--magnitude-slate-200); padding: 8px 12px; text-align: left; overflow-wrap: break-word; }
 .chat-prose .chat-long-token { overflow-wrap: anywhere; }
+.chat-prose { --chat-math-error: var(--magnitude-red-600); }
+[data-theme=dark] .chat-prose { --chat-math-error: var(--magnitude-red-400); }
+.chat-prose .katex { font-size: 1.08em; overflow-wrap: normal; }
+.chat-prose .chat-math-inline { display: inline; }
+.chat-prose .chat-math-display { display: block; max-width: 100%; overflow-x: auto; overflow-y: hidden; margin: 12px 0; padding: 4px 0; }
+.chat-prose > .chat-math-display:first-child { margin-top: 0; }
+.chat-prose > .chat-math-display:last-child { margin-bottom: 0; }
+.chat-prose p > .chat-math-display:last-child { margin-bottom: 0; }
+.chat-prose .chat-math-display > .katex-display { margin: 0; }
+.chat-prose .chat-math-display > .katex-display > .katex { white-space: nowrap; }
+.chat-prose td .chat-math-display, .chat-prose th .chat-math-display { margin: 4px 0; }
 [data-theme=dark] .chat-prose pre, [data-theme=dark] .chat-prose :not(pre) > code { background: var(--magnitude-slate-850); }
 [data-theme=dark] .chat-prose a { color: var(--magnitude-blue-400); }
 [data-theme=dark] .chat-prose th, [data-theme=dark] .chat-prose td { border-color: var(--magnitude-slate-750); }

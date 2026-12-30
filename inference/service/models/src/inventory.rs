@@ -277,7 +277,7 @@ pub struct InventoryConfig {
 
 pub(crate) fn catalog_target(model: &RecommendableModel) -> &ModelPackage {
     match &model.configuration.bundle {
-        ServableModelBundle::Standalone { package } => package,
+        ServableModelBundle::Standalone { package, .. } => package,
         ServableModelBundle::SpeculativeDecoding { target, .. } => target,
     }
 }
@@ -905,7 +905,8 @@ impl ManagedModelStore {
                 || current.added != configuration.added
                 || current.hidden != configuration.hidden
                 || current.drafters != configuration.drafters
-                || current.contexts != configuration.contexts;
+                || current.contexts != configuration.contexts
+                || current.vision != configuration.vision;
             let roots = configuration
                 .roots
                 .iter()
@@ -3368,7 +3369,10 @@ mod tests {
             model_id: CatalogBaseId::new("catalog").expect("catalog base ID"),
             variant_id: CatalogVariantId::new("gguf:q4").expect("catalog variant ID"),
             configuration: ModelServingConfiguration {
-                bundle: ServableModelBundle::Standalone { package },
+                bundle: ServableModelBundle::Standalone {
+                    package,
+                    vision: magnitude_service_contracts::models::VisionChoice::Auto,
+                },
                 profile: ServingProfile {
                     context_length: 4_096,
                 },
@@ -3750,6 +3754,7 @@ mod tests {
                 package: magnitude_service_contracts::models::ModelPackageOperand::Installed {
                     package_id: installed.packages[0].package.id.clone(),
                 },
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             })
             .await
             .unwrap();
@@ -3859,6 +3864,7 @@ mod tests {
         use magnitude_service_contracts::models::{InstalledModelPackages as _, ModelBundleInput, ModelPackageOperand};
         manager.resolve_bundle(ModelBundleInput::Standalone {
             package: ModelPackageOperand::Installed { package_id: package_id.clone() },
+            vision: magnitude_service_contracts::models::VisionChoice::Auto,
         })
     }
 

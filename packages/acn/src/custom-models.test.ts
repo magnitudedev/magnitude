@@ -19,6 +19,7 @@ import {
   configuredContextChoice,
   configuredDrafterChoice,
   configuredSamplingDefaults,
+  configuredVisionChoice,
   CustomModels,
   CustomModelsLive,
   isHidden,
@@ -28,6 +29,7 @@ import {
   withDrafterChoice,
   withLocationEnabled,
   withSamplingDefaults,
+  withVisionChoice,
 } from "./custom-models"
 
 const local = "local:my-finetune-q4_k_m:9f2c1a7b3e04"
@@ -182,6 +184,29 @@ describe("local-models configuration snapshot", () => {
     const renamed = withCanonicalReferences(configured, (modelId) =>
       Option.some(modelId.endsWith(":9f2c1a7b3e04") ? relabeled : ModelIdSchema.make(modelId)))
     expect(renamed.sampling[relabeled]).toEqual(samplingLocal)
+  })
+
+  it("persists disabled vision choices, omits default auto, rewrites canonical ids, and projects to ICN config", () => {
+    const id = ModelIdSchema.make("hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf")
+    const renamedId = ModelIdSchema.make("hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf")
+    const empty = Schema.decodeUnknownSync(CustomModelsConfigSchema)({})
+    expect(configuredVisionChoice(empty, id)).toEqual({ _tag: "Auto" })
+
+    const disabled = withVisionChoice(empty, id, { _tag: "Disabled" })
+    expect(disabled.vision).toEqual({ [id]: false })
+    expect(configuredVisionChoice(disabled, id)).toEqual({ _tag: "Disabled" })
+
+    const icn = localModelsConfiguration(disabled, [])
+    expect(icn.vision).toEqual(Option.some([{ modelId: id, vision: { _tag: "Disabled" } }]))
+
+    const migrated = withCanonicalReferences(disabled, (modelId) =>
+      Option.some(modelId === id ? renamedId : ModelIdSchema.make(modelId)))
+    expect(migrated.vision).toEqual({ [renamedId]: false })
+
+    const reEnabled = withVisionChoice(disabled, id, { _tag: "Auto" })
+    expect(reEnabled.vision).toEqual({})
+    expect(configuredVisionChoice(reEnabled, id)).toEqual({ _tag: "Auto" })
+    expect(localModelsConfiguration(reEnabled, []).vision).toEqual(Option.some([]))
   })
 })
 

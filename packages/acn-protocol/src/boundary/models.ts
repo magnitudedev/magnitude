@@ -37,6 +37,7 @@ import {
   CountryCodeSchema,
   RecommendationsSchema,
   SamplingDefaultsSchema,
+  VisionChoiceSchema,
 } from "../schemas/model-state"
 
 const GetServingUsage = Rpc.make("GetServingUsage", { payload: ServingUsageRequest, success: ServingUsageSnapshot }).pipe(replaySafe)
@@ -74,6 +75,7 @@ const SyncLocalModel = Rpc.make("SyncLocalModel", {
   payload: Schema.Struct({
     modelId: ModelIdSchema,
     context: Schema.optionalWith(ContextChoiceSchema, { as: "Option", exact: true }),
+    vision: Schema.optionalWith(VisionChoiceSchema, { as: "Option", exact: true }),
   }),
   success: Schema.Struct({ outcome: LocalModelSyncOutcomeSchema }),
   error: Schema.Union(LocalInferenceError, ModelVersionNotRunnable),
@@ -228,6 +230,7 @@ const AddHuggingFaceModel = Rpc.make("AddHuggingFaceModel", {
     version: optional(NonEmptyString),
     drafter: DrafterChoiceSchema,
     context: optional(ContextChoiceSchema),
+    vision: optional(VisionChoiceSchema),
     force: Schema.Boolean,
   }),
   success: AddedModelSchema,
@@ -249,6 +252,16 @@ const SetModelDrafter = Rpc.make("SetModelDrafter", {
 const SetModelContext = Rpc.make("SetModelContext", {
   payload: Schema.Struct({ modelId: ModelIdSchema, context: ContextChoiceSchema }),
   success: Schema.Struct({ context: ContextChoiceSchema }),
+  error: CustomModelMutationError,
+}).pipe(atMostOnce)
+
+/** Enables or disables a model's vision projector; downloads the projector when enabling a model that skipped it. */
+const SetModelVision = Rpc.make("SetModelVision", {
+  payload: Schema.Struct({ modelId: ModelIdSchema, vision: VisionChoiceSchema }),
+  success: Schema.Struct({
+    vision: VisionChoiceSchema,
+    projectorDownloadStarted: Schema.Boolean,
+  }),
   error: CustomModelMutationError,
 }).pipe(atMostOnce)
 
@@ -320,6 +333,7 @@ export const Models = {
   addHuggingFaceModel: AddHuggingFaceModel,
   setModelDrafter: SetModelDrafter,
   setModelContext: SetModelContext,
+  setModelVision: SetModelVision,
   getModelSampling: GetModelSampling,
   setModelSampling: SetModelSampling,
   hideModel: HideModel,

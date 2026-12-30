@@ -3,18 +3,19 @@ import { useContext, useEffect, useMemo, useRef, useState } from "react"
 import { Equal, Option } from "effect"
 import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { CheckIcon, CircleNotchIcon, DownloadSimpleIcon, EyeIcon, LightningIcon } from "@phosphor-icons/react"
-import { HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES, repositoryDisplayName, type ContextChoice, type DrafterChoice, type HuggingFaceFormModelId, type HuggingFaceRepositoryCheck, type HuggingFaceRepositoryId, type HuggingFaceSearchResponse, type HuggingFaceSearchResult, type LocalModel, type LocalModelsState } from "@magnitudedev/sdk"
+import { HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES, repositoryDisplayName, type ContextChoice, type ContextTarget, type DrafterChoice, type DrafterTarget, type HuggingFaceFormModelId, type HuggingFaceRepositoryCheck, type HuggingFaceRepositoryId, type HuggingFaceSearchResponse, type HuggingFaceSearchResult, type LocalModel, type LocalModelsState, type VisionChoice } from "@magnitudedev/sdk"
 import { SEARCH_BATCH_SIZE, activeLocalModel, deriveHardwareRoles, drafterCandidateDownloadBytes, formatContext, formatStorageSize, readSearchChecks, searchResultUnsupportedMessage, useAgentClient, useLocalInferenceHardware, useLocalModelDownloadStatus, useLocalModelMutations, useLocalModels, type AgentClient, type QuickSearchCheck, type SearchChecksProgress, type ServingMemory } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { CandidateErrorNotice, useHuggingFaceSignIn, visibleDeviceCode } from "../hugging-face"
 import { candidateErrorNotice } from "../candidate-errors"
 import { modelCommandNotice } from "../model-error"
 import { labForDeveloper } from "../model-logo"
-import { downloadContents, transferLabel, methodName, onThisComputer, quantView, transferOf } from "./data"
-import { AUTO_CONTEXT, LiveContextSection } from "./context-picker"
+import { transferLabel, methodName, onThisComputer, quantView, transferOf } from "./data"
+import { AUTO_CONTEXT, LiveContextSection, useContextRungs } from "./context-picker"
 import { AUTO_DRAFTER, DrafterSection, drafterChoice, useDrafters, type DrafterSelection } from "./drafter-picker"
+import { AUTO_VISION, VisionSection } from "./vision-picker"
 import type { QuantView } from "./view"
-import { WithheldCatalogDrafter } from "./parts"
+import { PlacementBar, WithheldCatalogDrafter } from "./parts"
 import type { OfferedModel } from "./expanding-model"
 import { ExploreView, type ExploreHuggingFaceAccess, type ExploreMore, type ExploreResults, type ExploreRow, type PopularHuggingFaceState, type PopularHuggingFaceTab, type UnsupportedSearchResult } from "./explore-view"
 import {
@@ -469,17 +470,115 @@ interface ExploreProps {
   readonly paused?: boolean
 }
 
+/** Strips projector from a Candidate target or attaches `vision: Disabled` to a Model target when vision is off. */
+const applyVisionToTarget = <T extends DrafterTarget>(target: T, visionDisabled: boolean): T => {
+  if (!visionDisabled) return target
+  if (target._tag === "Candidate") {
+    const { projector: _projector, ...rest } = target
+    return rest as T
+  }
+  return { ...target, vision: { _tag: "Disabled" as const } } as T
+}
+
+const contextTargetFor = (
+  model: OfferedModel,
+  quant: QuantView,
+  drafterSelections: Readonly<Record<string, DrafterSelection>>,
+  visionDisabled: boolean,
+): ContextTarget | null => {
+  const baseTarget: ContextTarget | null = model.catalog
+    ? ({ _tag: "Model", modelId: quant.key as HuggingFaceFormModelId } as const)
+    : quant.drafterTarget
+  if (!baseTarget) return null
+  let target: ContextTarget = applyVisionToTarget(baseTarget, visionDisabled)
+  if (target._tag === "Candidate") {
+    const drafterSelection = drafterSelections[quant.key] ?? AUTO_DRAFTER
+    if (drafterSelection._tag === "None") {
+      const { drafter: _, ...withoutDrafter } = target
+      target = withoutDrafter
+    } else if (drafterSelection._tag === "Candidate" && drafterSelection.candidate.verdict._tag === "Bound") {
+      target = {
+        ...target,
+        drafter: {
+          reference: drafterSelection.candidate.reference,
+          method: drafterSelection.candidate.verdict.method,
+        },
+      }
+    }
+  }
+  return target
+}
+
+/** Live PlacementBar recomputed without vision when the user toggles Vision off in an opened Explore card. */
+function VisionOffPlacementBar({ quant, target, contextChoice, memory }: {
+  quant: QuantView
+  target: ContextTarget
+  contextChoice: ContextChoice
+  memory: ServingMemory
+}) {
+  const { view } = useContextRungs(target, memory)
+  if (!view) return quant.fits ? <div className="mt-4"><PlacementBar quant={quant} /></div> : null
+  const activeRung = contextChoice._tag === "Fixed"
+    ? view.rungs.find(rung => rung.tokens === contextChoice.tokens && rung.fits)
+    : view.autoRung != null
+      ? view.rungs.find(rung => rung.tokens === view.autoRung && rung.fits)
+      : undefined
+  if (!activeRung) return null
+  const adjusted: QuantView = {
+    ...quant,
+    fits: true,
+    placement: activeRung.placement,
+    speed: activeRung.speed,
+    servedContext: activeRung.tokens,
+  }
+  return <div className="mt-4"><PlacementBar quant={adjusted} /></div>
+}
+
+/** Live download button for a quant whose vision-on assessment was DoesNotFit, unlocking if it fits with vision off. */
+function VisionOffCatalogDownload({ quant, target, contextChoice, memory, size, disabledBase, start }: {
+  quant: QuantView
+  target: ContextTarget
+  contextChoice: ContextChoice
+  memory: ServingMemory
+  size: number
+  disabledBase: boolean
+  start: () => void
+}) {
+  const { view, loading } = useContextRungs(target, memory)
+  const fitsWithoutVision = view != null && (contextChoice._tag === "Fixed"
+    ? view.rungs.some(rung => rung.tokens === contextChoice.tokens && rung.fits)
+    : view.autoRung != null)
+  const adjustedQuant: QuantView = { ...quant, projectorBytes: 0, downloadBytes: size }
+  return <DownloadButton quant={adjustedQuant} size={size} disabled={disabledBase || loading || !fitsWithoutVision} start={start} />
+}
+
+/** Live HF download button when vision is off and vision-on assessment was DoesNotFit. */
+function VisionOffHuggingFaceDownload({ quant, target, selection, contextChoice, memory, size, start }: {
+  quant: QuantView
+  target: NonNullable<QuantView["drafterTarget"]>
+  selection: DrafterSelection
+  contextChoice: ContextChoice
+  memory: ServingMemory
+  size: number
+  start: (drafter: DrafterChoice) => void
+}) {
+  const { view, loading } = useContextRungs(target, memory)
+  const fitsWithoutVision = view != null && (contextChoice._tag === "Fixed"
+    ? view.rungs.some(rung => rung.tokens === contextChoice.tokens && rung.fits)
+    : view.autoRung != null)
+  const adjustedQuant: QuantView = { ...quant, projectorBytes: 0, downloadBytes: size }
+  return <HuggingFaceDownloadWithDrafter quant={adjustedQuant} target={target} selection={selection} downloadable={!loading && fitsWithoutVision} start={start} />
+}
+
 function DownloadButton({ quant, size, disabled, start }: { quant: QuantView; size: number; disabled: boolean; start: () => void }) {
   const trUi = useUiText()
   const status = useLocalModelDownloadStatus(quant.key, quant.repository, quant.name)
   if (status._tag === "Starting") return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{trUi("Starting…")}</Button>
-  const contents = downloadContents({ drafter: null }, quant)
   const notice = status._tag === "InstallFailed" ? { ...modelCommandNotice(status.failure, trUi), retryable: true }
     : status._tag === "AddFailed" ? candidateErrorNotice(status.error, trUi) : undefined
   return <div className="space-y-2">
     {notice && <CandidateErrorNotice notice={notice} />}
     <span className="flex flex-wrap items-center justify-end gap-3">
-      {contents && <span className="text-xs text-slate-500">{contents}</span>}
       <Button disabled={disabled} onClick={start}><DownloadSimpleIcon />{trUi("Download")}{" "}{formatStorageSize(size)}</Button>
     </span>
   </div>
@@ -526,6 +625,8 @@ function HuggingFaceDownload({ quant, selection, context, downloadable, start }:
 export function useDownload(
   selections: Readonly<Record<string, DrafterSelection>>,
   contextSelections: Readonly<Record<string, ContextChoice>> = {},
+  visionSelections: Readonly<Record<string, VisionChoice>> = {},
+  memory: ServingMemory = "Device",
 ) {
   const trUi = useUiText()
   const client = useAgentClient()
@@ -538,20 +639,55 @@ export function useDownload(
   return (model: OfferedModel, quant: QuantView) => {
     const existing = byId.get(quant.key) ?? (quant.onThisComputer ? byId.get(quant.onThisComputer) : undefined)
     const transfer = existing ? transferOf(existing) : undefined
-    if (transfer) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{transferLabel(transfer).text}</Button>
+    if (transfer) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{transferLabel(transfer, trUi).text}</Button>
     if (existing && onThisComputer(existing)) return <Button disabled variant="outline"><CheckIcon />{trUi("Downloaded")}</Button>
     const hidden = hiddenById.get(quant.key) ?? (quant.onThisComputer ? hiddenById.get(quant.onThisComputer) : undefined)
     if (hidden && onThisComputer(hidden)) return <Button variant="outline" onClick={() => unhide(hidden.modelId)}><EyeIcon />{trUi("Show in Your models")}</Button>
     if (quant.onThisComputer) return <Button disabled variant="outline"><CheckIcon />{trUi("Downloaded")}</Button>
     const choice = effectiveContextChoice(quant, contextSelections)
+    const visionChoice = visionSelections[quant.key] ?? AUTO_VISION
+    const visionDisabled = visionChoice._tag === "Disabled"
+    const projectorBytes = quant.projectorBytes ?? 0
+    const effectiveDownloadBytes = visionDisabled ? Math.max(0, quant.downloadBytes - projectorBytes) : quant.downloadBytes
+    const adjustedQuant: QuantView = visionDisabled ? { ...quant, projectorBytes: 0, downloadBytes: effectiveDownloadBytes } : quant
     const downloadable = quant.fits || (choice._tag === "Fixed" && quant.tightFitContext != null)
     const context = choice._tag === "Fixed" ? Option.some(choice) : Option.none<ContextChoice>()
-    if (model.catalog) return <DownloadButton key={quant.key} quant={quant} size={quant.downloadBytes} disabled={!downloadable || quant.missingDiskBytes > 0}
-      start={() => install({ modelId: quant.key as HuggingFaceFormModelId, context })} />
+    const vision = visionDisabled ? Option.some(visionChoice) : Option.none<VisionChoice>()
+    if (model.catalog) {
+      const start = () => install({ modelId: quant.key as HuggingFaceFormModelId, context, vision })
+      if (visionDisabled && !downloadable) {
+        const target = contextTargetFor(model, quant, selections, true)
+        if (target) {
+          return <VisionOffCatalogDownload key={`${quant.key}:novision`} quant={quant} target={target} contextChoice={choice} memory={memory}
+            size={effectiveDownloadBytes} disabledBase={quant.missingDiskBytes > 0} start={start} />
+        }
+      }
+      return <DownloadButton key={quant.key} quant={adjustedQuant} size={effectiveDownloadBytes} disabled={!downloadable || quant.missingDiskBytes > 0}
+        start={start} />
+    }
     if (quant.repository === null) return null
     const repository = quant.repository as HuggingFaceRepositoryId
-    return <HuggingFaceDownload key={quant.key} quant={quant} selection={selections[quant.key] ?? AUTO_DRAFTER} context={choice} downloadable={downloadable}
-      start={drafter => add({ repository, revision: Option.none(), version: Option.some(quant.name), drafter, context, force: false })} />
+    const startHf = (drafter: DrafterChoice) => add({
+      repository,
+      revision: Option.none(),
+      version: Option.some(quant.name),
+      drafter,
+      context,
+      vision,
+      force: false,
+    })
+    const hfTarget = quant.drafterTarget !== null ? applyVisionToTarget(quant.drafterTarget, visionDisabled) : null
+    if (visionDisabled && !downloadable && hfTarget !== null) {
+      const targetWithCtx = hfTarget._tag === "Candidate" && choice._tag === "Fixed"
+        ? { ...hfTarget, context: choice }
+        : hfTarget
+      return <VisionOffHuggingFaceDownload key={`${quant.key}:novision`} quant={quant} target={targetWithCtx}
+        selection={selections[quant.key] ?? AUTO_DRAFTER} contextChoice={choice} memory={memory}
+        size={effectiveDownloadBytes} start={startHf} />
+    }
+    const hfQuant: QuantView = hfTarget !== null ? { ...adjustedQuant, drafterTarget: hfTarget } : adjustedQuant
+    return <HuggingFaceDownload key={quant.key} quant={hfQuant} selection={selections[quant.key] ?? AUTO_DRAFTER} context={choice} downloadable={downloadable}
+      start={startHf} />
   }
 }
 
@@ -568,6 +704,7 @@ function CatalogDrafter({ drafter }: { drafter: NonNullable<OfferedModel["drafte
 const drafterFor = (
   selections: Readonly<Record<string, DrafterSelection>>,
   contextSelections: Readonly<Record<string, ContextChoice>>,
+  visionSelections: Readonly<Record<string, VisionChoice>>,
   select: (key: string, selection: DrafterSelection) => void,
 ) =>
   (model: OfferedModel, quant: QuantView) => {
@@ -578,10 +715,12 @@ const drafterFor = (
     }
     if (quant.drafterTarget) {
       const choice = effectiveContextChoice(quant, contextSelections)
-      const target = quant.drafterTarget._tag === "Candidate" && choice._tag === "Fixed"
-        ? { ...quant.drafterTarget, context: choice }
-        : quant.drafterTarget
-      return <DrafterSection key={quant.key} target={target} selection={selections[quant.key] ?? AUTO_DRAFTER} onSelect={selection => select(quant.key, selection)} />
+      const visionDisabled = (visionSelections[quant.key] ?? AUTO_VISION)._tag === "Disabled"
+      const baseTarget = applyVisionToTarget(quant.drafterTarget, visionDisabled)
+      const target = baseTarget._tag === "Candidate" && choice._tag === "Fixed"
+        ? { ...baseTarget, context: choice }
+        : baseTarget
+      return <DrafterSection key={`${quant.key}:${visionDisabled ? "nv" : "v"}`} target={target} selection={selections[quant.key] ?? AUTO_DRAFTER} onSelect={selection => select(quant.key, selection)} />
     }
     return model.checking
       ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" /><UiText source="Finding a drafter…" /></span>
@@ -593,33 +732,17 @@ const contextFor = (
   memory: ServingMemory,
   selections: Readonly<Record<string, ContextChoice>>,
   drafterSelections: Readonly<Record<string, DrafterSelection>>,
+  visionSelections: Readonly<Record<string, VisionChoice>>,
   select: (key: string, choice: ContextChoice) => void,
 ) => (model: OfferedModel, quant: QuantView) => {
-  if (!quant.fits && quant.tightFitContext == null) return null
+  const visionDisabled = (visionSelections[quant.key] ?? AUTO_VISION)._tag === "Disabled"
+  if (!quant.fits && quant.tightFitContext == null && !visionDisabled) return null
   const choice = effectiveContextChoice(quant, selections)
-  const baseTarget = model.catalog
-    ? ({ _tag: "Model", modelId: quant.key as HuggingFaceFormModelId } as const)
-    : quant.drafterTarget
-  if (!baseTarget) return null
-  let target = baseTarget
-  if (baseTarget._tag === "Candidate") {
-    const drafterSelection = drafterSelections[quant.key] ?? AUTO_DRAFTER
-    if (drafterSelection._tag === "None") {
-      const { drafter: _, ...withoutDrafter } = baseTarget
-      target = withoutDrafter
-    } else if (drafterSelection._tag === "Candidate" && drafterSelection.candidate.verdict._tag === "Bound") {
-      target = {
-        ...baseTarget,
-        drafter: {
-          reference: drafterSelection.candidate.reference,
-          method: drafterSelection.candidate.verdict.method,
-        },
-      }
-    }
-  }
+  const target = contextTargetFor(model, quant, drafterSelections, visionDisabled)
+  if (!target) return null
   return (
     <LiveContextSection
-      key={quant.key}
+      key={`${quant.key}:${visionDisabled ? "nv" : "v"}`}
       target={target}
       memory={memory}
       selection={choice}
@@ -629,9 +752,63 @@ const contextFor = (
   )
 }
 
-/** Quiet one-line note when a tight-fit quant auto-preselects a context below 32K so it fits. */
-const noticeFor = (selections: Readonly<Record<string, ContextChoice>>) =>
+/** Vision On/Off dropdown in an opened Explore card for VLM quants with a paired vision projector. */
+const visionFor = (
+  selections: Readonly<Record<string, VisionChoice>>,
+  select: (key: string, choice: VisionChoice) => void,
+) => (_model: OfferedModel, quant: QuantView) => {
+  const projectorBytes = quant.projectorBytes ?? 0
+  if (projectorBytes <= 0) return null
+  return (
+    <VisionSection
+      key={quant.key}
+      projectorBytes={projectorBytes}
+      selection={selections[quant.key] ?? AUTO_VISION}
+      onSelect={(next) => select(quant.key, next)}
+    />
+  )
+}
+
+/** Live PlacementBar override when Vision is toggled off in an opened Explore card. */
+const placementFor = (
+  memory: ServingMemory,
+  contextSelections: Readonly<Record<string, ContextChoice>>,
+  drafterSelections: Readonly<Record<string, DrafterSelection>>,
+  visionSelections: Readonly<Record<string, VisionChoice>>,
+) => (model: OfferedModel, quant: QuantView) => {
+  const visionDisabled = (visionSelections[quant.key] ?? AUTO_VISION)._tag === "Disabled"
+  if (!visionDisabled) {
+    return quant.fits ? <div className="mt-4"><PlacementBar quant={quant} /></div> : null
+  }
+  const target = contextTargetFor(model, quant, drafterSelections, true)
+  if (!target) {
+    return quant.fits ? <div className="mt-4"><PlacementBar quant={quant} /></div> : null
+  }
+  return (
+    <VisionOffPlacementBar
+      key={`${quant.key}:nv`}
+      quant={quant}
+      target={target}
+      contextChoice={effectiveContextChoice(quant, contextSelections)}
+      memory={memory}
+    />
+  )
+}
+
+/** Quiet one-line note when a tight-fit quant auto-preselects a context below 32K, or when vision blocks fit. */
+const noticeFor = (
+  selections: Readonly<Record<string, ContextChoice>>,
+  visionSelections: Readonly<Record<string, VisionChoice>>,
+) =>
   (_model: OfferedModel, quant: QuantView) => {
+    const visionDisabled = (visionSelections[quant.key] ?? AUTO_VISION)._tag === "Disabled"
+    if (!quant.fits && quant.tightFitContext == null && quant.fitsWithoutVision && !visionDisabled) {
+      return (
+        <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
+          <UiText source="Doesn’t fit with vision. Turn off vision below to run {quant} text-only." params={{ quant: quant.name }} />
+        </p>
+      )
+    }
     if (quant.fits || quant.tightFitContext == null) return null
     const choice = effectiveContextChoice(quant, selections)
     if (choice._tag !== "Fixed") return null
@@ -1163,10 +1340,13 @@ export function Explore(props: ExploreProps) {
       : finetunesFeed
   const [selections, setSelections] = useState<Readonly<Record<string, DrafterSelection>>>({})
   const [contextSelections, setContextSelections] = useState<Readonly<Record<string, ContextChoice>>>({})
-  const download = useDownload(selections, contextSelections)
-  const drafters = drafterFor(selections, contextSelections, (key, selection) => setSelections(current => ({ ...current, [key]: selection })))
-  const contexts = contextFor(props.memory, contextSelections, selections, (key, choice) => setContextSelections(current => ({ ...current, [key]: choice })))
-  const notices = noticeFor(contextSelections)
+  const [visionSelections, setVisionSelections] = useState<Readonly<Record<string, VisionChoice>>>({})
+  const download = useDownload(selections, contextSelections, visionSelections, props.memory)
+  const drafters = drafterFor(selections, contextSelections, visionSelections, (key, selection) => setSelections(current => ({ ...current, [key]: selection })))
+  const contexts = contextFor(props.memory, contextSelections, selections, visionSelections, (key, choice) => setContextSelections(current => ({ ...current, [key]: choice })))
+  const visions = visionFor(visionSelections, (key, choice) => setVisionSelections(current => ({ ...current, [key]: choice })))
+  const placements = placementFor(props.memory, contextSelections, selections, visionSelections)
+  const notices = noticeFor(contextSelections, visionSelections)
   const idlePicks = useMemo(
     () => recommendedForYourMachine(props.recommendations.offered, props.owned, trUi),
     [props.recommendations.offered, props.owned, trUi],
@@ -1193,6 +1373,6 @@ export function Explore(props: ExploreProps) {
     : { ...searched, picks: matchedPicks }
   const useOpened = useMemo(() => useRepositoryQuants(props.memory), [props.memory])
   return <ExploreView query={props.query} setQuery={props.setQuery} families={props.recommendations.families} owned={props.owned}
-    results={results} download={download} drafters={drafters} contexts={contexts} notices={notices} useOpened={useOpened} huggingFace={huggingFace}
+    results={results} download={download} drafters={drafters} contexts={contexts} visions={visions} placements={placements} notices={notices} useOpened={useOpened} huggingFace={huggingFace}
     onExpand={setOpened} onPrefetch={setHovered} popularTab={popularTab} onPopularTabChange={handlePopularTabChange} />
 }

@@ -1735,6 +1735,7 @@ mod tests {
         ModelServingConfiguration {
             bundle: ServableModelBundle::Standalone {
                 package: test_package(model_id),
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             profile: magnitude_service_contracts::models::ServingProfile {
                 context_length: 8_192,
@@ -2173,6 +2174,7 @@ mod tests {
                     draft: test_package(name),
                 },
                 method: SpeculativeMethod::DFlash2,
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             profile: standalone.profile.clone(),
         };
@@ -2215,6 +2217,7 @@ mod tests {
                 memory_bytes: 2,
             },
             tight_fit_context: None,
+            fits_without_vision: false,
         };
 
         let standalone_key = standalone_target.key.clone();
@@ -2633,6 +2636,7 @@ mod tests {
             drafter: None,
             drafter_pending: false,
             drafter_withheld: false,
+            vision_choice: magnitude_service_contracts::models::VisionChoice::Auto,
             drafter_withheld_reason: None,
             recommended_drafter: None,
             license: None,

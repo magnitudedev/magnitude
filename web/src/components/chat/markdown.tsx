@@ -4,6 +4,20 @@ import Markdown, { type Components, defaultUrlTransform } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import { FileIcon } from "@phosphor-icons/react"
 import { ChatCodeBlock } from "./code-block"
+import { remarkMath, renderLatex } from "./math"
+
+const REMARK_PLUGINS = [remarkGfm, remarkMath]
+
+/** Memoized KaTeX equation renderer so completed formulas are not re-rendered on each streamed token. */
+const ChatMath = memo(function ChatMath({ latex, display }: { latex: string; display: boolean }) {
+  const html = useMemo(() => renderLatex(latex, display), [latex, display])
+  return (
+    <span
+      className={display ? "chat-math-display" : "chat-math-inline"}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  )
+})
 
 /** Whether a link target names a file on this computer rather than a web page. */
 export const filePathOf = (href: string | undefined): string | undefined => {
@@ -87,12 +101,21 @@ export const ChatMarkdown = memo(function ChatMarkdown({
         )
       },
       img: ({ alt }) => <span className="text-slate-500">{alt ? trUi("[Image: {alt}]", { alt }) : trUi("[Image]")}</span>,
+      span: ({ children, node: _node, ...props }) => {
+        const record = props as Record<string, unknown>
+        const mode = record["data-math"]
+        const latex = record["data-latex"]
+        if ((mode === "inline" || mode === "display") && typeof latex === "string") {
+          return <ChatMath latex={latex} display={mode === "display"} />
+        }
+        return <span {...props}>{children}</span>
+      },
     }),
     [notify, openFile, trUi]
   )
   return (
     <div className="chat-prose text-sm leading-6">
-      <Markdown remarkPlugins={[remarkGfm]} components={components} urlTransform={linkTarget}>
+      <Markdown remarkPlugins={REMARK_PLUGINS} components={components} urlTransform={linkTarget}>
         {bracketFilePaths(content)}
       </Markdown>
     </div>

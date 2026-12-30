@@ -299,8 +299,8 @@ export function OnboardingSurface({
             <Button onClick={() => onUse(pickedQuant)}>{trUi("Start chatting")}</Button>
           ) : picked && pickedQuant ? (
             <>
-              {downloadContents(picked, pickedQuant) && (
-                <span className="text-xs text-slate-500">{downloadContents(picked, pickedQuant)}</span>
+              {downloadContents(picked, pickedQuant, trUi) && (
+                <span className="text-xs text-slate-500">{downloadContents(picked, pickedQuant, trUi)}</span>
               )}
               <Button disabled={!pickedQuant.fits || pickedQuant.missingDiskBytes > 0} onClick={() => onDownload(picked, pickedQuant)}>
                 <DownloadSimpleIcon />

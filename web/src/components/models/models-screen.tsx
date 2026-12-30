@@ -19,6 +19,7 @@ import { ExploreKickoutCard, Hidden, Unrunnable, YourModels, type OwnedModel, ty
 import { HuggingFaceLogo } from "../model-logo"
 import { DrafterDialog } from "./drafter-picker"
 import { LiveContextDialog } from "./context-picker"
+import { LiveVisionDialog } from "./vision-picker"
 
 const residencyOf = (model: LocalModel) => "residencyState" in model.acquisitionState ? model.acquisitionState.residencyState : undefined
 
@@ -39,7 +40,7 @@ function Status({ tone = "muted", busy = false, title, children }: { tone?: "mut
 export function modelRowAction(
   view: OwnedModel,
   model: LocalModel,
-  { loadPending, onLoad, onStop, onCancel, onRetryInstall, onQuickContext, onDisableDrafter }: {
+  { loadPending, onLoad, onStop, onCancel, onRetryInstall, onQuickContext, onDisableDrafter, onDisableVision }: {
     readonly loadPending: boolean
     readonly onLoad: () => void
     readonly onStop: () => void
@@ -47,6 +48,7 @@ export function modelRowAction(
     readonly onRetryInstall: () => void
     readonly onQuickContext?: (tokens: number) => void
     readonly onDisableDrafter?: () => void
+    readonly onDisableVision?: () => void
   },
   trUi: UiTranslator = (source, params) => translateUi("en", source, params),
 ): ReactNode {
@@ -54,7 +56,7 @@ export function modelRowAction(
   const stop = <Button size="sm" variant="outline" onClick={onStop}><StopIcon />{trUi("Stop")}</Button>
   const load = <Button size="sm" variant="outline" disabled={view.managementPending} onClick={onLoad}><PlayIcon />{trUi("Load")}</Button>
   if (state._tag === "Installing" || state._tag === "Updating") {
-    const { text, fraction } = transferLabel(state.progress)
+    const { text, fraction } = transferLabel(state.progress, trUi)
     return <span className="flex items-center gap-2">
       <span className="flex w-28 flex-col items-end gap-1">
         <span className="text-xs tabular-nums text-slate-500">{text}</span>
@@ -124,6 +126,12 @@ export function modelRowAction(
           {onDisableDrafter && <Button size="sm" variant="outline" onClick={onDisableDrafter}>{trUi("Turn off drafter")}</Button>}
         </span>
       }
+      if (view.visionBlocksFit === true) {
+        return <span className="flex items-center gap-2">
+          <Status tone="warning">{trUi("Doesn’t fit with vision")}</Status>
+          {onDisableVision && <Button size="sm" variant="outline" disabled={view.visionPending} onClick={onDisableVision}>{trUi("Turn off vision")}</Button>}
+        </span>
+      }
     }
     return <Status busy={view.quant.measuring}>{fitLabel(view.quant, trUi)}</Status>
   }
@@ -179,6 +187,7 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   const commandStatuses = useLocalModelCommandStatuses()
   const [picking, setPicking] = useState<OwnedModel | null>(null)
   const [pickingContext, setPickingContext] = useState<OwnedModel | null>(null)
+  const [pickingVision, setPickingVision] = useState<OwnedModel | null>(null)
   const navigate = useNavigate()
   const setChatSettingsTarget = useAtomSet(chatSettingsTarget)
   // The models chat can use, the same list Settings → Chat offers, by local model id: only these get a settings shortcut.
@@ -203,6 +212,7 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
       onRetryInstall: () => mutations.install(model.modelId),
       onQuickContext: tokens => mutations.setContext(model.modelId, { _tag: "Fixed", tokens }),
       onDisableDrafter: () => mutations.setDrafter(model.modelId, { _tag: "None" }),
+      onDisableVision: () => mutations.setVision(model.modelId, { _tag: "Disabled" }),
     }, trUi)
   }
   const hide = (view: OwnedModel) => {
@@ -224,6 +234,7 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   }
   const choosing = picking === null ? undefined : byId.get(picking.modelId)
   const choosingContext = pickingContext === null ? undefined : byId.get(pickingContext.modelId)
+  const choosingVision = pickingVision === null ? undefined : byId.get(pickingVision.modelId)
   const defaultEmpty = (
     <div className={cn(cardClass, "flex flex-col items-center gap-3 px-6 py-12 text-center")}>
       <span className="flex size-10 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800">
@@ -261,6 +272,15 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
         onQuickContext={(view, tokens) => {
           const model = byId.get(view.modelId)
           if (model) mutations.setContext(model.modelId, { _tag: "Fixed", tokens })
+        }}
+        onVision={setPickingVision}
+        onDisableVision={view => {
+          const model = byId.get(view.modelId)
+          if (model) mutations.setVision(model.modelId, { _tag: "Disabled" })
+        }}
+        onDownloadProjector={view => {
+          const model = byId.get(view.modelId)
+          if (model) mutations.downloadPart(model.modelId, "Projector")
         }} />}
       empty={empty ?? defaultEmpty}
       hidden={hidden}
@@ -272,5 +292,7 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
       onChoose={choice => mutations.setDrafter(choosing.modelId, choice)} />}
     {pickingContext && choosingContext && <LiveContextDialog model={choosingContext} bits={pickingContext.quant.bits} memory={memory}
       onClose={() => setPickingContext(null)} onChoose={choice => mutations.setContext(choosingContext.modelId, choice)} />}
+    {pickingVision && choosingVision && <LiveVisionDialog model={choosingVision} bits={pickingVision.quant.bits} memory={memory}
+      onClose={() => setPickingVision(null)} onChoose={choice => mutations.setVision(choosingVision.modelId, choice)} />}
   </div>
 }

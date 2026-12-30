@@ -92,6 +92,7 @@ export const modelCommandNotice = (failure: LocalModelCommandFailure, trUi: UiTr
     case "remove": return modelRemovalNotice(Option.getOrElse(failure.rejection, () => ({ code: "unknown", message: "", retryable: true })), trUi)
     case "drafter": return { title: trUi("The drafter wasn’t changed"), description: trUi("The model keeps its previous drafter. Check your connection, then try again.") }
     case "context": return { title: trUi("The context window wasn’t changed"), description: trUi("The model keeps its previous context window. Try again.") }
+    case "vision": return { title: trUi("Vision wasn’t changed"), description: trUi("The model keeps its previous vision setting. Try again.") }
     case "hide": return { title: trUi("Couldn’t hide this model"), description: trUi("It is still listed. Try again.") }
     case "unhide": return { title: trUi("Couldn’t show this model again"), description: trUi("It is still hidden. Try again.") }
   }

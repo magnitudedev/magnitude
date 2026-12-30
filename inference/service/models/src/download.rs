@@ -4140,6 +4140,7 @@ mod tests {
                     target,
                     draft_source: SpeculativeDraftSource::Separate { draft },
                     method: SpeculativeMethod::DFlash,
+                    vision: magnitude_service_contracts::models::VisionChoice::Auto,
                 },
                 model.clone(),
                 RequestedDownload {
@@ -4218,6 +4219,7 @@ mod tests {
                         draft: draft.clone(),
                     },
                     method: SpeculativeMethod::DSpark,
+                    vision: magnitude_service_contracts::models::VisionChoice::Auto,
                 },
                 model.clone(),
                 RequestedDownload {
