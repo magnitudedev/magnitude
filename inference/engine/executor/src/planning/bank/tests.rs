@@ -2443,6 +2443,23 @@ fn conveyor_alone_includes_draft_pools_and_scales_with_decode_rows() {
     );
 }
 
+#[test]
+fn a_covering_host_tier_leaves_staging_to_the_load() {
+    let paths = BankPaths::Priced { line: LINE, records: magnitude_cost_model::PathRecords { ahead: 103, reserve: 16 } };
+    let bank_of = target_and_draft_bank(10, 3, paths);
+    let covering = bank_of.host_saturation_at(bank_of.floor());
+    let admitted = |host_admitted| ExpertBankPlan { host_admitted, ..bank_of.clone() };
+    let (covered, short) = (admitted(covering), admitted(covering - 1));
+    assert_eq!((covered.demand_records(), short.demand_records()), (1, bank_of.demand_records()));
+    assert!(short.demand_records() > 1);
+    assert_eq!(covered.unified_staging_records_with_paths(paths), 1 + 103);
+    assert_eq!(covered.pool_staging_records_with_paths(false, paths), 1 + 103);
+    let unpriced = ExpertBankPlan { paths: BankPaths::Unpriced, ..covered };
+    assert_eq!(unpriced.demand_records(), short.demand_records());
+    let unified = ExpertBankPlan { host_admitted: u64::MAX, ..beside(bank(&[4], 64), HostTier::Unified(Parking::InKernels)) };
+    assert!(!unified.host_covers());
+}
+
 /// Draft-only staging pools omit `hint_records()` from their staging extent
 /// (`demand_records` only), draft groups omit `hint_records()` from their
 /// `host_records` floor (`choices` only), and `storage_demand_at` / `landing`

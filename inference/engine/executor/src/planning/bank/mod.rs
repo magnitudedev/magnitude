@@ -1184,11 +1184,16 @@ impl ExpertBankPlan {
         self.demand_records() + self.ahead_records()
     }
 
+    pub fn host_covers(&self) -> bool {
+        self.tiered() && self.host_admitted >= self.host_saturation_at(self.floor())
+    }
+
     /// Records of a staging pool at `paths`: pools belonging exclusively to
     /// draft layers (`!has_hints`) never receive cross-layer hints and hold
-    /// `demand_records()` only.
+    /// `demand_records()` only, unless the tier covers the bank and the ahead
+    /// window is what they load through.
     pub fn pool_staging_records_with_paths(&self, has_hints: bool, paths: BankPaths) -> u64 {
-        if has_hints {
+        if has_hints || self.host_covers() {
             self.demand_records() + paths.records().ahead
         } else {
             self.demand_records()
@@ -1437,13 +1442,16 @@ impl ExpertBankPlan {
     /// selecting `K` experts) can miss up to `decode_set(K, widest)`
     /// distinct experts at a layer (at most `widest`, the widest streamed
     /// layer's experts). Sizing the demand reserve to
-    /// `decode_set(K, widest)` on every host tier lets every miss of a
+    /// `decode_set(K, widest)` where the host tier covers less than the bank lacks lets every miss of a
     /// widest decode request stage at once without waiting on its own
     /// earlier landings (`Decode::waiting` wave serialization), keeps
     /// [`Self::hint_records`] unstarved beyond the reserve for cross-layer
     /// hints (`l + 1`, `l + 2`), and remains equal to `K` when
     /// `widest <= K` (including `widest == 1`).
     pub fn demand_records(&self) -> u64 {
+        if self.host_covers() && self.ahead_records() > 0 {
+            return 1;
+        }
         // Under boundary-parked unified memory (`Parking::AtBoundaries`),
         // `routed_land` does not execute until every absent expert of the step
         // is staged and `file[slot]` is answered, so staging records cannot
