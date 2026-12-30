@@ -970,6 +970,13 @@ impl HostRecords {
         (self.present as usize).saturating_sub(self.claimed + self.reserve)
     }
 
+    /// Whether `record` is currently backed by storage (not `Host::Absent`).
+    pub fn is_backed(&self, record: u32) -> bool {
+        self.records
+            .get(record as usize)
+            .is_some_and(|state| !matches!(state, Host::Absent))
+    }
+
     /// The indices of the records the store holds storage for: every one
     /// but the holes.
     #[cfg(test)]
