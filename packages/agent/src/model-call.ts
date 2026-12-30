@@ -85,7 +85,7 @@ export const reportOf = (timings: Native.Timings): Report => ({
   usage: {
     inputTokens: timings.prompt_n + timings.cache_n,
     outputTokens: timings.predicted_n,
-    cachedTokens: timings.cache_n > 0 ? Option.some(timings.cache_n) : Option.none(),
+    cachedTokens: Option.some(timings.cache_n),
     cacheWriteTokens: Option.none(),
     reasoningTokens: Option.none(),
     draftTokens: Option.filter(timings.draft_n, (n) => n > 0),
@@ -121,7 +121,7 @@ export const callModel = <E>(request: Native.ChatCompletionRequest, usage: { rea
       onNone: (): Group => ({ part, started: now, text: delta, durationMs: 0 }),
       onSome: (open): Group => ({ ...open, text: open.text + delta, durationMs: Math.max(0, Math.round(now - open.started)) }),
     }))
-    firstOutput = Option.orElse(firstOutput, () => Option.some(now - started))
+    firstOutput = Option.orElse(firstOutput, () => Option.some(Math.max(0, now - started)))
     if (part === "text") text += delta
     yield* hooks.delta(part, delta, now)
   })
@@ -203,7 +203,7 @@ export const callModel = <E>(request: Native.ChatCompletionRequest, usage: { rea
     input: Option.getOrNull(Option.map(report, (r) => r.usage.inputTokens)),
     cached: Option.getOrNull(Option.flatMap(report, (r) => r.usage.cachedTokens)),
     output: Option.getOrNull(Option.map(report, (r) => r.usage.outputTokens)),
-    generationMs: Option.getOrNull(Option.flatMap(report, (r) => r.timings.decodeMs)),
+    generationMs: Option.getOrNull(Option.flatMap(report, (r) => Option.filter(r.timings.decodeMs, (ms) => Number.isFinite(ms) && ms > 0))),
     firstTokenMs: Option.getOrNull(firstOutput),
     complete: outcome._tag === "finished",
   })
