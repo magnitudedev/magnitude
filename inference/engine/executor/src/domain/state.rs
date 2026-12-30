@@ -1527,18 +1527,42 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         })
     }
 
+    fn extended_reach(&self, request: RequestId, rows: usize) -> Option<u64> {
+        let resident = self.resident(request)?;
+        let through = claimed_through(resident.target.as_ref()?.position(), rows, self.execution.policy().method());
+        (through > resident.claim.rows()).then(|| crate::memory::ledger::RequestRows::of(&self.execution).reach(through))
+    }
+
+    fn backed_demands(
+        state: &SequenceState,
+        own: usize,
+        ahead: usize,
+        reach: Option<u64>,
+    ) -> (Vec<RowDemand>, Vec<RowDemand>) {
+        let demands = state.demands(own);
+        let mut behind = state.queued_demands(own, ahead);
+        if let Some(reach) = reach {
+            let unwritten = usize::try_from(reach)
+                .expect("invariant violated: a reservation's rows exceed the host's")
+                .saturating_sub(state.position());
+            for ((behind, own), reserved) in behind.iter_mut().zip(&demands).zip(state.reservation_demands(unwritten)) {
+                behind.rows = behind.rows.max(reserved.rows.saturating_sub(own.rows));
+            }
+        }
+        (demands, behind)
+    }
+
     fn prompt_growth_bytes(
         &self,
         bindings: &mut StateBindings,
         reads: &[UnreadPrompt],
         rows: usize,
     ) -> Result<u64, DomainError> {
-        let rule = crate::memory::ledger::RequestRows::of(&self.execution);
-        let method = self.execution.policy().method();
         let ledger = self.resources.ledgers().device();
+        let granularity = self.domain.device().native_allocations().granularity.max(1);
         let (mut launched, mut queued) = (rows, rows);
         let mut reserved = 0u64;
-        let (mut demands, mut queued_demands) = (Vec::new(), Vec::new());
+        let (mut demands, mut queued_demands, mut head_demands) = (Vec::new(), Vec::new(), Vec::new());
         for read in reads {
             let (Some(state), Some(resident)) = (self.target_state(read.request), self.resident(read.request)) else {
                 continue;
@@ -1551,26 +1575,39 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let ahead = (unread - own).min(queued);
             launched -= own;
             queued -= ahead;
-            let reach = rule.reach(claimed_through(state.position(), own + ahead, method));
-            reserved = reserved.saturating_add(ledger.extend_demand_bytes(&self.request_slot, &resident.claim, reach));
-            demands.extend(state.demands(own));
-            queued_demands.extend(state.queued_demands(own, ahead));
+            let reach = self.extended_reach(read.request, own + ahead);
+            if let Some(reach) = reach {
+                reserved = reserved.saturating_add(ledger.extend_demand_bytes(&self.request_slot, &resident.claim, reach));
+                if let Some(head) = &resident.head {
+                    head_demands.extend(Self::backed_demands(head, 0, 0, Some(reach)).1);
+                }
+            }
+            let (launch, behind) = Self::backed_demands(state, own, ahead, reach);
+            demands.extend(launch);
+            queued_demands.extend(behind);
         }
         if demands.is_empty() {
             return Ok(0);
         }
         let (history, recurrent) = store_growth_alloc_bytes(
             bindings.store(false),
-            self.domain.device().native_allocations().granularity.max(1),
+            granularity,
             &demands,
             &queued_demands,
             1 + usize::from(queued < rows),
             GrowthChoice::Minimum,
         )?;
+        let (head_history, head_recurrent) = if self.head_store.is_some() && !head_demands.is_empty() {
+            store_growth_alloc_bytes(bindings.store(true), granularity, &[], &head_demands, 0, GrowthChoice::Minimum)?
+        } else {
+            (0, 0)
+        };
         let est = ledger.estimate();
         let (held, physical) = (est.held_now(), est.physical_resident());
         let held_after = held.saturating_add(reserved.saturating_sub(est.releasable_spare()));
-        let physical_after = physical.saturating_add(history).saturating_add(recurrent);
+        let physical_after = [history, recurrent, head_history, head_recurrent]
+            .into_iter()
+            .fold(physical, u64::saturating_add);
         Ok(held_after.max(physical_after).saturating_sub(held.max(physical)))
     }
 
@@ -1846,8 +1883,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let mut total = 0u64;
         if let Some(state) = self.target_state(*request) {
             let ahead = queued.iter().copied().map(Operation::row_count).sum::<usize>();
-            let target = state.demands(rows);
-            let target_queued = state.queued_demands(rows, ahead);
+            let reach = self.extended_reach(*request, rows + ahead);
+            let (target, target_queued) = Self::backed_demands(state, rows, ahead, reach);
             let target_banks = 1 + queued.len().min(1);
             let (history_bytes, recurrent_bytes) = store_growth_alloc_bytes(
                 bindings.store(false),
@@ -1976,25 +2013,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let [operation @ Operation::Forward { request, .. }] = operations else {
             return Ok(alloc);
         };
-        let extend = if let (Some(state), Some(resident)) =
-            (self.target_state(*request), self.resident(*request))
-        {
-            let behind = self.behind_within(operations, places);
-            let ahead: usize = behind.of(*request).map(Operation::row_count).sum();
-            let method = self.execution.policy().method();
-            let through = claimed_through(state.position(), operation.row_count() + ahead, method);
-            let rule = crate::memory::ledger::RequestRows::of(&self.execution);
-            if through > resident.claim.rows() {
-                self.resources.ledgers().device().extend_demand_bytes(
-                    &self.request_slot,
-                    &resident.claim,
-                    rule.reach(through),
-                )
-            } else {
-                0
+        let behind = self.behind_within(operations, places);
+        let ahead: usize = behind.of(*request).map(Operation::row_count).sum();
+        let extend = match (self.resident(*request), self.extended_reach(*request, operation.row_count() + ahead)) {
+            (Some(resident), Some(reach)) => {
+                self.resources
+                    .ledgers()
+                    .device()
+                    .extend_demand_bytes(&self.request_slot, &resident.claim, reach)
             }
-        } else {
-            0
+            _ => 0,
         };
         Ok(alloc.max(extend))
     }

@@ -949,14 +949,14 @@ fn a_prompt_reads_in_narrower_launches_before_its_state_takes_a_resident_banks_s
 
     const LAUNCH_ROWS: usize = 512;
     const PROMPT_ROWS: usize = 8192;
-    for backend in bank_backends() {
+    for (backend, block_granules) in bank_backends().into_iter().flat_map(|backend| [(backend, 1), (backend, 8)]) {
         let mut definition = tiny_definition();
         definition.decoder.context_limit = PROMPT_ROWS as u64;
         let fixture = fixture_with_state_block_granules(
             definition,
             limits(LAUNCH_ROWS, 1, false),
             crate::platform::DeviceRequest::Backend(backend),
-            1,
+            block_granules,
         );
         let (mut domain, mut bindings) = banked_of(fixture, backend, 4, 3);
         domain.with_family_mut(|family| {
