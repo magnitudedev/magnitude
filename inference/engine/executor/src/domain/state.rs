@@ -27,6 +27,12 @@ pub(super) fn storage_store(topology: &seismic::DeviceTopology, executor: &seism
     executor.paths(kind).first().and_then(|path| topology.access_path(*path)).map(|path| path.store())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnreadPrompt {
+    pub request: RequestId,
+    pub prompt_rows: usize,
+}
+
 /// What a yield of the state's spare slabs came to
 /// ([`ExecutorDomain::yield_state`]): the bytes of the granules the stores
 /// released, and the bytes the state's pool returned to the OS for them.
@@ -1502,10 +1508,48 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 <= self.family.prefill_arena_bytes_for(1, total_rows)
     }
 
+    fn group_class_device_bytes(&self) -> u64 {
+        let device_store = self.resources.ledgers().device().store();
+        self.group_class.as_ref().map_or(0, |class| {
+            class
+                .claims
+                .iter()
+                .chain(class.idle.iter())
+                .filter(|claim| claim.store() == device_store)
+                .map(crate::memory::ledger::Claim::bytes)
+                .sum()
+        })
+    }
+
+    fn prompt_growth_bytes(&self, reads: &[UnreadPrompt], rows: usize) -> u64 {
+        let rule = crate::memory::ledger::RequestRows::of(&self.execution);
+        let method = self.execution.policy().method();
+        let ledger = self.resources.ledgers().device();
+        let launch_and_queued_rows = rows.saturating_mul(2);
+        let mut left = launch_and_queued_rows;
+        let mut growth = 0u64;
+        for read in reads {
+            let (Some(state), Some(resident)) = (self.target_state(read.request), self.resident(read.request)) else {
+                continue;
+            };
+            let next = read.prompt_rows.saturating_sub(state.position()).min(left);
+            if next == 0 {
+                continue;
+            }
+            left -= next;
+            let reach = rule.reach(claimed_through(state.position(), next, method));
+            growth = growth.saturating_add(ledger.extend_demand_bytes(&self.request_slot, &resident.claim, reach));
+        }
+        if growth == 0 {
+            return 0;
+        }
+        let block_rounding = self.state_pools().map(seismic::Pool::block_bytes).sum::<u64>();
+        growth.saturating_add(block_rounding)
+    }
+
     /// Largest sealed prefill row count `<= max_rows` whose mandatory 1-place
     /// prompt-group class (`places == 1`) fits in `device_room` bytes (or in
-    /// the already-held `group_class` / `idle_class` arena when
-    /// `allow_held_reuse` is true).
+    /// the already-held `group_class` / `idle_class` arena).
     ///
     /// Returns `(VERIFY_ROWS as usize).min(max_rows)` when even the smallest
     /// prefill bucket above `VERIFY_ROWS` exceeds `device_room`, because
@@ -1515,7 +1559,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &self,
         max_rows: usize,
         device_room: u64,
-        allow_held_reuse: bool,
+        reads: &[UnreadPrompt],
     ) -> usize {
         let floor_rows = (magnitude_kernels::constants::VERIFY_ROWS as usize).min(max_rows);
         if max_rows <= floor_rows {
@@ -1524,18 +1568,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let device = self.domain.device();
         let max_allocation = device.info().limits().max_allocation.bytes();
         let ledgers = self.resources.ledgers();
-        let held_arena = if allow_held_reuse {
-            self.group_class
-                .as_ref()
-                .map(|class| class.arena_bytes)
-                .or_else(|| {
-                    self.idle_class
-                        .held_places()
-                        .map(|_| self.idle_class.held_arena_bytes())
+        let held = self
+            .group_class
+            .as_ref()
+            .map(|class| (class.arena_bytes, self.group_class_device_bytes()))
+            .or_else(|| {
+                self.idle_class.held_places().map(|_| {
+                    let cached = ledgers.device().estimate().cache_of(crate::memory::ledger::CacheKind::GraphSlots);
+                    (self.idle_class.held_arena_bytes(), cached)
                 })
-        } else {
-            None
-        };
+            });
         let fits = |rows: usize| -> bool {
             if rows <= floor_rows {
                 return true;
@@ -1545,10 +1587,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if arena > max_allocation {
                 return false;
             }
-            if let Some(held) = held_arena {
-                if held >= arena {
-                    return true;
-                }
+            let growth = self.prompt_growth_bytes(reads, rows);
+            if held.is_some_and(|(held_arena, held_bytes)| {
+                held_arena >= arena && (growth == 0 || held_bytes.saturating_add(growth) <= device_room)
+            }) {
+                return true;
             }
             let Ok(demand) = class_demand(
                 &self.execution,
@@ -1561,7 +1604,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 return false;
             };
             let (on_device, _) = ledgers.placed(device, demand);
-            on_device <= device_room
+            on_device.saturating_add(growth) <= device_room
         };
         if fits(max_rows) {
             return max_rows;
@@ -1614,7 +1657,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// by `admission_reserve_ceiling()` (`bank_hold_ceiling()` on discrete
     /// GPUs) so prefill rows step down instead of evicting the resident bank.
     pub fn fitting_prefill_rows(&self, max_rows: usize) -> usize {
+        self.fitting_prompt_rows(max_rows, &[])
+    }
+
+    pub fn fitting_prompt_rows(&self, max_rows: usize, reads: &[UnreadPrompt]) -> usize {
         use crate::memory::ledger::CacheKind;
+        let reads = match self.whole_bank_resident() {
+            true => reads,
+            false => &[],
+        };
         let est = self.resources.ledgers().device().estimate();
         let mut base_reclaimable = est
             .cache_of(CacheKind::GraphSlots)
@@ -1625,17 +1676,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if !self.whole_bank_resident() {
             base_reclaimable = base_reclaimable.saturating_add(est.cache_of(CacheKind::Bank));
         }
-        if let Some(class) = &self.group_class {
-            let device_store = self.resources.ledgers().device().store();
-            let class_device_bytes: u64 = class
-                .claims
-                .iter()
-                .chain(class.idle.iter())
-                .filter(|claim| claim.store() == device_store)
-                .map(crate::memory::ledger::Claim::bytes)
-                .sum();
-            base_reclaimable = base_reclaimable.saturating_add(class_device_bytes);
-        }
+        base_reclaimable = base_reclaimable.saturating_add(self.group_class_device_bytes());
         if self.parks_drafter_for_prefill()
             && self.head_component.is_bound()
             && self.requests.len() <= 1
@@ -1655,14 +1696,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         let floor_rows = (magnitude_kernels::constants::VERIFY_ROWS as usize).min(max_rows);
         let preserving_hot_prefix = base_reclaimable.saturating_add(est.yielding_prefix());
-        let rows = self.fitting_prefill_rows_for_room(max_rows, room_for(preserving_hot_prefix), true);
+        let rows = self.fitting_prefill_rows_for_room(max_rows, room_for(preserving_hot_prefix), reads);
         if rows > floor_rows || rows >= max_rows {
             return rows;
         }
         let all_reclaimable = base_reclaimable
             .saturating_add(est.releasable_prefix())
             .saturating_add(est.prefix_unlocked_spare());
-        self.fitting_prefill_rows_for_room(max_rows, room_for(all_reclaimable), true)
+        self.fitting_prefill_rows_for_room(max_rows, room_for(all_reclaimable), reads)
     }
 
     /// When `operations` is a single prefill forward requiring a mandatory
@@ -1699,7 +1740,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             est.free()
         };
         let room = est_room.min(available_device_bytes);
-        let smaller = self.fitting_prefill_rows_for_room(current_rows - 1, room, true);
+        let smaller = self.fitting_prefill_rows_for_room(current_rows - 1, room, &[]);
         (smaller < current_rows).then_some(smaller.max(1))
     }
 
@@ -1926,8 +1967,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // A class whose close waited for a gap between flights serves this
         // group as it stands ONLY when its held prefill arena already covers
         // this batch's required workspace bytes; otherwise close and upgrade it.
-        if let Some(class) = &self.group_class {
-            if !needs_prefill_arena || class.arena_bytes >= needed_1place_arena {
+        if let Some(arena_bytes) = self.group_class.as_ref().map(|class| class.arena_bytes) {
+            let costs_a_bank_slot = needs_prefill_arena
+                && arena_bytes > needed_1place_arena
+                && self.whole_bank_resident()
+                && self.min_chained_state_demand_bytes(bindings, operations, 1)? > self.multi_place_device_room(false, false);
+            if !needs_prefill_arena || arena_bytes >= needed_1place_arena && !costs_a_bank_slot {
                 return Ok(());
             }
             self.close_group()?;

@@ -6299,7 +6299,7 @@ fn fitting_prefill_rows_enforces_max_allocation_bytes_even_with_unlimited_room()
     assert!(576u64.saturating_mul(per_row_512) > max_alloc);
     domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row_512);
     assert_eq!(
-        domain.fitting_prefill_rows_for_room(2048, u64::MAX, true),
+        domain.fitting_prefill_rows_for_room(2048, u64::MAX, &[]),
         512,
         "unlimited device_room must still step down to 512 when larger buckets exceed max_allocation"
     );
@@ -6309,7 +6309,7 @@ fn fitting_prefill_rows_enforces_max_allocation_bytes_even_with_unlimited_room()
     assert!(32u64.saturating_mul(per_row_huge) > max_alloc);
     domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row_huge);
     assert_eq!(
-        domain.fitting_prefill_rows_for_room(2048, u64::MAX, true),
+        domain.fitting_prefill_rows_for_room(2048, u64::MAX, &[]),
         magnitude_kernels::constants::VERIFY_ROWS as usize,
         "when even 32 rows exceeds max_allocation, must floor cleanly at VERIFY_ROWS"
     );

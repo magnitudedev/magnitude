@@ -126,7 +126,7 @@ pub use domain::{
     ExpertTargets, HeadFlight, LaunchDuration, LoadCharge, MemoryRead, MemoryReading, MemoryResponse, NativeFamily, OpenRequirements,
     PendingOperationOutcome, PhysicalDecision, PrimingCompletionFlight, ProgramFamily,
     ReservedResources, ResumeState, RunningBegun, RunningPressure, StateBindings, StateBytes, StoreAllocation, StoreStateBytes, SubmitFailure, operations_require_head, request_slot_bytes,
-    TargetContinuation, TargetFlight, TargetHostTiming, TrafficHold, VisionFlight, SizingFigures, SizingTerm, SizingTerms,
+    TargetContinuation, TargetFlight, TargetHostTiming, TrafficHold, UnreadPrompt, VisionFlight, SizingFigures, SizingTerm, SizingTerms,
 };
 #[cfg(any(test, feature = "fixtures"))]
 pub use domain::{SlotRelease, StateShrink, StateYield};
