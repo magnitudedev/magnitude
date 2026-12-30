@@ -8603,6 +8603,7 @@ fn grow_expert_bank_clamped_fallback_ignores_non_fungible_bank_spare_and_reclaim
 #[test]
 fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter() {
     use crate::domain::ReservationLane;
+    use crate::domain::family::ProgramFamily;
     use crate::domain::fixtures::{limits, loaded, unbanked_dflash_fixture};
     use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, Value};
 

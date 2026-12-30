@@ -11932,7 +11932,8 @@ mod tests {
         assert!(cuda_live.live_below_capacity());
         let cuda_err = cuda_prepared
             .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &cuda_live)
-            .expect_err("discrete GPU dense resident must refuse startup fallback above live VRAM");
+            .err()
+            .expect("discrete GPU dense resident must refuse startup fallback above live VRAM");
         assert!(
             matches!(cuda_err, PlanError::Resource(_)),
             "expected PlanError::Resource on discrete live shortage, got {cuda_err:?}"
