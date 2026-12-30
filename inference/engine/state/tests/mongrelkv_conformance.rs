@@ -7,9 +7,9 @@
 //! hardcoded local paths).
 
 use magnitude_state::mongrelkv::{
-    decode_affine_kv_planes, encode_affine_kv_planes, load_and_verify_page,
-    sanitize_standard_cache_salt, HydrationTargetContract, LayerRopeContract, MongrelKvConfig,
-    MongrelKvError, PageLoadRequest, PageSourceInput,
+    FORMAT_TAG_MKKV, HydrationTargetContract, LayerRopeContract, MongrelKvConfig, MongrelKvError,
+    PageLoadRequest, PageSourceInput, VerifiedMongrelKvPayload, decode_affine_kv_planes,
+    encode_affine_kv_planes, load_and_verify_page, sanitize_standard_cache_salt,
 };
 use magnitude_state::{
     BankCapacity, BankComponent, CodecSpec, ComponentDescriptor, HistoryDomainId,
@@ -17,11 +17,11 @@ use magnitude_state::{
     OwnedStateAdvance, StateStore, StoreBindings,
 };
 use mongrelkv::{
-    crc32_ieee, decode_mkkv_with_options, dequantize_hybrid_kv_to_f32, dequantize_mkkv_page_to_f32,
-    rebase_rope_keys_f32, sha256_hex, CascadeStatePage, KvQuantKind, MongrelKvScope, PageFormat,
-    PageSecurityPolicy, Qwen4StatePage, RopeStyle, BOLT_GLOBAL_HEAD_DIM, BOLT_GLOBAL_ROPE_BASE,
-    BOLT_GLOBAL_ROPE_DIM, BOLT_KV_HEADS, BOLT_LOCAL_HEAD_DIM, BOLT_SLIDING_WINDOW_TOKENS,
-    MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA,
+    BOLT_GLOBAL_HEAD_DIM, BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM, BOLT_KV_HEADS,
+    BOLT_LOCAL_HEAD_DIM, BOLT_SLIDING_WINDOW_TOKENS, CascadeStatePage, KvQuantKind,
+    MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MongrelKvScope, PageFormat, PageSecurityPolicy,
+    Qwen4StatePage, RopeStyle, crc32_ieee, decode_mkkv_with_options, dequantize_hybrid_kv_to_f32,
+    dequantize_mkkv_page_to_f32, rebase_rope_keys_f32, sha256_hex,
 };
 use seismic::{BackendName, Charges, Contract, DType, Device, Devices, Pool, PoolCharges};
 use serde_json::Value;
@@ -1871,12 +1871,14 @@ fn gemma4_shared_domains_and_mhsp_ring_gdn_tok_hist_regressions() {
                 .unwrap()
             })
             .collect();
-        let swa_components = vec![ComponentDescriptor::new(
-            LayerRef::Target(22),
-            CodecSpec::dense(DType::F32, 256, 256),
-            2,
-        )
-        .unwrap()];
+        let swa_components = vec![
+            ComponentDescriptor::new(
+                LayerRef::Target(22),
+                CodecSpec::dense(DType::F32, 256, 256),
+                2,
+            )
+            .unwrap(),
+        ];
         let domains = vec![
             HistoryDomainPlan {
                 layout: HistoryDomainLayout::Token {
@@ -2079,16 +2081,18 @@ fn gemma4_shared_domains_and_mhsp_ring_gdn_tok_hist_regressions() {
             let domains = vec![
                 HistoryDomainPlan {
                     layout: HistoryDomainLayout::Token {
-                        components: vec![ComponentDescriptor::new(
-                            LayerRef::Target(qsa_lid),
-                            CodecSpec::dense(
-                                DType::F32,
-                                page.header.head_dim as usize,
-                                page.header.head_dim as usize,
-                            ),
-                            page.header.n_kv_heads as usize,
-                        )
-                        .unwrap()],
+                        components: vec![
+                            ComponentDescriptor::new(
+                                LayerRef::Target(qsa_lid),
+                                CodecSpec::dense(
+                                    DType::F32,
+                                    page.header.head_dim as usize,
+                                    page.header.head_dim as usize,
+                                ),
+                                page.header.n_kv_heads as usize,
+                            )
+                            .unwrap(),
+                        ],
                     },
                     logical_rows: 128,
                 },
@@ -2096,7 +2100,7 @@ fn gemma4_shared_domains_and_mhsp_ring_gdn_tok_hist_regressions() {
                     layout: HistoryDomainLayout::Block {
                         rate: stride,
                         components: vec![
-                            ComponentDescriptor::produced(idx_ref, dtype, hd, false).unwrap()
+                            ComponentDescriptor::produced(idx_ref, dtype, hd, false).unwrap(),
                         ],
                     },
                     logical_rows: 64,
@@ -2105,7 +2109,7 @@ fn gemma4_shared_domains_and_mhsp_ring_gdn_tok_hist_regressions() {
                     layout: HistoryDomainLayout::Window {
                         rows: stride - 1,
                         components: vec![
-                            ComponentDescriptor::produced(idx_ref, dtype, hd, true).unwrap()
+                            ComponentDescriptor::produced(idx_ref, dtype, hd, true).unwrap(),
                         ],
                     },
                     logical_rows: 32,
@@ -2354,16 +2358,18 @@ fn gemma4_shared_domains_and_mhsp_ring_gdn_tok_hist_regressions() {
             }
             let domains = vec![HistoryDomainPlan {
                 layout: HistoryDomainLayout::Token {
-                    components: vec![ComponentDescriptor::new(
-                        LayerRef::Target(2),
-                        CodecSpec::dense(
-                            DType::F32,
-                            rev.header.head_dim as usize,
-                            rev.header.head_dim as usize,
-                        ),
-                        rev.header.n_kv_heads as usize,
-                    )
-                    .unwrap()],
+                    components: vec![
+                        ComponentDescriptor::new(
+                            LayerRef::Target(2),
+                            CodecSpec::dense(
+                                DType::F32,
+                                rev.header.head_dim as usize,
+                                rev.header.head_dim as usize,
+                            ),
+                            rev.header.n_kv_heads as usize,
+                        )
+                        .unwrap(),
+                    ],
                 },
                 logical_rows: 64,
             }];
@@ -2389,4 +2395,2051 @@ fn gemma4_shared_domains_and_mhsp_ring_gdn_tok_hist_regressions() {
             assert_eq!(s1, 7.5f32, "bank slot 1 must receive layer_id=1 state");
         }
     }
+}
+
+fn synth_f32_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
+    let mut x = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let bits = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as u32;
+        let u = (bits as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+        out.push(u * scale);
+    }
+    out
+}
+
+fn bolt_e4b_store_sized(
+    codec: KvCodec,
+    dense_dtype: DType,
+    context: usize,
+) -> (Rc<StateStore>, StoreBindings, HydrationTargetContract) {
+    let global_layers = [5u32, 11, 17, 23];
+    let local_layers: Vec<u32> = (0u32..24).filter(|l| !global_layers.contains(l)).collect();
+    let global_components: Vec<ComponentDescriptor> = global_layers
+        .iter()
+        .map(|&l| {
+            ComponentDescriptor::new(
+                LayerRef::Target(l),
+                codec.spec(
+                    dense_dtype,
+                    BOLT_GLOBAL_HEAD_DIM as usize,
+                    BOLT_GLOBAL_HEAD_DIM as usize,
+                ),
+                BOLT_KV_HEADS as usize,
+            )
+            .unwrap()
+        })
+        .collect();
+    let local_components: Vec<ComponentDescriptor> = local_layers
+        .iter()
+        .map(|&l| {
+            ComponentDescriptor::new(
+                LayerRef::Target(l),
+                codec.spec(
+                    dense_dtype,
+                    BOLT_LOCAL_HEAD_DIM as usize,
+                    BOLT_LOCAL_HEAD_DIM as usize,
+                ),
+                BOLT_KV_HEADS as usize,
+            )
+            .unwrap()
+        })
+        .collect();
+    let max_advance = 64;
+    let domains = vec![
+        HistoryDomainPlan {
+            layout: HistoryDomainLayout::Token {
+                components: global_components,
+            },
+            logical_rows: context,
+        },
+        HistoryDomainPlan {
+            layout: HistoryDomainLayout::Window {
+                rows: BOLT_SLIDING_WINDOW_TOKENS,
+                components: local_components,
+            },
+            logical_rows: BOLT_SLIDING_WINDOW_TOKENS + max_advance,
+        },
+    ];
+    let mut layer_rope = BTreeMap::new();
+    for &l in &global_layers {
+        layer_rope.insert(l, LayerRopeContract::gemma4_global());
+    }
+    for &l in &local_layers {
+        layer_rope.insert(
+            l,
+            LayerRopeContract {
+                rope_dim: BOLT_LOCAL_HEAD_DIM as usize,
+                rope_base: 10_000.0,
+                style: RopeStyle::NeoX,
+                freq_scale: 1.0,
+                freq_factors: None,
+                has_k_norm_after_rope: false,
+                ext_factor: 0.0,
+            },
+        );
+    }
+    let (store, bindings) = open_cpu_store(context, max_advance, domains, &[]);
+    let contract = HydrationTargetContract {
+        layer_rope,
+        bank_components: Vec::new(),
+        supports_mhsp: false,
+        supports_chsp: false,
+    };
+    (store, bindings, contract)
+}
+
+fn ref_encode_dense_bytes(vals: &[f32], dtype: DType) -> Vec<u8> {
+    match dtype {
+        DType::F32 => vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        DType::BF16 => vals
+            .iter()
+            .flat_map(|&v| mongrelkv::f32_to_bf16(v).to_le_bytes())
+            .collect(),
+        DType::F16 => vals
+            .iter()
+            .flat_map(|&v| mongrelkv::f32_to_f16(v).to_le_bytes())
+            .collect(),
+        other => panic!("unexpected dtype {other:?}"),
+    }
+}
+
+fn build_synthetic_mkkv(
+    quants: &[KvQuantKind; 4],
+    mixed_v2: bool,
+    n_tokens: u32,
+    scale: f32,
+) -> Vec<u8> {
+    let ids = [5u16, 11, 17, 23];
+    let elems = (n_tokens as usize) * (BOLT_KV_HEADS as usize) * (BOLT_GLOBAL_HEAD_DIM as usize);
+    let mut layers = Vec::with_capacity(4);
+    for (i, (&lid, &q)) in ids.iter().zip(quants.iter()).enumerate() {
+        let k_src = synth_f32_vec(100 + i as u64 * 19, elems, scale);
+        let v_src = synth_f32_vec(200 + i as u64 * 23, elems, scale);
+        let (kd, ks) = mongrelkv::quantize_mkkv_tensor(&k_src, q).unwrap();
+        let (vd, vs) = mongrelkv::quantize_mkkv_tensor(&v_src, q).unwrap();
+        layers.push(mongrelkv::MkkvLayer {
+            layer_id: lid,
+            head_dim: BOLT_GLOBAL_HEAD_DIM,
+            is_global: true,
+            quant: if mixed_v2 { Some(q) } else { None },
+            k_data: kd,
+            v_data: vd,
+            k_scales_f16: ks,
+            v_scales_f16: vs,
+        });
+    }
+    let page = mongrelkv::MkkvPage {
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: quants[0],
+        group_size: if mixed_v2 { 0 } else { quants[0].group_size() },
+        n_tokens,
+        n_kv_heads: BOLT_KV_HEADS,
+        is_mixed_v2: mixed_v2,
+        layers,
+    };
+    if mixed_v2 {
+        mongrelkv::encode_mkkv_v2(&page).unwrap()
+    } else {
+        mongrelkv::encode_mkkv_v1(&page).unwrap()
+    }
+}
+
+#[test]
+fn bit_exact_direct_and_fused_staging_parity_and_negatives() {
+    // 1. Exhaustive 65,536-value BF16 and F16 roundtrip identity proof.
+    for bits in 0u16..=u16::MAX {
+        if !mongrelkv::bf16_is_non_finite(bits) {
+            assert_eq!(
+                mongrelkv::f32_to_bf16(mongrelkv::bf16_to_f32(bits)),
+                bits,
+                "BF16 direct-copy identity failed for 0x{bits:04x}"
+            );
+        }
+        if !mongrelkv::f16_is_non_finite(bits) {
+            assert_eq!(
+                mongrelkv::f32_to_f16(mongrelkv::f16_to_f32(bits)),
+                bits,
+                "F16 direct-copy identity failed for 0x{bits:04x}"
+            );
+        }
+    }
+
+    // 2. Bit-exact MKKV parity across all 4 quant modes x Dense(F32/BF16/F16) & AffineK8V4 x delta={0, 16}.
+    let mut cfg = MongrelKvConfig::disabled();
+    cfg.allow_inline_pages = true;
+    let n_tokens = 24u32;
+    let quant_cases: [(&str, [KvQuantKind; 4], bool); 4] = [
+        ("bf16", [KvQuantKind::Bf16; 4], false),
+        ("int8_g32", [KvQuantKind::Int8Group32; 4], false),
+        ("int4_g32", [KvQuantKind::Int4Group32; 4], false),
+        (
+            "mixed_v2",
+            [
+                KvQuantKind::Int4Group32,
+                KvQuantKind::Bf16,
+                KvQuantKind::Int4Group32,
+                KvQuantKind::Int8Group32,
+            ],
+            true,
+        ),
+    ];
+
+    for (qname, quants, mixed_v2) in quant_cases {
+        let blob = build_synthetic_mkkv(&quants, mixed_v2, n_tokens, 4.0);
+        let page = decode_mkkv_with_options(&blob, true).unwrap();
+        let (ref_k, ref_v) = dequantize_mkkv_page_to_f32(&page).unwrap();
+
+        for (pos_offset, captured_origin) in [(0u32, 0u32), (16u32, 0u32)] {
+            let payload = load_and_verify_page(
+                &cfg,
+                &PageLoadRequest {
+                    source: PageSourceInput::InlineBytes {
+                        page_bytes: &blob,
+                        manifest_json: None,
+                        raw_bytes: None,
+                    },
+                    tenant_id: "parity-tenant",
+                    pos_offset,
+                    captured_token_origin: Some(captured_origin),
+                    expected_crc32: Some(crc32_ieee(&blob)),
+                    expected_sha256: Some(&sha256_hex(&blob)),
+                    request_system_prompt_sha256: None,
+                    request_base_fingerprint: None,
+                    enable_thinking: false,
+                },
+            )
+            .unwrap();
+            let delta = i128::from(pos_offset) - i128::from(captured_origin);
+
+            // Dense F32, BF16, F16
+            for dtype in [DType::F32, DType::BF16, DType::F16] {
+                let (store, mut bindings, contract) =
+                    bolt_e4b_store_sized(KvCodec::Dense, dtype, 128);
+                let mut base = store.create().unwrap();
+                if pos_offset > 0 {
+                    let adv = OwnedStateAdvance::begin(base, pos_offset as usize)
+                        .ok()
+                        .unwrap();
+                    let OwnedAdvanceResolution::Committed(s) = adv.commit_all().ok().unwrap()
+                    else {
+                        panic!("expected committed advance");
+                    };
+                    base = s;
+                }
+                let hydrated = store
+                    .hydrate_mongrelkv(&mut bindings, base, &payload, &contract)
+                    .unwrap();
+                let planes = store.history_planes().unwrap();
+                let ranges = hydrated.state.history_ranges(HistoryDomainId(0));
+                for (li, layer) in page.layers.iter().enumerate() {
+                    let layer_ref = LayerRef::Target(u32::from(layer.layer_id));
+                    let k_plane = planes
+                        .iter()
+                        .find(|p| {
+                            p.layer == layer_ref && p.vector == magnitude_state::VectorKind::Key
+                        })
+                        .unwrap();
+                    let v_plane = planes
+                        .iter()
+                        .find(|p| {
+                            p.layer == layer_ref && p.vector == magnitude_state::VectorKind::Value
+                        })
+                        .unwrap();
+                    let read_slice = |plane: &magnitude_state::PlaneBuffer| -> Vec<u8> {
+                        let mut all = Vec::new();
+                        for &(s, c) in &ranges {
+                            all.extend_from_slice(
+                                &plane
+                                    .buffer
+                                    .slice_leading(s as u64, (s + c) as u64)
+                                    .unwrap()
+                                    .read_to_host()
+                                    .unwrap(),
+                            );
+                        }
+                        let row_bytes = plane.row_bytes;
+                        all[(pos_offset as usize) * row_bytes..].to_vec()
+                    };
+                    let k_got = read_slice(k_plane);
+                    let v_got = read_slice(v_plane);
+                    let k_expected_f32 = if delta != 0 {
+                        rebase_rope_keys_f32(
+                            &ref_k[li],
+                            BOLT_GLOBAL_HEAD_DIM as usize,
+                            delta,
+                            BOLT_GLOBAL_ROPE_DIM,
+                            BOLT_GLOBAL_ROPE_BASE,
+                            RopeStyle::Gemma4Proportional,
+                            1.0,
+                            None,
+                            false,
+                            0.0,
+                        )
+                        .unwrap()
+                    } else {
+                        ref_k[li].clone()
+                    };
+                    assert_eq!(
+                        k_got,
+                        ref_encode_dense_bytes(&k_expected_f32, dtype),
+                        "Dense K mismatch q={qname} dtype={dtype:?} delta={delta} layer={}",
+                        layer.layer_id
+                    );
+                    assert_eq!(
+                        v_got,
+                        ref_encode_dense_bytes(&ref_v[li], dtype),
+                        "Dense V mismatch q={qname} dtype={dtype:?} delta={delta} layer={}",
+                        layer.layer_id
+                    );
+                }
+            }
+
+            // AffineK8V4
+            {
+                let (store, mut bindings, contract) =
+                    bolt_e4b_store_sized(KvCodec::AffineK8V4, DType::BF16, 128);
+                let mut base = store.create().unwrap();
+                if pos_offset > 0 {
+                    let adv = OwnedStateAdvance::begin(base, pos_offset as usize)
+                        .ok()
+                        .unwrap();
+                    let OwnedAdvanceResolution::Committed(s) = adv.commit_all().ok().unwrap()
+                    else {
+                        panic!("expected committed advance");
+                    };
+                    base = s;
+                }
+                let hydrated = store
+                    .hydrate_mongrelkv(&mut bindings, base, &payload, &contract)
+                    .unwrap();
+                let planes = store.history_planes().unwrap();
+                let ranges = hydrated.state.history_ranges(HistoryDomainId(0));
+                for (li, layer) in page.layers.iter().enumerate() {
+                    let layer_ref = LayerRef::Target(u32::from(layer.layer_id));
+                    let k_expected_f32 = if delta != 0 {
+                        rebase_rope_keys_f32(
+                            &ref_k[li],
+                            BOLT_GLOBAL_HEAD_DIM as usize,
+                            delta,
+                            BOLT_GLOBAL_ROPE_DIM,
+                            BOLT_GLOBAL_ROPE_BASE,
+                            RopeStyle::Gemma4Proportional,
+                            1.0,
+                            None,
+                            false,
+                            0.0,
+                        )
+                        .unwrap()
+                    } else {
+                        ref_k[li].clone()
+                    };
+                    let (want_kc, want_kk) = encode_affine_kv_planes(
+                        &k_expected_f32,
+                        n_tokens as usize,
+                        BOLT_KV_HEADS as usize,
+                        BOLT_GLOBAL_HEAD_DIM as usize,
+                        8,
+                        magnitude_state::AFFINE_GROUP,
+                    )
+                    .unwrap();
+                    let (want_vc, want_vk) = encode_affine_kv_planes(
+                        &ref_v[li],
+                        n_tokens as usize,
+                        BOLT_KV_HEADS as usize,
+                        BOLT_GLOBAL_HEAD_DIM as usize,
+                        4,
+                        magnitude_state::AFFINE_GROUP,
+                    )
+                    .unwrap();
+                    let read_plane = |vec_kind, name| -> Vec<u8> {
+                        let p = planes
+                            .iter()
+                            .find(|p| {
+                                p.layer == layer_ref && p.vector == vec_kind && p.name == name
+                            })
+                            .unwrap();
+                        let mut all = Vec::new();
+                        for &(s, c) in &ranges {
+                            all.extend_from_slice(
+                                &p.buffer
+                                    .slice_leading(s as u64, (s + c) as u64)
+                                    .unwrap()
+                                    .read_to_host()
+                                    .unwrap(),
+                            );
+                        }
+                        all[(pos_offset as usize) * p.row_bytes..].to_vec()
+                    };
+                    assert_eq!(
+                        read_plane(
+                            magnitude_state::VectorKind::Key,
+                            magnitude_state::PlaneName::Codes
+                        ),
+                        want_kc,
+                        "Affine K codes mismatch q={qname} delta={delta} layer={}",
+                        layer.layer_id
+                    );
+                    assert_eq!(
+                        read_plane(
+                            magnitude_state::VectorKind::Key,
+                            magnitude_state::PlaneName::Coefficients
+                        ),
+                        want_kk,
+                        "Affine K coeffs mismatch q={qname} delta={delta} layer={}",
+                        layer.layer_id
+                    );
+                    assert_eq!(
+                        read_plane(
+                            magnitude_state::VectorKind::Value,
+                            magnitude_state::PlaneName::Codes
+                        ),
+                        want_vc,
+                        "Affine V codes mismatch q={qname} delta={delta} layer={}",
+                        layer.layer_id
+                    );
+                    assert_eq!(
+                        read_plane(
+                            magnitude_state::VectorKind::Value,
+                            magnitude_state::PlaneName::Coefficients
+                        ),
+                        want_vk,
+                        "Affine V coeffs mismatch q={qname} delta={delta} layer={}",
+                        layer.layer_id
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Negative: BF16 value > 65504.0 hydrated into Dense F16 store MUST fail closed on FP16 overflow!
+    {
+        let overflow_blob = build_synthetic_mkkv(&[KvQuantKind::Bf16; 4], false, 2, 100_000.0);
+        let payload = load_and_verify_page(
+            &cfg,
+            &PageLoadRequest {
+                source: PageSourceInput::InlineBytes {
+                    page_bytes: &overflow_blob,
+                    manifest_json: None,
+                    raw_bytes: None,
+                },
+                tenant_id: "fp16-overflow",
+                pos_offset: 0,
+                captured_token_origin: None,
+                expected_crc32: None,
+                expected_sha256: None,
+                request_system_prompt_sha256: None,
+                request_base_fingerprint: None,
+                enable_thinking: false,
+            },
+        )
+        .unwrap();
+        let (store, mut bindings, contract) = bolt_e4b_store_sized(KvCodec::Dense, DType::F16, 64);
+        assert!(
+            matches!(
+                store.hydrate_mongrelkv(
+                    &mut bindings,
+                    store.create().unwrap(),
+                    &payload,
+                    &contract
+                ),
+                Err(MongrelKvError::Validation(_))
+            ),
+            "BF16 > 65504.0 MUST fail closed when encoding into Dense F16 store"
+        );
+        assert_eq!(store.occupied_rows(HistoryDomainId(0)), 0);
+    }
+
+    // 4. Negative: bad CRC32 or bad SHA-256 in load_and_verify_page MUST fail closed with Security.
+    {
+        let blob = build_synthetic_mkkv(&[KvQuantKind::Bf16; 4], false, 2, 1.0);
+        assert!(matches!(
+            load_and_verify_page(
+                &cfg,
+                &PageLoadRequest {
+                    source: PageSourceInput::InlineBytes {
+                        page_bytes: &blob,
+                        manifest_json: None,
+                        raw_bytes: None,
+                    },
+                    tenant_id: "bad-crc",
+                    pos_offset: 0,
+                    captured_token_origin: None,
+                    expected_crc32: Some(crc32_ieee(&blob) ^ 1),
+                    expected_sha256: None,
+                    request_system_prompt_sha256: None,
+                    request_base_fingerprint: None,
+                    enable_thinking: false,
+                },
+            ),
+            Err(MongrelKvError::Security(_))
+        ));
+        assert!(matches!(
+            load_and_verify_page(
+                &cfg,
+                &PageLoadRequest {
+                    source: PageSourceInput::InlineBytes {
+                        page_bytes: &blob,
+                        manifest_json: None,
+                        raw_bytes: None,
+                    },
+                    tenant_id: "bad-sha",
+                    pos_offset: 0,
+                    captured_token_origin: None,
+                    expected_crc32: Some(crc32_ieee(&blob)),
+                    expected_sha256: Some(&"0".repeat(64)),
+                    request_system_prompt_sha256: None,
+                    request_base_fingerprint: None,
+                    enable_thinking: false,
+                },
+            ),
+            Err(MongrelKvError::Security(_))
+        ));
+    }
+
+    // 5. Bit-exact MHSP & CHSP parity across Dense(F16/BF16/F32) and AffineK8V4 on conformance pages!
+    let dir = conformance_dir();
+    for rel in [
+        "positive/mhsp_v1.mhsp",
+        "positive/mhsp_v2_int8_g32.mhsp",
+        "positive/mhsp_v2_bf16.mhsp",
+    ] {
+        let bytes = std::fs::read(dir.join(rel)).unwrap();
+        let page = Qwen4StatePage::decode(&bytes).unwrap();
+        let payload = load_and_verify_page(
+            &cfg,
+            &PageLoadRequest {
+                source: PageSourceInput::InlineBytes {
+                    page_bytes: &bytes,
+                    manifest_json: None,
+                    raw_bytes: None,
+                },
+                tenant_id: "mhsp-parity",
+                pos_offset: 0,
+                captured_token_origin: None,
+                expected_crc32: Some(crc32_ieee(&bytes)),
+                expected_sha256: Some(&sha256_hex(&bytes)),
+                request_system_prompt_sha256: None,
+                request_base_fingerprint: None,
+                enable_thinking: false,
+            },
+        )
+        .unwrap();
+
+        for (codec, dtype) in [
+            (KvCodec::Dense, DType::F16),
+            (KvCodec::Dense, DType::BF16),
+            (KvCodec::AffineK8V4, DType::BF16),
+        ] {
+            let mut qsa_components = Vec::new();
+            let mut layer_rope = BTreeMap::new();
+            let mut bank_components = Vec::new();
+            for l in &page.layers {
+                match l.row.layer_type {
+                    MHSP_LAYER_TYPE_QSA => {
+                        let lid = u32::from(l.row.layer_id);
+                        qsa_components.push(
+                            ComponentDescriptor::new(
+                                LayerRef::Target(lid),
+                                codec.spec(
+                                    dtype,
+                                    page.header.head_dim as usize,
+                                    page.header.head_dim as usize,
+                                ),
+                                page.header.n_kv_heads as usize,
+                            )
+                            .unwrap(),
+                        );
+                        layer_rope.insert(lid, LayerRopeContract::pure_nope());
+                    }
+                    MHSP_LAYER_TYPE_GDN => {
+                        let gdn_c = page.header.gdn_c().unwrap() as usize;
+                        bank_components.push(BankComponent::ConvWindow {
+                            width: page.header.gdn_dconv as usize,
+                            channels: gdn_c,
+                            dtype: DType::F32,
+                        });
+                        bank_components.push(BankComponent::DeltaState {
+                            heads: page.header.gdn_nv as usize,
+                            value_width: page.header.gdn_dv as usize,
+                            width: page.header.gdn_dk as usize,
+                        });
+                        bank_components.push(BankComponent::DeltaTape {
+                            value_heads: page.header.gdn_nv as usize,
+                            key_heads: page.header.gdn_nk as usize,
+                            width: page.header.gdn_dk as usize,
+                            value_width: page.header.gdn_dv as usize,
+                            decay_width: 1,
+                            householder_steps: 1,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if !page.ple_conv.is_empty() {
+                let ple_rows = ((page.header.ple_conv_k - 1) * page.header.ple_ngram) as usize;
+                bank_components.push(BankComponent::ConvWindow {
+                    width: ple_rows + 1,
+                    channels: (page.header.hc * page.header.hidden) as usize,
+                    dtype: DType::F32,
+                });
+                bank_components.push(BankComponent::ConvWindow {
+                    width: page.header.ple_ngram as usize,
+                    channels: 1,
+                    dtype: DType::U32,
+                });
+            }
+            let domains = vec![HistoryDomainPlan {
+                layout: HistoryDomainLayout::Token {
+                    components: qsa_components,
+                },
+                logical_rows: 128,
+            }];
+            let (store, mut bindings) = open_cpu_store(128, 32, domains, &bank_components);
+            let contract = HydrationTargetContract {
+                layer_rope,
+                bank_components,
+                supports_mhsp: true,
+                supports_chsp: false,
+            };
+            let hydrated = store
+                .hydrate_mongrelkv(&mut bindings, store.create().unwrap(), &payload, &contract)
+                .unwrap();
+            let qsa_layer = page
+                .layers
+                .iter()
+                .find(|l| l.row.layer_type == MHSP_LAYER_TYPE_QSA)
+                .unwrap();
+            let k_ref = dequantize_hybrid_kv_to_f32(
+                qsa_layer.k_bytes.as_deref().unwrap(),
+                page.header.kv_type.is_q8_0(),
+                page.envelope.n_pos,
+                page.header.n_kv_heads,
+                page.header.head_dim,
+                "k",
+            )
+            .unwrap();
+            let v_ref = dequantize_hybrid_kv_to_f32(
+                qsa_layer.v_bytes.as_deref().unwrap(),
+                page.header.kv_type.is_q8_0(),
+                page.envelope.n_pos,
+                page.header.n_kv_heads,
+                page.header.head_dim,
+                "v",
+            )
+            .unwrap();
+            let planes = store.history_planes().unwrap();
+            let n_pos = page.envelope.n_pos as u64;
+            if codec == KvCodec::Dense {
+                let k_got = planes[0]
+                    .buffer
+                    .slice_leading(0, n_pos)
+                    .unwrap()
+                    .read_to_host()
+                    .unwrap();
+                let v_got = planes[1]
+                    .buffer
+                    .slice_leading(0, n_pos)
+                    .unwrap()
+                    .read_to_host()
+                    .unwrap();
+                assert_eq!(
+                    k_got,
+                    ref_encode_dense_bytes(&k_ref, dtype),
+                    "{rel} K {dtype:?}"
+                );
+                assert_eq!(
+                    v_got,
+                    ref_encode_dense_bytes(&v_ref, dtype),
+                    "{rel} V {dtype:?}"
+                );
+            } else {
+                let (want_kc, want_kk) = encode_affine_kv_planes(
+                    &k_ref,
+                    page.envelope.n_pos as usize,
+                    page.header.n_kv_heads as usize,
+                    page.header.head_dim as usize,
+                    8,
+                    magnitude_state::AFFINE_GROUP,
+                )
+                .unwrap();
+                let (want_vc, want_vk) = encode_affine_kv_planes(
+                    &v_ref,
+                    page.envelope.n_pos as usize,
+                    page.header.n_kv_heads as usize,
+                    page.header.head_dim as usize,
+                    4,
+                    magnitude_state::AFFINE_GROUP,
+                )
+                .unwrap();
+                assert_eq!(
+                    planes[0]
+                        .buffer
+                        .slice_leading(0, n_pos)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_kc,
+                    "{rel} affine K codes"
+                );
+                assert_eq!(
+                    planes[1]
+                        .buffer
+                        .slice_leading(0, n_pos)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_kk,
+                    "{rel} affine K coeffs"
+                );
+                assert_eq!(
+                    planes[2]
+                        .buffer
+                        .slice_leading(0, n_pos)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_vc,
+                    "{rel} affine V codes"
+                );
+                assert_eq!(
+                    planes[3]
+                        .buffer
+                        .slice_leading(0, n_pos)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_vk,
+                    "{rel} affine V coeffs"
+                );
+            }
+            let bank_idx = hydrated.report.hydrated_recurrent_bank.unwrap();
+            let gdn_layer = page
+                .layers
+                .iter()
+                .find(|l| l.row.layer_type == MHSP_LAYER_TYPE_GDN)
+                .unwrap();
+            let want_gdn = ref_encode_dense_bytes(
+                gdn_layer.gdn.as_ref().unwrap().state.as_deref().unwrap(),
+                DType::F32,
+            );
+            assert_eq!(
+                store.read_recurrent_component_bytes(bank_idx, 1).unwrap(),
+                want_gdn,
+                "{rel} GDN state"
+            );
+        }
+    }
+
+    for rel in [
+        "positive/chsp_v1.chsp",
+        "positive/chsp_v2_int8_g32.chsp",
+        "positive/chsp_v2_bf16.chsp",
+    ] {
+        let bytes = std::fs::read(dir.join(rel)).unwrap();
+        let page = CascadeStatePage::decode(&bytes).unwrap();
+        let payload = load_and_verify_page(
+            &cfg,
+            &PageLoadRequest {
+                source: PageSourceInput::InlineBytes {
+                    page_bytes: &bytes,
+                    manifest_json: None,
+                    raw_bytes: None,
+                },
+                tenant_id: "chsp-parity",
+                pos_offset: 0,
+                captured_token_origin: None,
+                expected_crc32: Some(crc32_ieee(&bytes)),
+                expected_sha256: Some(&sha256_hex(&bytes)),
+                request_system_prompt_sha256: None,
+                request_base_fingerprint: None,
+                enable_thinking: false,
+            },
+        )
+        .unwrap();
+        for (codec, dtype) in [
+            (KvCodec::Dense, DType::F16),
+            (KvCodec::Dense, DType::BF16),
+            (KvCodec::AffineK8V4, DType::BF16),
+        ] {
+            let mut attn_components = Vec::new();
+            let mut layer_rope = BTreeMap::new();
+            for a in 0..page.header.n_attn {
+                attn_components.push(
+                    ComponentDescriptor::new(
+                        LayerRef::Target(a),
+                        codec.spec(
+                            dtype,
+                            page.header.head_dim as usize,
+                            page.header.head_dim as usize,
+                        ),
+                        page.header.n_kv_heads as usize,
+                    )
+                    .unwrap(),
+                );
+                layer_rope.insert(a, LayerRopeContract::pure_nope());
+            }
+            let conv_dim = page.header.conv_dim().unwrap() as usize;
+            let mut bank_components = Vec::new();
+            for _ in 0..page.header.n_mamba {
+                bank_components.push(BankComponent::ConvWindow {
+                    width: page.header.ssm_conv_kernel as usize,
+                    channels: conv_dim,
+                    dtype: DType::F32,
+                });
+                bank_components.push(BankComponent::SsmState {
+                    heads: page.header.ssm_n_heads as usize,
+                    head_width: page.header.ssm_head_dim as usize,
+                    state_width: page.header.ssm_state_size as usize,
+                });
+                bank_components.push(BankComponent::SsmTape {
+                    heads: page.header.ssm_n_heads as usize,
+                    head_width: page.header.ssm_head_dim as usize,
+                    groups: page.header.ssm_n_groups as usize,
+                    state_width: page.header.ssm_state_size as usize,
+                });
+            }
+            let domains = vec![HistoryDomainPlan {
+                layout: HistoryDomainLayout::Token {
+                    components: attn_components,
+                },
+                logical_rows: 128,
+            }];
+            let (store, mut bindings) = open_cpu_store(128, 32, domains, &bank_components);
+            let contract = HydrationTargetContract {
+                layer_rope,
+                bank_components,
+                supports_mhsp: false,
+                supports_chsp: true,
+            };
+            let hydrated = store
+                .hydrate_mongrelkv(&mut bindings, store.create().unwrap(), &payload, &contract)
+                .unwrap();
+            let k_ref = dequantize_hybrid_kv_to_f32(
+                &page.attn_layers[0].k_bytes,
+                page.header.kv_type.is_q8_0(),
+                page.envelope.n_pos,
+                page.header.n_kv_heads,
+                page.header.head_dim,
+                "k",
+            )
+            .unwrap();
+            let v_ref = dequantize_hybrid_kv_to_f32(
+                &page.attn_layers[0].v_bytes,
+                page.header.kv_type.is_q8_0(),
+                page.envelope.n_pos,
+                page.header.n_kv_heads,
+                page.header.head_dim,
+                "v",
+            )
+            .unwrap();
+            let planes = store.history_planes().unwrap();
+            let n_pos = page.envelope.n_pos as u64;
+            if codec == KvCodec::Dense {
+                assert_eq!(
+                    planes[0]
+                        .buffer
+                        .slice_leading(0, n_pos)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    ref_encode_dense_bytes(&k_ref, dtype),
+                    "{rel} K {dtype:?}"
+                );
+                assert_eq!(
+                    planes[1]
+                        .buffer
+                        .slice_leading(0, n_pos)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    ref_encode_dense_bytes(&v_ref, dtype),
+                    "{rel} V {dtype:?}"
+                );
+            } else {
+                let (want_kc, want_kk) = encode_affine_kv_planes(
+                    &k_ref,
+                    page.envelope.n_pos as usize,
+                    page.header.n_kv_heads as usize,
+                    page.header.head_dim as usize,
+                    8,
+                    magnitude_state::AFFINE_GROUP,
+                )
+                .unwrap();
+                let (want_vc, want_vk) = encode_affine_kv_planes(
+                    &v_ref,
+                    page.envelope.n_pos as usize,
+                    page.header.n_kv_heads as usize,
+                    page.header.head_dim as usize,
+                    4,
+                    magnitude_state::AFFINE_GROUP,
+                )
+                .unwrap();
+                assert_eq!(
+                    planes[0]
+                        .buffer
+                        .slice_leading(0, n_pos)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_kc,
+                    "{rel} affine K codes"
+                );
+                assert_eq!(
+                    planes[1]
+                        .buffer
+                        .slice_leading(0, n_pos)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_kk,
+                    "{rel} affine K coeffs"
+                );
+                assert_eq!(
+                    planes[2]
+                        .buffer
+                        .slice_leading(0, n_pos)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_vc,
+                    "{rel} affine V codes"
+                );
+                assert_eq!(
+                    planes[3]
+                        .buffer
+                        .slice_leading(0, n_pos)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_vk,
+                    "{rel} affine V coeffs"
+                );
+            }
+            let bank_idx = hydrated.report.hydrated_recurrent_bank.unwrap();
+            let want_ssm = ref_encode_dense_bytes(&page.mamba_layers[0].ssm_state, DType::F32);
+            assert_eq!(
+                store.read_recurrent_component_bytes(bank_idx, 1).unwrap(),
+                want_ssm,
+                "{rel} SSM state"
+            );
+        }
+    }
+
+    // 5. Synthetic Q8_0 MHSP & Q8_0 CHSP bit-exact parity across Dense (F32/BF16/F16) & AffineK8V4.
+    {
+        let n_pos = 16u32;
+        let kv_heads = 2u32;
+        let hd = 64u32;
+        let kv_el = (n_pos * kv_heads * hd) as usize;
+        let k_q8 =
+            mongrelkv::quantize_f32_to_q8_0_bytes(&synth_f32_vec(910, kv_el, 2.5), "k").unwrap();
+        let v_q8 =
+            mongrelkv::quantize_f32_to_q8_0_bytes(&synth_f32_vec(911, kv_el, 2.5), "v").unwrap();
+        let k_ref = dequantize_hybrid_kv_to_f32(&k_q8, true, n_pos, kv_heads, hd, "k").unwrap();
+        let v_ref = dequantize_hybrid_kv_to_f32(&v_q8, true, n_pos, kv_heads, hd, "v").unwrap();
+
+        // Synthetic Q8_0 CHSP v2 (Int8Group32 recurrent)
+        let (m_heads, m_hd, m_groups, m_ss, m_ck) = (2u32, 32u32, 1u32, 16u32, 4u32);
+        let m_conv_dim = m_heads * m_hd + 2 * m_groups * m_ss;
+        let chsp_q8 = CascadeStatePage {
+            envelope: mongrelkv::HybridEnvelope::new_with_quant(
+                mongrelkv::HybridFamily::Cascade,
+                n_pos,
+                64,
+                [1; 32],
+                [2; 32],
+                [3; 32],
+                [4; 32],
+                mongrelkv::HybridRecurrentQuant::Int8Group32,
+            ),
+            header: mongrelkv::CascadeHeader {
+                hidden: 64,
+                n_mamba: 1,
+                n_attn: 1,
+                n_heads: 2,
+                n_kv_heads: kv_heads,
+                head_dim: hd,
+                rope_dim: 0,
+                ssm_conv_kernel: m_ck,
+                ssm_inner_size: m_heads * m_hd,
+                ssm_n_groups: m_groups,
+                ssm_state_size: m_ss,
+                ssm_n_heads: m_heads,
+                ssm_head_dim: m_hd,
+                kv_type: mongrelkv::CascadeKvType::Q8_0,
+                last_hidden_valid: 1,
+                position_contract: b"nope_mamba2".to_vec(),
+                layer_pattern: b"M*".to_vec(),
+            },
+            mamba_layers: vec![mongrelkv::CascadeMambaLayer {
+                conv_state: synth_f32_vec(912, ((m_ck - 1) * m_conv_dim) as usize, 1.5),
+                ssm_state: synth_f32_vec(913, (m_heads * m_hd * m_ss) as usize, 1.5),
+            }],
+            attn_layers: vec![mongrelkv::CascadeAttnLayer {
+                k_bytes: k_q8.clone(),
+                v_bytes: v_q8.clone(),
+            }],
+            last_hidden: synth_f32_vec(914, 64, 1.0),
+        };
+        let chsp_blob = chsp_q8
+            .encode_with_quant(mongrelkv::HybridRecurrentQuant::Int8Group32)
+            .unwrap();
+        let chsp_ref = CascadeStatePage::decode(&chsp_blob).unwrap();
+        let chsp_payload = load_and_verify_page(
+            &cfg,
+            &PageLoadRequest {
+                source: PageSourceInput::InlineBytes {
+                    page_bytes: &chsp_blob,
+                    manifest_json: None,
+                    raw_bytes: None,
+                },
+                tenant_id: "q8-chsp",
+                pos_offset: 0,
+                captured_token_origin: None,
+                expected_crc32: None,
+                expected_sha256: None,
+                request_system_prompt_sha256: None,
+                request_base_fingerprint: None,
+                enable_thinking: false,
+            },
+        )
+        .unwrap();
+
+        for (codec, dtype) in [
+            (KvCodec::Dense, DType::F32),
+            (KvCodec::Dense, DType::BF16),
+            (KvCodec::Dense, DType::F16),
+            (KvCodec::AffineK8V4, DType::F16),
+        ] {
+            let attn = vec![
+                ComponentDescriptor::new(
+                    LayerRef::Target(0),
+                    codec.spec(dtype, hd as usize, hd as usize),
+                    kv_heads as usize,
+                )
+                .unwrap(),
+            ];
+            let banks = vec![
+                BankComponent::ConvWindow {
+                    width: m_ck as usize,
+                    channels: m_conv_dim as usize,
+                    dtype: DType::F32,
+                },
+                BankComponent::SsmState {
+                    heads: m_heads as usize,
+                    head_width: m_hd as usize,
+                    state_width: m_ss as usize,
+                },
+                BankComponent::SsmTape {
+                    heads: m_heads as usize,
+                    head_width: m_hd as usize,
+                    groups: m_groups as usize,
+                    state_width: m_ss as usize,
+                },
+            ];
+            let (store, mut bindings) = open_cpu_store(
+                64,
+                32,
+                vec![HistoryDomainPlan {
+                    layout: HistoryDomainLayout::Token { components: attn },
+                    logical_rows: 64,
+                }],
+                &banks,
+            );
+            let contract = HydrationTargetContract {
+                layer_rope: BTreeMap::from([(0, LayerRopeContract::pure_nope())]),
+                bank_components: banks,
+                supports_mhsp: false,
+                supports_chsp: true,
+            };
+            let hydrated = store
+                .hydrate_mongrelkv(
+                    &mut bindings,
+                    store.create().unwrap(),
+                    &chsp_payload,
+                    &contract,
+                )
+                .unwrap();
+            let planes = store.history_planes().unwrap();
+            let n_pos_u64 = n_pos as u64;
+            if codec == KvCodec::Dense {
+                assert_eq!(
+                    planes[0]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    ref_encode_dense_bytes(&k_ref, dtype),
+                    "Q8_0 CHSP K {dtype:?}"
+                );
+                assert_eq!(
+                    planes[1]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    ref_encode_dense_bytes(&v_ref, dtype),
+                    "Q8_0 CHSP V {dtype:?}"
+                );
+            } else {
+                let (want_kc, want_kk) = encode_affine_kv_planes(
+                    &k_ref,
+                    n_pos as usize,
+                    kv_heads as usize,
+                    hd as usize,
+                    8,
+                    magnitude_state::AFFINE_GROUP,
+                )
+                .unwrap();
+                let (want_vc, want_vk) = encode_affine_kv_planes(
+                    &v_ref,
+                    n_pos as usize,
+                    kv_heads as usize,
+                    hd as usize,
+                    4,
+                    magnitude_state::AFFINE_GROUP,
+                )
+                .unwrap();
+                assert_eq!(
+                    planes[0]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_kc
+                );
+                assert_eq!(
+                    planes[1]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_kk
+                );
+                assert_eq!(
+                    planes[2]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_vc
+                );
+                assert_eq!(
+                    planes[3]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_vk
+                );
+            }
+            let bank_idx = hydrated.report.hydrated_recurrent_bank.unwrap();
+            assert_eq!(
+                store.read_recurrent_component_bytes(bank_idx, 1).unwrap(),
+                ref_encode_dense_bytes(&chsp_ref.mamba_layers[0].ssm_state, DType::F32),
+                "Q8_0 CHSP v2 SSM state"
+            );
+        }
+
+        // Synthetic Q8_0 MHSP v2 (BF16 recurrent)
+        let (g_nk, g_nv, g_dk, g_dv, g_dc) = (2u32, 2u32, 32u32, 32u32, 4u32);
+        let g_c = 2 * g_nk * g_dk + g_nv * g_dv;
+        let tok_hist: Vec<i32> = (0..n_pos as i32).collect();
+        let tok_sha = mongrelkv::sha256_bytes(
+            &tok_hist
+                .iter()
+                .flat_map(|t| t.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let mhsp_q8 = Qwen4StatePage {
+            envelope: mongrelkv::HybridEnvelope::new_with_quant(
+                mongrelkv::HybridFamily::Qwen4,
+                n_pos,
+                64,
+                [1; 32],
+                [2; 32],
+                [3; 32],
+                tok_sha,
+                mongrelkv::HybridRecurrentQuant::Bf16,
+            ),
+            header: mongrelkv::Qwen4Header {
+                hidden: 64,
+                n_layers: 2,
+                n_qsa: 1,
+                n_gdn: 1,
+                n_kv_heads: kv_heads,
+                head_dim: hd,
+                idx_hd: 0,
+                idx_kpool: 0,
+                ple_index: 0,
+                hc: 0,
+                gdn_nk: g_nk,
+                gdn_nv: g_nv,
+                gdn_dk: g_dk,
+                gdn_dv: g_dv,
+                gdn_dconv: g_dc,
+                ple_conv_k: 1,
+                ple_ngram: 1,
+                vocab: 128,
+                kv_type: mongrelkv::Qwen4KvType::Q8_0,
+                has_mtp: 0,
+                enable_thinking: 0,
+                reserved: 0,
+            },
+            layers: vec![
+                mongrelkv::Qwen4LayerState {
+                    row: mongrelkv::Qwen4LayerRow {
+                        layer_id: 0,
+                        layer_type: MHSP_LAYER_TYPE_GDN,
+                        presence: mongrelkv::MHSP_PRESENCE_CONV | mongrelkv::MHSP_PRESENCE_GDN,
+                        pool_stride: 1,
+                        n_pool: n_pos,
+                        reserved: 0,
+                    },
+                    k_bytes: None,
+                    v_bytes: None,
+                    indexer: None,
+                    gdn: Some(mongrelkv::Qwen4GdnState {
+                        conv_state: Some(synth_f32_vec(920, ((g_dc - 1) * g_c) as usize, 1.5)),
+                        state: Some(synth_f32_vec(921, (g_nv * g_dv * g_dk) as usize, 1.5)),
+                    }),
+                },
+                mongrelkv::Qwen4LayerState {
+                    row: mongrelkv::Qwen4LayerRow {
+                        layer_id: 1,
+                        layer_type: MHSP_LAYER_TYPE_QSA,
+                        presence: mongrelkv::MHSP_PRESENCE_KV,
+                        pool_stride: 1,
+                        n_pool: n_pos,
+                        reserved: 0,
+                    },
+                    k_bytes: Some(k_q8),
+                    v_bytes: Some(v_q8),
+                    indexer: None,
+                    gdn: None,
+                },
+            ],
+            ple_conv: Vec::new(),
+            tok_hist,
+            last_h_nextn: Vec::new(),
+        };
+        let mhsp_blob = mhsp_q8
+            .encode_with_quant(mongrelkv::HybridRecurrentQuant::Bf16)
+            .unwrap();
+        let mhsp_ref = Qwen4StatePage::decode(&mhsp_blob).unwrap();
+        let mhsp_payload = load_and_verify_page(
+            &cfg,
+            &PageLoadRequest {
+                source: PageSourceInput::InlineBytes {
+                    page_bytes: &mhsp_blob,
+                    manifest_json: None,
+                    raw_bytes: None,
+                },
+                tenant_id: "q8-mhsp",
+                pos_offset: 0,
+                captured_token_origin: None,
+                expected_crc32: None,
+                expected_sha256: None,
+                request_system_prompt_sha256: None,
+                request_base_fingerprint: None,
+                enable_thinking: false,
+            },
+        )
+        .unwrap();
+        for (codec, dtype) in [
+            (KvCodec::Dense, DType::BF16),
+            (KvCodec::Dense, DType::F16),
+            (KvCodec::AffineK8V4, DType::BF16),
+        ] {
+            let qsa = vec![
+                ComponentDescriptor::new(
+                    LayerRef::Target(1),
+                    codec.spec(dtype, hd as usize, hd as usize),
+                    kv_heads as usize,
+                )
+                .unwrap(),
+            ];
+            let banks = vec![
+                BankComponent::ConvWindow {
+                    width: g_dc as usize,
+                    channels: g_c as usize,
+                    dtype: DType::F32,
+                },
+                BankComponent::DeltaState {
+                    heads: g_nv as usize,
+                    value_width: g_dv as usize,
+                    width: g_dk as usize,
+                },
+                BankComponent::DeltaTape {
+                    value_heads: g_nv as usize,
+                    key_heads: g_nk as usize,
+                    width: g_dk as usize,
+                    value_width: g_dv as usize,
+                    decay_width: 1,
+                    householder_steps: 1,
+                },
+            ];
+            let (store, mut bindings) = open_cpu_store(
+                64,
+                32,
+                vec![HistoryDomainPlan {
+                    layout: HistoryDomainLayout::Token { components: qsa },
+                    logical_rows: 64,
+                }],
+                &banks,
+            );
+            let contract = HydrationTargetContract {
+                layer_rope: BTreeMap::from([(1, LayerRopeContract::pure_nope())]),
+                bank_components: banks,
+                supports_mhsp: true,
+                supports_chsp: false,
+            };
+            let hydrated = store
+                .hydrate_mongrelkv(
+                    &mut bindings,
+                    store.create().unwrap(),
+                    &mhsp_payload,
+                    &contract,
+                )
+                .unwrap();
+            let planes = store.history_planes().unwrap();
+            let n_pos_u64 = n_pos as u64;
+            if codec == KvCodec::Dense {
+                assert_eq!(
+                    planes[0]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    ref_encode_dense_bytes(&k_ref, dtype),
+                    "Q8_0 MHSP K {dtype:?}"
+                );
+                assert_eq!(
+                    planes[1]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    ref_encode_dense_bytes(&v_ref, dtype),
+                    "Q8_0 MHSP V {dtype:?}"
+                );
+            } else {
+                let (want_kc, want_kk) = encode_affine_kv_planes(
+                    &k_ref,
+                    n_pos as usize,
+                    kv_heads as usize,
+                    hd as usize,
+                    8,
+                    magnitude_state::AFFINE_GROUP,
+                )
+                .unwrap();
+                let (want_vc, want_vk) = encode_affine_kv_planes(
+                    &v_ref,
+                    n_pos as usize,
+                    kv_heads as usize,
+                    hd as usize,
+                    4,
+                    magnitude_state::AFFINE_GROUP,
+                )
+                .unwrap();
+                assert_eq!(
+                    planes[0]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_kc
+                );
+                assert_eq!(
+                    planes[1]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_kk
+                );
+                assert_eq!(
+                    planes[2]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_vc
+                );
+                assert_eq!(
+                    planes[3]
+                        .buffer
+                        .slice_leading(0, n_pos_u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    want_vk
+                );
+            }
+            let bank_idx = hydrated.report.hydrated_recurrent_bank.unwrap();
+            assert_eq!(
+                store.read_recurrent_component_bytes(bank_idx, 1).unwrap(),
+                ref_encode_dense_bytes(
+                    mhsp_ref.layers[0]
+                        .gdn
+                        .as_ref()
+                        .unwrap()
+                        .state
+                        .as_deref()
+                        .unwrap(),
+                    DType::F32
+                ),
+                "Q8_0 MHSP v2 GDN state"
+            );
+        }
+    }
+
+    // 6. Forged `VerifiedMongrelKvPayload` (bypassing `load_and_verify_page`) with non-finite
+    //    BF16 / Int8 -128 sentinel / tampered `pinned_sha256` MUST fail closed atomically.
+    {
+        let mut good_bf16 = build_synthetic_mkkv(&[KvQuantKind::Bf16; 4], false, 8, 2.0);
+        // Corrupt the first BF16 element in the first layer's K data to qNaN (0x7FC0).
+        let payload_offset = mongrelkv::MKKV_HEADER_BYTES + 4 * mongrelkv::MKKV_V1_LAYER_DESC_BYTES;
+        good_bf16[payload_offset..payload_offset + 2].copy_from_slice(&0x7FC0u16.to_le_bytes());
+
+        let forged_nan = VerifiedMongrelKvPayload {
+            format_tag: FORMAT_TAG_MKKV,
+            page_bytes: good_bf16.clone(),
+            n_tokens: 8,
+            pos_offset: 0,
+            captured_token_origin: 0,
+            pinned_crc32: crc32_ieee(&good_bf16),
+            pinned_sha256: sha256_hex(&good_bf16),
+            isolation_salt: "mongrelkv:forged".into(),
+            allow_sparse_swa_compaction: true,
+        };
+        let (store, mut bindings, contract) = bolt_e4b_store_sized(KvCodec::Dense, DType::BF16, 64);
+        assert!(
+            matches!(
+                store.hydrate_mongrelkv(
+                    &mut bindings,
+                    store.create().unwrap(),
+                    &forged_nan,
+                    &contract
+                ),
+                Err(MongrelKvError::Validation(_))
+            ),
+            "forged payload with NaN BF16 must fail closed during direct staging"
+        );
+
+        // Same forged payload with wrong `pinned_sha256` (simulating CRC32 collision) MUST return
+        // `MongrelKvError::Security` (not `Validation`) even on structurally valid or invalid blobs.
+        let mut sha_tamper_valid = forged_nan.clone();
+        sha_tamper_valid.pinned_sha256 = "0".repeat(64);
+        assert!(
+            matches!(
+                store.hydrate_mongrelkv(
+                    &mut bindings,
+                    store.create().unwrap(),
+                    &sha_tamper_valid,
+                    &contract
+                ),
+                Err(MongrelKvError::Security(_))
+            ),
+            "SHA-256 mismatch with matching CRC32 must return Security"
+        );
+        let bad_bytes = b"MKKV\xFF\xFF\xFF\xFFcorrupt".to_vec();
+        let sha_tamper_corrupt = VerifiedMongrelKvPayload {
+            format_tag: FORMAT_TAG_MKKV,
+            pinned_crc32: crc32_ieee(&bad_bytes),
+            pinned_sha256: "f".repeat(64),
+            page_bytes: bad_bytes,
+            n_tokens: 8,
+            pos_offset: 0,
+            captured_token_origin: 0,
+            isolation_salt: "mongrelkv:forged".into(),
+            allow_sparse_swa_compaction: true,
+        };
+        assert!(
+            matches!(
+                store.hydrate_mongrelkv(
+                    &mut bindings,
+                    store.create().unwrap(),
+                    &sha_tamper_corrupt,
+                    &contract
+                ),
+                Err(MongrelKvError::Security(_))
+            ),
+            "SHA-256 mismatch on corrupt payload with matching CRC32 must still return Security"
+        );
+
+        // Forged Int8Group32 `-128` sentinel must also fail closed in `hydrate_mongrelkv`.
+        let mut bad_i8 = build_synthetic_mkkv(&[KvQuantKind::Int8Group32; 4], true, 8, 2.0);
+        let v2_off = mongrelkv::MKKV_HEADER_BYTES + 4 * mongrelkv::MKKV_V2_LAYER_DESC_BYTES;
+        bad_i8[v2_off] = 0x80u8; // -128i8 reserved sentinel
+        let forged_i8 = VerifiedMongrelKvPayload {
+            format_tag: FORMAT_TAG_MKKV,
+            pinned_crc32: crc32_ieee(&bad_i8),
+            pinned_sha256: sha256_hex(&bad_i8),
+            page_bytes: bad_i8,
+            n_tokens: 8,
+            pos_offset: 0,
+            captured_token_origin: 0,
+            isolation_salt: "mongrelkv:forged-i8".into(),
+            allow_sparse_swa_compaction: true,
+        };
+        assert!(
+            matches!(
+                store.hydrate_mongrelkv(
+                    &mut bindings,
+                    store.create().unwrap(),
+                    &forged_i8,
+                    &contract
+                ),
+                Err(MongrelKvError::Validation(_))
+            ),
+            "forged payload with Int8 -128 sentinel must fail closed during direct staging"
+        );
+    }
+}
+
+#[test]
+#[ignore = "timing benchmark; run explicitly with --ignored --nocapture"]
+fn bench_magnitude_mongrelkv_load_and_hydrate_timing() {
+    use std::time::Instant;
+
+    let mut cfg = MongrelKvConfig::disabled();
+    cfg.allow_inline_pages = true;
+
+    let n_tokens = 2048u32;
+    let context = (n_tokens as usize) + 64;
+    let blob_bf16 = build_synthetic_mkkv(&[KvQuantKind::Bf16; 4], false, n_tokens, 3.0);
+    let blob_mixed = build_synthetic_mkkv(
+        &[
+            KvQuantKind::Int4Group32,
+            KvQuantKind::Int4Group32,
+            KvQuantKind::Int4Group32,
+            KvQuantKind::Int8Group32,
+        ],
+        true,
+        n_tokens,
+        3.0,
+    );
+    let crc_bf16 = crc32_ieee(&blob_bf16);
+    let sha_bf16 = sha256_hex(&blob_bf16);
+    let crc_mixed = crc32_ieee(&blob_mixed);
+    let sha_mixed = sha256_hex(&blob_mixed);
+
+    let (store_bf16, mut bind_bf16, contract) =
+        bolt_e4b_store_sized(KvCodec::Dense, DType::BF16, context);
+    let (store_aff, mut bind_aff, contract_aff) =
+        bolt_e4b_store_sized(KvCodec::AffineK8V4, DType::BF16, context);
+
+    let load_bf16 = || {
+        load_and_verify_page(
+            &cfg,
+            &PageLoadRequest {
+                source: PageSourceInput::InlineBytes {
+                    page_bytes: &blob_bf16,
+                    manifest_json: None,
+                    raw_bytes: None,
+                },
+                tenant_id: "bench",
+                pos_offset: 0,
+                captured_token_origin: None,
+                expected_crc32: Some(crc_bf16),
+                expected_sha256: Some(&sha_bf16),
+                request_system_prompt_sha256: None,
+                request_base_fingerprint: None,
+                enable_thinking: false,
+            },
+        )
+        .unwrap()
+    };
+    let load_mixed = |pos_offset| {
+        load_and_verify_page(
+            &cfg,
+            &PageLoadRequest {
+                source: PageSourceInput::InlineBytes {
+                    page_bytes: &blob_mixed,
+                    manifest_json: None,
+                    raw_bytes: None,
+                },
+                tenant_id: "bench",
+                pos_offset,
+                captured_token_origin: Some(0),
+                expected_crc32: Some(crc_mixed),
+                expected_sha256: Some(&sha_mixed),
+                request_system_prompt_sha256: None,
+                request_base_fingerprint: None,
+                enable_thinking: false,
+            },
+        )
+        .unwrap()
+    };
+
+    // Warmup
+    let p_bf16 = load_bf16();
+    let p_mixed = load_mixed(0);
+    let p_rebase = load_mixed(64);
+    let _ = store_bf16
+        .hydrate_mongrelkv(
+            &mut bind_bf16,
+            store_bf16.create().unwrap(),
+            &p_bf16,
+            &contract,
+        )
+        .unwrap();
+    let _ = store_aff
+        .hydrate_mongrelkv(
+            &mut bind_aff,
+            store_aff.create().unwrap(),
+            &p_mixed,
+            &contract_aff,
+        )
+        .unwrap();
+
+    let iters = 3usize;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let _ = load_bf16();
+    }
+    let load_bf16_ms = t0.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let _ = load_mixed(0);
+    }
+    let load_mixed_ms = t1.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    let t2 = Instant::now();
+    for _ in 0..iters {
+        let _ = store_bf16
+            .hydrate_mongrelkv(
+                &mut bind_bf16,
+                store_bf16.create().unwrap(),
+                &p_bf16,
+                &contract,
+            )
+            .unwrap();
+    }
+    let hydrate_bf16_ms = t2.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    let t3 = Instant::now();
+    for _ in 0..iters {
+        let _ = store_bf16
+            .hydrate_mongrelkv(
+                &mut bind_bf16,
+                store_bf16.create().unwrap(),
+                &p_mixed,
+                &contract,
+            )
+            .unwrap();
+    }
+    let hydrate_mixed_bf16_ms = t3.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    let t4 = Instant::now();
+    for _ in 0..iters {
+        let _ = store_aff
+            .hydrate_mongrelkv(
+                &mut bind_aff,
+                store_aff.create().unwrap(),
+                &p_mixed,
+                &contract_aff,
+            )
+            .unwrap();
+    }
+    let hydrate_mixed_affine_ms = t4.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    // Prepare 64-token base state for RoPE rebase timing.
+    let mut rebase_ms_total = 0.0f64;
+    for _ in 0..iters {
+        let base = store_aff.create().unwrap();
+        let adv = OwnedStateAdvance::begin(base, 64).ok().unwrap();
+        let OwnedAdvanceResolution::Committed(base) = adv.commit_all().ok().unwrap() else {
+            panic!("expected committed");
+        };
+        let ts = Instant::now();
+        let _ = store_aff
+            .hydrate_mongrelkv(&mut bind_aff, base, &p_rebase, &contract_aff)
+            .unwrap();
+        rebase_ms_total += ts.elapsed().as_secs_f64() * 1e3;
+    }
+    let hydrate_mixed_rebase_affine_ms = rebase_ms_total / (iters as f64);
+
+    eprintln!(
+        "[MAGNITUDE TIMING 2048tok 4L] load_bf16={load_bf16_ms:.2}ms load_mixed={load_mixed_ms:.2}ms hydrate_bf16->bf16={hydrate_bf16_ms:.2}ms hydrate_mixed->bf16={hydrate_mixed_bf16_ms:.2}ms hydrate_mixed->affine={hydrate_mixed_affine_ms:.2}ms hydrate_mixed_rebase->affine={hydrate_mixed_rebase_affine_ms:.2}ms"
+    );
+
+    // Hybrid CHSP v1 (8 Mamba + 4 Attn @ 512 tok, F16 KV -> Dense F16 + F32 SSM) &
+    // MHSP v2 (8 GDN + 4 QSA @ 512 tok, Q8_0 KV -> AffineK8V4 + F32 GDN).
+    let n_pos = 512u32;
+    let h_kv_heads = 2u32;
+    let h_head_dim = 128u32;
+    let kv_el = (n_pos * h_kv_heads * h_head_dim) as usize;
+    let k_f16 = mongrelkv::quantize_f32_to_f16_bytes(&synth_f32_vec(501, kv_el, 2.0), "k").unwrap();
+    let v_f16 = mongrelkv::quantize_f32_to_f16_bytes(&synth_f32_vec(502, kv_el, 2.0), "v").unwrap();
+    let k_q8 = mongrelkv::quantize_f32_to_q8_0_bytes(&synth_f32_vec(503, kv_el, 2.0), "k").unwrap();
+    let v_q8 = mongrelkv::quantize_f32_to_q8_0_bytes(&synth_f32_vec(504, kv_el, 2.0), "v").unwrap();
+
+    // CHSP v1 (8 Mamba, 4 Attn)
+    let (m_heads, m_hd, m_groups, m_ss, m_ck) = (16u32, 64u32, 4u32, 64u32, 4u32);
+    let m_conv_dim = m_heads * m_hd + 2 * m_groups * m_ss;
+    let chsp_page = CascadeStatePage {
+        envelope: mongrelkv::HybridEnvelope::new_with_quant(
+            mongrelkv::HybridFamily::Cascade,
+            n_pos,
+            1024,
+            [1; 32],
+            [2; 32],
+            [3; 32],
+            [4; 32],
+            mongrelkv::HybridRecurrentQuant::Fp32,
+        ),
+        header: mongrelkv::CascadeHeader {
+            hidden: 256,
+            n_mamba: 8,
+            n_attn: 4,
+            n_heads: 4,
+            n_kv_heads: h_kv_heads,
+            head_dim: h_head_dim,
+            rope_dim: 0,
+            ssm_conv_kernel: m_ck,
+            ssm_inner_size: m_heads * m_hd,
+            ssm_n_groups: m_groups,
+            ssm_state_size: m_ss,
+            ssm_n_heads: m_heads,
+            ssm_head_dim: m_hd,
+            kv_type: mongrelkv::CascadeKvType::F16,
+            last_hidden_valid: 1,
+            position_contract: b"nope_mamba2".to_vec(),
+            layer_pattern: b"MMMMMMMM****".to_vec(),
+        },
+        mamba_layers: (0..8)
+            .map(|i| mongrelkv::CascadeMambaLayer {
+                conv_state: synth_f32_vec(600 + i, ((m_ck - 1) * m_conv_dim) as usize, 1.0),
+                ssm_state: synth_f32_vec(700 + i, (m_heads * m_hd * m_ss) as usize, 1.0),
+            })
+            .collect(),
+        attn_layers: (0..4)
+            .map(|_| mongrelkv::CascadeAttnLayer {
+                k_bytes: k_f16.clone(),
+                v_bytes: v_f16.clone(),
+            })
+            .collect(),
+        last_hidden: vec![0.0; 256],
+    };
+    let chsp_blob = chsp_page.encode().unwrap();
+    let chsp_crc = crc32_ieee(&chsp_blob);
+    let chsp_sha = sha256_hex(&chsp_blob);
+    let chsp_attn: Vec<_> = (0..4u32)
+        .map(|a| {
+            ComponentDescriptor::new(
+                LayerRef::Target(a),
+                CodecSpec::dense(DType::F16, h_head_dim as usize, h_head_dim as usize),
+                h_kv_heads as usize,
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut chsp_banks = Vec::new();
+    for _ in 0..8 {
+        chsp_banks.push(BankComponent::ConvWindow {
+            width: m_ck as usize,
+            channels: m_conv_dim as usize,
+            dtype: DType::F32,
+        });
+        chsp_banks.push(BankComponent::SsmState {
+            heads: m_heads as usize,
+            head_width: m_hd as usize,
+            state_width: m_ss as usize,
+        });
+        chsp_banks.push(BankComponent::SsmTape {
+            heads: m_heads as usize,
+            head_width: m_hd as usize,
+            groups: m_groups as usize,
+            state_width: m_ss as usize,
+        });
+    }
+    let (chsp_store, mut chsp_bind) = open_cpu_store(
+        1024,
+        64,
+        vec![HistoryDomainPlan {
+            layout: HistoryDomainLayout::Token {
+                components: chsp_attn,
+            },
+            logical_rows: 1024,
+        }],
+        &chsp_banks,
+    );
+    let chsp_contract = HydrationTargetContract {
+        layer_rope: (0..4u32)
+            .map(|a| (a, LayerRopeContract::pure_nope()))
+            .collect(),
+        bank_components: chsp_banks,
+        supports_mhsp: false,
+        supports_chsp: true,
+    };
+    let load_chsp = || {
+        load_and_verify_page(
+            &cfg,
+            &PageLoadRequest {
+                source: PageSourceInput::InlineBytes {
+                    page_bytes: &chsp_blob,
+                    manifest_json: None,
+                    raw_bytes: None,
+                },
+                tenant_id: "bench-chsp",
+                pos_offset: 0,
+                captured_token_origin: None,
+                expected_crc32: Some(chsp_crc),
+                expected_sha256: Some(&chsp_sha),
+                request_system_prompt_sha256: None,
+                request_base_fingerprint: None,
+                enable_thinking: false,
+            },
+        )
+        .unwrap()
+    };
+    let p_chsp = load_chsp();
+    let _ = chsp_store
+        .hydrate_mongrelkv(
+            &mut chsp_bind,
+            chsp_store.create().unwrap(),
+            &p_chsp,
+            &chsp_contract,
+        )
+        .unwrap();
+
+    let tc0 = Instant::now();
+    for _ in 0..iters {
+        let _ = load_chsp();
+    }
+    let load_chsp_ms = tc0.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    let tc1 = Instant::now();
+    for _ in 0..iters {
+        let _ = chsp_store
+            .hydrate_mongrelkv(
+                &mut chsp_bind,
+                chsp_store.create().unwrap(),
+                &p_chsp,
+                &chsp_contract,
+            )
+            .unwrap();
+    }
+    let hydrate_chsp_ms = tc1.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    // MHSP v2 Int8Group32 (8 GDN, 4 QSA, Q8_0 KV -> AffineK8V4)
+    let (g_nk, g_nv, g_dk, g_dv, g_dc) = (4u32, 8u32, 64u32, 64u32, 4u32);
+    let g_c = 2 * g_nk * g_dk + g_nv * g_dv;
+    let tok_hist: Vec<i32> = (0..n_pos as i32).collect();
+    let tok_sha = mongrelkv::sha256_bytes(
+        &tok_hist
+            .iter()
+            .flat_map(|t| t.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let mut mhsp_layers = Vec::new();
+    for i in 0..8u16 {
+        mhsp_layers.push(mongrelkv::Qwen4LayerState {
+            row: mongrelkv::Qwen4LayerRow {
+                layer_id: i,
+                layer_type: MHSP_LAYER_TYPE_GDN,
+                presence: mongrelkv::MHSP_PRESENCE_CONV | mongrelkv::MHSP_PRESENCE_GDN,
+                pool_stride: 1,
+                n_pool: n_pos,
+                reserved: 0,
+            },
+            k_bytes: None,
+            v_bytes: None,
+            indexer: None,
+            gdn: Some(mongrelkv::Qwen4GdnState {
+                conv_state: Some(synth_f32_vec(
+                    800 + i as u64,
+                    ((g_dc - 1) * g_c) as usize,
+                    1.0,
+                )),
+                state: Some(synth_f32_vec(
+                    900 + i as u64,
+                    (g_nv * g_dv * g_dk) as usize,
+                    1.0,
+                )),
+            }),
+        });
+    }
+    for i in 0..4u16 {
+        mhsp_layers.push(mongrelkv::Qwen4LayerState {
+            row: mongrelkv::Qwen4LayerRow {
+                layer_id: 8 + i,
+                layer_type: MHSP_LAYER_TYPE_QSA,
+                presence: mongrelkv::MHSP_PRESENCE_KV,
+                pool_stride: 1,
+                n_pool: n_pos,
+                reserved: 0,
+            },
+            k_bytes: Some(k_q8.clone()),
+            v_bytes: Some(v_q8.clone()),
+            indexer: None,
+            gdn: None,
+        });
+    }
+    let mhsp_page = Qwen4StatePage {
+        envelope: mongrelkv::HybridEnvelope::new_with_quant(
+            mongrelkv::HybridFamily::Qwen4,
+            n_pos,
+            1024,
+            [1; 32],
+            [2; 32],
+            [3; 32],
+            tok_sha,
+            mongrelkv::HybridRecurrentQuant::Int8Group32,
+        ),
+        header: mongrelkv::Qwen4Header {
+            hidden: 256,
+            n_layers: 12,
+            n_qsa: 4,
+            n_gdn: 8,
+            n_kv_heads: h_kv_heads,
+            head_dim: h_head_dim,
+            idx_hd: 0,
+            idx_kpool: 0,
+            ple_index: 0,
+            hc: 0,
+            gdn_nk: g_nk,
+            gdn_nv: g_nv,
+            gdn_dk: g_dk,
+            gdn_dv: g_dv,
+            gdn_dconv: g_dc,
+            ple_conv_k: 1,
+            ple_ngram: 1,
+            vocab: 2048,
+            kv_type: mongrelkv::Qwen4KvType::Q8_0,
+            has_mtp: 0,
+            enable_thinking: 0,
+            reserved: 0,
+        },
+        layers: mhsp_layers,
+        ple_conv: Vec::new(),
+        tok_hist,
+        last_h_nextn: Vec::new(),
+    };
+    let mhsp_blob = mhsp_page
+        .encode_with_quant(mongrelkv::HybridRecurrentQuant::Int8Group32)
+        .unwrap();
+    let mhsp_crc = crc32_ieee(&mhsp_blob);
+    let mhsp_sha = sha256_hex(&mhsp_blob);
+    let mhsp_qsa: Vec<_> = (8..12u32)
+        .map(|lid| {
+            ComponentDescriptor::new(
+                LayerRef::Target(lid),
+                KvCodec::AffineK8V4.spec(DType::BF16, h_head_dim as usize, h_head_dim as usize),
+                h_kv_heads as usize,
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut mhsp_banks = Vec::new();
+    for _ in 0..8 {
+        mhsp_banks.push(BankComponent::ConvWindow {
+            width: g_dc as usize,
+            channels: g_c as usize,
+            dtype: DType::F32,
+        });
+        mhsp_banks.push(BankComponent::DeltaState {
+            heads: g_nv as usize,
+            value_width: g_dv as usize,
+            width: g_dk as usize,
+        });
+        mhsp_banks.push(BankComponent::DeltaTape {
+            value_heads: g_nv as usize,
+            key_heads: g_nk as usize,
+            width: g_dk as usize,
+            value_width: g_dv as usize,
+            decay_width: 1,
+            householder_steps: 1,
+        });
+    }
+    let (mhsp_store, mut mhsp_bind) = open_cpu_store(
+        1024,
+        64,
+        vec![HistoryDomainPlan {
+            layout: HistoryDomainLayout::Token {
+                components: mhsp_qsa,
+            },
+            logical_rows: 1024,
+        }],
+        &mhsp_banks,
+    );
+    let mhsp_contract = HydrationTargetContract {
+        layer_rope: (8..12u32)
+            .map(|lid| (lid, LayerRopeContract::pure_nope()))
+            .collect(),
+        bank_components: mhsp_banks,
+        supports_mhsp: true,
+        supports_chsp: false,
+    };
+    let load_mhsp = || {
+        load_and_verify_page(
+            &cfg,
+            &PageLoadRequest {
+                source: PageSourceInput::InlineBytes {
+                    page_bytes: &mhsp_blob,
+                    manifest_json: None,
+                    raw_bytes: None,
+                },
+                tenant_id: "bench-mhsp",
+                pos_offset: 0,
+                captured_token_origin: None,
+                expected_crc32: Some(mhsp_crc),
+                expected_sha256: Some(&mhsp_sha),
+                request_system_prompt_sha256: None,
+                request_base_fingerprint: None,
+                enable_thinking: false,
+            },
+        )
+        .unwrap()
+    };
+    let p_mhsp = load_mhsp();
+    let _ = mhsp_store
+        .hydrate_mongrelkv(
+            &mut mhsp_bind,
+            mhsp_store.create().unwrap(),
+            &p_mhsp,
+            &mhsp_contract,
+        )
+        .unwrap();
+
+    let tm0 = Instant::now();
+    for _ in 0..iters {
+        let _ = load_mhsp();
+    }
+    let load_mhsp_ms = tm0.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    let tm1 = Instant::now();
+    for _ in 0..iters {
+        let _ = mhsp_store
+            .hydrate_mongrelkv(
+                &mut mhsp_bind,
+                mhsp_store.create().unwrap(),
+                &p_mhsp,
+                &mhsp_contract,
+            )
+            .unwrap();
+    }
+    let hydrate_mhsp_ms = tm1.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    eprintln!(
+        "[MAGNITUDE TIMING HYBRID 512tok 8R+4A] load_chsp_v1={load_chsp_ms:.2}ms hydrate_chsp_v1->f16={hydrate_chsp_ms:.2}ms load_mhsp_v2={load_mhsp_ms:.2}ms hydrate_mhsp_v2->affine={hydrate_mhsp_ms:.2}ms"
+    );
 }

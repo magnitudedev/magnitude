@@ -10,6 +10,7 @@ magnitude-family-contracts = { path = "../families/contracts" }
 magnitude-kernels = { path = "../kernels" }
 mongrelkv.workspace = true
 seismic.workspace = true
+seismic-threads.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

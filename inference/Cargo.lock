@@ -2873,6 +2873,7 @@ dependencies = [
  "magnitude-kernels",
  "mongrelkv",
  "seismic",
+ "seismic-threads",
  "serde",
  "serde_json",
  "thiserror",

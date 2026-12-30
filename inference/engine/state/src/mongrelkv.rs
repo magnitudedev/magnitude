@@ -8,25 +8,28 @@
 //! directly to the canonical [`mongrelkv`] crate (zero duplicated wire codec code).
 
 use crate::{
-    BankComponent, Claims, Codec, ComponentDescriptor, DomainHistory, HistoryDomainId,
-    HistoryDomainKind, HistoryValue, LayerRef, PlaneName, RowDemand, SequenceState, StateStore,
-    StoreBindings, Tail, VectorKind,
+    BankComponent, Claims, Codec, ComponentDescriptor, ComponentSpec, DomainHistory,
+    HistoryDomainId, HistoryDomainKind, HistoryValue, LayerRef, PlaneName, RowDemand,
+    SequenceState, StateStore, StoreBindings, Tail, VectorKind,
 };
 use magnitude_family_contracts::{
     Attention, Decoder, HistoryRows, Operator, ProjectedRows, Rotary, RotaryPairing,
     RotaryPlacement,
 };
 use mongrelkv::{
-    bf16_to_f32, crc32_ieee, decode_mkkv_with_options,
-    dequantize_hybrid_kv_to_f32, dequantize_mkkv_layer_to_f32, encode_mkkv_v2,
-    escape_standard_cache_salt, f16_is_non_finite, f16_to_f32, f32_to_bf16, f32_to_f16,
-    parse_manifest_json, quantize_mkkv_tensor, read_base_fingerprint_file, read_confined_file,
-    read_confined_page_bundle, rebase_rope_keys_f32, try_compute_prefix_cache_isolation_salt,
-    verify_page_security, BaseFingerprint,
-    CascadeStatePage, HybridEnvelope, MemoryPageManifest, PageFormat, PageSecurityPolicy,
-    Qwen4StatePage, RopeStyle, MHSP_INDEXER_RING_ENTRIES, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP,
-    MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER,
-    MHSP_PRESENCE_KV,
+    BaseFingerprint, CascadeHeader, CascadeKvType, HYBRID_ENVELOPE_BYTES,
+    HYBRID_RECURRENT_GROUP_SIZE, HybridEnvelope, HybridFamily, HybridRecurrentQuant,
+    MHSP_FIXED_HEADER_BYTES, MHSP_INDEXER_RING_ENTRIES, MHSP_LAYER_ROW_BYTES, MHSP_LAYER_TYPE_GDN,
+    MHSP_LAYER_TYPE_MTP, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN,
+    MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV, MKKV_HEADER_BYTES, MKKV_MAGIC, MKKV_QUANT_MIXED_V2,
+    MKKV_V1_LAYER_DESC_BYTES, MKKV_V2_LAYER_DESC_BYTES, MKKV_VERSION_V1, MKKV_VERSION_V2,
+    MemoryPageManifest, PageFormat, PageSecurityPolicy, PartialRopeDeltaTable, Qwen4Header,
+    Qwen4KvType, Qwen4LayerRow, RopeStyle, bf16_is_non_finite, bf16_to_f32, checked_byte_len,
+    crc32_ieee, detect_hybrid_family, encode_mkkv_v2, escape_standard_cache_salt,
+    f16_is_non_finite, f16_to_f32, f32_to_bf16, f32_to_f16, parse_manifest_json,
+    quantize_mkkv_tensor, read_base_fingerprint_file, read_confined_file,
+    read_confined_page_bundle, sha256_bytes, try_compute_prefix_cache_isolation_salt,
+    validate_hybrid_kv_bytes, verify_page_security,
 };
 use seismic::DType;
 use serde::{Deserialize, Serialize};
@@ -34,15 +37,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// Minimum payload/staging byte volume before fanning out across the persistent work pool.
+const PARALLEL_WORK_THRESHOLD_BYTES: usize = 32 * 1024;
+/// Q8_0 block byte width (`2 B FP16 scale + 32 i8`).
+const Q8_0_BLOCK_BYTES: usize = mongrelkv::hybrid::Q8_0_BLOCK_BYTES;
+
 /// Format tag carried on the postcard-safe [`VerifiedMongrelKvPayload`] wire struct.
 pub const FORMAT_TAG_MKKV: u8 = 1;
 pub const FORMAT_TAG_MHSP: u8 = 2;
 pub const FORMAT_TAG_CHSP: u8 = 3;
 
 pub use mongrelkv::{
-    constant_time_eq, encode_mkkv_v1, encode_mkkv_v1_with_options, sha256_hex, KvQuantKind,
-    MkkvLayer, MkkvPage, MongrelKvScope, MAX_HYBRID_PAGE_BYTES, MAX_MANIFEST_BYTES,
-    MAX_MKKV_BLOB_BYTES,
+    KvQuantKind, MAX_HYBRID_PAGE_BYTES, MAX_MANIFEST_BYTES, MAX_MKKV_BLOB_BYTES, MkkvLayer,
+    MkkvPage, MongrelKvScope, constant_time_eq, encode_mkkv_v1, encode_mkkv_v1_with_options,
+    sha256_hex,
 };
 
 /// Typed fail-closed error taxonomy for MongrelKV operations inside Magnitude.
@@ -494,17 +502,67 @@ pub fn load_and_verify_page(
         }
     }
 
+    // When an explicit CRC32 pin is supplied, verify it synchronously up front to fail fast
+    // before parsing or SHA-256; otherwise overlap CRC32 with SHA-256 + numeric validation.
+    let precomputed_crc32 = if let Some(exp_crc) = effective_policy.expected_crc32 {
+        let actual_crc = crc32_ieee(&page_bytes);
+        if actual_crc != exp_crc {
+            return Err(MongrelKvError::Security(format!(
+                "page CRC32 mismatch: actual 0x{actual_crc:08x} != expected 0x{exp_crc:08x}"
+            )));
+        }
+        Some(actual_crc)
+    } else {
+        None
+    };
+
+    let hash_and_validate = |validate: &(dyn Fn() -> Result<(), MongrelKvError> + Sync)|
+     -> Result<(u32, String), MongrelKvError> {
+        let (sha, (crc, valid_res)) = if page_bytes.len() >= PARALLEL_WORK_THRESHOLD_BYTES {
+            seismic_threads::pool::join(
+                || sha256_hex(&page_bytes),
+                || match precomputed_crc32 {
+                    Some(crc) => (crc, validate()),
+                    None => seismic_threads::pool::join(|| crc32_ieee(&page_bytes), validate),
+                },
+            )
+        } else {
+            (
+                sha256_hex(&page_bytes),
+                (
+                    precomputed_crc32.unwrap_or_else(|| crc32_ieee(&page_bytes)),
+                    validate(),
+                ),
+            )
+        };
+        if let Some(ref exp_sha) = effective_policy.expected_sha256 {
+            if !constant_time_eq(
+                sha.as_bytes(),
+                exp_sha.trim().to_ascii_lowercase().as_bytes(),
+            ) {
+                return Err(MongrelKvError::Security(
+                    "page SHA-256 digest mismatch".into(),
+                ));
+            }
+        }
+        valid_res?;
+        Ok((crc, sha))
+    };
+
     let format = PageFormat::detect(&page_bytes)?;
-    let (n_tokens, format_tag, mkkv_page, hybrid_envelope): (
+    let (n_tokens, format_tag, mkkv_meta, hybrid_envelope, pinned_crc32, pinned_sha256): (
         u32,
         u8,
         Option<MkkvPage>,
         Option<HybridEnvelope>,
+        u32,
+        String,
     ) = match format {
         PageFormat::Mkkv => {
-            let page = decode_mkkv_with_options(&page_bytes, false)?;
-            let n = page.n_tokens;
-            (n, FORMAT_TAG_MKKV, Some(page), None)
+            let view = MkkvWireView::parse(&page_bytes)?;
+            let (crc, sha) = hash_and_validate(&|| view.validate_all_numeric())?;
+            let meta = view.metadata_page();
+            (view.n_tokens, FORMAT_TAG_MKKV, Some(meta), None, crc, sha)
         }
         PageFormat::Mhsp => {
             if request.pos_offset != 0 {
@@ -513,14 +571,21 @@ pub fn load_and_verify_page(
                     request.pos_offset
                 )));
             }
-            let page = Qwen4StatePage::decode(&page_bytes)?;
-            if page.header.enable_thinking != 0 {
+            let view = MhspWireView::parse(&page_bytes)?;
+            if view.header.enable_thinking != 0 {
                 return Err(MongrelKvError::Security(
                     "MHSP header enable_thinking != 0 is forbidden (fail-closed)".into(),
                 ));
             }
-            let n = page.envelope.n_pos;
-            (n, FORMAT_TAG_MHSP, None, Some(page.envelope))
+            let (crc, sha) = hash_and_validate(&|| view.validate_all_numeric())?;
+            (
+                view.envelope.n_pos,
+                FORMAT_TAG_MHSP,
+                None,
+                Some(view.envelope),
+                crc,
+                sha,
+            )
         }
         PageFormat::Chsp => {
             if request.pos_offset != 0 {
@@ -529,9 +594,16 @@ pub fn load_and_verify_page(
                     request.pos_offset
                 )));
             }
-            let page = CascadeStatePage::decode(&page_bytes)?;
-            let n = page.envelope.n_pos;
-            (n, FORMAT_TAG_CHSP, None, Some(page.envelope))
+            let view = ChspWireView::parse(&page_bytes)?;
+            let (crc, sha) = hash_and_validate(&|| view.validate_all_numeric())?;
+            (
+                view.envelope.n_pos,
+                FORMAT_TAG_CHSP,
+                None,
+                Some(view.envelope),
+                crc,
+                sha,
+            )
         }
     };
 
@@ -543,12 +615,17 @@ pub fn load_and_verify_page(
         ));
     }
 
+    // Clear already-verified CRC32 and SHA-256 before delegating manifest/provenance checks
+    // so `verify_page_security` never re-hashes `page_bytes`.
+    effective_policy.expected_crc32 = None;
+    effective_policy.expected_sha256 = None;
+
     verify_page_security(
         &page_bytes,
         &effective_policy,
         manifest.as_ref(),
         raw_bytes.as_deref(),
-        mkkv_page.as_ref(),
+        mkkv_meta.as_ref(),
         hybrid_envelope.as_ref(),
         request.request_system_prompt_sha256,
         request.request_base_fingerprint,
@@ -573,9 +650,6 @@ pub fn load_and_verify_page(
             format.as_str()
         )));
     }
-
-    let pinned_sha256 = sha256_hex(&page_bytes);
-    let pinned_crc32 = crc32_ieee(&page_bytes);
 
     let effective_sys = manifest
         .as_ref()
@@ -832,6 +906,166 @@ pub struct HydratedSequence {
     pub report: HydrationReport,
 }
 
+/// Encode a single `[width]` head vector into pre-allocated affine code and coefficient slices,
+/// reusing `words` across vectors (zero per-vector heap allocations).
+#[allow(clippy::too_many_arguments)]
+fn encode_affine_vec_into(
+    vec_slice: &[f32],
+    width: usize,
+    bits: u8,
+    divisor: usize,
+    per_word: usize,
+    levels: u32,
+    words: &mut [u32],
+    codes_dst: &mut [u8],
+    coeff_dst: &mut [u8],
+) -> Result<(), MongrelKvError> {
+    let groups_per_vec = width / divisor;
+    let bits_u32 = u32::from(bits);
+    let levels_f32 = levels as f32;
+    let direct_word_pack = divisor.is_multiple_of(per_word);
+    if !direct_word_pack {
+        words.fill(0);
+    }
+    let per_word_shift = per_word.trailing_zeros();
+    let per_word_mask = per_word - 1;
+    let mut code_byte_cursor = 0usize;
+
+    for g in 0..groups_per_vec {
+        let g_start = g * divisor;
+        let g_slice = &vec_slice[g_start..g_start + divisor];
+        let mut low = f32::INFINITY;
+        let mut high = f32::NEG_INFINITY;
+        for &x in g_slice {
+            if !x.is_finite() {
+                return Err(MongrelKvError::Validation(
+                    "non-finite value encountered during affine KV encoding".into(),
+                ));
+            }
+            low = low.min(x);
+            high = high.max(x);
+        }
+        let clow = low.clamp(-65504.0, 65504.0);
+        let chigh = high.clamp(-65504.0, 65504.0);
+        let zero_bits = f32_to_f16(clow);
+        let zero = f16_to_f32(zero_bits);
+        let mut scale_bits = f32_to_f16((chigh - clow) / levels_f32);
+        let mut scale = f16_to_f32(scale_bits);
+        if levels_f32.mul_add(scale, zero) > 65504.0 {
+            scale_bits = f32_to_f16((65504.0 - zero) / levels_f32);
+            scale = f16_to_f32(scale_bits);
+            if levels_f32.mul_add(scale, zero) > 65504.0 {
+                let u = scale.to_bits();
+                let exp = (u >> 23) & 0xFF;
+                let ulp_exp = if (u & 0x007F_FFFF) != 0 {
+                    exp.saturating_sub(10)
+                } else {
+                    exp.saturating_sub(11)
+                };
+                let ulp = f32::from_bits(ulp_exp << 23);
+                scale_bits = f32_to_f16(scale - ulp);
+                scale = f16_to_f32(scale_bits);
+            }
+        }
+        if f16_is_non_finite(zero_bits) || f16_is_non_finite(scale_bits) {
+            return Err(MongrelKvError::Validation(
+                "affine KV coefficient overflowed FP16".into(),
+            ));
+        }
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        if direct_word_pack {
+            let group_code_bytes = (divisor / per_word) * 4;
+            let dst_words = &mut codes_dst[code_byte_cursor..code_byte_cursor + group_code_bytes];
+            if per_word == 4 {
+                for (c, dst) in g_slice
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_words.as_chunks_mut::<4>().0)
+                {
+                    let q = |x: f32| -> u32 {
+                        let raw = (x - zero).mul_add(inv, 0.5);
+                        if raw <= 0.0 {
+                            0u32
+                        } else {
+                            (raw as u32).min(levels)
+                        }
+                    };
+                    let acc = q(c[0]) | (q(c[1]) << 8) | (q(c[2]) << 16) | (q(c[3]) << 24);
+                    *dst = acc.to_le_bytes();
+                }
+            } else if per_word == 8 {
+                for (c, dst) in g_slice
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .zip(dst_words.as_chunks_mut::<4>().0)
+                {
+                    let q = |x: f32| -> u32 {
+                        let raw = (x - zero).mul_add(inv, 0.5);
+                        if raw <= 0.0 {
+                            0u32
+                        } else {
+                            (raw as u32).min(levels)
+                        }
+                    };
+                    let acc = q(c[0])
+                        | (q(c[1]) << 4)
+                        | (q(c[2]) << 8)
+                        | (q(c[3]) << 12)
+                        | (q(c[4]) << 16)
+                        | (q(c[5]) << 20)
+                        | (q(c[6]) << 24)
+                        | (q(c[7]) << 28);
+                    *dst = acc.to_le_bytes();
+                }
+            } else {
+                for (chunk, dst) in g_slice
+                    .chunks_exact(per_word)
+                    .zip(dst_words.as_chunks_mut::<4>().0)
+                {
+                    let mut acc = 0u32;
+                    let mut shift = 0u32;
+                    for &x in chunk {
+                        let raw = (x - zero).mul_add(inv, 0.5);
+                        let code = if raw <= 0.0 {
+                            0u32
+                        } else {
+                            (raw as u32).min(levels)
+                        };
+                        acc |= code << shift;
+                        shift += bits_u32;
+                    }
+                    *dst = acc.to_le_bytes();
+                }
+            }
+            code_byte_cursor += group_code_bytes;
+        } else {
+            for (offset, &x) in g_slice.iter().enumerate() {
+                let i = g_start + offset;
+                let word = i >> per_word_shift;
+                let lane = i & per_word_mask;
+                let raw = (x - zero).mul_add(inv, 0.5);
+                let code = if raw <= 0.0 {
+                    0u32
+                } else {
+                    (raw as u32).min(levels)
+                };
+                words[word] |= code << ((lane as u32) * bits_u32);
+            }
+        }
+        let c_off = g * 4;
+        coeff_dst[c_off..c_off + 2].copy_from_slice(&scale_bits.to_le_bytes());
+        coeff_dst[c_off + 2..c_off + 4].copy_from_slice(&zero_bits.to_le_bytes());
+    }
+    if !direct_word_pack {
+        for (w, dst) in words.iter().zip(codes_dst.as_chunks_mut::<4>().0) {
+            *dst = w.to_le_bytes();
+        }
+    }
+    Ok(())
+}
+
 /// Exact Rust equivalent of Magnitude's `affine_encode` (`attention.seismic` lines 40-77).
 ///
 /// Encodes `[rows, heads, width]` finite FP32 values into:
@@ -873,73 +1107,25 @@ pub fn encode_affine_kv_planes(
     let groups_per_vec = width / divisor;
     let levels = (1u32 << u32::from(bits)) - 1;
 
-    let mut codes_bytes = Vec::with_capacity(total_vecs * words_per_vec * 4);
-    let mut coeff_bytes = Vec::with_capacity(total_vecs * groups_per_vec * 2 * 2);
+    let codes_stride = words_per_vec * 4;
+    let coeff_stride = groups_per_vec * 4;
+    let mut codes_bytes = vec![0u8; total_vecs * codes_stride];
+    let mut coeff_bytes = vec![0u8; total_vecs * coeff_stride];
+    let mut words = vec![0u32; words_per_vec];
 
     for vec_idx in 0..total_vecs {
         let base = vec_idx * width;
-        let vec_slice = &values[base..base + width];
-        if vec_slice.iter().any(|v| !v.is_finite()) {
-            return Err(MongrelKvError::Validation(
-                "non-finite value encountered during affine KV encoding".into(),
-            ));
-        }
-        let mut words = vec![0u32; words_per_vec];
-        for g in 0..groups_per_vec {
-            let g_start = g * divisor;
-            let g_slice = &vec_slice[g_start..g_start + divisor];
-            let mut low = f32::INFINITY;
-            let mut high = f32::NEG_INFINITY;
-            for &x in g_slice {
-                low = low.min(x);
-                high = high.max(x);
-            }
-            let clow = low.clamp(-65504.0, 65504.0);
-            let chigh = high.clamp(-65504.0, 65504.0);
-            let zero_bits = f32_to_f16(clow);
-            let zero = f16_to_f32(zero_bits);
-            let mut scale_bits = f32_to_f16((chigh - clow) / (levels as f32));
-            let mut scale = f16_to_f32(scale_bits);
-            if (levels as f32).mul_add(scale, zero) > 65504.0 {
-                scale_bits = f32_to_f16((65504.0 - zero) / (levels as f32));
-                scale = f16_to_f32(scale_bits);
-                if (levels as f32).mul_add(scale, zero) > 65504.0 {
-                    let u = scale.to_bits();
-                    let exp = (u >> 23) & 0xFF;
-                    let ulp_exp = if (u & 0x007F_FFFF) != 0 {
-                        exp.saturating_sub(10)
-                    } else {
-                        exp.saturating_sub(11)
-                    };
-                    let ulp = f32::from_bits(ulp_exp << 23);
-                    scale_bits = f32_to_f16(scale - ulp);
-                    scale = f16_to_f32(scale_bits);
-                }
-            }
-            if f16_is_non_finite(zero_bits) || f16_is_non_finite(scale_bits) {
-                return Err(MongrelKvError::Validation(
-                    "affine KV coefficient overflowed FP16".into(),
-                ));
-            }
-            let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-            for (offset, &x) in g_slice.iter().enumerate() {
-                let i = g_start + offset;
-                let word = i / per_word;
-                let lane = i % per_word;
-                let raw = (x - zero).mul_add(inv, 0.5);
-                let code = if raw <= 0.0 {
-                    0u32
-                } else {
-                    (raw as u32).min(levels)
-                };
-                words[word] |= code << ((lane as u32) * u32::from(bits));
-            }
-            coeff_bytes.extend_from_slice(&scale_bits.to_le_bytes());
-            coeff_bytes.extend_from_slice(&zero_bits.to_le_bytes());
-        }
-        for w in words {
-            codes_bytes.extend_from_slice(&w.to_le_bytes());
-        }
+        encode_affine_vec_into(
+            &values[base..base + width],
+            width,
+            bits,
+            divisor,
+            per_word,
+            levels,
+            &mut words,
+            &mut codes_bytes[vec_idx * codes_stride..(vec_idx + 1) * codes_stride],
+            &mut coeff_bytes[vec_idx * coeff_stride..(vec_idx + 1) * coeff_stride],
+        )?;
     }
 
     Ok((codes_bytes, coeff_bytes))
@@ -1014,44 +1200,1186 @@ pub fn decode_affine_kv_planes(
     Ok(out)
 }
 
-/// Encode a finite FP32 slice into dense bytes of `dtype` (`F32`, `BF16`, or `F16`).
-fn encode_dense_f32(values: &[f32], dtype: DType) -> Result<Vec<u8>, MongrelKvError> {
-    if values.iter().any(|v| !v.is_finite()) {
-        return Err(MongrelKvError::Validation(
-            "non-finite FP32 value in dense tensor encoding".into(),
-        ));
+/// Validate that every 4-byte LE float in `bytes` is finite.
+#[inline]
+fn validate_f32_le_bytes(bytes: &[u8], label: &str) -> Result<(), MongrelKvError> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(MongrelKvError::Validation(format!(
+            "{label} F32 byte length {} not divisible by 4",
+            bytes.len()
+        )));
     }
+    for chunk in bytes.as_chunks::<4>().0 {
+        if !f32::from_le_bytes(*chunk).is_finite() {
+            return Err(MongrelKvError::Validation(format!(
+                "{label} contains a non-finite FP32 value"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that every 2-byte LE BF16 value in `bytes` is finite.
+#[inline]
+fn validate_bf16_le_bytes(bytes: &[u8], label: &str) -> Result<(), MongrelKvError> {
+    for chunk in bytes.as_chunks::<2>().0 {
+        let bits = u16::from_le_bytes(*chunk);
+        if bf16_is_non_finite(bits) {
+            return Err(MongrelKvError::Validation(format!(
+                "{label} contains non-finite BF16 value (0x{bits:04x})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that every 2-byte LE FP16 value in `bytes` is finite.
+#[inline]
+fn validate_f16_le_bytes(bytes: &[u8], label: &str) -> Result<(), MongrelKvError> {
+    for chunk in bytes.as_chunks::<2>().0 {
+        let bits = u16::from_le_bytes(*chunk);
+        if f16_is_non_finite(bits) {
+            return Err(MongrelKvError::Validation(format!(
+                "{label} contains non-finite FP16 value (0x{bits:04x})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Zero-copy numeric validation of an MKKV tensor slice matching `mongrelkv::mkkv::validate_tensor_numeric`.
+fn validate_mkkv_tensor_numeric(
+    data: &[u8],
+    scales_f16: &[u8],
+    quant: KvQuantKind,
+    label: &str,
+) -> Result<(), MongrelKvError> {
+    match quant {
+        KvQuantKind::Bf16 => validate_bf16_le_bytes(data, label),
+        KvQuantKind::Int8Group32 => {
+            for (grp, sb) in data
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .zip(scales_f16.as_chunks::<2>().0)
+            {
+                let s_bits = u16::from_le_bytes(*sb);
+                if (s_bits & 0x8000) != 0 {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} int8_g32 contains negative FP16 scale (0x{s_bits:04x})"
+                    )));
+                }
+                if f16_is_non_finite(s_bits) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} int8_g32 contains non-finite FP16 scale (0x{s_bits:04x})"
+                    )));
+                }
+                if grp.contains(&0x80u8) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} int8_g32 contains non-canonical quantized value -128"
+                    )));
+                }
+                if s_bits == 0 && grp.iter().any(|&b| b != 0) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} int8_g32 has zero scale with non-zero quantized element"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        KvQuantKind::Int4Group32 => validate_f16_le_bytes(scales_f16, label),
+    }
+}
+
+/// Zero-copy numeric validation of hybrid recurrent wire bytes (`Fp32`, `Bf16`, or `Int8Group32`).
+fn validate_recurrent_wire_bytes(
+    bytes: &[u8],
+    n_elements: usize,
+    quant: HybridRecurrentQuant,
+    label: &str,
+) -> Result<(), MongrelKvError> {
+    match quant {
+        HybridRecurrentQuant::Fp32 => validate_f32_le_bytes(bytes, label),
+        HybridRecurrentQuant::Bf16 => validate_bf16_le_bytes(bytes, label),
+        HybridRecurrentQuant::Int8Group32 => {
+            let mut cursor = 0usize;
+            let mut remaining = n_elements;
+            while remaining > 0 {
+                let group_len = remaining.min(HYBRID_RECURRENT_GROUP_SIZE);
+                let s_bits = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
+                cursor += 2;
+                if (s_bits & 0x8000) != 0 {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} Int8Group32 contains a negative FP16 scale (0x{s_bits:04x})"
+                    )));
+                }
+                if f16_is_non_finite(s_bits) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} Int8Group32 contains a non-finite FP16 scale (0x{s_bits:04x})"
+                    )));
+                }
+                let grp = &bytes[cursor..cursor + group_len];
+                if grp.contains(&0x80u8) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} Int8Group32 contains non-canonical quantized value -128"
+                    )));
+                }
+                if s_bits == 0 && grp.iter().any(|&b| b != 0) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} Int8Group32 has zero scale with non-zero quantized element"
+                    )));
+                }
+                cursor += group_len;
+                remaining -= group_len;
+            }
+            debug_assert_eq!(cursor, bytes.len());
+            Ok(())
+        }
+    }
+}
+
+/// Zero-copy slice view of one layer inside an `MKKV` v1 or v2 binary page.
+struct MkkvLayerView<'a> {
+    layer_id: u16,
+    head_dim: u16,
+    is_global: bool,
+    quant: KvQuantKind,
+    k_data: &'a [u8],
+    v_data: &'a [u8],
+    k_scales_f16: &'a [u8],
+    v_scales_f16: &'a [u8],
+}
+
+/// Zero-copy parsed structural view of an `MKKV` v1 or v2 binary page.
+struct MkkvWireView<'a> {
+    scope: MongrelKvScope,
+    quant: KvQuantKind,
+    group_size: u16,
+    n_tokens: u32,
+    n_kv_heads: u16,
+    is_mixed_v2: bool,
+    layers: Vec<MkkvLayerView<'a>>,
+}
+
+impl<'a> MkkvWireView<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self, MongrelKvError> {
+        if bytes.len() > MAX_MKKV_BLOB_BYTES {
+            return Err(MongrelKvError::Validation(format!(
+                "MKKV blob length {} exceeds limit {MAX_MKKV_BLOB_BYTES}",
+                bytes.len()
+            )));
+        }
+        if bytes.len() < MKKV_HEADER_BYTES {
+            return Err(MongrelKvError::Validation(format!(
+                "MKKV blob truncated: {} bytes < {MKKV_HEADER_BYTES}-byte header",
+                bytes.len()
+            )));
+        }
+        if bytes[0..4] != MKKV_MAGIC {
+            return Err(MongrelKvError::Validation(
+                "MKKV magic mismatch (expected 'MKKV')".into(),
+            ));
+        }
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let scope = MongrelKvScope::from_wire_id(bytes[6])?;
+        let quant_byte = bytes[7];
+        let group_size = u16::from_le_bytes([bytes[8], bytes[9]]);
+        let n_kv_heads = u16::from_le_bytes([bytes[10], bytes[11]]);
+        let n_tokens = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let n_layers = u16::from_le_bytes([bytes[16], bytes[17]]) as usize;
+        let flags = u16::from_le_bytes([bytes[18], bytes[19]]);
+        if flags != 0 {
+            return Err(MongrelKvError::Validation(format!(
+                "unsupported non-zero MKKV flags 0x{flags:04x}"
+            )));
+        }
+        let expected_layers = scope.layer_ids();
+        if n_tokens == 0 || n_kv_heads == 0 {
+            return Err(MongrelKvError::Validation(
+                "MKKV n_tokens and n_kv_heads must be >= 1".into(),
+            ));
+        }
+        if n_layers != expected_layers.len() {
+            return Err(MongrelKvError::Validation(format!(
+                "MKKV header n_layers ({n_layers}) != expected {} for scope {}",
+                expected_layers.len(),
+                scope.as_str()
+            )));
+        }
+
+        let advance_slice =
+            |cursor: &mut usize, len: usize, label: &str| -> Result<&'a [u8], MongrelKvError> {
+                let start = *cursor;
+                let end = start.checked_add(len).ok_or_else(|| {
+                    MongrelKvError::Validation("MKKV slice offset overflow".into())
+                })?;
+                let slice = bytes.get(start..end).ok_or_else(|| {
+                    MongrelKvError::Validation(format!(
+                        "MKKV truncated {label}: need {len} bytes at offset {start}"
+                    ))
+                })?;
+                *cursor = end;
+                Ok(slice)
+            };
+
+        let check_expanded_budget = |expanded_fp32_bytes: &mut usize,
+                                     head_dim: u16|
+         -> Result<(), MongrelKvError> {
+            let n_el = (n_tokens as usize)
+                .checked_mul(n_kv_heads as usize)
+                .and_then(|v| v.checked_mul(head_dim as usize))
+                .ok_or_else(|| MongrelKvError::Validation("MKKV element count overflow".into()))?;
+            let layer_fp32 = n_el.checked_mul(8).ok_or_else(|| {
+                MongrelKvError::Validation("MKKV expanded FP32 byte size overflow".into())
+            })?;
+            *expanded_fp32_bytes =
+                expanded_fp32_bytes.checked_add(layer_fp32).ok_or_else(|| {
+                    MongrelKvError::Validation("MKKV total expanded FP32 overflow".into())
+                })?;
+            if *expanded_fp32_bytes > MAX_MKKV_BLOB_BYTES {
+                return Err(MongrelKvError::Validation(format!(
+                    "MKKV expanded FP32 size {} exceeds limit {MAX_MKKV_BLOB_BYTES}",
+                    *expanded_fp32_bytes
+                )));
+            }
+            Ok(())
+        };
+
+        match version {
+            MKKV_VERSION_V1 => {
+                let quant = KvQuantKind::from_v1_u8(quant_byte).ok_or_else(|| {
+                    MongrelKvError::Validation(format!("unknown MKKV v1 quant_id {quant_byte}"))
+                })?;
+                if group_size != quant.group_size() {
+                    return Err(MongrelKvError::Validation(format!(
+                        "MKKV group_size ({group_size}) does not match {} (expected {})",
+                        quant.as_str(),
+                        quant.group_size()
+                    )));
+                }
+                let mut pos = MKKV_HEADER_BYTES;
+                let mut expanded_fp32_bytes = 0usize;
+                let mut layers = Vec::with_capacity(n_layers);
+                for &exp_id in expected_layers {
+                    let desc_end = pos
+                        .checked_add(MKKV_V1_LAYER_DESC_BYTES)
+                        .ok_or_else(|| MongrelKvError::Validation("MKKV offset overflow".into()))?;
+                    let d = bytes.get(pos..desc_end).ok_or_else(|| {
+                        MongrelKvError::Validation("MKKV truncated v1 layer descriptor".into())
+                    })?;
+                    let layer_id = u16::from_le_bytes([d[0], d[1]]);
+                    let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                    let is_global_byte = d[4];
+                    if layer_id != exp_id {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MKKV layer id ({layer_id}) does not match expected {exp_id} for scope {}",
+                            scope.as_str()
+                        )));
+                    }
+                    if is_global_byte > 1 {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MKKV invalid is_global byte {is_global_byte}"
+                        )));
+                    }
+                    let exp_global = MongrelKvScope::is_global_layer(exp_id);
+                    if (is_global_byte == 1) != exp_global {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MKKV layer {exp_id} is_global={} does not match expected {exp_global}",
+                            is_global_byte == 1
+                        )));
+                    }
+                    if d[5] != 0 {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MKKV non-zero reserved descriptor byte 0x{:02x}",
+                            d[5]
+                        )));
+                    }
+                    let k_len = u32::from_le_bytes([d[6], d[7], d[8], d[9]]) as usize;
+                    let v_len = u32::from_le_bytes([d[10], d[11], d[12], d[13]]) as usize;
+                    let ks_len = u32::from_le_bytes([d[14], d[15], d[16], d[17]]) as usize;
+                    let vs_len = u32::from_le_bytes([d[18], d[19], d[20], d[21]]) as usize;
+                    let (exp_dlen, exp_slen) = mongrelkv::mkkv::expected_layer_lengths(
+                        quant, n_tokens, n_kv_heads, head_dim,
+                    )?;
+                    if k_len != exp_dlen
+                        || v_len != exp_dlen
+                        || ks_len != exp_slen
+                        || vs_len != exp_slen
+                    {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MKKV layer {exp_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_dlen}/{exp_slen}/{exp_slen})"
+                        )));
+                    }
+                    check_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
+                    pos = desc_end;
+                    let k_data = advance_slice(&mut pos, k_len, "k_data")?;
+                    let v_data = advance_slice(&mut pos, v_len, "v_data")?;
+                    let k_scales_f16 = advance_slice(&mut pos, ks_len, "k_scales_f16")?;
+                    let v_scales_f16 = advance_slice(&mut pos, vs_len, "v_scales_f16")?;
+                    layers.push(MkkvLayerView {
+                        layer_id,
+                        head_dim,
+                        is_global: exp_global,
+                        quant,
+                        k_data,
+                        v_data,
+                        k_scales_f16,
+                        v_scales_f16,
+                    });
+                }
+                if pos != bytes.len() {
+                    return Err(MongrelKvError::Validation(format!(
+                        "MKKV trailing bytes after payload: {} unexpected byte(s)",
+                        bytes.len() - pos
+                    )));
+                }
+                Ok(Self {
+                    scope,
+                    quant,
+                    group_size,
+                    n_tokens,
+                    n_kv_heads,
+                    is_mixed_v2: false,
+                    layers,
+                })
+            }
+            MKKV_VERSION_V2 => {
+                if quant_byte != MKKV_QUANT_MIXED_V2 {
+                    return Err(MongrelKvError::Validation(format!(
+                        "MKKV v2 header quant_id (0x{quant_byte:02x}) must be 0x{MKKV_QUANT_MIXED_V2:02x}"
+                    )));
+                }
+                if group_size != 0 {
+                    return Err(MongrelKvError::Validation(format!(
+                        "MKKV v2 header group_size ({group_size}) must be 0"
+                    )));
+                }
+                let mut pos = MKKV_HEADER_BYTES;
+                let mut expanded_fp32_bytes = 0usize;
+                let mut layers = Vec::with_capacity(n_layers);
+                for &exp_id in expected_layers {
+                    let desc_end = pos.checked_add(MKKV_V2_LAYER_DESC_BYTES).ok_or_else(|| {
+                        MongrelKvError::Validation("MKKV v2 offset overflow".into())
+                    })?;
+                    let d = bytes.get(pos..desc_end).ok_or_else(|| {
+                        MongrelKvError::Validation("MKKV v2 truncated layer descriptor".into())
+                    })?;
+                    let layer_id = u16::from_le_bytes([d[0], d[1]]);
+                    let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                    if layer_id != exp_id {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MKKV v2 layer id ({layer_id}) does not match expected {exp_id} for scope {}",
+                            scope.as_str()
+                        )));
+                    }
+                    let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
+                        MongrelKvError::Validation(format!(
+                            "MKKV v2 layer {layer_id} invalid layer_quant_id {} (expected 1=bf16, 2=int8_g32, 3=int4_g32)",
+                            d[4]
+                        ))
+                    })?;
+                    let layer_gs = d[5];
+                    let exp_gs = lq.group_size() as u8;
+                    if layer_gs != exp_gs {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MKKV v2 layer {layer_id} layer_group_size ({layer_gs}) != expected {exp_gs} for {}",
+                            lq.as_str()
+                        )));
+                    }
+                    if d[6] != 0 || d[7] != 0 {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MKKV v2 layer {layer_id} non-zero reserved bytes (0x{:02x}, 0x{:02x})",
+                            d[6], d[7]
+                        )));
+                    }
+                    let exp_global = MongrelKvScope::is_global_layer(exp_id);
+                    let k_len = u32::from_le_bytes([d[8], d[9], d[10], d[11]]) as usize;
+                    let v_len = u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize;
+                    let ks_len = u32::from_le_bytes([d[16], d[17], d[18], d[19]]) as usize;
+                    let vs_len = u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize;
+                    let (exp_dlen, exp_slen) = mongrelkv::mkkv::expected_layer_lengths(
+                        lq, n_tokens, n_kv_heads, head_dim,
+                    )?;
+                    if k_len != exp_dlen
+                        || v_len != exp_dlen
+                        || ks_len != exp_slen
+                        || vs_len != exp_slen
+                    {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MKKV v2 layer {exp_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_dlen}/{exp_slen}/{exp_slen})"
+                        )));
+                    }
+                    check_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
+                    pos = desc_end;
+                    let k_data = advance_slice(&mut pos, k_len, "k_data")?;
+                    let v_data = advance_slice(&mut pos, v_len, "v_data")?;
+                    let k_scales_f16 = advance_slice(&mut pos, ks_len, "k_scales_f16")?;
+                    let v_scales_f16 = advance_slice(&mut pos, vs_len, "v_scales_f16")?;
+                    layers.push(MkkvLayerView {
+                        layer_id,
+                        head_dim,
+                        is_global: exp_global,
+                        quant: lq,
+                        k_data,
+                        v_data,
+                        k_scales_f16,
+                        v_scales_f16,
+                    });
+                }
+                if pos != bytes.len() {
+                    return Err(MongrelKvError::Validation(format!(
+                        "MKKV v2 trailing bytes after payload: {} unexpected byte(s)",
+                        bytes.len() - pos
+                    )));
+                }
+                Ok(Self {
+                    scope,
+                    quant: KvQuantKind::Bf16,
+                    group_size: 0,
+                    n_tokens,
+                    n_kv_heads,
+                    is_mixed_v2: true,
+                    layers,
+                })
+            }
+            other => Err(MongrelKvError::Validation(format!(
+                "unsupported MKKV version {other} (expected {MKKV_VERSION_V1} or {MKKV_VERSION_V2})"
+            ))),
+        }
+    }
+
+    fn has_local_layers(&self) -> bool {
+        self.layers.iter().any(|l| !l.is_global)
+    }
+
+    /// Zero-layer metadata facade for `verify_page_security` (which inspects only scope/quant).
+    fn metadata_page(&self) -> MkkvPage {
+        MkkvPage {
+            scope: self.scope,
+            quant: self.quant,
+            group_size: self.group_size,
+            n_tokens: self.n_tokens,
+            n_kv_heads: self.n_kv_heads,
+            is_mixed_v2: self.is_mixed_v2,
+            layers: Vec::new(),
+        }
+    }
+
+    fn validate_all_numeric(&self) -> Result<(), MongrelKvError> {
+        let total_bytes: usize = self
+            .layers
+            .iter()
+            .map(|l| l.k_data.len() + l.v_data.len())
+            .sum();
+        let check_layer = |l: &MkkvLayerView<'_>| -> Result<(), MongrelKvError> {
+            validate_mkkv_tensor_numeric(l.k_data, l.k_scales_f16, l.quant, "MKKV K")?;
+            validate_mkkv_tensor_numeric(l.v_data, l.v_scales_f16, l.quant, "MKKV V")?;
+            Ok(())
+        };
+        if total_bytes >= PARALLEL_WORK_THRESHOLD_BYTES && self.layers.len() > 1 {
+            seismic_threads::pool::par_for_results(&self.layers, check_layer)?;
+        } else {
+            for l in &self.layers {
+                check_layer(l)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Zero-copy slice view of one layer inside an `MHSP` v1/v2 page.
+struct MhspLayerView<'a> {
+    row: Qwen4LayerRow,
+    k_bytes: Option<&'a [u8]>,
+    v_bytes: Option<&'a [u8]>,
+    indexer_ring_bytes: Option<&'a [u8]>,
+    indexer_pooled_bytes: Option<&'a [u8]>,
+    gdn_conv_bytes: Option<&'a [u8]>,
+    gdn_state_bytes: Option<&'a [u8]>,
+}
+
+/// Zero-copy parsed structural view of an `MHSP` v1/v2 page.
+struct MhspWireView<'a> {
+    envelope: HybridEnvelope,
+    recurrent_quant: HybridRecurrentQuant,
+    header: Qwen4Header,
+    layers: Vec<MhspLayerView<'a>>,
+    ple_conv_bytes: &'a [u8],
+    tok_hist_bytes: &'a [u8],
+    last_h_nextn_bytes: &'a [u8],
+    gdn_state_elements: usize,
+}
+
+fn split_hybrid_header_payload<'a>(
+    bytes: &'a [u8],
+    env: &HybridEnvelope,
+) -> Result<(&'a [u8], &'a [u8]), MongrelKvError> {
+    let header_end = env.header_bytes as usize;
+    let header = bytes
+        .get(HYBRID_ENVELOPE_BYTES..header_end)
+        .ok_or_else(|| {
+            MongrelKvError::Validation("hybrid-state family header is out of bounds".into())
+        })?;
+    let payload_end = header_end
+        .checked_add(env.payload_bytes as usize)
+        .ok_or_else(|| MongrelKvError::Validation("hybrid-state payload offset overflow".into()))?;
+    let payload = bytes.get(header_end..payload_end).ok_or_else(|| {
+        MongrelKvError::Validation("hybrid-state payload is out of bounds".into())
+    })?;
+    Ok((header, payload))
+}
+
+impl<'a> MhspWireView<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self, MongrelKvError> {
+        let family = detect_hybrid_family(bytes)?;
+        if family != HybridFamily::Qwen4 {
+            return Err(MongrelKvError::Validation(format!(
+                "expected an MHSP page, got {} magic",
+                family.as_str()
+            )));
+        }
+        let envelope = HybridEnvelope::decode(bytes)?;
+        let recurrent_quant = envelope.recurrent_quant()?;
+        let (header_bytes, payload_bytes) = split_hybrid_header_payload(bytes, &envelope)?;
+        if header_bytes.len() != MHSP_FIXED_HEADER_BYTES {
+            return Err(MongrelKvError::Validation(format!(
+                "MHSP family header must be {MHSP_FIXED_HEADER_BYTES} bytes, got {}",
+                header_bytes.len()
+            )));
+        }
+        let mut u32s = [0u32; 18];
+        for (i, slot) in u32s.iter_mut().enumerate() {
+            let off = i * 4;
+            *slot = u32::from_le_bytes([
+                header_bytes[off],
+                header_bytes[off + 1],
+                header_bytes[off + 2],
+                header_bytes[off + 3],
+            ]);
+        }
+        let header = Qwen4Header {
+            hidden: u32s[0],
+            n_layers: u32s[1],
+            n_qsa: u32s[2],
+            n_gdn: u32s[3],
+            n_kv_heads: u32s[4],
+            head_dim: u32s[5],
+            idx_hd: u32s[6],
+            idx_kpool: u32s[7],
+            ple_index: u32s[8],
+            hc: u32s[9],
+            gdn_nk: u32s[10],
+            gdn_nv: u32s[11],
+            gdn_dk: u32s[12],
+            gdn_dv: u32s[13],
+            gdn_dconv: u32s[14],
+            ple_conv_k: u32s[15],
+            ple_ngram: u32s[16],
+            vocab: u32s[17],
+            kv_type: Qwen4KvType::from_u8(header_bytes[72])?,
+            has_mtp: header_bytes[73],
+            enable_thinking: header_bytes[74],
+            reserved: header_bytes[75],
+        };
+        header.validate()?;
+
+        let n_pos = envelope.n_pos;
+        let kv_bytes = header.kv_tensor_bytes(n_pos)?;
+        let ring_el = header.indexer_ring_elements()?;
+        let conv_el = header.gdn_conv_elements()?;
+        let state_el = header.gdn_state_elements()?;
+
+        let expected_rows = (header.n_layers as usize)
+            .checked_add(header.has_mtp as usize)
+            .ok_or_else(|| MongrelKvError::Validation("MHSP n_layers + has_mtp overflow".into()))?;
+        let max_rows = payload_bytes.len() / MHSP_LAYER_ROW_BYTES;
+        if expected_rows > max_rows {
+            return Err(MongrelKvError::Validation(format!(
+                "MHSP per-layer table declares {expected_rows} rows but only {max_rows} fit"
+            )));
+        }
+        let mut cursor = 0usize;
+        let mut rows = Vec::with_capacity(expected_rows);
+        for _ in 0..expected_rows {
+            let d = &payload_bytes[cursor..cursor + MHSP_LAYER_ROW_BYTES];
+            cursor += MHSP_LAYER_ROW_BYTES;
+            let row = Qwen4LayerRow {
+                layer_id: u16::from_le_bytes([d[0], d[1]]),
+                layer_type: d[2],
+                presence: d[3],
+                pool_stride: u32::from_le_bytes([d[4], d[5], d[6], d[7]]),
+                n_pool: u32::from_le_bytes([d[8], d[9], d[10], d[11]]),
+                reserved: u32::from_le_bytes([d[12], d[13], d[14], d[15]]),
+            };
+            row.validate(n_pos)?;
+            if row.presence & MHSP_PRESENCE_INDEXER != 0 {
+                if header.idx_hd == 0 {
+                    return Err(MongrelKvError::Validation(format!(
+                        "MHSP layer {} has PRESENCE_INDEXER set but header idx_hd == 0",
+                        row.layer_id
+                    )));
+                }
+                if row.pool_stride != header.idx_kpool {
+                    return Err(MongrelKvError::Validation(format!(
+                        "MHSP layer {} indexer pool_stride {} != header idx_kpool {}",
+                        row.layer_id, row.pool_stride, header.idx_kpool
+                    )));
+                }
+            }
+            rows.push(row);
+        }
+
+        // Validate layer-type counts, uniqueness, and MTP layer_id.
+        let mut qsa_rows = 0u32;
+        let mut gdn_rows = 0u32;
+        let mut mtp_rows = 0u32;
+        let mut seen_ids = BTreeSet::new();
+        for row in &rows {
+            match row.layer_type {
+                MHSP_LAYER_TYPE_QSA | MHSP_LAYER_TYPE_GDN => {
+                    if row.layer_type == MHSP_LAYER_TYPE_QSA {
+                        qsa_rows += 1;
+                    } else {
+                        gdn_rows += 1;
+                    }
+                    if u32::from(row.layer_id) >= header.n_layers {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MHSP layer {} must have layer_id < n_layers {}",
+                            row.layer_id, header.n_layers
+                        )));
+                    }
+                    if !seen_ids.insert(row.layer_id) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MHSP duplicate layer_id {}",
+                            row.layer_id
+                        )));
+                    }
+                }
+                MHSP_LAYER_TYPE_MTP => {
+                    mtp_rows += 1;
+                    if u32::from(row.layer_id) != header.n_layers {
+                        return Err(MongrelKvError::Validation(format!(
+                            "MHSP MTP layer_id {} != n_layers {}",
+                            row.layer_id, header.n_layers
+                        )));
+                    }
+                }
+                other => {
+                    return Err(MongrelKvError::Validation(format!(
+                        "MHSP layer {} unknown layer_type {other}",
+                        row.layer_id
+                    )));
+                }
+            }
+        }
+        if qsa_rows != header.n_qsa
+            || gdn_rows != header.n_gdn
+            || mtp_rows != u32::from(header.has_mtp)
+        {
+            return Err(MongrelKvError::Validation(
+                "MHSP layer-type row counts disagree with header".into(),
+            ));
+        }
+
+        let ple_bytes = checked_byte_len(
+            &[header.ple_conv_elements()? as u64, 4],
+            "MHSP PLE conv bytes",
+        )?;
+        let tok_hist_bytes_len = checked_byte_len(&[n_pos as u64, 4], "MHSP tok_hist bytes")?;
+        let nextn_bytes = checked_byte_len(
+            &[header.nextn_elements()? as u64, 4],
+            "MHSP last_h_nextn bytes",
+        )?;
+        let kv_f32_tensor_bytes = header.kv_f32_bytes(n_pos)?;
+        let ring_bytes = checked_byte_len(&[ring_el as u64, 4], "MHSP indexer ring bytes")?;
+        let conv_bytes = checked_byte_len(&[conv_el as u64, 4], "MHSP GDN conv bytes")?;
+        let state_wire_bytes =
+            recurrent_quant.encoded_byte_len(state_el, "MHSP GDN state bytes")?;
+        let state_fp32_bytes =
+            checked_byte_len(&[state_el as u64, 4], "MHSP expanded FP32 GDN state bytes")?;
+
+        let mut expected_body_bytes = 0usize;
+        let mut expanded_body_bytes = 0usize;
+        for row in &rows {
+            if row.presence & MHSP_PRESENCE_KV != 0 {
+                let kv_pair = checked_byte_len(&[2, kv_bytes as u64], "MHSP KV pair bytes")?;
+                let kv_f32_pair =
+                    checked_byte_len(&[2, kv_f32_tensor_bytes as u64], "MHSP KV FP32 pair bytes")?;
+                expected_body_bytes =
+                    expected_body_bytes.checked_add(kv_pair).ok_or_else(|| {
+                        MongrelKvError::Validation("MHSP payload size overflow".into())
+                    })?;
+                expanded_body_bytes =
+                    expanded_body_bytes
+                        .checked_add(kv_f32_pair)
+                        .ok_or_else(|| {
+                            MongrelKvError::Validation("MHSP expanded size overflow".into())
+                        })?;
+            }
+            if row.presence & MHSP_PRESENCE_INDEXER != 0 {
+                let pooled_bytes = checked_byte_len(
+                    &[row.n_pool as u64, header.idx_hd as u64, 4],
+                    "MHSP pooled indexer bytes",
+                )?;
+                expected_body_bytes = expected_body_bytes
+                    .checked_add(ring_bytes)
+                    .and_then(|v| v.checked_add(pooled_bytes))
+                    .ok_or_else(|| {
+                        MongrelKvError::Validation("MHSP payload size overflow".into())
+                    })?;
+                expanded_body_bytes = expanded_body_bytes
+                    .checked_add(ring_bytes)
+                    .and_then(|v| v.checked_add(pooled_bytes))
+                    .ok_or_else(|| {
+                        MongrelKvError::Validation("MHSP expanded size overflow".into())
+                    })?;
+            }
+            if row.presence & MHSP_PRESENCE_CONV != 0 {
+                expected_body_bytes =
+                    expected_body_bytes.checked_add(conv_bytes).ok_or_else(|| {
+                        MongrelKvError::Validation("MHSP payload size overflow".into())
+                    })?;
+                expanded_body_bytes =
+                    expanded_body_bytes.checked_add(conv_bytes).ok_or_else(|| {
+                        MongrelKvError::Validation("MHSP expanded size overflow".into())
+                    })?;
+            }
+            if row.presence & MHSP_PRESENCE_GDN != 0 {
+                expected_body_bytes = expected_body_bytes
+                    .checked_add(state_wire_bytes)
+                    .ok_or_else(|| {
+                        MongrelKvError::Validation("MHSP payload size overflow".into())
+                    })?;
+                expanded_body_bytes = expanded_body_bytes
+                    .checked_add(state_fp32_bytes)
+                    .ok_or_else(|| {
+                        MongrelKvError::Validation("MHSP expanded size overflow".into())
+                    })?;
+            }
+        }
+        expected_body_bytes = expected_body_bytes
+            .checked_add(ple_bytes)
+            .and_then(|v| v.checked_add(tok_hist_bytes_len))
+            .and_then(|v| v.checked_add(nextn_bytes))
+            .ok_or_else(|| MongrelKvError::Validation("MHSP payload size overflow".into()))?;
+        if expected_body_bytes != payload_bytes.len() - cursor {
+            return Err(MongrelKvError::Validation(format!(
+                "MHSP payload body length {} != expected {expected_body_bytes}",
+                payload_bytes.len() - cursor
+            )));
+        }
+        let expanded_total = (envelope.header_bytes as usize)
+            .checked_add(expected_rows * MHSP_LAYER_ROW_BYTES)
+            .and_then(|v| v.checked_add(expanded_body_bytes))
+            .and_then(|v| v.checked_add(ple_bytes))
+            .and_then(|v| v.checked_add(tok_hist_bytes_len))
+            .and_then(|v| v.checked_add(nextn_bytes))
+            .ok_or_else(|| MongrelKvError::Validation("MHSP expanded FP32 size overflow".into()))?;
+        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+            return Err(MongrelKvError::Validation(format!(
+                "MHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+            )));
+        }
+
+        let mut layers: Vec<MhspLayerView<'a>> = rows
+            .into_iter()
+            .map(|row| MhspLayerView {
+                row,
+                k_bytes: None,
+                v_bytes: None,
+                indexer_ring_bytes: None,
+                indexer_pooled_bytes: None,
+                gdn_conv_bytes: None,
+                gdn_state_bytes: None,
+            })
+            .collect();
+
+        let take = |cur: &mut usize, len: usize| -> &'a [u8] {
+            let s = &payload_bytes[*cur..*cur + len];
+            *cur += len;
+            s
+        };
+        for l in &mut layers {
+            if l.row.presence & MHSP_PRESENCE_KV != 0 {
+                l.k_bytes = Some(take(&mut cursor, kv_bytes));
+                l.v_bytes = Some(take(&mut cursor, kv_bytes));
+            }
+        }
+        for l in &mut layers {
+            if l.row.presence & MHSP_PRESENCE_INDEXER != 0 {
+                let pooled_bytes = (l.row.n_pool as usize) * (header.idx_hd as usize) * 4;
+                l.indexer_ring_bytes = Some(take(&mut cursor, ring_bytes));
+                l.indexer_pooled_bytes = Some(take(&mut cursor, pooled_bytes));
+            }
+        }
+        for l in &mut layers {
+            if l.row.presence & MHSP_PRESENCE_CONV != 0 {
+                l.gdn_conv_bytes = Some(take(&mut cursor, conv_bytes));
+            }
+            if l.row.presence & MHSP_PRESENCE_GDN != 0 {
+                l.gdn_state_bytes = Some(take(&mut cursor, state_wire_bytes));
+            }
+        }
+        let ple_conv_bytes = take(&mut cursor, ple_bytes);
+        let tok_hist_bytes = take(&mut cursor, tok_hist_bytes_len);
+        let last_h_nextn_bytes = take(&mut cursor, nextn_bytes);
+        debug_assert_eq!(cursor, payload_bytes.len());
+
+        // Validate `tok_hist` bounds and envelope `prefix_token_sha256` directly on LE wire bytes.
+        for (idx, chunk) in tok_hist_bytes.as_chunks::<4>().0.iter().enumerate() {
+            let tok = i32::from_le_bytes(*chunk);
+            if tok < 0 || (tok as u64) >= header.vocab as u64 {
+                return Err(MongrelKvError::Validation(format!(
+                    "MHSP tok_hist[{idx}] = {tok} outside [0, vocab={})",
+                    header.vocab
+                )));
+            }
+        }
+        if !constant_time_eq(&sha256_bytes(tok_hist_bytes), &envelope.prefix_token_sha256) {
+            return Err(MongrelKvError::Validation(
+                "MHSP envelope prefix_token_sha256 does not match SHA-256(le32(tok_hist))".into(),
+            ));
+        }
+
+        Ok(Self {
+            envelope,
+            recurrent_quant,
+            header,
+            layers,
+            ple_conv_bytes,
+            tok_hist_bytes,
+            last_h_nextn_bytes,
+            gdn_state_elements: state_el,
+        })
+    }
+
+    fn validate_all_numeric(&self) -> Result<(), MongrelKvError> {
+        validate_f32_le_bytes(self.ple_conv_bytes, "MHSP PLE conv")?;
+        validate_f32_le_bytes(self.last_h_nextn_bytes, "MHSP last_h_nextn")?;
+        let is_q8 = self.header.kv_type.is_q8_0();
+        let n_pos = self.envelope.n_pos;
+        let n_kv_heads = self.header.n_kv_heads;
+        let head_dim = self.header.head_dim;
+        let rquant = self.recurrent_quant;
+        let state_el = self.gdn_state_elements;
+
+        let check_layer = |l: &MhspLayerView<'_>| -> Result<(), MongrelKvError> {
+            if let (Some(k), Some(v)) = (l.k_bytes, l.v_bytes) {
+                validate_hybrid_kv_bytes(k, is_q8, n_pos, n_kv_heads, head_dim, "MHSP K")?;
+                validate_hybrid_kv_bytes(v, is_q8, n_pos, n_kv_heads, head_dim, "MHSP V")?;
+            }
+            if let (Some(ring), Some(pooled)) = (l.indexer_ring_bytes, l.indexer_pooled_bytes) {
+                validate_f32_le_bytes(ring, "MHSP indexer ring")?;
+                validate_f32_le_bytes(pooled, "MHSP indexer pooled")?;
+            }
+            if let Some(conv) = l.gdn_conv_bytes {
+                validate_f32_le_bytes(conv, "MHSP GDN conv")?;
+            }
+            if let Some(st) = l.gdn_state_bytes {
+                validate_recurrent_wire_bytes(st, state_el, rquant, "MHSP GDN state")?;
+            }
+            Ok(())
+        };
+        if self.envelope.payload_bytes as usize >= PARALLEL_WORK_THRESHOLD_BYTES
+            && self.layers.len() > 1
+        {
+            seismic_threads::pool::par_for_results(&self.layers, check_layer)?;
+        } else {
+            for l in &self.layers {
+                check_layer(l)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Zero-copy slice view of one Mamba-2 layer inside a `CHSP` v1/v2 page.
+struct ChspMambaView<'a> {
+    conv_bytes: &'a [u8],
+    ssm_bytes: &'a [u8],
+}
+
+/// Zero-copy slice view of one attention layer inside a `CHSP` v1/v2 page.
+struct ChspAttnView<'a> {
+    k_bytes: &'a [u8],
+    v_bytes: &'a [u8],
+}
+
+/// Zero-copy parsed structural view of a `CHSP` v1/v2 page.
+struct ChspWireView<'a> {
+    envelope: HybridEnvelope,
+    recurrent_quant: HybridRecurrentQuant,
+    header: CascadeHeader,
+    mamba_layers: Vec<ChspMambaView<'a>>,
+    attn_layers: Vec<ChspAttnView<'a>>,
+    last_hidden_bytes: &'a [u8],
+    ssm_elements: usize,
+}
+
+impl<'a> ChspWireView<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self, MongrelKvError> {
+        let family = detect_hybrid_family(bytes)?;
+        if family != HybridFamily::Cascade {
+            return Err(MongrelKvError::Validation(format!(
+                "expected a CHSP page, got {} magic",
+                family.as_str()
+            )));
+        }
+        let envelope = HybridEnvelope::decode(bytes)?;
+        let recurrent_quant = envelope.recurrent_quant()?;
+        let (header_bytes, payload_bytes) = split_hybrid_header_payload(bytes, &envelope)?;
+        if header_bytes.len() < mongrelkv::CHSP_FIXED_HEADER_BYTES {
+            return Err(MongrelKvError::Validation(
+                "CHSP family header truncated".into(),
+            ));
+        }
+        let mut u32s = [0u32; 13];
+        for (i, slot) in u32s.iter_mut().enumerate() {
+            let off = i * 4;
+            *slot = u32::from_le_bytes([
+                header_bytes[off],
+                header_bytes[off + 1],
+                header_bytes[off + 2],
+                header_bytes[off + 3],
+            ]);
+        }
+        let kv_type = CascadeKvType::from_u8(header_bytes[52])?;
+        let last_hidden_valid = header_bytes[53];
+        let contract_len = u16::from_le_bytes([header_bytes[54], header_bytes[55]]) as usize;
+        let pattern_len = u16::from_le_bytes([header_bytes[56], header_bytes[57]]) as usize;
+        let var_end = mongrelkv::CHSP_FIXED_HEADER_BYTES
+            .checked_add(contract_len)
+            .and_then(|v| v.checked_add(pattern_len))
+            .ok_or_else(|| MongrelKvError::Validation("CHSP header length overflow".into()))?;
+        if var_end != header_bytes.len() {
+            return Err(MongrelKvError::Validation(format!(
+                "CHSP family header length {} != expected {var_end}",
+                header_bytes.len()
+            )));
+        }
+        let c_start = mongrelkv::CHSP_FIXED_HEADER_BYTES;
+        let p_start = c_start + contract_len;
+        let header = CascadeHeader {
+            hidden: u32s[0],
+            n_mamba: u32s[1],
+            n_attn: u32s[2],
+            n_heads: u32s[3],
+            n_kv_heads: u32s[4],
+            head_dim: u32s[5],
+            rope_dim: u32s[6],
+            ssm_conv_kernel: u32s[7],
+            ssm_inner_size: u32s[8],
+            ssm_n_groups: u32s[9],
+            ssm_state_size: u32s[10],
+            ssm_n_heads: u32s[11],
+            ssm_head_dim: u32s[12],
+            kv_type,
+            last_hidden_valid,
+            position_contract: header_bytes[c_start..p_start].to_vec(),
+            layer_pattern: header_bytes[p_start..var_end].to_vec(),
+        };
+        header.validate()?;
+
+        let conv_el = header.conv_elements()?;
+        let ssm_el = header.ssm_elements()?;
+        let tensor_bytes = header.attn_tensor_bytes(envelope.n_pos)?;
+        let conv_bytes = checked_byte_len(&[conv_el as u64, 4], "CHSP conv bytes")?;
+        let ssm_bytes = recurrent_quant.encoded_byte_len(ssm_el, "CHSP SSM state bytes")?;
+        let mamba_layer_bytes = conv_bytes
+            .checked_add(ssm_bytes)
+            .ok_or_else(|| MongrelKvError::Validation("CHSP mamba layer byte overflow".into()))?;
+        let total_mamba_bytes = checked_byte_len(
+            &[header.n_mamba as u64, mamba_layer_bytes as u64],
+            "CHSP total mamba payload bytes",
+        )?;
+        let total_attn_bytes = checked_byte_len(
+            &[header.n_attn as u64, 2, tensor_bytes as u64],
+            "CHSP total attention payload bytes",
+        )?;
+        let last_hidden_bytes_len =
+            checked_byte_len(&[header.hidden as u64, 4], "CHSP last_hidden bytes")?;
+        let expected_payload_bytes = total_mamba_bytes
+            .checked_add(total_attn_bytes)
+            .and_then(|v| v.checked_add(last_hidden_bytes_len))
+            .ok_or_else(|| MongrelKvError::Validation("CHSP total payload size overflow".into()))?;
+        if expected_payload_bytes != payload_bytes.len() {
+            return Err(MongrelKvError::Validation(format!(
+                "CHSP payload length {} does not match header geometry ({expected_payload_bytes} bytes expected)",
+                payload_bytes.len()
+            )));
+        }
+
+        let expanded_mamba_layer = checked_byte_len(
+            &[
+                (conv_el as u64).checked_add(ssm_el as u64).ok_or_else(|| {
+                    MongrelKvError::Validation("CHSP expanded mamba overflow".into())
+                })?,
+                4,
+            ],
+            "CHSP expanded FP32 mamba layer",
+        )?;
+        let expanded_attn_bytes = checked_byte_len(
+            &[
+                header.n_attn as u64,
+                2,
+                header.attn_f32_tensor_bytes(envelope.n_pos)? as u64,
+            ],
+            "CHSP materialized FP32 attention payload",
+        )?;
+        let expanded_total = (envelope.header_bytes as usize)
+            .checked_add(checked_byte_len(
+                &[header.n_mamba as u64, expanded_mamba_layer as u64],
+                "CHSP expanded FP32 mamba payload",
+            )?)
+            .and_then(|v| v.checked_add(expanded_attn_bytes))
+            .and_then(|v| v.checked_add(last_hidden_bytes_len))
+            .ok_or_else(|| MongrelKvError::Validation("CHSP expanded FP32 size overflow".into()))?;
+        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+            return Err(MongrelKvError::Validation(format!(
+                "CHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+            )));
+        }
+
+        let mut cursor = 0usize;
+        let mut take = |len: usize| -> &'a [u8] {
+            let s = &payload_bytes[cursor..cursor + len];
+            cursor += len;
+            s
+        };
+        let mut mamba_layers = Vec::with_capacity(header.n_mamba as usize);
+        for _ in 0..header.n_mamba {
+            let c = take(conv_bytes);
+            let s = take(ssm_bytes);
+            mamba_layers.push(ChspMambaView {
+                conv_bytes: c,
+                ssm_bytes: s,
+            });
+        }
+        let mut attn_layers = Vec::with_capacity(header.n_attn as usize);
+        for _ in 0..header.n_attn {
+            let k = take(tensor_bytes);
+            let v = take(tensor_bytes);
+            attn_layers.push(ChspAttnView {
+                k_bytes: k,
+                v_bytes: v,
+            });
+        }
+        let last_hidden_bytes = take(last_hidden_bytes_len);
+        debug_assert_eq!(cursor, payload_bytes.len());
+
+        Ok(Self {
+            envelope,
+            recurrent_quant,
+            header,
+            mamba_layers,
+            attn_layers,
+            last_hidden_bytes,
+            ssm_elements: ssm_el,
+        })
+    }
+
+    fn validate_all_numeric(&self) -> Result<(), MongrelKvError> {
+        validate_f32_le_bytes(self.last_hidden_bytes, "CHSP last_hidden")?;
+        let rquant = self.recurrent_quant;
+        let ssm_el = self.ssm_elements;
+        let is_q8 = self.header.kv_type.is_q8_0();
+        let n_pos = self.envelope.n_pos;
+        let n_kv_heads = self.header.n_kv_heads;
+        let head_dim = self.header.head_dim;
+
+        let check_mamba = |m: &ChspMambaView<'_>| -> Result<(), MongrelKvError> {
+            validate_f32_le_bytes(m.conv_bytes, "CHSP conv")?;
+            validate_recurrent_wire_bytes(m.ssm_bytes, ssm_el, rquant, "CHSP SSM")?;
+            Ok(())
+        };
+        let check_attn = |a: &ChspAttnView<'_>| -> Result<(), MongrelKvError> {
+            validate_hybrid_kv_bytes(a.k_bytes, is_q8, n_pos, n_kv_heads, head_dim, "CHSP K")?;
+            validate_hybrid_kv_bytes(a.v_bytes, is_q8, n_pos, n_kv_heads, head_dim, "CHSP V")?;
+            Ok(())
+        };
+        if self.envelope.payload_bytes as usize >= PARALLEL_WORK_THRESHOLD_BYTES {
+            let (r1, r2) = seismic_threads::pool::join(
+                || seismic_threads::pool::par_for_results(&self.mamba_layers, check_mamba),
+                || seismic_threads::pool::par_for_results(&self.attn_layers, check_attn),
+            );
+            r1?;
+            r2?;
+        } else {
+            for m in &self.mamba_layers {
+                check_mamba(m)?;
+            }
+            for a in &self.attn_layers {
+                check_attn(a)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Convert validated LE F32 wire bytes directly into dense target `dtype` (`F32`, `BF16`, or `F16`)
+/// without an intermediate `Vec<f32>`.
+fn stage_f32_le_bytes_as_dtype(
+    wire_f32: &[u8],
+    dtype: DType,
+    label: &str,
+) -> Result<Vec<u8>, MongrelKvError> {
+    if !wire_f32.len().is_multiple_of(4) {
+        return Err(MongrelKvError::Validation(format!(
+            "{label} F32 byte length {} not divisible by 4",
+            wire_f32.len()
+        )));
+    }
+    let n = wire_f32.len() / 4;
     match dtype {
         DType::F32 => {
-            let mut out = Vec::with_capacity(values.len() * 4);
-            for &v in values {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(out)
+            validate_f32_le_bytes(wire_f32, label)?;
+            Ok(wire_f32.to_vec())
         }
         DType::BF16 => {
-            let mut out = Vec::with_capacity(values.len() * 2);
-            for &v in values {
+            let mut out = vec![0u8; n * 2];
+            for (c, d) in wire_f32
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<2>().0)
+            {
+                let v = f32::from_le_bytes(*c);
+                if !v.is_finite() {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} contains non-finite FP32 value"
+                    )));
+                }
                 let bits = f32_to_bf16(v);
-                if mongrelkv::bf16_is_non_finite(bits) {
+                if bf16_is_non_finite(bits) {
                     return Err(MongrelKvError::Validation(
                         "FP32 value overflowed BF16 during encoding".into(),
                     ));
                 }
-                out.extend_from_slice(&bits.to_le_bytes());
+                *d = bits.to_le_bytes();
             }
             Ok(out)
         }
         DType::F16 => {
-            let mut out = Vec::with_capacity(values.len() * 2);
-            for &v in values {
+            let mut out = vec![0u8; n * 2];
+            for (c, d) in wire_f32
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<2>().0)
+            {
+                let v = f32::from_le_bytes(*c);
+                if !v.is_finite() {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} contains non-finite FP32 value"
+                    )));
+                }
                 let bits = f32_to_f16(v);
                 if f16_is_non_finite(bits) {
                     return Err(MongrelKvError::Validation(
                         "FP32 value overflowed FP16 during encoding".into(),
                     ));
                 }
-                out.extend_from_slice(&bits.to_le_bytes());
+                *d = bits.to_le_bytes();
             }
             Ok(out)
         }
@@ -1059,6 +2387,182 @@ fn encode_dense_f32(values: &[f32], dtype: DType) -> Result<Vec<u8>, MongrelKvEr
             "unsupported dense tensor dtype {other:?}"
         ))),
     }
+}
+
+/// Fused single-pass recurrent state staging directly from wire bytes (`Fp32`, `Bf16`, or `Int8Group32`)
+/// into target LE F32 bank bytes (direct `memcpy` for `v1 Fp32`, zero intermediate `Vec<f32>` for `v2`).
+fn stage_recurrent_state_to_f32_le_bytes(
+    wire_bytes: &[u8],
+    n_elements: usize,
+    quant: HybridRecurrentQuant,
+    label: &str,
+) -> Result<Vec<u8>, MongrelKvError> {
+    match quant {
+        HybridRecurrentQuant::Fp32 => {
+            validate_f32_le_bytes(wire_bytes, label)?;
+            Ok(wire_bytes.to_vec())
+        }
+        HybridRecurrentQuant::Bf16 => {
+            let mut out = vec![0u8; n_elements * 4];
+            for (c, d) in wire_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0)
+            {
+                let bits = u16::from_le_bytes(*c);
+                if bf16_is_non_finite(bits) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} contains a non-finite BF16 value (0x{bits:04x})"
+                    )));
+                }
+                *d = bf16_to_f32(bits).to_le_bytes();
+            }
+            Ok(out)
+        }
+        HybridRecurrentQuant::Int8Group32 => {
+            let mut out = vec![0u8; n_elements * 4];
+            let dst_chunks = out.as_chunks_mut::<4>().0;
+            let mut cursor = 0usize;
+            let mut dst_pos = 0usize;
+            let mut remaining = n_elements;
+            while remaining > 0 {
+                let group_len = remaining.min(HYBRID_RECURRENT_GROUP_SIZE);
+                let s_bits = u16::from_le_bytes([wire_bytes[cursor], wire_bytes[cursor + 1]]);
+                cursor += 2;
+                if (s_bits & 0x8000) != 0 {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} Int8Group32 contains a negative FP16 scale (0x{s_bits:04x})"
+                    )));
+                }
+                if f16_is_non_finite(s_bits) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} Int8Group32 contains a non-finite FP16 scale (0x{s_bits:04x})"
+                    )));
+                }
+                let grp = &wire_bytes[cursor..cursor + group_len];
+                if grp.contains(&0x80u8) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} Int8Group32 contains non-canonical quantized value -128"
+                    )));
+                }
+                if s_bits == 0 {
+                    if grp.iter().any(|&b| b != 0) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} Int8Group32 has zero scale with non-zero quantized element"
+                        )));
+                    }
+                    // `out` is already zero-initialized.
+                } else {
+                    let scale = f16_to_f32(s_bits);
+                    for (&raw_q, d) in grp
+                        .iter()
+                        .zip(&mut dst_chunks[dst_pos..dst_pos + group_len])
+                    {
+                        *d = ((raw_q as i8 as f32) * scale).to_le_bytes();
+                    }
+                }
+                cursor += group_len;
+                dst_pos += group_len;
+                remaining -= group_len;
+            }
+            debug_assert_eq!(cursor, wire_bytes.len());
+            Ok(out)
+        }
+    }
+}
+
+/// Fused single-pass `ConvWindow` staging directly from wire LE F32 bytes into a full zero-padded
+/// bank component buffer (zero intermediate `Vec<f32>`, single allocation, direct `memcpy` for F32).
+fn stage_conv_window_wire_bytes(
+    wire_f32: &[u8],
+    spec: &ComponentSpec,
+    expected_history_rows: usize,
+    channels: usize,
+) -> Result<Vec<u8>, MongrelKvError> {
+    if spec.shape.len() != 2 {
+        return Err(MongrelKvError::UnsupportedArchitecture(format!(
+            "expected 2D ConvWindow shape, got {:?}",
+            spec.shape
+        )));
+    }
+    let total_rows = spec.shape[0];
+    if spec.shape[1] != channels || total_rows < expected_history_rows {
+        return Err(MongrelKvError::UnsupportedArchitecture(format!(
+            "ConvWindow shape {:?} incompatible with [{expected_history_rows}, {channels}]",
+            spec.shape
+        )));
+    }
+    let expected_el = expected_history_rows
+        .checked_mul(channels)
+        .ok_or_else(|| MongrelKvError::Validation("conv element count overflow".into()))?;
+    if wire_f32.len() != expected_el * 4 {
+        return Err(MongrelKvError::Validation(format!(
+            "conv_state byte length {} != expected {}",
+            wire_f32.len(),
+            expected_el * 4
+        )));
+    }
+    let full_bytes = spec
+        .bytes()
+        .map_err(|e| MongrelKvError::Validation(format!("ConvWindow bytes: {e}")))?;
+    let mut out = vec![0u8; full_bytes];
+    match spec.dtype {
+        DType::F32 => {
+            validate_f32_le_bytes(wire_f32, "conv_state")?;
+            out[..wire_f32.len()].copy_from_slice(wire_f32);
+        }
+        DType::BF16 => {
+            for (c, d) in wire_f32
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out[..expected_el * 2].as_chunks_mut::<2>().0)
+            {
+                let v = f32::from_le_bytes(*c);
+                if !v.is_finite() {
+                    return Err(MongrelKvError::Validation(
+                        "non-finite FP32 value in conv_state".into(),
+                    ));
+                }
+                let bits = f32_to_bf16(v);
+                if bf16_is_non_finite(bits) {
+                    return Err(MongrelKvError::Validation(
+                        "FP32 value overflowed BF16 during conv_state encoding".into(),
+                    ));
+                }
+                *d = bits.to_le_bytes();
+            }
+        }
+        DType::F16 => {
+            for (c, d) in wire_f32
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out[..expected_el * 2].as_chunks_mut::<2>().0)
+            {
+                let v = f32::from_le_bytes(*c);
+                if !v.is_finite() {
+                    return Err(MongrelKvError::Validation(
+                        "non-finite FP32 value in conv_state".into(),
+                    ));
+                }
+                let bits = f32_to_f16(v);
+                if f16_is_non_finite(bits) {
+                    return Err(MongrelKvError::Validation(
+                        "FP32 value overflowed FP16 during conv_state encoding".into(),
+                    ));
+                }
+                *d = bits.to_le_bytes();
+            }
+        }
+        other => {
+            return Err(MongrelKvError::UnsupportedArchitecture(format!(
+                "unsupported ConvWindow dtype {other:?}"
+            )));
+        }
+    }
+    Ok(out)
 }
 
 /// Decode dense tensor bytes (`F32`, `BF16`, or `F16`) back into finite FP32 values.
@@ -1138,133 +2642,98 @@ struct StagedRecurrentWrite {
     bytes: Vec<u8>,
 }
 
-/// Stage K and V FP32 tensors (`[rows, heads, width]`) into the exact physical plane buffers
-/// declared by `component` starting at `region_base` in `domain`.
-fn stage_attention_component_kv(
-    domain: HistoryDomainId,
-    region_base: usize,
-    component: &ComponentDescriptor,
-    rows: usize,
-    k_f32: &[f32],
-    v_f32: &[f32],
-    out: &mut Vec<StagedPlaneWrite>,
-) -> Result<(), MongrelKvError> {
-    let heads = component.heads;
-    let key_width = component.codec.key_width;
-    let planes = component.planes();
+/// Pre-resolved plane layout descriptor for one Key or Value tensor (100% `Send + Sync`).
+#[derive(Clone, Copy)]
+enum PlaneTarget {
+    Dense {
+        region: usize,
+        row_bytes: usize,
+        dtype: DType,
+    },
+    Affine {
+        codes_region: usize,
+        codes_row_bytes: usize,
+        coeff_region: usize,
+        coeff_row_bytes: usize,
+        bits: u8,
+        group: usize,
+    },
+}
 
-    // Stage Key planes.
-    let mut plane_cursor = 0usize;
-    match component.codec.key {
+fn resolve_component_kv_targets(
+    component: &ComponentDescriptor,
+) -> Result<(PlaneTarget, Option<PlaneTarget>), MongrelKvError> {
+    let planes = component.planes();
+    let mut cursor = 0usize;
+    let key_target = match component.codec.key {
         Codec::Dense { dtype } => {
-            let desc = &planes[plane_cursor];
+            let desc = &planes[cursor];
             debug_assert_eq!(desc.vector, VectorKind::Key);
             debug_assert_eq!(desc.name, PlaneName::Dense);
-            let bytes = encode_dense_f32(k_f32, dtype)?;
-            if bytes.len() != rows * desc.row_bytes {
-                return Err(MongrelKvError::Validation(
-                    "encoded dense K byte length mismatch".into(),
-                ));
-            }
-            out.push(StagedPlaneWrite {
-                domain,
-                region: region_base + plane_cursor,
+            cursor += 1;
+            PlaneTarget::Dense {
+                region: 0,
                 row_bytes: desc.row_bytes,
-                bytes,
-            });
-            plane_cursor += 1;
+                dtype,
+            }
         }
         Codec::Affine {
             bits,
             group,
             scale_dtype: DType::F16,
         } => {
-            let codes_desc = &planes[plane_cursor];
-            let coeff_desc = &planes[plane_cursor + 1];
+            let codes_desc = &planes[cursor];
+            let coeff_desc = &planes[cursor + 1];
             debug_assert_eq!(codes_desc.vector, VectorKind::Key);
             debug_assert_eq!(codes_desc.name, PlaneName::Codes);
             debug_assert_eq!(coeff_desc.name, PlaneName::Coefficients);
-            let (codes, coeffs) =
-                encode_affine_kv_planes(k_f32, rows, heads, key_width, bits, group)?;
-            if codes.len() != rows * codes_desc.row_bytes
-                || coeffs.len() != rows * coeff_desc.row_bytes
-            {
-                return Err(MongrelKvError::Validation(
-                    "encoded affine K byte length mismatch".into(),
-                ));
+            cursor += 2;
+            PlaneTarget::Affine {
+                codes_region: 0,
+                codes_row_bytes: codes_desc.row_bytes,
+                coeff_region: 1,
+                coeff_row_bytes: coeff_desc.row_bytes,
+                bits,
+                group,
             }
-            out.push(StagedPlaneWrite {
-                domain,
-                region: region_base + plane_cursor,
-                row_bytes: codes_desc.row_bytes,
-                bytes: codes,
-            });
-            out.push(StagedPlaneWrite {
-                domain,
-                region: region_base + plane_cursor + 1,
-                row_bytes: coeff_desc.row_bytes,
-                bytes: coeffs,
-            });
-            plane_cursor += 2;
         }
         other => {
             return Err(MongrelKvError::UnsupportedArchitecture(format!(
                 "unsupported KV key codec {other:?} for MongrelKV hydration"
             )));
         }
-    }
+    };
 
-    // Stage Value planes.
-    match component.codec.value {
-        HistoryValue::Own { codec, width } => match codec {
+    let value_target = match component.codec.value {
+        HistoryValue::Own { codec, width: _ } => match codec {
             Codec::Dense { dtype } => {
-                let desc = &planes[plane_cursor];
+                let desc = &planes[cursor];
                 debug_assert_eq!(desc.vector, VectorKind::Value);
                 debug_assert_eq!(desc.name, PlaneName::Dense);
-                let bytes = encode_dense_f32(v_f32, dtype)?;
-                if bytes.len() != rows * desc.row_bytes {
-                    return Err(MongrelKvError::Validation(
-                        "encoded dense V byte length mismatch".into(),
-                    ));
-                }
-                out.push(StagedPlaneWrite {
-                    domain,
-                    region: region_base + plane_cursor,
+                Some(PlaneTarget::Dense {
+                    region: cursor,
                     row_bytes: desc.row_bytes,
-                    bytes,
-                });
+                    dtype,
+                })
             }
             Codec::Affine {
                 bits,
                 group,
                 scale_dtype: DType::F16,
             } => {
-                let codes_desc = &planes[plane_cursor];
-                let coeff_desc = &planes[plane_cursor + 1];
+                let codes_desc = &planes[cursor];
+                let coeff_desc = &planes[cursor + 1];
                 debug_assert_eq!(codes_desc.vector, VectorKind::Value);
                 debug_assert_eq!(codes_desc.name, PlaneName::Codes);
                 debug_assert_eq!(coeff_desc.name, PlaneName::Coefficients);
-                let (codes, coeffs) =
-                    encode_affine_kv_planes(v_f32, rows, heads, width, bits, group)?;
-                if codes.len() != rows * codes_desc.row_bytes
-                    || coeffs.len() != rows * coeff_desc.row_bytes
-                {
-                    return Err(MongrelKvError::Validation(
-                        "encoded affine V byte length mismatch".into(),
-                    ));
-                }
-                out.push(StagedPlaneWrite {
-                    domain,
-                    region: region_base + plane_cursor,
-                    row_bytes: codes_desc.row_bytes,
-                    bytes: codes,
-                });
-                out.push(StagedPlaneWrite {
-                    domain,
-                    region: region_base + plane_cursor + 1,
-                    row_bytes: coeff_desc.row_bytes,
-                    bytes: coeffs,
-                });
+                Some(PlaneTarget::Affine {
+                    codes_region: cursor,
+                    codes_row_bytes: codes_desc.row_bytes,
+                    coeff_region: cursor + 1,
+                    coeff_row_bytes: coeff_desc.row_bytes,
+                    bits,
+                    group,
+                })
             }
             other => {
                 return Err(MongrelKvError::UnsupportedArchitecture(format!(
@@ -1272,23 +2741,1192 @@ fn stage_attention_component_kv(
                 )));
             }
         },
-        HistoryValue::Key => {
-            // Stored-key attention (e.g., Gemma 4 K-equals-V layers) shares the Key plane as V.
-            // Verify V matches K (within dequant tolerance) or fails closed if completely mismatched.
-            if v_f32.len() != k_f32.len() {
-                return Err(MongrelKvError::Validation(
-                    "stored-key attention layer received mismatched V length".into(),
-                ));
-            }
-        }
+        HistoryValue::Key => None,
         HistoryValue::None => {
             return Err(MongrelKvError::UnsupportedArchitecture(
                 "cannot hydrate attention KV into a value-less component".into(),
             ));
         }
-    }
+    };
+    Ok((key_target, value_target))
+}
 
+fn offset_plane_target(target: PlaneTarget, region_base: usize) -> PlaneTarget {
+    match target {
+        PlaneTarget::Dense {
+            region,
+            row_bytes,
+            dtype,
+        } => PlaneTarget::Dense {
+            region: region_base + region,
+            row_bytes,
+            dtype,
+        },
+        PlaneTarget::Affine {
+            codes_region,
+            codes_row_bytes,
+            coeff_region,
+            coeff_row_bytes,
+            bits,
+            group,
+        } => PlaneTarget::Affine {
+            codes_region: region_base + codes_region,
+            codes_row_bytes,
+            coeff_region: region_base + coeff_region,
+            coeff_row_bytes,
+            bits,
+            group,
+        },
+    }
+}
+
+/// Dequantize a single `[width]` head vector from an MKKV slice into `dst` (L1-hot scratch).
+fn dequant_mkkv_vec_into_f32(
+    data: &[u8],
+    scales_f16: &[u8],
+    quant: KvQuantKind,
+    elem_start: usize,
+    dst: &mut [f32],
+    label: &str,
+) -> Result<(), MongrelKvError> {
+    let width = dst.len();
+    match quant {
+        KvQuantKind::Bf16 => {
+            let src = &data[elem_start * 2..(elem_start + width) * 2];
+            for (c, d) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+                let bits = u16::from_le_bytes(*c);
+                if bf16_is_non_finite(bits) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} BF16 payload contains non-finite value (0x{bits:04x})"
+                    )));
+                }
+                *d = bf16_to_f32(bits);
+            }
+        }
+        KvQuantKind::Int8Group32 => {
+            let g_start = elem_start / 32;
+            let g_count = width / 32;
+            let src_q = &data[elem_start..elem_start + width];
+            let src_s = &scales_f16[g_start * 2..(g_start + g_count) * 2];
+            for ((grp, sb), dst_grp) in src_q
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .zip(src_s.as_chunks::<2>().0)
+                .zip(dst.as_chunks_mut::<32>().0)
+            {
+                let s_bits = u16::from_le_bytes(*sb);
+                if (s_bits & 0x8000) != 0 {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} int8_g32 scale contains negative FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                if f16_is_non_finite(s_bits) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} int8_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                if grp.contains(&0x80u8) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} int8_g32 contains non-canonical quantized value -128"
+                    )));
+                }
+                if s_bits == 0 {
+                    if grp.iter().any(|&b| b != 0) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} int8_g32 has zero scale with non-zero quantized element"
+                        )));
+                    }
+                    dst_grp.fill(0.0);
+                } else {
+                    let scale = f16_to_f32(s_bits);
+                    for (&b, d) in grp.iter().zip(dst_grp.iter_mut()) {
+                        *d = (b as i8 as f32) * scale;
+                    }
+                }
+            }
+        }
+        KvQuantKind::Int4Group32 => {
+            let g_start = elem_start / 32;
+            let g_count = width / 32;
+            let src_p = &data[elem_start / 2..(elem_start + width) / 2];
+            let src_s = &scales_f16[g_start * 2..(g_start + g_count) * 2];
+            for ((grp, sb), dst_grp) in src_p
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(src_s.as_chunks::<2>().0)
+                .zip(dst.as_chunks_mut::<32>().0)
+            {
+                let s_bits = u16::from_le_bytes(*sb);
+                if f16_is_non_finite(s_bits) {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{label} int4_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                let scale = f16_to_f32(s_bits);
+                for (&packed, pair_dst) in grp.iter().zip(dst_grp.as_chunks_mut::<2>().0) {
+                    let lo = ((packed as i8) << 4) >> 4;
+                    let hi = (packed as i8) >> 4;
+                    pair_dst[0] = (lo as f32) * scale;
+                    pair_dst[1] = (hi as f32) * scale;
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// Dequantize a single `[width]` head vector from hybrid F16 or Q8_0 wire bytes into `dst`.
+fn dequant_hybrid_vec_into_f32(
+    raw: &[u8],
+    is_q8: bool,
+    elem_start: usize,
+    dst: &mut [f32],
+    label: &str,
+) -> Result<(), MongrelKvError> {
+    let width = dst.len();
+    if !is_q8 {
+        let src = &raw[elem_start * 2..(elem_start + width) * 2];
+        for (c, d) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+            let bits = u16::from_le_bytes(*c);
+            if f16_is_non_finite(bits) {
+                return Err(MongrelKvError::Validation(format!(
+                    "{label} contains non-finite FP16 value (0x{bits:04x})"
+                )));
+            }
+            *d = f16_to_f32(bits);
+        }
+    } else {
+        let blk_start = elem_start / 32;
+        let blk_count = width / 32;
+        let src = &raw[blk_start * Q8_0_BLOCK_BYTES..(blk_start + blk_count) * Q8_0_BLOCK_BYTES];
+        for (blk, dst_grp) in src
+            .as_chunks::<Q8_0_BLOCK_BYTES>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<32>().0)
+        {
+            let s_bits = u16::from_le_bytes([blk[0], blk[1]]);
+            if f16_is_non_finite(s_bits) {
+                return Err(MongrelKvError::Validation(format!(
+                    "{label} contains non-finite FP16 scale (0x{s_bits:04x})"
+                )));
+            }
+            let scale = f16_to_f32(s_bits);
+            for (&raw_q, d) in blk[2..].iter().zip(dst_grp.iter_mut()) {
+                *d = (raw_q as i8 as f32) * scale;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fused single-pass MKKV (`Bf16`/`Int8Group32`/`Int4Group32`) -> `Codec::Dense { dtype }` when `delta_pos == 0`.
+fn encode_mkkv_direct_dense(
+    data: &[u8],
+    scales_f16: &[u8],
+    quant: KvQuantKind,
+    n_elements: usize,
+    dtype: DType,
+    label: &str,
+) -> Result<Vec<u8>, MongrelKvError> {
+    match quant {
+        KvQuantKind::Bf16 => match dtype {
+            DType::BF16 => {
+                validate_bf16_le_bytes(data, label)?;
+                Ok(data.to_vec())
+            }
+            DType::F32 => {
+                let mut out = vec![0u8; n_elements * 4];
+                for (c, d) in data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<4>().0)
+                {
+                    let bits = u16::from_le_bytes(*c);
+                    if bf16_is_non_finite(bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} contains non-finite BF16 value (0x{bits:04x})"
+                        )));
+                    }
+                    *d = bf16_to_f32(bits).to_le_bytes();
+                }
+                Ok(out)
+            }
+            DType::F16 => {
+                let mut out = vec![0u8; n_elements * 2];
+                for (c, d) in data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<2>().0)
+                {
+                    let bits = u16::from_le_bytes(*c);
+                    if bf16_is_non_finite(bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} contains non-finite BF16 value (0x{bits:04x})"
+                        )));
+                    }
+                    let h = f32_to_f16(bf16_to_f32(bits));
+                    if f16_is_non_finite(h) {
+                        return Err(MongrelKvError::Validation(
+                            "FP32 value overflowed FP16 during encoding".into(),
+                        ));
+                    }
+                    *d = h.to_le_bytes();
+                }
+                Ok(out)
+            }
+            other => Err(MongrelKvError::UnsupportedArchitecture(format!(
+                "unsupported dense tensor dtype {other:?}"
+            ))),
+        },
+        KvQuantKind::Int8Group32 => match dtype {
+            DType::F32 => {
+                let mut out = vec![0u8; n_elements * 4];
+                for ((grp, sb), dst_grp) in data
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(scales_f16.as_chunks::<2>().0)
+                    .zip(out.as_chunks_mut::<4>().0.as_chunks_mut::<32>().0)
+                {
+                    let s_bits = u16::from_le_bytes(*sb);
+                    if (s_bits & 0x8000) != 0 || f16_is_non_finite(s_bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} int8_g32 scale invalid (0x{s_bits:04x})"
+                        )));
+                    }
+                    if grp.contains(&0x80u8) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} int8_g32 contains non-canonical quantized value -128"
+                        )));
+                    }
+                    if s_bits == 0 {
+                        if grp.iter().any(|&b| b != 0) {
+                            return Err(MongrelKvError::Validation(format!(
+                                "{label} int8_g32 has zero scale with non-zero quantized element"
+                            )));
+                        }
+                        continue;
+                    }
+                    let scale = f16_to_f32(s_bits);
+                    for (&b, d) in grp.iter().zip(dst_grp.iter_mut()) {
+                        *d = ((b as i8 as f32) * scale).to_le_bytes();
+                    }
+                }
+                Ok(out)
+            }
+            DType::BF16 => {
+                let mut out = vec![0u8; n_elements * 2];
+                for ((grp, sb), dst_grp) in data
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(scales_f16.as_chunks::<2>().0)
+                    .zip(out.as_chunks_mut::<2>().0.as_chunks_mut::<32>().0)
+                {
+                    let s_bits = u16::from_le_bytes(*sb);
+                    if (s_bits & 0x8000) != 0 || f16_is_non_finite(s_bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} int8_g32 scale invalid (0x{s_bits:04x})"
+                        )));
+                    }
+                    if grp.contains(&0x80u8) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} int8_g32 contains non-canonical quantized value -128"
+                        )));
+                    }
+                    if s_bits == 0 {
+                        if grp.iter().any(|&b| b != 0) {
+                            return Err(MongrelKvError::Validation(format!(
+                                "{label} int8_g32 has zero scale with non-zero quantized element"
+                            )));
+                        }
+                        continue;
+                    }
+                    let scale = f16_to_f32(s_bits);
+                    for (&b, d) in grp.iter().zip(dst_grp.iter_mut()) {
+                        *d = f32_to_bf16((b as i8 as f32) * scale).to_le_bytes();
+                    }
+                }
+                Ok(out)
+            }
+            DType::F16 => {
+                let mut out = vec![0u8; n_elements * 2];
+                for ((grp, sb), dst_grp) in data
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(scales_f16.as_chunks::<2>().0)
+                    .zip(out.as_chunks_mut::<2>().0.as_chunks_mut::<32>().0)
+                {
+                    let s_bits = u16::from_le_bytes(*sb);
+                    if (s_bits & 0x8000) != 0 || f16_is_non_finite(s_bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} int8_g32 scale invalid (0x{s_bits:04x})"
+                        )));
+                    }
+                    if grp.contains(&0x80u8) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} int8_g32 contains non-canonical quantized value -128"
+                        )));
+                    }
+                    if s_bits == 0 {
+                        if grp.iter().any(|&b| b != 0) {
+                            return Err(MongrelKvError::Validation(format!(
+                                "{label} int8_g32 has zero scale with non-zero quantized element"
+                            )));
+                        }
+                        continue;
+                    }
+                    let scale = f16_to_f32(s_bits);
+                    let check_ovf = scale > 515.0;
+                    for (&b, d) in grp.iter().zip(dst_grp.iter_mut()) {
+                        let h = f32_to_f16((b as i8 as f32) * scale);
+                        if check_ovf && f16_is_non_finite(h) {
+                            return Err(MongrelKvError::Validation(
+                                "FP32 value overflowed FP16 during encoding".into(),
+                            ));
+                        }
+                        *d = h.to_le_bytes();
+                    }
+                }
+                Ok(out)
+            }
+            other => Err(MongrelKvError::UnsupportedArchitecture(format!(
+                "unsupported dense tensor dtype {other:?}"
+            ))),
+        },
+        KvQuantKind::Int4Group32 => match dtype {
+            DType::F32 => {
+                let mut out = vec![0u8; n_elements * 4];
+                for ((grp, sb), dst_grp) in data
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .zip(scales_f16.as_chunks::<2>().0)
+                    .zip(out.as_chunks_mut::<4>().0.as_chunks_mut::<32>().0)
+                {
+                    let s_bits = u16::from_le_bytes(*sb);
+                    if f16_is_non_finite(s_bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} int4_g32 scale non-finite (0x{s_bits:04x})"
+                        )));
+                    }
+                    let scale = f16_to_f32(s_bits);
+                    for (&packed, pair_dst) in grp.iter().zip(dst_grp.as_chunks_mut::<2>().0) {
+                        let lo = ((packed as i8) << 4) >> 4;
+                        let hi = (packed as i8) >> 4;
+                        pair_dst[0] = ((lo as f32) * scale).to_le_bytes();
+                        pair_dst[1] = ((hi as f32) * scale).to_le_bytes();
+                    }
+                }
+                Ok(out)
+            }
+            DType::BF16 => {
+                let mut out = vec![0u8; n_elements * 2];
+                for ((grp, sb), dst_grp) in data
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .zip(scales_f16.as_chunks::<2>().0)
+                    .zip(out.as_chunks_mut::<2>().0.as_chunks_mut::<32>().0)
+                {
+                    let s_bits = u16::from_le_bytes(*sb);
+                    if f16_is_non_finite(s_bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} int4_g32 scale non-finite (0x{s_bits:04x})"
+                        )));
+                    }
+                    let scale = f16_to_f32(s_bits);
+                    for (&packed, pair_dst) in grp.iter().zip(dst_grp.as_chunks_mut::<2>().0) {
+                        let lo = ((packed as i8) << 4) >> 4;
+                        let hi = (packed as i8) >> 4;
+                        pair_dst[0] = f32_to_bf16((lo as f32) * scale).to_le_bytes();
+                        pair_dst[1] = f32_to_bf16((hi as f32) * scale).to_le_bytes();
+                    }
+                }
+                Ok(out)
+            }
+            DType::F16 => {
+                let mut out = vec![0u8; n_elements * 2];
+                for ((grp, sb), dst_grp) in data
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .zip(scales_f16.as_chunks::<2>().0)
+                    .zip(out.as_chunks_mut::<2>().0.as_chunks_mut::<32>().0)
+                {
+                    let s_bits = u16::from_le_bytes(*sb);
+                    if f16_is_non_finite(s_bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} int4_g32 scale non-finite (0x{s_bits:04x})"
+                        )));
+                    }
+                    let scale = f16_to_f32(s_bits);
+                    let check_ovf = scale.abs() > 8188.0;
+                    for (&packed, pair_dst) in grp.iter().zip(dst_grp.as_chunks_mut::<2>().0) {
+                        let lo = ((packed as i8) << 4) >> 4;
+                        let hi = (packed as i8) >> 4;
+                        let h0 = f32_to_f16((lo as f32) * scale);
+                        let h1 = f32_to_f16((hi as f32) * scale);
+                        if check_ovf && (f16_is_non_finite(h0) || f16_is_non_finite(h1)) {
+                            return Err(MongrelKvError::Validation(
+                                "FP32 value overflowed FP16 during encoding".into(),
+                            ));
+                        }
+                        pair_dst[0] = h0.to_le_bytes();
+                        pair_dst[1] = h1.to_le_bytes();
+                    }
+                }
+                Ok(out)
+            }
+            other => Err(MongrelKvError::UnsupportedArchitecture(format!(
+                "unsupported dense tensor dtype {other:?}"
+            ))),
+        },
+    }
+}
+
+/// Fused single-pass hybrid (`F16` / `Q8_0`) -> `Codec::Dense { dtype }` (direct `memcpy` for `F16 -> F16`).
+fn encode_hybrid_direct_dense(
+    raw: &[u8],
+    is_q8: bool,
+    n_elements: usize,
+    dtype: DType,
+    label: &str,
+) -> Result<Vec<u8>, MongrelKvError> {
+    if !is_q8 {
+        match dtype {
+            DType::F16 => {
+                validate_f16_le_bytes(raw, label)?;
+                Ok(raw.to_vec())
+            }
+            DType::F32 => {
+                let mut out = vec![0u8; n_elements * 4];
+                for (c, d) in raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<4>().0)
+                {
+                    let bits = u16::from_le_bytes(*c);
+                    if f16_is_non_finite(bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} contains non-finite FP16 value (0x{bits:04x})"
+                        )));
+                    }
+                    *d = f16_to_f32(bits).to_le_bytes();
+                }
+                Ok(out)
+            }
+            DType::BF16 => {
+                let mut out = vec![0u8; n_elements * 2];
+                for (c, d) in raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<2>().0)
+                {
+                    let bits = u16::from_le_bytes(*c);
+                    if f16_is_non_finite(bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} contains non-finite FP16 value (0x{bits:04x})"
+                        )));
+                    }
+                    *d = f32_to_bf16(f16_to_f32(bits)).to_le_bytes();
+                }
+                Ok(out)
+            }
+            other => Err(MongrelKvError::UnsupportedArchitecture(format!(
+                "unsupported dense tensor dtype {other:?}"
+            ))),
+        }
+    } else {
+        match dtype {
+            DType::F32 => {
+                let mut out = vec![0u8; n_elements * 4];
+                for (blk, dst_grp) in raw
+                    .as_chunks::<Q8_0_BLOCK_BYTES>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<4>().0.as_chunks_mut::<32>().0)
+                {
+                    let s_bits = u16::from_le_bytes([blk[0], blk[1]]);
+                    if f16_is_non_finite(s_bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} contains non-finite FP16 scale (0x{s_bits:04x})"
+                        )));
+                    }
+                    let scale = f16_to_f32(s_bits);
+                    for (&raw_q, d) in blk[2..].iter().zip(dst_grp.iter_mut()) {
+                        *d = ((raw_q as i8 as f32) * scale).to_le_bytes();
+                    }
+                }
+                Ok(out)
+            }
+            DType::BF16 => {
+                let mut out = vec![0u8; n_elements * 2];
+                for (blk, dst_grp) in raw
+                    .as_chunks::<Q8_0_BLOCK_BYTES>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<2>().0.as_chunks_mut::<32>().0)
+                {
+                    let s_bits = u16::from_le_bytes([blk[0], blk[1]]);
+                    if f16_is_non_finite(s_bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} contains non-finite FP16 scale (0x{s_bits:04x})"
+                        )));
+                    }
+                    let scale = f16_to_f32(s_bits);
+                    for (&raw_q, d) in blk[2..].iter().zip(dst_grp.iter_mut()) {
+                        *d = f32_to_bf16((raw_q as i8 as f32) * scale).to_le_bytes();
+                    }
+                }
+                Ok(out)
+            }
+            DType::F16 => {
+                let mut out = vec![0u8; n_elements * 2];
+                for (blk, dst_grp) in raw
+                    .as_chunks::<Q8_0_BLOCK_BYTES>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<2>().0.as_chunks_mut::<32>().0)
+                {
+                    let s_bits = u16::from_le_bytes([blk[0], blk[1]]);
+                    if f16_is_non_finite(s_bits) {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{label} contains non-finite FP16 scale (0x{s_bits:04x})"
+                        )));
+                    }
+                    let scale = f16_to_f32(s_bits);
+                    let check_ovf = scale.abs() > 511.75;
+                    for (&raw_q, d) in blk[2..].iter().zip(dst_grp.iter_mut()) {
+                        let h = f32_to_f16((raw_q as i8 as f32) * scale);
+                        if check_ovf && f16_is_non_finite(h) {
+                            return Err(MongrelKvError::Validation(
+                                "FP32 value overflowed FP16 during encoding".into(),
+                            ));
+                        }
+                        *d = h.to_le_bytes();
+                    }
+                }
+                Ok(out)
+            }
+            other => Err(MongrelKvError::UnsupportedArchitecture(format!(
+                "unsupported dense tensor dtype {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Encode one L1-hot `[head_dim]` FP32 vector directly into dense target bytes.
+fn encode_vec_into_dense(
+    head_buf: &[f32],
+    dtype: DType,
+    dst: &mut [u8],
+) -> Result<(), MongrelKvError> {
+    match dtype {
+        DType::F32 => {
+            for (&v, d) in head_buf.iter().zip(dst.as_chunks_mut::<4>().0) {
+                if !v.is_finite() {
+                    return Err(MongrelKvError::Validation(
+                        "non-finite FP32 value in dense tensor encoding".into(),
+                    ));
+                }
+                *d = v.to_le_bytes();
+            }
+        }
+        DType::BF16 => {
+            for (&v, d) in head_buf.iter().zip(dst.as_chunks_mut::<2>().0) {
+                if !v.is_finite() {
+                    return Err(MongrelKvError::Validation(
+                        "non-finite FP32 value in dense tensor encoding".into(),
+                    ));
+                }
+                let bits = f32_to_bf16(v);
+                if bf16_is_non_finite(bits) {
+                    return Err(MongrelKvError::Validation(
+                        "FP32 value overflowed BF16 during encoding".into(),
+                    ));
+                }
+                *d = bits.to_le_bytes();
+            }
+        }
+        DType::F16 => {
+            for (&v, d) in head_buf.iter().zip(dst.as_chunks_mut::<2>().0) {
+                if !v.is_finite() {
+                    return Err(MongrelKvError::Validation(
+                        "non-finite FP32 value in dense tensor encoding".into(),
+                    ));
+                }
+                let bits = f32_to_f16(v);
+                if f16_is_non_finite(bits) {
+                    return Err(MongrelKvError::Validation(
+                        "FP32 value overflowed FP16 during encoding".into(),
+                    ));
+                }
+                *d = bits.to_le_bytes();
+            }
+        }
+        other => {
+            return Err(MongrelKvError::UnsupportedArchitecture(format!(
+                "unsupported dense tensor dtype {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Stage one MKKV K or V tensor directly into target `PlaneTarget` buffers (zero full-layer `Vec<f32>`).
+#[allow(clippy::too_many_arguments)]
+fn stage_mkkv_plane_direct(
+    domain: HistoryDomainId,
+    target: PlaneTarget,
+    data: &[u8],
+    scales_f16: &[u8],
+    quant: KvQuantKind,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    rope_table: Option<&PartialRopeDeltaTable>,
+    label: &str,
+) -> Result<Vec<StagedPlaneWrite>, MongrelKvError> {
+    let total_vecs = rows
+        .checked_mul(heads)
+        .ok_or_else(|| MongrelKvError::Validation("KV vector count overflow".into()))?;
+    let n_elements = total_vecs
+        .checked_mul(head_dim)
+        .ok_or_else(|| MongrelKvError::Validation("KV element count overflow".into()))?;
+
+    match target {
+        PlaneTarget::Dense {
+            region,
+            row_bytes,
+            dtype,
+        } => {
+            let bytes = if let Some(tbl) = rope_table {
+                let elem_bytes = match dtype {
+                    DType::F32 => 4usize,
+                    DType::BF16 | DType::F16 => 2usize,
+                    other => {
+                        return Err(MongrelKvError::UnsupportedArchitecture(format!(
+                            "unsupported dense tensor dtype {other:?}"
+                        )));
+                    }
+                };
+                let vec_stride = head_dim * elem_bytes;
+                let mut out = vec![0u8; total_vecs * vec_stride];
+                let mut head_buf = vec![0.0f32; head_dim];
+                for v_idx in 0..total_vecs {
+                    dequant_mkkv_vec_into_f32(
+                        data,
+                        scales_f16,
+                        quant,
+                        v_idx * head_dim,
+                        &mut head_buf,
+                        label,
+                    )?;
+                    tbl.apply_in_place(&mut head_buf)?;
+                    encode_vec_into_dense(
+                        &head_buf,
+                        dtype,
+                        &mut out[v_idx * vec_stride..(v_idx + 1) * vec_stride],
+                    )?;
+                }
+                out
+            } else {
+                encode_mkkv_direct_dense(data, scales_f16, quant, n_elements, dtype, label)?
+            };
+            if bytes.len() != rows * row_bytes {
+                return Err(MongrelKvError::Validation(
+                    "encoded dense KV byte length mismatch".into(),
+                ));
+            }
+            Ok(vec![StagedPlaneWrite {
+                domain,
+                region,
+                row_bytes,
+                bytes,
+            }])
+        }
+        PlaneTarget::Affine {
+            codes_region,
+            codes_row_bytes,
+            coeff_region,
+            coeff_row_bytes,
+            bits,
+            group,
+        } => {
+            if bits == 0 || bits > 32 || !32usize.is_multiple_of(usize::from(bits)) {
+                return Err(MongrelKvError::UnsupportedArchitecture(format!(
+                    "unsupported affine KV bit width {bits}"
+                )));
+            }
+            let divisor = if group == 0 { head_dim } else { group };
+            if head_dim == 0 || divisor == 0 || !head_dim.is_multiple_of(divisor) {
+                return Err(MongrelKvError::Validation(format!(
+                    "affine KV width {head_dim} is not divisible by group {divisor}"
+                )));
+            }
+            let per_word = 32usize / usize::from(bits);
+            let words_per_vec = head_dim / per_word;
+            let groups_per_vec = head_dim / divisor;
+            let levels = (1u32 << u32::from(bits)) - 1;
+            let codes_stride = words_per_vec * 4;
+            let coeff_stride = groups_per_vec * 4;
+            let mut codes = vec![0u8; total_vecs * codes_stride];
+            let mut coeffs = vec![0u8; total_vecs * coeff_stride];
+            let mut head_buf = vec![0.0f32; head_dim];
+            let mut words = vec![0u32; words_per_vec];
+            for v_idx in 0..total_vecs {
+                dequant_mkkv_vec_into_f32(
+                    data,
+                    scales_f16,
+                    quant,
+                    v_idx * head_dim,
+                    &mut head_buf,
+                    label,
+                )?;
+                if let Some(tbl) = rope_table {
+                    tbl.apply_in_place(&mut head_buf)?;
+                }
+                encode_affine_vec_into(
+                    &head_buf,
+                    head_dim,
+                    bits,
+                    divisor,
+                    per_word,
+                    levels,
+                    &mut words,
+                    &mut codes[v_idx * codes_stride..(v_idx + 1) * codes_stride],
+                    &mut coeffs[v_idx * coeff_stride..(v_idx + 1) * coeff_stride],
+                )?;
+            }
+            if codes.len() != rows * codes_row_bytes || coeffs.len() != rows * coeff_row_bytes {
+                return Err(MongrelKvError::Validation(
+                    "encoded affine KV byte length mismatch".into(),
+                ));
+            }
+            Ok(vec![
+                StagedPlaneWrite {
+                    domain,
+                    region: codes_region,
+                    row_bytes: codes_row_bytes,
+                    bytes: codes,
+                },
+                StagedPlaneWrite {
+                    domain,
+                    region: coeff_region,
+                    row_bytes: coeff_row_bytes,
+                    bytes: coeffs,
+                },
+            ])
+        }
+    }
+}
+
+/// Stage one hybrid (`F16` / `Q8_0`) K or V tensor directly into `PlaneTarget` buffers (zero full-layer `Vec<f32>`).
+#[allow(clippy::too_many_arguments)]
+fn stage_hybrid_plane_direct(
+    domain: HistoryDomainId,
+    target: PlaneTarget,
+    raw: &[u8],
+    is_q8: bool,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    label: &str,
+) -> Result<Vec<StagedPlaneWrite>, MongrelKvError> {
+    let total_vecs = rows
+        .checked_mul(heads)
+        .ok_or_else(|| MongrelKvError::Validation("hybrid KV vector count overflow".into()))?;
+    let n_elements = total_vecs
+        .checked_mul(head_dim)
+        .ok_or_else(|| MongrelKvError::Validation("hybrid KV element count overflow".into()))?;
+
+    match target {
+        PlaneTarget::Dense {
+            region,
+            row_bytes,
+            dtype,
+        } => {
+            let bytes = encode_hybrid_direct_dense(raw, is_q8, n_elements, dtype, label)?;
+            if bytes.len() != rows * row_bytes {
+                return Err(MongrelKvError::Validation(
+                    "encoded dense hybrid KV byte length mismatch".into(),
+                ));
+            }
+            Ok(vec![StagedPlaneWrite {
+                domain,
+                region,
+                row_bytes,
+                bytes,
+            }])
+        }
+        PlaneTarget::Affine {
+            codes_region,
+            codes_row_bytes,
+            coeff_region,
+            coeff_row_bytes,
+            bits,
+            group,
+        } => {
+            if bits == 0 || bits > 32 || !32usize.is_multiple_of(usize::from(bits)) {
+                return Err(MongrelKvError::UnsupportedArchitecture(format!(
+                    "unsupported affine KV bit width {bits}"
+                )));
+            }
+            let divisor = if group == 0 { head_dim } else { group };
+            if head_dim == 0 || divisor == 0 || !head_dim.is_multiple_of(divisor) {
+                return Err(MongrelKvError::Validation(format!(
+                    "affine KV width {head_dim} is not divisible by group {divisor}"
+                )));
+            }
+            let per_word = 32usize / usize::from(bits);
+            let words_per_vec = head_dim / per_word;
+            let groups_per_vec = head_dim / divisor;
+            let levels = (1u32 << u32::from(bits)) - 1;
+            let codes_stride = words_per_vec * 4;
+            let coeff_stride = groups_per_vec * 4;
+            let mut codes = vec![0u8; total_vecs * codes_stride];
+            let mut coeffs = vec![0u8; total_vecs * coeff_stride];
+            let mut head_buf = vec![0.0f32; head_dim];
+            let mut words = vec![0u32; words_per_vec];
+            for v_idx in 0..total_vecs {
+                dequant_hybrid_vec_into_f32(raw, is_q8, v_idx * head_dim, &mut head_buf, label)?;
+                encode_affine_vec_into(
+                    &head_buf,
+                    head_dim,
+                    bits,
+                    divisor,
+                    per_word,
+                    levels,
+                    &mut words,
+                    &mut codes[v_idx * codes_stride..(v_idx + 1) * codes_stride],
+                    &mut coeffs[v_idx * coeff_stride..(v_idx + 1) * coeff_stride],
+                )?;
+            }
+            if codes.len() != rows * codes_row_bytes || coeffs.len() != rows * coeff_row_bytes {
+                return Err(MongrelKvError::Validation(
+                    "encoded affine hybrid KV byte length mismatch".into(),
+                ));
+            }
+            Ok(vec![
+                StagedPlaneWrite {
+                    domain,
+                    region: codes_region,
+                    row_bytes: codes_row_bytes,
+                    bytes: codes,
+                },
+                StagedPlaneWrite {
+                    domain,
+                    region: coeff_region,
+                    row_bytes: coeff_row_bytes,
+                    bytes: coeffs,
+                },
+            ])
+        }
+    }
+}
+
+/// Pure `Send + Sync` per-layer staging task executed across `seismic_threads::pool`.
+enum StageJob<'a> {
+    MkkvTensor {
+        domain: HistoryDomainId,
+        target: PlaneTarget,
+        data: &'a [u8],
+        scales: &'a [u8],
+        quant: KvQuantKind,
+        rows: usize,
+        heads: usize,
+        head_dim: usize,
+        rope_table: Option<Box<PartialRopeDeltaTable>>,
+        label: &'static str,
+    },
+    MkkvValidateOnly {
+        data: &'a [u8],
+        scales: &'a [u8],
+        quant: KvQuantKind,
+        label: &'static str,
+    },
+    HybridKv {
+        domain: HistoryDomainId,
+        target: PlaneTarget,
+        raw: &'a [u8],
+        is_q8: bool,
+        rows: usize,
+        heads: usize,
+        head_dim: usize,
+        label: &'static str,
+    },
+    HybridValidateOnly {
+        raw: &'a [u8],
+        is_q8: bool,
+        n_pos: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        label: &'static str,
+    },
+    DenseF32Plane {
+        domain: HistoryDomainId,
+        region: usize,
+        row_bytes: usize,
+        wire_f32: &'a [u8],
+        dtype: DType,
+        label: &'static str,
+    },
+    IndexerPending {
+        domain: HistoryDomainId,
+        region_base: usize,
+        key_row_bytes: usize,
+        coord_row_bytes: Option<usize>,
+        ring_bytes: &'a [u8],
+        key_dtype: DType,
+        hd: usize,
+        n_pos: usize,
+        stride: usize,
+    },
+    RecurrentConv {
+        component_index: usize,
+        wire_f32: &'a [u8],
+        spec: ComponentSpec,
+        expected_history_rows: usize,
+        channels: usize,
+    },
+    RecurrentState {
+        component_index: usize,
+        wire_bytes: &'a [u8],
+        n_elements: usize,
+        quant: HybridRecurrentQuant,
+        expected_bytes: usize,
+        label: &'static str,
+    },
+    ValidateF32 {
+        wire_bytes: &'a [u8],
+        label: &'static str,
+    },
+    ValidateRecurrent {
+        wire_bytes: &'a [u8],
+        n_elements: usize,
+        quant: HybridRecurrentQuant,
+        label: &'static str,
+    },
+}
+
+enum StageJobOutput {
+    Planes(Vec<StagedPlaneWrite>),
+    Recurrent(StagedRecurrentWrite),
+    None,
+}
+
+fn run_stage_job(job: &StageJob<'_>) -> Result<StageJobOutput, MongrelKvError> {
+    match job {
+        StageJob::MkkvTensor {
+            domain,
+            target,
+            data,
+            scales,
+            quant,
+            rows,
+            heads,
+            head_dim,
+            rope_table,
+            label,
+        } => Ok(StageJobOutput::Planes(stage_mkkv_plane_direct(
+            *domain,
+            *target,
+            data,
+            scales,
+            *quant,
+            *rows,
+            *heads,
+            *head_dim,
+            rope_table.as_deref(),
+            label,
+        )?)),
+        StageJob::MkkvValidateOnly {
+            data,
+            scales,
+            quant,
+            label,
+        } => {
+            validate_mkkv_tensor_numeric(data, scales, *quant, label)?;
+            Ok(StageJobOutput::None)
+        }
+        StageJob::HybridKv {
+            domain,
+            target,
+            raw,
+            is_q8,
+            rows,
+            heads,
+            head_dim,
+            label,
+        } => Ok(StageJobOutput::Planes(stage_hybrid_plane_direct(
+            *domain, *target, raw, *is_q8, *rows, *heads, *head_dim, label,
+        )?)),
+        StageJob::HybridValidateOnly {
+            raw,
+            is_q8,
+            n_pos,
+            n_kv_heads,
+            head_dim,
+            label,
+        } => {
+            validate_hybrid_kv_bytes(raw, *is_q8, *n_pos, *n_kv_heads, *head_dim, label)?;
+            Ok(StageJobOutput::None)
+        }
+        StageJob::DenseF32Plane {
+            domain,
+            region,
+            row_bytes,
+            wire_f32,
+            dtype,
+            label,
+        } => {
+            let bytes = stage_f32_le_bytes_as_dtype(wire_f32, *dtype, label)?;
+            Ok(StageJobOutput::Planes(vec![StagedPlaneWrite {
+                domain: *domain,
+                region: *region,
+                row_bytes: *row_bytes,
+                bytes,
+            }]))
+        }
+        StageJob::IndexerPending {
+            domain,
+            region_base,
+            key_row_bytes,
+            coord_row_bytes,
+            ring_bytes,
+            key_dtype,
+            hd,
+            n_pos,
+            stride,
+        } => {
+            // Validate all 64 ring entries up front to match `Qwen4StatePage::decode` fail-closed semantics.
+            validate_f32_le_bytes(ring_bytes, "MHSP indexer ring")?;
+            let rem = *n_pos % *stride;
+            if rem == 0 {
+                return Ok(StageJobOutput::None);
+            }
+            if rem > MHSP_INDEXER_RING_ENTRIES {
+                return Err(MongrelKvError::Validation(
+                    "MHSP pending indexer rows exceed ring entries".into(),
+                ));
+            }
+            let first_pos = *n_pos - rem;
+            let row_f32_bytes = *hd * 4;
+            let mut pending_wire = Vec::with_capacity(rem * row_f32_bytes);
+            for m in 0..rem {
+                let pos = first_pos + m;
+                let ring_slot = pos & (MHSP_INDEXER_RING_ENTRIES - 1);
+                let start = ring_slot * row_f32_bytes;
+                pending_wire.extend_from_slice(&ring_bytes[start..start + row_f32_bytes]);
+            }
+            let k_bytes =
+                stage_f32_le_bytes_as_dtype(&pending_wire, *key_dtype, "MHSP indexer pending")?;
+            let mut out = vec![StagedPlaneWrite {
+                domain: *domain,
+                region: *region_base,
+                row_bytes: *key_row_bytes,
+                bytes: k_bytes,
+            }];
+            if let Some(c_rb) = *coord_row_bytes {
+                let mut coord_bytes = Vec::with_capacity(rem * 16);
+                for m in 0..rem {
+                    let pos = first_pos + m;
+                    let pos_i32 = i32::try_from(pos).map_err(|_| {
+                        MongrelKvError::Validation("indexer coordinate exceeds i32".into())
+                    })?;
+                    for axis in [pos_i32, pos_i32, pos_i32, 0i32] {
+                        coord_bytes.extend_from_slice(&axis.to_le_bytes());
+                    }
+                }
+                out.push(StagedPlaneWrite {
+                    domain: *domain,
+                    region: *region_base + 1,
+                    row_bytes: c_rb,
+                    bytes: coord_bytes,
+                });
+            }
+            Ok(StageJobOutput::Planes(out))
+        }
+        StageJob::RecurrentConv {
+            component_index,
+            wire_f32,
+            spec,
+            expected_history_rows,
+            channels,
+        } => {
+            let bytes =
+                stage_conv_window_wire_bytes(wire_f32, spec, *expected_history_rows, *channels)?;
+            Ok(StageJobOutput::Recurrent(StagedRecurrentWrite {
+                component_index: *component_index,
+                bytes,
+            }))
+        }
+        StageJob::RecurrentState {
+            component_index,
+            wire_bytes,
+            n_elements,
+            quant,
+            expected_bytes,
+            label,
+        } => {
+            let bytes =
+                stage_recurrent_state_to_f32_le_bytes(wire_bytes, *n_elements, *quant, label)?;
+            if bytes.len() != *expected_bytes {
+                return Err(MongrelKvError::Validation(format!(
+                    "{label} byte length mismatch"
+                )));
+            }
+            Ok(StageJobOutput::Recurrent(StagedRecurrentWrite {
+                component_index: *component_index,
+                bytes,
+            }))
+        }
+        StageJob::ValidateF32 { wire_bytes, label } => {
+            validate_f32_le_bytes(wire_bytes, label)?;
+            Ok(StageJobOutput::None)
+        }
+        StageJob::ValidateRecurrent {
+            wire_bytes,
+            n_elements,
+            quant,
+            label,
+        } => {
+            validate_recurrent_wire_bytes(wire_bytes, *n_elements, *quant, label)?;
+            Ok(StageJobOutput::None)
+        }
+    }
+}
+
+fn execute_staging_jobs(
+    jobs: &[StageJob<'_>],
+    work_bytes: usize,
+) -> Result<(Vec<StagedPlaneWrite>, Vec<StagedRecurrentWrite>), MongrelKvError> {
+    let outputs = if work_bytes >= PARALLEL_WORK_THRESHOLD_BYTES && jobs.len() > 1 {
+        seismic_threads::pool::par_for_results(jobs, run_stage_job)?
+    } else {
+        jobs.iter()
+            .map(run_stage_job)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut plane_writes = Vec::new();
+    let mut recurrent_writes = Vec::new();
+    for item in outputs {
+        match item {
+            StageJobOutput::Planes(ps) => plane_writes.extend(ps),
+            StageJobOutput::Recurrent(r) => recurrent_writes.push(r),
+            StageJobOutput::None => {}
+        }
+    }
+    Ok((plane_writes, recurrent_writes))
 }
 
 /// Locate `(domain_id, component_index, region_base)` for every stored component in `store`.
@@ -1324,8 +3962,8 @@ fn find_target_layer(
     None
 }
 
-/// Phase-1 staging plan produced before any live [`StateStore`] mutation occurs.
-struct StagedHydrationPlan {
+/// Phase-1 prepared hydration plan whose `jobs` are 100% `Send + Sync` for parallel execution.
+struct PreparedHydration<'a> {
     format: PageFormat,
     new_position: usize,
     hydrated_tokens: usize,
@@ -1334,25 +3972,26 @@ struct StagedHydrationPlan {
     domain_row_counts: Vec<usize>,
     /// SWA `Window` domains left empty/compacted (no phantom zero-key slots).
     skipped_swa_domains: Vec<HistoryDomainId>,
-    plane_writes: Vec<StagedPlaneWrite>,
     needs_recurrent_bank: bool,
-    recurrent_writes: Vec<StagedRecurrentWrite>,
     prefix_tokens: Option<Vec<u32>>,
+    fixed_recurrent_writes: Vec<StagedRecurrentWrite>,
+    jobs: Vec<StageJob<'a>>,
+    work_bytes: usize,
 }
 
-fn stage_mkkv_hydration(
+fn prepare_mkkv_hydration<'a>(
     store: &StateStore,
     base_position: usize,
-    payload: &VerifiedMongrelKvPayload,
+    payload: &'a VerifiedMongrelKvPayload,
     contract: &HydrationTargetContract,
-) -> Result<StagedHydrationPlan, MongrelKvError> {
+) -> Result<PreparedHydration<'a>, MongrelKvError> {
     if store.has_recurrent_components() {
         return Err(MongrelKvError::UnsupportedArchitecture(
             "MKKV sparse KV pages cannot hydrate a recurrent/hybrid model (use MHSP or CHSP)"
                 .into(),
         ));
     }
-    let page = decode_mkkv_with_options(&payload.page_bytes, false)?;
+    let page = MkkvWireView::parse(&payload.page_bytes)?;
     if page.n_tokens != payload.n_tokens {
         return Err(MongrelKvError::Security(format!(
             "TOCTOU MKKV n_tokens mismatch: {} != {}",
@@ -1385,8 +4024,9 @@ fn stage_mkkv_hydration(
     }
 
     let mut covered_by_domain: Vec<BTreeSet<LayerRef>> = vec![BTreeSet::new(); store.domains.len()];
-    let mut plane_writes = Vec::new();
+    let mut jobs = Vec::with_capacity(page.layers.len() * 2);
     let mut hydrated_layers = Vec::with_capacity(page.layers.len());
+    let mut work_bytes = 0usize;
 
     for layer in &page.layers {
         let layer_ref = LayerRef::Target(u32::from(layer.layer_id));
@@ -1399,7 +4039,6 @@ fn stage_mkkv_hydration(
         let domain = &store.domains[dom_id.0];
         let comp = &domain.components[comp_idx];
 
-        // Enforce global vs local SWA domain match.
         match (layer.is_global, domain.kind) {
             (true, HistoryDomainKind::Token) => {}
             (false, HistoryDomainKind::Window { .. }) => {}
@@ -1416,17 +4055,13 @@ fn stage_mkkv_hydration(
                 layer.layer_id, page.n_kv_heads, comp.heads
             )));
         }
-        if comp.codec.key_width != usize::from(layer.head_dim)
-            || comp.codec.value_width() != Some(usize::from(layer.head_dim))
-        {
+        let head_dim = usize::from(layer.head_dim);
+        if comp.codec.key_width != head_dim || comp.codec.value_width() != Some(head_dim) {
             return Err(MongrelKvError::UnsupportedArchitecture(format!(
-                "MKKV layer {} head_dim={} != model width={}",
-                layer.layer_id, layer.head_dim, comp.codec.key_width
+                "MKKV layer {} head_dim={head_dim} != model width={}",
+                layer.layer_id, comp.codec.key_width
             )));
         }
-
-        let (k_f32, v_f32) =
-            dequantize_mkkv_layer_to_f32(layer, page.quant, page.n_tokens, page.n_kv_heads)?;
 
         let rope = contract
             .layer_rope
@@ -1437,34 +4072,82 @@ fn stage_mkkv_hydration(
                     layer.layer_id
                 ))
             })?;
-        let rebased_k = rebase_rope_keys_f32(
-            &k_f32,
-            usize::from(layer.head_dim),
-            delta_pos,
-            rope.rope_dim,
-            rope.rope_base,
-            rope.style,
-            rope.freq_scale,
-            rope.freq_factors.as_deref(),
-            rope.has_k_norm_after_rope,
-            rope.ext_factor,
-        )?;
+        if !rope.ext_factor.is_finite() {
+            return Err(MongrelKvError::Validation(
+                "ext_factor must be finite".into(),
+            ));
+        }
 
-        stage_attention_component_kv(
-            dom_id,
-            region_base,
-            comp,
-            n_tokens,
-            &rebased_k,
-            &v_f32,
-            &mut plane_writes,
-        )?;
+        // Gate RoPE rebasing strictly on `delta_pos != 0` so `delta_pos == 0` never clones or
+        // rotates K; when `delta_pos != 0`, enforce fail-closed K-norm / YaRN guards and build
+        // one delta table per layer.
+        let rope_table = if delta_pos != 0 {
+            if rope.has_k_norm_after_rope {
+                return Err(MongrelKvError::Validation(
+                    "non-zero RoPE delta is unsupported when K-norm is applied after RoPE".into(),
+                ));
+            }
+            if rope.ext_factor != 0.0 {
+                return Err(MongrelKvError::Validation(
+                    "non-zero RoPE delta is unsupported when YaRN ext_factor != 0".into(),
+                ));
+            }
+            let tbl = PartialRopeDeltaTable::new_with_options(
+                delta_pos,
+                head_dim,
+                rope.rope_dim,
+                rope.rope_base,
+                rope.style,
+                rope.freq_scale,
+                rope.freq_factors.as_deref(),
+            )?;
+            (rope.rope_dim > 0).then(|| Box::new(tbl))
+        } else {
+            None
+        };
+
+        let (k_rel, v_rel) = resolve_component_kv_targets(comp)?;
+        let k_target = offset_plane_target(k_rel, region_base);
+        work_bytes = work_bytes.saturating_add(layer.k_data.len() + layer.v_data.len());
+        jobs.push(StageJob::MkkvTensor {
+            domain: dom_id,
+            target: k_target,
+            data: layer.k_data,
+            scales: layer.k_scales_f16,
+            quant: layer.quant,
+            rows: n_tokens,
+            heads: comp.heads,
+            head_dim,
+            rope_table,
+            label: "MKKV K",
+        });
+        if let Some(v_rel_t) = v_rel {
+            jobs.push(StageJob::MkkvTensor {
+                domain: dom_id,
+                target: offset_plane_target(v_rel_t, region_base),
+                data: layer.v_data,
+                scales: layer.v_scales_f16,
+                quant: layer.quant,
+                rows: n_tokens,
+                heads: comp.heads,
+                head_dim,
+                rope_table: None,
+                label: "MKKV V",
+            });
+        } else {
+            // HistoryValue::Key shares K plane; still fail closed if V payload is non-finite/invalid.
+            jobs.push(StageJob::MkkvValidateOnly {
+                data: layer.v_data,
+                scales: layer.v_scales_f16,
+                quant: layer.quant,
+                label: "MKKV V",
+            });
+        }
+
         covered_by_domain[dom_id.0].insert(layer_ref);
         hydrated_layers.push(layer.layer_id);
     }
 
-    // Verify complete coverage of every Token domain, all-or-nothing SWA Window coverage,
-    // and valid source backing for KV-shared (`HistoryDomainKind::Shared`) domains (Gemma 4 E4B/E2B).
     let mut domain_row_counts = vec![0usize; store.domains.len()];
     let mut skipped_swa_domains = Vec::new();
     let mut covered_layers = BTreeSet::new();
@@ -1508,7 +4191,6 @@ fn stage_mkkv_hydration(
                 }
             }
             HistoryDomainKind::Shared { .. } => {
-                // Validated in the second pass once all owning Token/Window domains are classified.
                 domain_row_counts[dom_idx] = 0;
             }
             HistoryDomainKind::Block { .. } => {
@@ -1535,63 +4217,27 @@ fn stage_mkkv_hydration(
         }
     }
 
-    Ok(StagedHydrationPlan {
+    Ok(PreparedHydration {
         format: PageFormat::Mkkv,
         new_position,
         hydrated_tokens: n_tokens,
         hydrated_layers,
         domain_row_counts,
         skipped_swa_domains,
-        plane_writes,
         needs_recurrent_bank: false,
-        recurrent_writes: Vec::new(),
         prefix_tokens: None,
+        fixed_recurrent_writes: Vec::new(),
+        jobs,
+        work_bytes,
     })
 }
 
-fn stage_conv_window_bytes(
-    conv_f32: &[f32],
-    spec: &crate::ComponentSpec,
-    expected_history_rows: usize,
-    channels: usize,
-) -> Result<Vec<u8>, MongrelKvError> {
-    if spec.shape.len() != 2 {
-        return Err(MongrelKvError::UnsupportedArchitecture(format!(
-            "expected 2D ConvWindow shape, got {:?}",
-            spec.shape
-        )));
-    }
-    let total_rows = spec.shape[0];
-    if spec.shape[1] != channels || total_rows < expected_history_rows {
-        return Err(MongrelKvError::UnsupportedArchitecture(format!(
-            "ConvWindow shape {:?} incompatible with [{expected_history_rows}, {channels}]",
-            spec.shape
-        )));
-    }
-    let expected_el = expected_history_rows
-        .checked_mul(channels)
-        .ok_or_else(|| MongrelKvError::Validation("conv element count overflow".into()))?;
-    if conv_f32.len() != expected_el {
-        return Err(MongrelKvError::Validation(format!(
-            "conv_state length {} != expected {expected_el}",
-            conv_f32.len()
-        )));
-    }
-    let mut bytes = encode_dense_f32(conv_f32, spec.dtype)?;
-    let full_bytes = spec
-        .bytes()
-        .map_err(|e| MongrelKvError::Validation(format!("ConvWindow bytes: {e}")))?;
-    // Trailing tape rows remain zeroed (`tape = 0`).
-    bytes.resize(full_bytes, 0u8);
-    Ok(bytes)
-}
-
-fn stage_mhsp_hydration(
+fn prepare_mhsp_hydration<'a>(
     store: &StateStore,
     base_position: usize,
-    payload: &VerifiedMongrelKvPayload,
+    payload: &'a VerifiedMongrelKvPayload,
     contract: &HydrationTargetContract,
-) -> Result<StagedHydrationPlan, MongrelKvError> {
+) -> Result<PreparedHydration<'a>, MongrelKvError> {
     if !contract.supports_mhsp {
         return Err(MongrelKvError::UnsupportedArchitecture(
             "loaded model architecture does not support Qwen4 MHSP hybrid state pages".into(),
@@ -1602,17 +4248,17 @@ fn stage_mhsp_hydration(
             "MHSP hybrid state pages must be hydrated at pos_offset=0 on a fresh sequence".into(),
         ));
     }
-    let page = Qwen4StatePage::decode(&payload.page_bytes)?;
-    if page.header.enable_thinking != 0 {
+    let view = MhspWireView::parse(&payload.page_bytes)?;
+    if view.header.enable_thinking != 0 {
         return Err(MongrelKvError::Security(
             "MHSP header enable_thinking != 0 is forbidden (fail-closed)".into(),
         ));
     }
-    let n_pos = page.envelope.n_pos as usize;
-    if page.envelope.n_pos != payload.n_tokens {
+    let n_pos = view.envelope.n_pos as usize;
+    if view.envelope.n_pos != payload.n_tokens {
         return Err(MongrelKvError::Security(format!(
             "TOCTOU MHSP n_pos mismatch: {} != {}",
-            page.envelope.n_pos, payload.n_tokens
+            view.envelope.n_pos, payload.n_tokens
         )));
     }
     if n_pos > store.context_capacity {
@@ -1627,32 +4273,38 @@ fn stage_mhsp_hydration(
         ));
     }
 
-    // Validate every token in `tok_hist` against `page.header.vocab` up front.
-    let mut validated_prefix_tokens = Vec::with_capacity(page.tok_hist.len());
-    for &tok in &page.tok_hist {
-        let tok_u32 = u32::try_from(tok).map_err(|_| {
-            MongrelKvError::Validation(format!("MHSP tok_hist contains negative token id {tok}"))
-        })?;
-        if tok_u32 >= page.header.vocab {
-            return Err(MongrelKvError::Validation(format!(
-                "MHSP tok_hist token id {tok_u32} >= vocab {}",
-                page.header.vocab
-            )));
-        }
-        validated_prefix_tokens.push(tok_u32);
-    }
+    // `MhspWireView::parse` already validated every token id is in `0..header.vocab` and
+    // matches `envelope.prefix_token_sha256`.
+    let validated_prefix_tokens: Vec<u32> = view
+        .tok_hist_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
 
     let comp_index = index_store_components(store);
     let mut domain_row_counts = vec![0usize; store.domains.len()];
-    let mut plane_writes = Vec::new();
+    let mut jobs = Vec::with_capacity(view.layers.len() * 3 + store.component_specs.len());
+    let mut fixed_recurrent_writes = Vec::with_capacity(store.component_specs.len());
+    let mut work_bytes = 0usize;
     let mut hydrated_layers = Vec::new();
     let mut seen_layer_ids = BTreeSet::new();
     let mut seen_mtp = false;
 
-    // Stage QSA attention KV and optional indexer state, tracking per-domain Token coverage.
+    if !view.last_h_nextn_bytes.is_empty() {
+        work_bytes = work_bytes.saturating_add(view.last_h_nextn_bytes.len());
+        jobs.push(StageJob::ValidateF32 {
+            wire_bytes: view.last_h_nextn_bytes,
+            label: "MHSP last_h_nextn",
+        });
+    }
+
+    // Prepare QSA attention KV and optional indexer state jobs, tracking per-domain Token coverage.
     let mut qsa_covered_by_domain: Vec<BTreeSet<LayerRef>> =
         vec![BTreeSet::new(); store.domains.len()];
-    for layer_state in &page.layers {
+    let is_q8 = view.header.kv_type.is_q8_0();
+    for layer_state in &view.layers {
         let row = &layer_state.row;
         if !seen_layer_ids.insert(row.layer_id) {
             return Err(MongrelKvError::Validation(format!(
@@ -1677,14 +4329,14 @@ fn stage_mhsp_hydration(
                     )));
                 }
                 let comp = &store.domains[dom_id.0].components[comp_idx];
-                if comp.heads != page.header.n_kv_heads as usize
-                    || comp.codec.key_width != page.header.head_dim as usize
+                if comp.heads != view.header.n_kv_heads as usize
+                    || comp.codec.key_width != view.header.head_dim as usize
                 {
                     return Err(MongrelKvError::UnsupportedArchitecture(format!(
                         "MHSP QSA layer {} geometry mismatch: page=({}, {}) vs model=({}, {})",
                         row.layer_id,
-                        page.header.n_kv_heads,
-                        page.header.head_dim,
+                        view.header.n_kv_heads,
+                        view.header.head_dim,
                         comp.heads,
                         comp.codec.key_width
                     )));
@@ -1695,44 +4347,55 @@ fn stage_mhsp_hydration(
                         row.layer_id
                     )));
                 }
-                let k_raw = layer_state.k_bytes.as_deref().ok_or_else(|| {
+                let k_raw = layer_state.k_bytes.ok_or_else(|| {
                     MongrelKvError::Validation("MHSP QSA layer missing k_bytes".into())
                 })?;
-                let v_raw = layer_state.v_bytes.as_deref().ok_or_else(|| {
+                let v_raw = layer_state.v_bytes.ok_or_else(|| {
                     MongrelKvError::Validation("MHSP QSA layer missing v_bytes".into())
                 })?;
-                let k_f32 = dequantize_hybrid_kv_to_f32(
-                    k_raw,
-                    page.header.kv_type.is_q8_0(),
-                    page.envelope.n_pos,
-                    page.header.n_kv_heads,
-                    page.header.head_dim,
-                    "mhsp_qsa_k",
-                )?;
-                let v_f32 = dequantize_hybrid_kv_to_f32(
-                    v_raw,
-                    page.header.kv_type.is_q8_0(),
-                    page.envelope.n_pos,
-                    page.header.n_kv_heads,
-                    page.header.head_dim,
-                    "mhsp_qsa_v",
-                )?;
-                stage_attention_component_kv(
-                    dom_id,
-                    region_base,
-                    comp,
-                    n_pos,
-                    &k_f32,
-                    &v_f32,
-                    &mut plane_writes,
-                )?;
+                let (k_rel, v_rel) = resolve_component_kv_targets(comp)?;
+                work_bytes = work_bytes.saturating_add(k_raw.len() + v_raw.len());
+                jobs.push(StageJob::HybridKv {
+                    domain: dom_id,
+                    target: offset_plane_target(k_rel, region_base),
+                    raw: k_raw,
+                    is_q8,
+                    rows: n_pos,
+                    heads: comp.heads,
+                    head_dim: comp.codec.key_width,
+                    label: "mhsp_qsa_k",
+                });
+                if let Some(v_rel_t) = v_rel {
+                    jobs.push(StageJob::HybridKv {
+                        domain: dom_id,
+                        target: offset_plane_target(v_rel_t, region_base),
+                        raw: v_raw,
+                        is_q8,
+                        rows: n_pos,
+                        heads: comp.heads,
+                        head_dim: comp.codec.key_width,
+                        label: "mhsp_qsa_v",
+                    });
+                } else {
+                    jobs.push(StageJob::HybridValidateOnly {
+                        raw: v_raw,
+                        is_q8,
+                        n_pos: view.envelope.n_pos,
+                        n_kv_heads: view.header.n_kv_heads,
+                        head_dim: view.header.head_dim,
+                        label: "mhsp_qsa_v",
+                    });
+                }
                 domain_row_counts[dom_id.0] = n_pos;
                 qsa_covered_by_domain[dom_id.0].insert(layer_ref);
                 hydrated_layers.push(row.layer_id);
 
-                // Stage optional indexer pooled keys & pending window when present in the store.
+                // Prepare optional indexer pooled keys & pending window when present in the store.
                 if (row.presence & MHSP_PRESENCE_INDEXER) != 0 {
-                    if let Some(ref indexer) = layer_state.indexer {
+                    if let (Some(ring_bytes), Some(pooled_bytes)) = (
+                        layer_state.indexer_ring_bytes,
+                        layer_state.indexer_pooled_bytes,
+                    ) {
                         let idx_layer = LayerRef::IndexKeys {
                             block: u32::from(row.layer_id),
                             part: 0,
@@ -1744,6 +4407,8 @@ fn stage_mhsp_hydration(
                                 row.layer_id
                             )));
                         }
+                        let mut ring_validated = false;
+                        let mut pooled_validated = false;
                         for (dom_idx, domain) in store.domains.iter().enumerate() {
                             let d_id = HistoryDomainId(dom_idx);
                             let Some(&(c_idx, reg_base)) = comp_index.get(&(idx_layer, d_id))
@@ -1751,10 +4416,10 @@ fn stage_mhsp_hydration(
                                 continue;
                             };
                             let idx_comp = &domain.components[c_idx];
-                            if idx_comp.codec.key_width != page.header.idx_hd as usize {
+                            if idx_comp.codec.key_width != view.header.idx_hd as usize {
                                 return Err(MongrelKvError::UnsupportedArchitecture(format!(
                                     "MHSP indexer layer {} width {} != store {}",
-                                    row.layer_id, page.header.idx_hd, idx_comp.codec.key_width
+                                    row.layer_id, view.header.idx_hd, idx_comp.codec.key_width
                                 )));
                             }
                             let key_dtype = match idx_comp.codec.key {
@@ -1778,14 +4443,16 @@ fn stage_mhsp_hydration(
                                     }
                                     let n_pool = row.n_pool as usize;
                                     if n_pool > 0 {
-                                        let bytes =
-                                            encode_dense_f32(&indexer.pooled_keys, key_dtype)?;
-                                        plane_writes.push(StagedPlaneWrite {
+                                        work_bytes = work_bytes.saturating_add(pooled_bytes.len());
+                                        jobs.push(StageJob::DenseF32Plane {
                                             domain: d_id,
                                             region: reg_base,
                                             row_bytes: idx_comp.planes()[0].row_bytes,
-                                            bytes,
+                                            wire_f32: pooled_bytes,
+                                            dtype: key_dtype,
+                                            label: "MHSP indexer pooled",
                                         });
+                                        pooled_validated = true;
                                     }
                                     domain_row_counts[dom_idx] = n_pool;
                                 }
@@ -1799,61 +4466,46 @@ fn stage_mhsp_hydration(
                                             ),
                                         ));
                                     }
-                                    // Per spec/MHSP-v2.md: `indexer.ring` is a 64-entry circular
-                                    // ring indexed by `pos & 63`, and the pending unpooled tail
-                                    // has `rem = n_pos % stride` rows at `(n_pos - rem)..n_pos`.
                                     let rem = n_pos % stride;
-                                    if rem > 0 {
-                                        if rem > MHSP_INDEXER_RING_ENTRIES {
-                                            return Err(MongrelKvError::Validation(
-                                                "MHSP pending indexer rows exceed ring entries"
-                                                    .into(),
-                                            ));
-                                        }
-                                        let hd = page.header.idx_hd as usize;
-                                        let first_pos = n_pos - rem;
-                                        let mut pending_f32 = Vec::with_capacity(rem * hd);
-                                        for m in 0..rem {
-                                            let pos = first_pos + m;
-                                            let ring_slot = pos & (MHSP_INDEXER_RING_ENTRIES - 1);
-                                            let start = ring_slot * hd;
-                                            pending_f32.extend_from_slice(
-                                                &indexer.ring[start..start + hd],
-                                            );
-                                        }
-                                        let k_bytes = encode_dense_f32(&pending_f32, key_dtype)?;
-                                        plane_writes.push(StagedPlaneWrite {
-                                            domain: d_id,
-                                            region: reg_base,
-                                            row_bytes: idx_comp.planes()[0].row_bytes,
-                                            bytes: k_bytes,
-                                        });
-                                        if idx_comp.planes().len() >= 2 {
-                                            let mut coord_bytes = Vec::with_capacity(rem * 16);
-                                            for m in 0..rem {
-                                                let pos = first_pos + m;
-                                                let pos_i32 = i32::try_from(pos).map_err(|_| {
-                                                    MongrelKvError::Validation(
-                                                        "indexer coordinate exceeds i32".into(),
-                                                    )
-                                                })?;
-                                                for axis in [pos_i32, pos_i32, pos_i32, 0i32] {
-                                                    coord_bytes
-                                                        .extend_from_slice(&axis.to_le_bytes());
-                                                }
-                                            }
-                                            plane_writes.push(StagedPlaneWrite {
-                                                domain: d_id,
-                                                region: reg_base + 1,
-                                                row_bytes: idx_comp.planes()[1].row_bytes,
-                                                bytes: coord_bytes,
-                                            });
-                                        }
+                                    if rem > MHSP_INDEXER_RING_ENTRIES {
+                                        return Err(MongrelKvError::Validation(
+                                            "MHSP pending indexer rows exceed ring entries".into(),
+                                        ));
                                     }
+                                    work_bytes = work_bytes.saturating_add(ring_bytes.len());
+                                    jobs.push(StageJob::IndexerPending {
+                                        domain: d_id,
+                                        region_base: reg_base,
+                                        key_row_bytes: idx_comp.planes()[0].row_bytes,
+                                        coord_row_bytes: idx_comp
+                                            .planes()
+                                            .get(1)
+                                            .map(|p| p.row_bytes),
+                                        ring_bytes,
+                                        key_dtype,
+                                        hd: view.header.idx_hd as usize,
+                                        n_pos,
+                                        stride,
+                                    });
+                                    ring_validated = true;
                                     domain_row_counts[dom_idx] = rem;
                                 }
                                 _ => {}
                             }
+                        }
+                        if !ring_validated && !ring_bytes.is_empty() {
+                            work_bytes = work_bytes.saturating_add(ring_bytes.len());
+                            jobs.push(StageJob::ValidateF32 {
+                                wire_bytes: ring_bytes,
+                                label: "MHSP indexer ring",
+                            });
+                        }
+                        if !pooled_validated && !pooled_bytes.is_empty() {
+                            work_bytes = work_bytes.saturating_add(pooled_bytes.len());
+                            jobs.push(StageJob::ValidateF32 {
+                                wire_bytes: pooled_bytes,
+                                label: "MHSP indexer pooled",
+                            });
                         }
                     }
                 }
@@ -1868,7 +4520,61 @@ fn stage_mhsp_hydration(
                     ));
                 }
                 seen_mtp = true;
-                // MTP layer row validated by decode; target store holds decoder layers only.
+                // Validate any MTP tensors fail-closed even though the store holds decoder layers only.
+                if let (Some(k_raw), Some(v_raw)) = (layer_state.k_bytes, layer_state.v_bytes) {
+                    work_bytes = work_bytes.saturating_add(k_raw.len() + v_raw.len());
+                    jobs.push(StageJob::HybridValidateOnly {
+                        raw: k_raw,
+                        is_q8,
+                        n_pos: view.envelope.n_pos,
+                        n_kv_heads: view.header.n_kv_heads,
+                        head_dim: view.header.head_dim,
+                        label: "mhsp_mtp_k",
+                    });
+                    jobs.push(StageJob::HybridValidateOnly {
+                        raw: v_raw,
+                        is_q8,
+                        n_pos: view.envelope.n_pos,
+                        n_kv_heads: view.header.n_kv_heads,
+                        head_dim: view.header.head_dim,
+                        label: "mhsp_mtp_v",
+                    });
+                }
+                if let (Some(ring), Some(pooled)) = (
+                    layer_state.indexer_ring_bytes,
+                    layer_state.indexer_pooled_bytes,
+                ) {
+                    if !ring.is_empty() {
+                        work_bytes = work_bytes.saturating_add(ring.len());
+                        jobs.push(StageJob::ValidateF32 {
+                            wire_bytes: ring,
+                            label: "MHSP MTP indexer ring",
+                        });
+                    }
+                    if !pooled.is_empty() {
+                        work_bytes = work_bytes.saturating_add(pooled.len());
+                        jobs.push(StageJob::ValidateF32 {
+                            wire_bytes: pooled,
+                            label: "MHSP MTP indexer pooled",
+                        });
+                    }
+                }
+                if let Some(conv) = layer_state.gdn_conv_bytes {
+                    work_bytes = work_bytes.saturating_add(conv.len());
+                    jobs.push(StageJob::ValidateF32 {
+                        wire_bytes: conv,
+                        label: "MHSP MTP GDN conv",
+                    });
+                }
+                if let Some(st) = layer_state.gdn_state_bytes {
+                    work_bytes = work_bytes.saturating_add(st.len());
+                    jobs.push(StageJob::ValidateRecurrent {
+                        wire_bytes: st,
+                        n_elements: view.gdn_state_elements,
+                        quant: view.recurrent_quant,
+                        label: "MHSP MTP GDN state",
+                    });
+                }
             }
             other => {
                 return Err(MongrelKvError::Validation(format!(
@@ -1891,21 +4597,21 @@ fn stage_mhsp_hydration(
         }
     }
 
-    // Stage GDN recurrent banks in canonical ascending `row.layer_id` order (never wire order)
-    // + optional PLE conv & n-gram token windows.
-    let mut gdn_layers: Vec<&mongrelkv::Qwen4LayerState> = page
+    // Prepare GDN recurrent bank jobs in canonical ascending `row.layer_id` order (never wire
+    // order) + optional PLE conv & n-gram token windows.
+    let mut gdn_layers: Vec<&MhspLayerView<'a>> = view
         .layers
         .iter()
         .filter(|l| l.row.layer_type == MHSP_LAYER_TYPE_GDN)
         .collect();
     gdn_layers.sort_by_key(|l| l.row.layer_id);
-    let gdn_c = usize::try_from(page.header.gdn_c()?)
+    let gdn_c = usize::try_from(view.header.gdn_c()?)
         .map_err(|_| MongrelKvError::Validation("MHSP gdn_c exceeds usize".into()))?;
-    let gdn_conv_rows = (page.header.gdn_dconv as usize).saturating_sub(1);
+    let gdn_conv_rows = (view.header.gdn_dconv as usize).saturating_sub(1);
 
-    let mut recurrent_writes = Vec::with_capacity(store.component_specs.len());
     let mut comp_cursor = 0usize;
     let mut gdn_idx = 0usize;
+    let mut ple_conv_consumed = false;
 
     while comp_cursor < contract.bank_components.len() {
         match contract.bank_components[comp_cursor] {
@@ -1925,9 +4631,6 @@ fn stage_mhsp_hydration(
                     )
                 })?;
                 gdn_idx += 1;
-                let gdn = gdn_layer.gdn.as_ref().ok_or_else(|| {
-                    MongrelKvError::Validation("MHSP GDN layer missing recurrent payload".into())
-                })?;
                 if (gdn_layer.row.presence & MHSP_PRESENCE_CONV) == 0
                     || (gdn_layer.row.presence & MHSP_PRESENCE_GDN) == 0
                 {
@@ -1936,10 +4639,10 @@ fn stage_mhsp_hydration(
                         gdn_layer.row.layer_id
                     )));
                 }
-                if width != page.header.gdn_dconv as usize || channels != gdn_c {
+                if width != view.header.gdn_dconv as usize || channels != gdn_c {
                     return Err(MongrelKvError::UnsupportedArchitecture(format!(
                         "MHSP GDN conv geometry ({}, {}) != model ({width}, {channels})",
-                        page.header.gdn_dconv, gdn_c
+                        view.header.gdn_dconv, gdn_c
                     )));
                 }
                 let BankComponent::DeltaState {
@@ -1950,52 +4653,48 @@ fn stage_mhsp_hydration(
                 else {
                     unreachable!();
                 };
-                if heads != page.header.gdn_nv as usize
-                    || value_width != page.header.gdn_dv as usize
-                    || dk != page.header.gdn_dk as usize
+                if heads != view.header.gdn_nv as usize
+                    || value_width != view.header.gdn_dv as usize
+                    || dk != view.header.gdn_dk as usize
                 {
                     return Err(MongrelKvError::UnsupportedArchitecture(format!(
                         "MHSP GDN state [{}, {}, {}] != model [{heads}, {value_width}, {dk}]",
-                        page.header.gdn_nv, page.header.gdn_dv, page.header.gdn_dk
+                        view.header.gdn_nv, view.header.gdn_dv, view.header.gdn_dk
                     )));
                 }
                 let _ = dtype;
-                let gdn_conv = gdn.conv_state.as_deref().ok_or_else(|| {
+                let gdn_conv = gdn_layer.gdn_conv_bytes.ok_or_else(|| {
                     MongrelKvError::Validation("MHSP GDN layer missing conv_state".into())
                 })?;
-                let gdn_state = gdn.state.as_deref().ok_or_else(|| {
+                let gdn_state = gdn_layer.gdn_state_bytes.ok_or_else(|| {
                     MongrelKvError::Validation("MHSP GDN layer missing state".into())
                 })?;
-                let conv_bytes = stage_conv_window_bytes(
-                    gdn_conv,
-                    &store.component_specs[comp_cursor],
-                    gdn_conv_rows,
-                    gdn_c,
-                )?;
-                let state_bytes = encode_dense_f32(gdn_state, DType::F32)?;
                 let expected_state_bytes = store.component_specs[comp_cursor + 1]
                     .bytes()
                     .map_err(MongrelKvError::Validation)?;
-                if state_bytes.len() != expected_state_bytes {
-                    return Err(MongrelKvError::Validation(
-                        "MHSP GDN state byte length mismatch".into(),
-                    ));
-                }
                 let tape_bytes = vec![
                     0u8;
                     store.component_specs[comp_cursor + 2]
                         .bytes()
                         .map_err(MongrelKvError::Validation)?
                 ];
-                recurrent_writes.push(StagedRecurrentWrite {
+                work_bytes = work_bytes.saturating_add(gdn_conv.len() + gdn_state.len());
+                jobs.push(StageJob::RecurrentConv {
                     component_index: comp_cursor,
-                    bytes: conv_bytes,
+                    wire_f32: gdn_conv,
+                    spec: store.component_specs[comp_cursor].clone(),
+                    expected_history_rows: gdn_conv_rows,
+                    channels: gdn_c,
                 });
-                recurrent_writes.push(StagedRecurrentWrite {
+                jobs.push(StageJob::RecurrentState {
                     component_index: comp_cursor + 1,
-                    bytes: state_bytes,
+                    wire_bytes: gdn_state,
+                    n_elements: view.gdn_state_elements,
+                    quant: view.recurrent_quant,
+                    expected_bytes: expected_state_bytes,
+                    label: "MHSP GDN state",
                 });
-                recurrent_writes.push(StagedRecurrentWrite {
+                fixed_recurrent_writes.push(StagedRecurrentWrite {
                     component_index: comp_cursor + 2,
                     bytes: tape_bytes,
                 });
@@ -2007,30 +4706,29 @@ fn stage_mhsp_hydration(
                 dtype: DType::F32,
             } => {
                 // PLE short convolution window: `[ple_conv_rows + tape, hc * hidden]` F32.
-                let expected_channels = (page.header.hc as usize)
-                    .checked_mul(page.header.hidden as usize)
+                let expected_channels = (view.header.hc as usize)
+                    .checked_mul(view.header.hidden as usize)
                     .ok_or_else(|| {
                         MongrelKvError::Validation("MHSP PLE channels overflow".into())
                     })?;
-                let ple_rows = (page.header.ple_conv_k as usize)
+                let ple_rows = (view.header.ple_conv_k as usize)
                     .saturating_sub(1)
-                    .checked_mul(page.header.ple_ngram as usize)
+                    .checked_mul(view.header.ple_ngram as usize)
                     .ok_or_else(|| MongrelKvError::Validation("MHSP PLE rows overflow".into()))?;
                 if channels != expected_channels || width != ple_rows + 1 {
                     return Err(MongrelKvError::UnsupportedArchitecture(format!(
                         "MHSP PLE conv geometry ({ple_rows}+1, {expected_channels}) != model ({width}, {channels})"
                     )));
                 }
-                let conv_bytes = stage_conv_window_bytes(
-                    &page.ple_conv,
-                    &store.component_specs[comp_cursor],
-                    ple_rows,
-                    expected_channels,
-                )?;
-                recurrent_writes.push(StagedRecurrentWrite {
+                work_bytes = work_bytes.saturating_add(view.ple_conv_bytes.len());
+                jobs.push(StageJob::RecurrentConv {
                     component_index: comp_cursor,
-                    bytes: conv_bytes,
+                    wire_f32: view.ple_conv_bytes,
+                    spec: store.component_specs[comp_cursor].clone(),
+                    expected_history_rows: ple_rows,
+                    channels: expected_channels,
                 });
+                ple_conv_consumed = true;
                 comp_cursor += 1;
             }
             BankComponent::ConvWindow {
@@ -2055,7 +4753,7 @@ fn stage_mhsp_hydration(
                     let off = (dst_start + i) * 4;
                     tok_bytes[off..off + 4].copy_from_slice(&encoded.to_le_bytes());
                 }
-                recurrent_writes.push(StagedRecurrentWrite {
+                fixed_recurrent_writes.push(StagedRecurrentWrite {
                     component_index: comp_cursor,
                     bytes: tok_bytes,
                 });
@@ -2075,27 +4773,35 @@ fn stage_mhsp_hydration(
             gdn_layers.len()
         )));
     }
+    if !ple_conv_consumed && !view.ple_conv_bytes.is_empty() {
+        work_bytes = work_bytes.saturating_add(view.ple_conv_bytes.len());
+        jobs.push(StageJob::ValidateF32 {
+            wire_bytes: view.ple_conv_bytes,
+            label: "MHSP PLE conv",
+        });
+    }
 
-    Ok(StagedHydrationPlan {
+    Ok(PreparedHydration {
         format: PageFormat::Mhsp,
         new_position: n_pos,
         hydrated_tokens: n_pos,
         hydrated_layers,
         domain_row_counts,
         skipped_swa_domains: Vec::new(),
-        plane_writes,
         needs_recurrent_bank: !store.component_specs.is_empty(),
-        recurrent_writes,
         prefix_tokens: (!validated_prefix_tokens.is_empty()).then_some(validated_prefix_tokens),
+        fixed_recurrent_writes,
+        jobs,
+        work_bytes,
     })
 }
 
-fn stage_chsp_hydration(
+fn prepare_chsp_hydration<'a>(
     store: &StateStore,
     base_position: usize,
-    payload: &VerifiedMongrelKvPayload,
+    payload: &'a VerifiedMongrelKvPayload,
     contract: &HydrationTargetContract,
-) -> Result<StagedHydrationPlan, MongrelKvError> {
+) -> Result<PreparedHydration<'a>, MongrelKvError> {
     if !contract.supports_chsp {
         return Err(MongrelKvError::UnsupportedArchitecture(
             "loaded model architecture does not support Cascade 3 CHSP hybrid state pages".into(),
@@ -2106,12 +4812,12 @@ fn stage_chsp_hydration(
             "CHSP hybrid state pages must be hydrated at pos_offset=0 on a fresh sequence".into(),
         ));
     }
-    let page = CascadeStatePage::decode(&payload.page_bytes)?;
-    let n_pos = page.envelope.n_pos as usize;
-    if page.envelope.n_pos != payload.n_tokens {
+    let view = ChspWireView::parse(&payload.page_bytes)?;
+    let n_pos = view.envelope.n_pos as usize;
+    if view.envelope.n_pos != payload.n_tokens {
         return Err(MongrelKvError::Security(format!(
             "TOCTOU CHSP n_pos mismatch: {} != {}",
-            page.envelope.n_pos, payload.n_tokens
+            view.envelope.n_pos, payload.n_tokens
         )));
     }
     if n_pos > store.context_capacity {
@@ -2138,32 +4844,43 @@ fn stage_chsp_hydration(
             }
         }
     }
-    if token_components.len() != page.attn_layers.len() {
+    if token_components.len() != view.attn_layers.len() {
         return Err(MongrelKvError::UnsupportedArchitecture(format!(
             "CHSP n_attn={} != model Token attention layer count={}",
-            page.attn_layers.len(),
+            view.attn_layers.len(),
             token_components.len()
         )));
     }
 
     let mut domain_row_counts = vec![0usize; store.domains.len()];
-    let mut plane_writes = Vec::new();
+    let mut jobs = Vec::with_capacity(token_components.len() * 2 + store.component_specs.len() + 1);
+    let mut fixed_recurrent_writes = Vec::with_capacity(store.component_specs.len());
+    let mut work_bytes = 0usize;
     let mut hydrated_layers = Vec::with_capacity(token_components.len());
+    let is_q8 = view.header.kv_type.is_q8_0();
+
+    if !view.last_hidden_bytes.is_empty() {
+        work_bytes = work_bytes.saturating_add(view.last_hidden_bytes.len());
+        jobs.push(StageJob::ValidateF32 {
+            wire_bytes: view.last_hidden_bytes,
+            label: "CHSP last_hidden",
+        });
+    }
 
     for ((dom_id, _comp_idx, region_base, comp), attn_layer) in
-        token_components.iter().zip(&page.attn_layers)
+        token_components.iter().zip(&view.attn_layers)
     {
         let LayerRef::Target(layer_id) = comp.layer else {
             return Err(MongrelKvError::UnsupportedArchitecture(
                 "CHSP expected Target attention component in Token domain".into(),
             ));
         };
-        if comp.heads != page.header.n_kv_heads as usize
-            || comp.codec.key_width != page.header.head_dim as usize
+        if comp.heads != view.header.n_kv_heads as usize
+            || comp.codec.key_width != view.header.head_dim as usize
         {
             return Err(MongrelKvError::UnsupportedArchitecture(format!(
                 "CHSP attention layer {layer_id} geometry ({}, {}) != model ({}, {})",
-                page.header.n_kv_heads, page.header.head_dim, comp.heads, comp.codec.key_width
+                view.header.n_kv_heads, view.header.head_dim, comp.heads, comp.codec.key_width
             )));
         }
         // Preserve pure-NoPE (`rope_dim = 0`) contract explicitly — never coalesce with defaults!
@@ -2172,37 +4889,45 @@ fn stage_chsp_hydration(
                 "missing RoPE/NoPE contract for CHSP attention layer {layer_id}"
             ))
         })?;
-        if rope.rope_dim != page.header.rope_dim as usize {
+        if rope.rope_dim != view.header.rope_dim as usize {
             return Err(MongrelKvError::UnsupportedArchitecture(format!(
                 "CHSP rope_dim={} disagrees with model layer {layer_id} rope_dim={}",
-                page.header.rope_dim, rope.rope_dim
+                view.header.rope_dim, rope.rope_dim
             )));
         }
-        let k_f32 = dequantize_hybrid_kv_to_f32(
-            &attn_layer.k_bytes,
-            page.header.kv_type.is_q8_0(),
-            page.envelope.n_pos,
-            page.header.n_kv_heads,
-            page.header.head_dim,
-            "chsp_attn_k",
-        )?;
-        let v_f32 = dequantize_hybrid_kv_to_f32(
-            &attn_layer.v_bytes,
-            page.header.kv_type.is_q8_0(),
-            page.envelope.n_pos,
-            page.header.n_kv_heads,
-            page.header.head_dim,
-            "chsp_attn_v",
-        )?;
-        stage_attention_component_kv(
-            *dom_id,
-            *region_base,
-            comp,
-            n_pos,
-            &k_f32,
-            &v_f32,
-            &mut plane_writes,
-        )?;
+        let (k_rel, v_rel) = resolve_component_kv_targets(comp)?;
+        work_bytes = work_bytes.saturating_add(attn_layer.k_bytes.len() + attn_layer.v_bytes.len());
+        jobs.push(StageJob::HybridKv {
+            domain: *dom_id,
+            target: offset_plane_target(k_rel, *region_base),
+            raw: attn_layer.k_bytes,
+            is_q8,
+            rows: n_pos,
+            heads: comp.heads,
+            head_dim: comp.codec.key_width,
+            label: "chsp_attn_k",
+        });
+        if let Some(v_rel_t) = v_rel {
+            jobs.push(StageJob::HybridKv {
+                domain: *dom_id,
+                target: offset_plane_target(v_rel_t, *region_base),
+                raw: attn_layer.v_bytes,
+                is_q8,
+                rows: n_pos,
+                heads: comp.heads,
+                head_dim: comp.codec.key_width,
+                label: "chsp_attn_v",
+            });
+        } else {
+            jobs.push(StageJob::HybridValidateOnly {
+                raw: attn_layer.v_bytes,
+                is_q8,
+                n_pos: view.envelope.n_pos,
+                n_kv_heads: view.header.n_kv_heads,
+                head_dim: view.header.head_dim,
+                label: "chsp_attn_v",
+            });
+        }
         domain_row_counts[dom_id.0] = n_pos;
         hydrated_layers.push(
             u16::try_from(layer_id)
@@ -2210,11 +4935,10 @@ fn stage_chsp_hydration(
         );
     }
 
-    // Stage Mamba-2 recurrent banks (ConvWindow + SsmState + SsmTape).
-    let conv_dim = usize::try_from(page.header.conv_dim()?)
+    // Prepare Mamba-2 recurrent bank jobs (ConvWindow + SsmState + SsmTape).
+    let conv_dim = usize::try_from(view.header.conv_dim()?)
         .map_err(|_| MongrelKvError::Validation("CHSP conv_dim exceeds usize".into()))?;
-    let conv_rows = (page.header.ssm_conv_kernel as usize).saturating_sub(1);
-    let mut recurrent_writes = Vec::with_capacity(store.component_specs.len());
+    let conv_rows = (view.header.ssm_conv_kernel as usize).saturating_sub(1);
     let mut comp_cursor = 0usize;
     let mut mamba_idx = 0usize;
 
@@ -2244,83 +4968,80 @@ fn stage_chsp_hydration(
                 "CHSP requires [ConvWindow, SsmState, SsmTape] Mamba-2 bank triples".into(),
             ));
         };
-        let mamba = page.mamba_layers.get(mamba_idx).ok_or_else(|| {
+        let mamba = view.mamba_layers.get(mamba_idx).ok_or_else(|| {
             MongrelKvError::UnsupportedArchitecture(
                 "model has more Mamba-2 layers than CHSP page".into(),
             )
         })?;
         mamba_idx += 1;
 
-        if width != page.header.ssm_conv_kernel as usize || channels != conv_dim {
+        if width != view.header.ssm_conv_kernel as usize || channels != conv_dim {
             return Err(MongrelKvError::UnsupportedArchitecture(format!(
                 "CHSP Mamba-2 conv ({}, {}) != model ({width}, {channels})",
-                page.header.ssm_conv_kernel, conv_dim
+                view.header.ssm_conv_kernel, conv_dim
             )));
         }
-        if heads != page.header.ssm_n_heads as usize
-            || head_width != page.header.ssm_head_dim as usize
-            || state_width != page.header.ssm_state_size as usize
+        if heads != view.header.ssm_n_heads as usize
+            || head_width != view.header.ssm_head_dim as usize
+            || state_width != view.header.ssm_state_size as usize
         {
             return Err(MongrelKvError::UnsupportedArchitecture(format!(
                 "CHSP SSM state [{}, {}, {}] != model [{heads}, {head_width}, {state_width}]",
-                page.header.ssm_n_heads, page.header.ssm_head_dim, page.header.ssm_state_size
+                view.header.ssm_n_heads, view.header.ssm_head_dim, view.header.ssm_state_size
             )));
         }
 
-        let conv_bytes = stage_conv_window_bytes(
-            &mamba.conv_state,
-            &store.component_specs[comp_cursor],
-            conv_rows,
-            conv_dim,
-        )?;
-        let ssm_bytes = encode_dense_f32(&mamba.ssm_state, DType::F32)?;
         let expected_ssm_bytes = store.component_specs[comp_cursor + 1]
             .bytes()
             .map_err(MongrelKvError::Validation)?;
-        if ssm_bytes.len() != expected_ssm_bytes {
-            return Err(MongrelKvError::Validation(
-                "CHSP SSM state byte length mismatch".into(),
-            ));
-        }
         let tape_bytes = vec![
             0u8;
             store.component_specs[comp_cursor + 2]
                 .bytes()
                 .map_err(MongrelKvError::Validation)?
         ];
-        recurrent_writes.push(StagedRecurrentWrite {
+        work_bytes = work_bytes.saturating_add(mamba.conv_bytes.len() + mamba.ssm_bytes.len());
+        jobs.push(StageJob::RecurrentConv {
             component_index: comp_cursor,
-            bytes: conv_bytes,
+            wire_f32: mamba.conv_bytes,
+            spec: store.component_specs[comp_cursor].clone(),
+            expected_history_rows: conv_rows,
+            channels: conv_dim,
         });
-        recurrent_writes.push(StagedRecurrentWrite {
+        jobs.push(StageJob::RecurrentState {
             component_index: comp_cursor + 1,
-            bytes: ssm_bytes,
+            wire_bytes: mamba.ssm_bytes,
+            n_elements: view.ssm_elements,
+            quant: view.recurrent_quant,
+            expected_bytes: expected_ssm_bytes,
+            label: "CHSP SSM state",
         });
-        recurrent_writes.push(StagedRecurrentWrite {
+        fixed_recurrent_writes.push(StagedRecurrentWrite {
             component_index: comp_cursor + 2,
             bytes: tape_bytes,
         });
         comp_cursor += 3;
     }
 
-    if mamba_idx != page.mamba_layers.len() {
+    if mamba_idx != view.mamba_layers.len() {
         return Err(MongrelKvError::UnsupportedArchitecture(format!(
             "CHSP has {} Mamba-2 layers but model only matched {mamba_idx}",
-            page.mamba_layers.len()
+            view.mamba_layers.len()
         )));
     }
 
-    Ok(StagedHydrationPlan {
+    Ok(PreparedHydration {
         format: PageFormat::Chsp,
         new_position: n_pos,
         hydrated_tokens: n_pos,
         hydrated_layers,
         domain_row_counts,
         skipped_swa_domains: Vec::new(),
-        plane_writes,
         needs_recurrent_bank: !store.component_specs.is_empty(),
-        recurrent_writes,
         prefix_tokens: None,
+        fixed_recurrent_writes,
+        jobs,
+        work_bytes,
     })
 }
 
@@ -2421,21 +5142,66 @@ impl StateStore {
             ));
         }
 
-        // Phase 1a: TOCTOU re-verification before decode or allocation.
-        payload.verify_pinned_integrity()?;
+        // Phase 1a: Fast synchronous CRC32 TOCTOU check before structural parsing or staging.
+        let actual_crc = crc32_ieee(&payload.page_bytes);
+        if actual_crc != payload.pinned_crc32 {
+            return Err(MongrelKvError::Security(format!(
+                "TOCTOU page CRC32 mismatch: actual 0x{actual_crc:08x} != pinned 0x{:08x}",
+                payload.pinned_crc32
+            )));
+        }
 
-        // Phase 1b: Full format decode, geometry check, RoPE rebase, and plane staging.
-        let plan = match payload.format()? {
-            PageFormat::Mkkv => {
-                stage_mkkv_hydration(self, base_state.position(), payload, contract)?
+        // Phase 1b: Zero-copy structural parse, contract/geometry enforcement, and parallel
+        // staging job preparation (main thread; zero heavy tensor allocation/dequant).
+        let prepared_res = match payload.format() {
+            Ok(PageFormat::Mkkv) => {
+                prepare_mkkv_hydration(self, base_state.position(), payload, contract)
             }
-            PageFormat::Mhsp => {
-                stage_mhsp_hydration(self, base_state.position(), payload, contract)?
+            Ok(PageFormat::Mhsp) => {
+                prepare_mhsp_hydration(self, base_state.position(), payload, contract)
             }
-            PageFormat::Chsp => {
-                stage_chsp_hydration(self, base_state.position(), payload, contract)?
+            Ok(PageFormat::Chsp) => {
+                prepare_chsp_hydration(self, base_state.position(), payload, contract)
+            }
+            Err(err) => Err(err),
+        };
+        let prepared = match prepared_res {
+            Ok(p) => p,
+            Err(err) => {
+                // Verify SHA-256 even when structural parsing fails so a CRC32-colliding tamper
+                // still surfaces as `MongrelKvError::Security` (matching `verify_pinned_integrity`).
+                let actual_sha = sha256_hex(&payload.page_bytes);
+                if !constant_time_eq(actual_sha.as_bytes(), payload.pinned_sha256.as_bytes()) {
+                    return Err(MongrelKvError::Security(
+                        "TOCTOU page SHA-256 mismatch against pinned verification digest".into(),
+                    ));
+                }
+                return Err(err);
             }
         };
+
+        // Phase 1c: Overlap pinned SHA-256 verification with parallel per-layer direct/fused
+        // staging, then enforce constant-time SHA-256 equality BEFORE unwrapping or mutating.
+        let (actual_sha, staged_res) = if prepared.work_bytes >= PARALLEL_WORK_THRESHOLD_BYTES
+            || payload.page_bytes.len() >= PARALLEL_WORK_THRESHOLD_BYTES
+        {
+            seismic_threads::pool::join(
+                || sha256_hex(&payload.page_bytes),
+                || execute_staging_jobs(&prepared.jobs, prepared.work_bytes),
+            )
+        } else {
+            (
+                sha256_hex(&payload.page_bytes),
+                execute_staging_jobs(&prepared.jobs, prepared.work_bytes),
+            )
+        };
+        if !constant_time_eq(actual_sha.as_bytes(), payload.pinned_sha256.as_bytes()) {
+            return Err(MongrelKvError::Security(
+                "TOCTOU page SHA-256 mismatch against pinned verification digest".into(),
+            ));
+        }
+        let (plane_writes, mut recurrent_writes) = staged_res?;
+        recurrent_writes.extend(prepared.fixed_recurrent_writes);
 
         // Phase 2a: Provision required slabs and recurrent bank capacity.
         let tails: Vec<Tail> = base_state
@@ -2448,22 +5214,22 @@ impl StateStore {
             .history_domains()
             .map(|dom| RowDemand {
                 domain: dom,
-                rows: self.page_demand(dom, tails[dom.0].end(), plan.domain_row_counts[dom.0]),
+                rows: self.page_demand(dom, tails[dom.0].end(), prepared.domain_row_counts[dom.0]),
             })
             .collect();
-        let bank_demand = usize::from(plan.needs_recurrent_bank);
+        let bank_demand = usize::from(prepared.needs_recurrent_bank);
         bindings.provision(&demands, bank_demand)?;
 
         // Phase 2b: Reserve private tentative claims and optional successor bank.
-        let claims = self.reserve_rows(&tails, &plan.domain_row_counts)?;
-        let mut following = if plan.needs_recurrent_bank {
+        let claims = self.reserve_rows(&tails, &prepared.domain_row_counts)?;
+        let mut following = if prepared.needs_recurrent_bank {
             Some(self.successor_bank()?)
         } else {
             None
         };
 
         // Phase 2c: Upload staged history planes into reserved private slab runs.
-        for write in &plan.plane_writes {
+        for write in &plane_writes {
             let ranges = claims[write.domain.0].ranges();
             write_staged_plane(self, write, &ranges)?;
         }
@@ -2477,7 +5243,7 @@ impl StateStore {
                     "StateStore has no recurrent backing for hybrid page".into(),
                 )
             })?;
-            for write in &plan.recurrent_writes {
+            for write in &recurrent_writes {
                 let mut view = recurrent
                     .slabs()
                     .region_rows(write.component_index, bank_idx as u64, 1)
@@ -2499,23 +5265,23 @@ impl StateStore {
             .enumerate()
         {
             let dom_id = HistoryDomainId(dom_idx);
-            if plan.skipped_swa_domains.contains(&dom_id) {
+            if prepared.skipped_swa_domains.contains(&dom_id) {
                 // Sparse global-only MKKV: leave SWA Window domain strictly empty at
                 // `new_position` so continuation tokens never see phantom zero-key slots or
                 // recycled prior-tenant KV data (spec/MKKV-v2.md §7).
                 let empty = Claims::new(&self.domains[dom_idx].arena, Vec::new());
                 empty.set_live(true);
                 *history = DomainHistory {
-                    start: plan.new_position,
+                    start: prepared.new_position,
                     claims: empty,
                 };
             } else {
                 history.claims.append(dom_claims);
                 let total_rows = history.claims.rows();
                 if matches!(self.domains[dom_idx].kind, HistoryDomainKind::Window { .. })
-                    && total_rows < plan.new_position
+                    && total_rows < prepared.new_position
                 {
-                    history.start = plan.new_position - total_rows;
+                    history.start = prepared.new_position - total_rows;
                 }
             }
         }
@@ -2523,22 +5289,22 @@ impl StateStore {
             std::mem::swap(&mut base_state.snapshot.bank, bank);
         }
         base_state.snapshot.tape = 0;
-        base_state.snapshot.position = plan.new_position;
-        base_state.expected_end = base_state.expected_end.max(plan.new_position);
+        base_state.snapshot.position = prepared.new_position;
+        base_state.expected_end = base_state.expected_end.max(prepared.new_position);
         base_state.trim();
 
         Ok(HydratedSequence {
             state: base_state,
             report: HydrationReport {
-                format: plan.format,
+                format: prepared.format,
                 previous_position: payload.pos_offset as usize,
-                new_position: plan.new_position,
-                hydrated_tokens: plan.hydrated_tokens,
-                hydrated_layers: plan.hydrated_layers,
-                skipped_swa_domains: plan.skipped_swa_domains,
+                new_position: prepared.new_position,
+                hydrated_tokens: prepared.hydrated_tokens,
+                hydrated_layers: prepared.hydrated_layers,
+                skipped_swa_domains: prepared.skipped_swa_domains,
                 hydrated_recurrent_bank,
                 isolation_salt: payload.isolation_salt.clone(),
-                prefix_tokens: plan.prefix_tokens,
+                prefix_tokens: prepared.prefix_tokens,
             },
         })
     }
