@@ -2866,7 +2866,17 @@ mod tests {
         assert!(!source.contains("seismic_shared_u8"));
         assert!(!source.contains("SEISMIC_BUFFER_WORDS"));
         assert!(!source.contains("GL_KHR_cooperative_matrix"));
+        assert!(!source.contains("GL_EXT_shader_atomic_int64"));
         assert!(source.ends_with("\n// asset\n\nvoid main() {\n    SEISMIC_KERNEL();\n}\n"));
+        let shared_i64 = render(
+            Dialect::Vulkan(vulkan::VulkanFeatures {
+                shared_int64_atomics: true,
+                ..VULKAN_FEATURES
+            }),
+            "f32",
+        );
+        assert!(shared_i64.contains("#extension GL_EXT_shader_atomic_int64 : require\n"));
+        assert!(shared_i64.contains("#define SEISMIC_HAS_SHARED_INT64_ATOMICS 1\n"));
         let rows = render_with(
             Dialect::Vulkan(VULKAN_FEATURES),
             "q5k@rows16",

@@ -3063,21 +3063,10 @@ impl Inner {
             vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default().shader_maximal_reconvergence(true);
         let mut f11 =
             vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
-        let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
-            .buffer_device_address(true)
-            .shader_int8(true)
-            // Enabled wherever queried so probes opened with unrun `Probed`
-            // can validly test `OpCapability Float16`; `FormationTarget.float16`
-            // still decides whether formed kernels emit any fp16 operations.
-            .shader_float16(info.queried_float16())
-            .storage_buffer8_bit_access(true)
-            .scalar_block_layout(true)
-            .timeline_semaphore(true)
-            .vulkan_memory_model(true)
-            .vulkan_memory_model_device_scope(true)
-            .shader_subgroup_extended_types(true)
-            .shader_buffer_int64_atomics(true)
-            .shader_shared_int64_atomics(target.shared_int64_atomics);
+        let mut f12 = device_info::vulkan_1_2_features(
+            info.queried_float16(),
+            target.shared_int64_atomics,
+        );
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .synchronization2(true)
             .maintenance4(true)
