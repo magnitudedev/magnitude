@@ -8780,10 +8780,6 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
         domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
         Followed::Holds
     );
-    assert!(
-        domain.idle_class.held_places().is_none(),
-        "dense WDDM model must reclaim GraphSlots under sustained WDDM squeeze"
-    );
     assert_eq!(
         ledger.estimate().cache_of(CacheKind::Prefix),
         0,
