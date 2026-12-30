@@ -99,7 +99,7 @@ pub fn sigma_prior(method: DraftMethod, depth: usize) -> f64 {
     assert!(depth >= 1, "invariant violated: proposal depth is 1-indexed");
     let (base, decay): (f64, f64) = match method {
         DraftMethod::Mtp => (0.72, 0.85),
-        DraftMethod::Block => (0.68, 0.85),
+        DraftMethod::Block => (0.78, 0.90),
     };
     base * decay.powi((depth - 1) as i32)
 }

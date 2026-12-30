@@ -10,7 +10,7 @@
 //! **The single contained assumption.** Before a load has observed its own
 //! routing, each layer's `E` experts are ranked hottest-first with
 //! scale-invariant Zipf-Mandelbrot weights `w_j = (j + β·E)^(−α)` (`j = 1..=E`)
-//! at [`LOCALITY_EXPONENT`] (`α = 1.10`) and [`LOCALITY_PLATEAU_SHARE`]
+//! at [`LOCALITY_EXPONENT`] (`α = 1.5`) and [`LOCALITY_PLATEAU_SHARE`]
 //! (`β = 0.10`). Load-balanced MoE routers avoid pure Zipf's rank-1
 //! singularity: a warm core of width `β·E` shares traffic relatively smoothly
 //! while the cold tail falls steeply, matching both low-residency discrete
@@ -39,7 +39,7 @@
 
 /// The locality exponent `α` of the generic Zipf-Mandelbrot miss model
 /// (`w_j = (j + β·E)^(−α)`). `0.0` recovers the uniform adversarial bound.
-pub const LOCALITY_EXPONENT: f64 = 1.10;
+pub const LOCALITY_EXPONENT: f64 = 1.5;
 
 /// Scale-invariant warm-core plateau share `β` of the generic Zipf-Mandelbrot
 /// miss model (`q = β·E`): models load-balanced MoE routers whose top ~10%
@@ -326,14 +326,14 @@ mod tests {
             assert!(zipf.misses(s) < uniform.misses(s), "at {slots}/512: zipf={} uniform={}", zipf.misses(s), uniform.misses(s));
             assert!(zipf.requests(s) <= uniform.requests(s) + 1e-12);
         }
-        // At 70% residency on E=512, k=10, Zipf-Mandelbrot gives ~12% misses (vs 30% uniform),
+        // At 70% residency on E=512, k=10, Zipf-Mandelbrot gives ~7.5% misses (vs 30% uniform),
         // preserving high-VRAM accuracy while avoiding pure Zipf's rank-1 singularity at low VRAM.
         let m70 = zipf.misses(0.70);
-        assert!(m70 > 0.08 && m70 < 0.16, "m(0.70) = {m70}");
-        // At 21% residency on E=256, k=8 (low-VRAM discrete GPU regime), miss rate sits in the
-        // realistic ~50% range instead of over-optimistic ~38% or pure Zipf's ~26%.
+        assert!(m70 > 0.03 && m70 < 0.10, "m(0.70) = {m70}");
+        // At 21% residency on E=256, k=8 (8 GB GPU regime), miss rate sits in the realistic
+        // 35%–45% range (measured 36%–47% on RTX 3070 8 GB) instead of pure Zipf's ~26%.
         let m21 = MissModel::of(256, 8).misses(0.21);
-        assert!(m21 > 0.47 && m21 < 0.55, "m(0.21) = {m21}");
+        assert!(m21 > 0.35 && m21 < 0.45, "m(0.21) = {m21}");
     }
 
     /// A single row routes `k`; independent rows at most `E`; multi-row
