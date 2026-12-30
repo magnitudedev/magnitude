@@ -2906,6 +2906,95 @@ impl ModelLoadPlan {
         })
     }
 
+    /// Expected uncached SSD lookup time per decode/verify launch of `rows`
+    /// rows when OS RAM cannot cache the unheld rows of streamed lookup tables
+    /// (`ModelPlacement::lookup_disk_bytes > 0`):
+    ///
+    /// - Each `Operator::NGramInput` sublayer backed by an unheld `StoredTable`
+    ///   (`TableFill::Stored`, opened with `CachePolicy::Uncached`) hashes
+    ///   `context * heads_per_order` rows per decode token and waits at its
+    ///   timeline gate for a batched `read_rows` SSD round trip.
+    /// - Each streamed device embedding table (`TableFill::Imported`) and
+    ///   streamed host table (`host_tables`) looks up 1 row per decode token.
+    ///
+    /// Each uncached random read transfers at least one `seismic_io::ALIGNMENT`
+    /// (4 KiB) SSD page; each table site with expected misses pays its SSD
+    /// latency (`missed.min(1.0) * read.latency_seconds()`) plus page-aligned
+    /// transfer time (`missed * page_bytes * read.seconds_per_byte()`).
+    pub fn lookup_disk_step_seconds(
+        &self,
+        definition: &ModelDefinition,
+        read: magnitude_cost_model::ReadLine,
+        rows: u64,
+    ) -> f64 {
+        if rows == 0 {
+            return 0.0;
+        }
+        let rows_f = rows as f64;
+        let page_min = seismic_io::ALIGNMENT;
+        let site_seconds = |missed: f64, row_bytes: u64| -> f64 {
+            if !missed.is_finite() || missed <= 0.0 {
+                return 0.0;
+            }
+            let page_bytes = row_bytes.max(page_min) as f64;
+            missed.min(1.0) * read.latency_seconds() + missed * page_bytes * read.seconds_per_byte()
+        };
+        let mut total = 0.0;
+        // 1. N-gram `StoredTable` (`TableFill::Stored`) sublayers.
+        for (_, sublayer) in definition.decoder.sublayers() {
+            let magnitude_family_contracts::Operator::NGramInput(ngram) = &sublayer.op else {
+                continue;
+            };
+            let Some(weight) = self.target.iter().find(|w| {
+                w.role.kind == WeightKind::NGramTable
+                    && w.descriptor.name == ngram.table.name
+                    && matches!(w.streamed(), Some(StreamedRows { fill: TableFill::Stored, .. }))
+            }) else {
+                continue;
+            };
+            let Some(streamed) = weight.streamed() else {
+                continue;
+            };
+            let table_rows = streamed.table_rows;
+            let held = weight.table_slots().min(table_rows);
+            if table_rows <= held || table_rows == 0 {
+                continue;
+            }
+            let unheld_share = (table_rows - held) as f64 / table_rows as f64;
+            let rows_per_token = ngram.hash.context.saturating_mul(ngram.hash.heads_per_order);
+            let missed = rows_f * rows_per_token as f64 * unheld_share;
+            let row_bytes = representation_bytes(weight.upload, &[1, weight.table_width()]).unwrap_or(0);
+            total += site_seconds(missed, row_bytes);
+        }
+        // 2. Streamed device embedding tables (`TableFill::Imported`).
+        for weight in &self.target {
+            let Some(StreamedRows { fill: TableFill::Imported(_), table_rows, landing_rows, .. }) =
+                weight.streamed()
+            else {
+                continue;
+            };
+            let held = weight.table_slots().saturating_sub(landing_rows).min(table_rows);
+            if table_rows <= held || table_rows == 0 {
+                continue;
+            }
+            let unheld_share = (table_rows - held) as f64 / table_rows as f64;
+            let row_bytes = representation_bytes(weight.source, &[1, weight.table_width()]).unwrap_or(0);
+            total += site_seconds(rows_f * unheld_share, row_bytes);
+        }
+        // 3. Streamed host embedding tables (`host_tables`).
+        for table in &self.host_tables {
+            let table_rows = table.shape[0];
+            let held = crate::streamed_table::cached_rows(table_rows);
+            if table_rows <= held || table_rows == 0 {
+                continue;
+            }
+            let unheld_share = (table_rows - held) as f64 / table_rows as f64;
+            let row_bytes = representation_bytes(table.source, &[1, table.columns()]).unwrap_or(0);
+            total += site_seconds(rows_f * unheld_share, row_bytes);
+        }
+        total
+    }
+
     /// Physical weight demand by component, with tied storage owned by its
     /// first component, exactly as the resident byte total.
     pub fn weight_demands(&self) -> Result<[ClaimDemand; 3], String> {
@@ -6725,6 +6814,42 @@ mod stored_table_tests {
             + seismic::record_table_bytes(table.record_table_entries().unwrap()).unwrap());
         assert_eq!(demand.checked_bytes().unwrap(), table.storage_bytes().unwrap()
             + seismic::record_table_bytes(table.record_table_entries().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn lookup_disk_step_seconds_prices_unheld_stored_and_imported_tables() {
+        let definition = crate::planning::fixtures::qwen4exp_fixture_definition();
+        let manifest = crate::planning::fixtures::stored_table_manifest(&definition);
+        let limits = crate::planning::fixtures::LIMITS;
+        let mut load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            Layout::Rows16,
+            crate::PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap();
+        let read = magnitude_cost_model::ReadLine::new(150e-6, 1.0 / 5e9).unwrap();
+
+        // Fixture n-gram table fits entirely in slots -> 0 uncached SSD lookup time.
+        assert_eq!(load.lookup_disk_step_seconds(&definition, read, 1), 0.0);
+
+        // Simulate a large unheld n-gram `StoredTable` (10x more rows than held slots -> 90% unheld).
+        let ngram_weight = load
+            .target
+            .iter_mut()
+            .find(|w| w.role.kind == WeightKind::NGramTable)
+            .expect("ngram fixture has NGramTable");
+        let held = ngram_weight.table_slots();
+        if let Holding::Streamed(streamed) = &mut ngram_weight.holding {
+            streamed.table_rows = held * 10;
+        }
+        let one_row = load.lookup_disk_step_seconds(&definition, read, 1);
+        let four_rows = load.lookup_disk_step_seconds(&definition, read, 4);
+        assert!(one_row > read.latency_seconds(), "unheld StoredTable must pay SSD latency + page transfer: {one_row}");
+        assert!(four_rows > one_row, "multi-row verify ({four_rows}) must transfer more uncached pages than 1-row ({one_row})");
+        assert_eq!(load.lookup_disk_step_seconds(&definition, read, 0), 0.0);
     }
 
     fn ngram_role() -> WeightRole {

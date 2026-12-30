@@ -7,7 +7,9 @@
 //! measured kernel costs).
 
 use super::demand::{DecodeDemand, DraftDemand};
-use super::estimate::{estimate_decode_speculative, performance_depths, PerformanceEstimate};
+use super::estimate::{
+    estimate_decode_speculative_with_target_io, performance_depths, PerformanceEstimate,
+};
 use magnitude_cost_model::{Census, DraftCensus, LaunchPrices, TargetCensus};
 use seismic::measure::pricing::Pricing;
 use super::executor_costs::ExecutorCosts;
@@ -773,6 +775,22 @@ impl PreparedExecutionAssessment {
             Ok(sized) => Ok(Some(sized)),
             Err(_) => Ok(None),
         }
+    }
+
+    /// Expected uncached SSD lookup time per decode/verify launch of `rows`
+    /// rows when `lookup_disk_bytes > 0` (streamed lookup tables such as
+    /// Qwen4's n-gram `StoredTable` or host/device embedding tables that do not
+    /// fit in OS RAM cache). Returns `0.0` when `lookup_disk_bytes == 0`.
+    pub fn lookup_disk_step_seconds(
+        &self,
+        lookup_disk_bytes: u64,
+        read: magnitude_cost_model::ReadLine,
+        rows: u64,
+    ) -> f64 {
+        if lookup_disk_bytes == 0 || rows == 0 {
+            return 0.0;
+        }
+        self.draft().load().lookup_disk_step_seconds(&self.definition, read, rows)
     }
 
     /// Projected per-layer `(vram, host)` holdings ([`HeldSlots`]) at live
@@ -3142,6 +3160,18 @@ pub fn estimate_execution(
     costs: &ExecutorCosts,
     request: &AssessmentRequest,
 ) -> Result<Vec<PerformanceEstimate>, AssessmentError> {
+    estimate_execution_with_lookup(prepared, costs, request, 0, None)
+}
+
+/// [`estimate_execution`], additionally pricing uncached SSD lookup-table
+/// reads along `read` whenever `lookup_disk_bytes > 0`.
+pub fn estimate_execution_with_lookup(
+    prepared: &PreparedExecutionAssessment,
+    costs: &ExecutorCosts,
+    request: &AssessmentRequest,
+    lookup_disk_bytes: u64,
+    read: Option<magnitude_cost_model::ReadLine>,
+) -> Result<Vec<PerformanceEstimate>, AssessmentError> {
     let census = match prepared.target_census() {
         TargetCensus::Resident(census) => census,
         TargetCensus::Banked { resident, .. } => resident,
@@ -3152,12 +3182,16 @@ pub fn estimate_execution(
         censuses.extend(draft.censuses());
     }
     let figures = costs.figures(&censuses);
-    estimate_decode_speculative(
+    estimate_decode_speculative_with_target_io(
         census,
         draft,
         &Pricing { figures: &figures, lookahead: lookahead(prepared.draft()) },
         u64::from(request.sequences),
         &performance_depths(request.context_limit, &request.performance_depths),
+        |rows| match read {
+            Some(read) => prepared.lookup_disk_step_seconds(lookup_disk_bytes, read, rows),
+            None => 0.0,
+        },
     )
 }
 

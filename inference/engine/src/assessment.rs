@@ -36,7 +36,7 @@ use magnitude_chat::{
 };
 use magnitude_executor::{
     assessment::{
-        assess_execution_fit_with_priced_bank, estimate_execution, lookahead, performance_depths,
+        assess_execution_fit_with_priced_bank, estimate_execution_with_lookup, lookahead, performance_depths,
         pool, streamed_layers, stage_timer, AssessmentError, PricedBankContext,
         SizingScope, StructuralCharge, AssessmentRequest,
         ExecutionAssessment, ExecutionFit, ExecutionShortfall,
@@ -1273,6 +1273,7 @@ fn finish_tiers(
                     execution,
                     bank,
                     &request,
+                    fit.placement.lookup_disk_bytes,
                     |depth| {
                         let Some(held) = fit.performance_held_slots_at_depth(
                             execution,
@@ -1295,7 +1296,12 @@ fn finish_tiers(
                 }
             }
             None => ModelResidency::Resident {
-                performance: resident_performance(&setup.measurements, execution, &request)?,
+                performance: resident_performance(
+                    &setup.measurements,
+                    execution,
+                    &request,
+                    fit.placement.lookup_disk_bytes,
+                )?,
             },
         })
     };
@@ -1375,6 +1381,7 @@ fn price_pooled_streamed_mesh_performance(
     execution: &PreparedExecutionAssessment,
     pooled_bank: &ExpertBankPlan,
     request: &AssessmentRequest,
+    lookup_disk_bytes: u64,
     pooled_slots: u64,
     floor: u64,
     host_slots: u64,
@@ -1387,6 +1394,7 @@ fn price_pooled_streamed_mesh_performance(
         execution,
         pooled_bank,
         request,
+        lookup_disk_bytes,
         |_depth| Ok(Some([held_steady.clone(), held_floor.clone()])),
         priced_bank,
     )
@@ -2058,6 +2066,7 @@ fn upgrade_streamed_fit_to_mesh(
                 execution,
                 &pooled_bank,
                 request,
+                fit.placement.lookup_disk_bytes,
                 pooled_slots,
                 floor,
                 host_slots,
@@ -2332,7 +2341,7 @@ fn assess_mesh_pooled_fit(
             release: structure.release,
             sequences,
         };
-        let mut perf = resident_performance(measurements, execution, &request).ok()?;
+        let mut perf = resident_performance(measurements, execution, &request, 0).ok()?;
         if placement.break_even.multi_gpu_decode_seconds > 0.0
             && placement.break_even.single_gpu_decode_seconds > 0.0
         {
@@ -2497,6 +2506,7 @@ fn build_pooled_streamed_mesh_fit(
         execution,
         &pooled_bank,
         &request,
+        lookup_disk_bytes,
         pooled_slots,
         floor,
         host_slots,
@@ -2648,19 +2658,33 @@ fn served_tier<F, S, E>(
     Ok(Ok(fit))
 }
 
-/// A resident fit's decode speed from the setup's measurements.
+/// A resident fit's decode speed from the setup's measurements, including
+/// uncached SSD lookup-table reads when `lookup_disk_bytes > 0` and the
+/// volume's `ReadLine` is stored.
 fn resident_performance(
     measurements: &Measurements,
     preparation: &PreparedExecutionAssessment,
     request: &AssessmentRequest,
+    lookup_disk_bytes: u64,
 ) -> Result<Performance, AssessmentError> {
     Ok(match measurements {
         Measurements::Pending(_) => Performance::Pending,
         Measurements::Unavailable { reason } => Performance::Unavailable {
             reason: reason.clone(),
         },
-        Measurements::Measured { costs, .. } => {
-            Performance::Estimated(estimate_execution(preparation, costs, request)?)
+        Measurements::Measured { costs, streamed, .. } => {
+            let read = if lookup_disk_bytes > 0 {
+                streamed.measured().map(|figures| figures.read)
+            } else {
+                None
+            };
+            Performance::Estimated(estimate_execution_with_lookup(
+                preparation,
+                costs,
+                request,
+                lookup_disk_bytes,
+                read,
+            )?)
         }
     })
 }
@@ -2670,12 +2694,14 @@ fn resident_performance(
 /// per-holding `StreamedPeriod`s, and the `held`-independent compute step time
 /// across all holdings, and evaluating independent depths concurrently on the
 /// assessment pool.
+#[allow(clippy::too_many_arguments)]
 fn streamed_estimates<const N: usize>(
     costs: &ExecutorCosts,
     figures: &StreamedFigures,
     preparation: &PreparedExecutionAssessment,
     bank: &ExpertBankPlan,
     request: &AssessmentRequest,
+    lookup_disk_bytes: u64,
     mut holdings_for_depth: impl FnMut(u32) -> Result<Option<[magnitude_cost_model::HeldSlots; N]>, AssessmentError>,
     priced_bank: Option<&PricedBankContext>,
 ) -> Result<[Performance; N], AssessmentError> {
@@ -2742,7 +2768,7 @@ fn streamed_estimates<const N: usize>(
                 if let Some(prev) = indices[..i].iter().position(|&idx| idx == indices[i]) {
                     tps[i] = tps[prev];
                 } else {
-                    tps[i] = magnitude_cost_model::SpeculativePrice::streamed(
+                    tps[i] = magnitude_cost_model::SpeculativePrice::streamed_with_target_io(
                         target,
                         draft,
                         &pricing,
@@ -2751,6 +2777,7 @@ fn streamed_estimates<const N: usize>(
                         &unique_holdings[indices[i]],
                         seq_u64,
                         depth,
+                        |rows| preparation.lookup_disk_step_seconds(lookup_disk_bytes, read, rows),
                     )?
                     .tokens_per_second;
                 }
@@ -2767,6 +2794,7 @@ fn streamed_estimates<const N: usize>(
             .iter()
             .map(|held| layers.prepare(None, held, seq_f64))
             .collect();
+        let lookup_io = preparation.lookup_disk_step_seconds(lookup_disk_bytes, read, seq_u64);
         pool::par_for_results(&depth_holdings, |&(depth, indices)| {
             let compute = target.each(|census| {
                 magnitude_cost_model::step_seconds(census, &pricing, seq_u64, depth)
@@ -2776,7 +2804,7 @@ fn streamed_estimates<const N: usize>(
                 if let Some(prev) = indices[..i].iter().position(|&idx| idx == indices[i]) {
                     tps[i] = tps[prev];
                 } else {
-                    tps[i] = 1. / periods[indices[i]].step_seconds(read, compute).total_seconds;
+                    tps[i] = 1. / (periods[indices[i]].step_seconds(read, compute).total_seconds + lookup_io);
                 }
             }
             Ok::<_, seismic::measure::pricing::PriceError>(std::array::from_fn::<_, N, _>(|i| {
@@ -2801,11 +2829,13 @@ fn streamed_estimates<const N: usize>(
 /// sharing `streamed_layers`, `costs.figures`, and the `held`-independent
 /// compute step time across both evaluations, and evaluating independent
 /// depths concurrently on the assessment pool.
+#[allow(clippy::too_many_arguments)]
 fn streamed_performance_pair(
     measurements: &Measurements,
     preparation: &PreparedExecutionAssessment,
     bank: &ExpertBankPlan,
     request: &AssessmentRequest,
+    lookup_disk_bytes: u64,
     holdings_for_depth: impl FnMut(u32) -> Result<Option<[magnitude_cost_model::HeldSlots; 2]>, AssessmentError>,
     priced_bank: Option<&PricedBankContext>,
 ) -> Result<(Performance, Performance), AssessmentError> {
@@ -2828,6 +2858,7 @@ fn streamed_performance_pair(
                     preparation,
                     bank,
                     request,
+                    lookup_disk_bytes,
                     holdings_for_depth,
                     priced_bank,
                 )?;
@@ -2855,7 +2886,7 @@ pub fn streamed_estimate(
     held: magnitude_cost_model::HeldSlots,
 ) -> Result<Performance, ModelAssessmentError> {
     let [performance] =
-        streamed_estimates(costs, figures, preparation, bank, request, |_| Ok(Some([held.clone()])), None)
+        streamed_estimates(costs, figures, preparation, bank, request, 0, |_| Ok(Some([held.clone()])), None)
             .map_err(ModelAssessmentError::Assessment)?;
     Ok(performance)
 }
@@ -6808,6 +6839,7 @@ mod tests {
             &prepared,
             &pooled_bank,
             &request,
+            fit.placement.lookup_disk_bytes,
             |_depth| Ok(Some([held_steady.clone(), held_floor.clone()])),
             None,
         )
@@ -6884,6 +6916,7 @@ mod tests {
             &prepared,
             upgraded_bank,
             &request,
+            upgraded_fit.placement.lookup_disk_bytes,
             |_depth| Ok(Some([up_held_steady.clone(), up_held_floor.clone()])),
             None,
         )
