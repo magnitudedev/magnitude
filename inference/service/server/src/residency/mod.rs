@@ -2559,6 +2559,7 @@ mod tests {
                         intrinsic_quality_id: None,
                     },
                 },
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             profile: magnitude_service_contracts::models::ServingProfile {
                 context_length: 8_192,

@@ -781,6 +781,14 @@ impl ModelAssessor {
         self.model_domains.model_context_choice(model_id)
     }
 
+    /// The vision choice configured for `model_id` (`Auto` when none is set).
+    pub fn model_vision_choice(
+        &self,
+        model_id: &magnitude_service_contracts::models::ModelId,
+    ) -> magnitude_service_contracts::models::VisionChoice {
+        self.model_domains.model_vision_choice(model_id)
+    }
+
     pub fn configuration_for(
         &self,
         subject: &magnitude_service_contracts::models::ModelAssessmentSubject,
@@ -1000,6 +1008,7 @@ impl ModelAssessor {
                 result: Ok(cached),
             });
         }
+        let bundle_for_fallback = configuration.bundle.clone();
         let prepared = match Box::pin(self.prepare_bundle_cached_with_admission(
             &environment,
             configuration.bundle,
@@ -1015,15 +1024,60 @@ impl ModelAssessor {
                 });
             }
         };
-        let assessed = Box::pin(assess_prepared(
+        let mut assessed = Box::pin(assess_prepared(
             &self.preparation_scheduler,
             admission,
             prepared,
             &bundle_key,
-            profile,
-            environment,
+            profile.clone(),
+            Arc::clone(&environment),
         ))
         .await?;
+        if let ModelAssessment::DoesNotFit {
+            projector: ProjectorVerdict::Bound,
+            ref mut fits_without_vision,
+            ..
+        } = assessed.profile
+            && bundle_for_fallback.vision_enabled()
+            && bundle_for_fallback.target_package().has_projector()
+        {
+            let no_vision = bundle_for_fallback
+                .with_vision(magnitude_service_contracts::models::VisionChoice::Disabled);
+            if let Ok(no_vision_prepared) = Box::pin(self.prepare_bundle_cached_with_admission(
+                &environment,
+                no_vision,
+                admission,
+            ))
+            .await
+            {
+                let tiers_override = tiers_for_choice(&no_vision_prepared, profile.context_choice)?;
+                let depths = profile.performance_context_tokens.clone();
+                let engine_environment = Arc::clone(&environment);
+                let fits = run_with_preparation_permit(
+                    &self.preparation_scheduler.0,
+                    admission.priority(),
+                    move || {
+                        let outcome = finish_model_assessment_at_tiers(
+                            &no_vision_prepared,
+                            &engine_environment.setup,
+                            tiers_override.as_deref(),
+                            &depths,
+                            PROFILE_SEQUENCES,
+                        )?;
+                        Ok::<_, ModelAssessmentError>(matches!(
+                            outcome,
+                            EngineAssessment::Assessed {
+                                execution: ModelExecution::Fits { .. },
+                                ..
+                            }
+                        ))
+                    },
+                )
+                .await
+                .unwrap_or(false);
+                *fits_without_vision = fits;
+            }
+        }
         let assessed = Box::pin(self.write_cached_assessment(evidence, assessed)).await;
         Ok(AssessmentOutcome {
             key,
@@ -1054,16 +1108,24 @@ impl ModelAssessor {
     /// installed files for everything else.
     async fn resolve(
         &self,
-        bundle_key: &ServableModelBundleKey,
+        _bundle_key: &ServableModelBundleKey,
         bundle: ServableModelBundle,
     ) -> Result<ResolvedServableModelBundle, InventoryError> {
+        let vision = bundle.vision();
         let release_catalog = Arc::clone(&self.release_catalog);
-        let release_key = bundle_key.clone();
+        let release_key = servable_model_bundle_key_for_bundle(
+            &bundle
+                .clone()
+                .with_vision(magnitude_service_contracts::models::VisionChoice::Auto),
+        );
         let release =
             magnitude_service_utils::blocking::run(move || release_catalog.resolve_bundle(&release_key))
                 .await?;
         match release {
-            Some(resolved) => Ok(resolved),
+            Some(mut resolved) => {
+                resolved.bundle = resolved.bundle.with_vision(vision);
+                Ok(resolved)
+            }
             None => self.models.resolve_bundle(bundle_input(bundle)).await,
         }
     }
@@ -1108,7 +1170,10 @@ fn engine_release_material(
     let method = bundle_method(bundle, headers.draft().is_some())?;
     Ok(ModelPackagePaths {
         target_shards: headers.target_shards().to_vec(),
-        projector: headers.projector().map(PathBuf::from),
+        projector: bundle
+            .vision_enabled()
+            .then(|| headers.projector().map(PathBuf::from))
+            .flatten(),
         draft: headers.draft().map(PathBuf::from),
         method,
     })
@@ -1154,19 +1219,23 @@ pub(crate) fn engine_material(
             "model has no runnable weights".to_owned(),
         ));
     }
-    let projectors = components
-        .iter()
-        .filter(|component| component.role == ComponentRole::Projector)
-        .map(|component| component.path.clone())
-        .collect::<Vec<PathBuf>>();
-    let projector = match projectors.as_slice() {
-        [] => None,
-        [projector] => Some(projector.clone()),
-        _ => {
-            return Err(InventoryError::InvalidRequest(
-                "model resolves more than one projector".to_owned(),
-            ));
+    let projector = if resolved.bundle.vision_enabled() {
+        let projectors = components
+            .iter()
+            .filter(|component| component.role == ComponentRole::Projector)
+            .map(|component| component.path.clone())
+            .collect::<Vec<PathBuf>>();
+        match projectors.as_slice() {
+            [] => None,
+            [projector] => Some(projector.clone()),
+            _ => {
+                return Err(InventoryError::InvalidRequest(
+                    "model resolves more than one projector".to_owned(),
+                ));
+            }
         }
+    } else {
+        None
     };
     Ok(ModelPackagePaths {
         target_shards,
@@ -1449,6 +1518,7 @@ pub(crate) fn model_assessment_with_tight_fit(
             projector,
             drafter,
             tight_fit_context,
+            fits_without_vision: false,
         },
     };
     Ok(CachedModelAssessment {
@@ -1831,13 +1901,15 @@ fn assessment_id(
 
 fn bundle_input(bundle: ServableModelBundle) -> ModelBundleInput {
     match bundle {
-        ServableModelBundle::Standalone { package } => ModelBundleInput::Standalone {
+        ServableModelBundle::Standalone { package, vision } => ModelBundleInput::Standalone {
             package: ModelPackageOperand::SourceBacked { package },
+            vision,
         },
         ServableModelBundle::SpeculativeDecoding {
             target,
             draft_source,
             method,
+            vision,
         } => ModelBundleInput::SpeculativeDecoding {
             target: ModelPackageOperand::SourceBacked { package: target },
             draft_source: match draft_source {
@@ -1849,6 +1921,7 @@ fn bundle_input(bundle: ServableModelBundle) -> ModelBundleInput {
                 }
             },
             method,
+            vision,
         },
     }
 }
@@ -2058,6 +2131,7 @@ mod tests {
                     SpeculativeDraftSource::Embedded
                 },
                 method,
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             resolved_model("target.gguf"),
             draft.then(|| resolved_model("draft.gguf")),
@@ -2083,6 +2157,7 @@ mod tests {
         let standalone = engine_material(&ResolvedServableModelBundle::new(
             ServableModelBundle::Standalone {
                 package: package("target"),
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             resolved_model("target.gguf"),
             None,
@@ -2106,6 +2181,45 @@ mod tests {
                 Err(InventoryError::InvalidRequest(_))
             ));
         }
+    }
+
+    #[test]
+    fn engine_material_drops_projector_when_vision_is_disabled() {
+        use magnitude_service_contracts::models::VisionChoice;
+        use magnitude_service_contracts::{ComponentRole, ResolvedComponent};
+
+        let mut target_resolved = resolved_model("target.gguf");
+        target_resolved.components.push(ResolvedComponent {
+            path: PathBuf::from("/models/mmproj.gguf"),
+            role: ComponentRole::Projector,
+            shard_index: None,
+            relationship: None,
+        });
+
+        let with_vision = engine_material(&ResolvedServableModelBundle::new(
+            ServableModelBundle::Standalone {
+                package: package("target"),
+                vision: VisionChoice::Auto,
+            },
+            target_resolved.clone(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            with_vision.projector,
+            Some(PathBuf::from("/models/mmproj.gguf"))
+        );
+
+        let without_vision = engine_material(&ResolvedServableModelBundle::new(
+            ServableModelBundle::Standalone {
+                package: package("target"),
+                vision: VisionChoice::Disabled,
+            },
+            target_resolved,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(without_vision.projector, None);
     }
 
     /// A streamed fit reaches the contract with its bank's shares of each routed layer's experts

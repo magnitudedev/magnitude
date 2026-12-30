@@ -33,6 +33,8 @@ export interface QuantView {
   readonly sizeBytes: number
   readonly downloadBytes: number
   readonly drafterBytes: number
+  /** Vision projector size in bytes when this quant pairs with a vision projector (> 0). */
+  readonly projectorBytes?: number
   readonly drafterWithheld?: boolean
   readonly drafterWithheldNote?: string | null
   readonly drafterTarget: DrafterTarget | null
@@ -47,6 +49,8 @@ export interface QuantView {
   readonly customContext?: number | null
   /** Highest context below 32K where a DoesNotFit-at-32K quant still fits. */
   readonly tightFitContext?: { readonly tokens: number; readonly speed: number | null } | null
+  /** True when a DoesNotFit VLM quant fits on this computer with vision disabled. */
+  readonly fitsWithoutVision?: boolean
   readonly quality: string | null
   readonly missingDiskBytes: number
   /** Active GPU count when the model spans multiple GPUs (`>= 2`). */

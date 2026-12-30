@@ -141,6 +141,7 @@ export const CustomModelsConfigSchema = Schema.Struct({
   drafters: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, DrafterSettingSchema), { default: () => ({}) }),
   contexts: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, ContextSettingSchema), { default: () => ({}) }),
   sampling: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, SamplingDefaultsSchema), { default: () => ({}) }),
+  vision: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, Schema.Boolean), { default: () => ({}) }),
 })
 export type CustomModelsConfig = Schema.Schema.Type<typeof CustomModelsConfigSchema>
 

@@ -20,7 +20,7 @@ use magnitude_service_contracts::models::{
     LocalModelsConfiguration, LocalModelsResponse, ModelAssessment, ModelCandidate,
     ModelCandidates, ModelDomainInvalidation, ModelId, ModelParameterization, ModelReleaseDate,
     ModelServingConfiguration, ProjectorVerdict, ServableModelBundle, ServingProfile,
-    SpeculativeDraftSource, SpeculativeMethod, UnsupportedReason,
+    SpeculativeDraftSource, SpeculativeMethod, UnsupportedReason, VisionChoice,
 };
 use magnitude_service_contracts::{
     HuggingFaceRepositoryRequest, InventoryError, ModelPreviewSource,
@@ -33,7 +33,7 @@ use magnitude_service_models::{
 };
 use sha2::{Digest, Sha256};
 
-use super::ManagedModelCandidates;
+use super::{FitChoice, ManagedModelCandidates};
 use crate::assessment::assessor::ModelAssessor;
 use crate::assessment::environment::AssessmentEnvironment;
 
@@ -1107,6 +1107,7 @@ async fn llama_test_catalog(
                     target,
                     draft_source: SpeculativeDraftSource::Separate { draft },
                     method: SpeculativeMethod::DFlash,
+                    vision: VisionChoice::Auto,
                 },
                 profile: ServingProfile {
                     context_length: 8192,
@@ -1199,6 +1200,7 @@ fn fixture_from(
                     draft: hugging_face_package(&models, OTHER_SHAPE, "dflash-narrow.gguf").await,
                 },
                 method: SpeculativeMethod::DFlash,
+                vision: VisionChoice::Auto,
             };
             catalog.models.insert(0, other);
         }
@@ -1861,6 +1863,7 @@ fn custom_model(model_id: ModelId, size_bytes: u64) -> LocalModel {
             context_length: 8192,
         },
         context_choice: ContextChoice::Auto,
+        vision_choice: VisionChoice::Auto,
         update_commit: None,
         state: LocalModelState::Unavailable {
             installation:
@@ -2413,6 +2416,7 @@ async fn the_exact_catalog_target_and_a_catalog_model_use_only_the_catalog_draft
         .drafters(DrafterCandidatesRequest::Model {
             model_id: fixture.catalog_id.clone(),
             other: None,
+            vision: None,
         })
         .await
         .expect("catalog drafter")
@@ -2608,6 +2612,7 @@ async fn an_added_models_download_carries_the_exact_packages_a_rescan_produces()
         target,
         draft_source: SpeculativeDraftSource::Separate { draft },
         method,
+        ..
     } = bundle
     else {
         panic!("a separate-drafter bundle");
@@ -2690,6 +2695,7 @@ fn enrichment_for_a_changed_target_keeps_the_models_last_answer_until_it_is_reco
         architecture: Some("llama"),
         base_models: &[],
         context_choice: ContextChoice::Auto,
+        vision_choice: VisionChoice::Auto,
     };
     let (package_a, package_b) = (package("package_a"), package("package_b"));
     assert_eq!(enrichment.enrich(&facts(&package_a)), result);
@@ -2770,6 +2776,7 @@ fn a_local_enrichment_answers_until_the_hub_reaching_one_and_never_replaces_it()
         architecture: Some("llama"),
         base_models: &[],
         context_choice: ContextChoice::Auto,
+        vision_choice: VisionChoice::Auto,
     };
     let env = magnitude_service_contracts::models::AssessmentEnvironmentId("env-1".to_owned());
     assert!(enrichment.record(key.clone(), 1, env.clone(), Local, local.clone()));
@@ -4265,6 +4272,7 @@ async fn a_model_sharing_a_header_with_another_never_takes_the_drafter_in_its_fo
         .drafters(DrafterCandidatesRequest::Model {
             model_id: second.model_id.clone(),
             other: None,
+            vision: None,
         })
         .await
         .expect("drafter candidates")
@@ -4282,7 +4290,7 @@ async fn a_model_sharing_a_header_with_another_never_takes_the_drafter_in_its_fo
         .bundle
     {
         ServableModelBundle::SpeculativeDecoding { target, .. }
-        | ServableModelBundle::Standalone { package: target } => target.id,
+        | ServableModelBundle::Standalone { package: target, .. } => target.id,
     };
     assert_ne!(
         served(&first.model_id),
@@ -4412,12 +4420,12 @@ async fn a_projector_appearing_beside_a_model_never_shows_its_drafter_as_none() 
             .bundle
         {
             ServableModelBundle::SpeculativeDecoding { target, .. }
-            | ServableModelBundle::Standalone { package: target } => target.id.0,
+            | ServableModelBundle::Standalone { package: target, .. } => target.id.0,
         };
         if fixture
             ._candidates
             .enrichment
-            .knows_key(&now.model_id, &target, ContextChoice::Auto)
+            .knows_key(&now.model_id, &target, FitChoice::default())
         {
             break;
         }
@@ -4547,6 +4555,7 @@ async fn qwen_catalog_model(models: &Arc<ManagedModelStore>) -> RecommendableMod
             draft: hugging_face_package(models, QWEN_DRAFT, QWEN_DRAFT_FILE).await,
         },
         method: SpeculativeMethod::DFlash,
+        vision: VisionChoice::Auto,
     };
     model
 }
@@ -4619,6 +4628,7 @@ async fn qwen_generation_catalog_model(
             draft: hugging_face_package(models, draft, draft_file).await,
         },
         method,
+        vision: VisionChoice::Auto,
     };
     model
 }
@@ -5299,6 +5309,7 @@ async fn a_catalog_model_with_built_in_heads_serves_them_while_its_catalog_draft
         .drafters(DrafterCandidatesRequest::Model {
             model_id: qwen_catalog_id(),
             other: None,
+            vision: None,
         })
         .await
         .expect("drafter candidates")
@@ -6674,7 +6685,12 @@ fn an_explore_drafter_fit_is_news_once_known_or_unreachable() {
     use magnitude_service_contracts::models::{AssessmentEnvironmentId, DrafterWithheldReason};
     use magnitude_service_models::CustomModelEnrichment;
     let knows = |enrichment: &super::CandidateEnrichment, model: &ModelId| {
-        CustomModelEnrichment::knows_explore_drafter_fit(enrichment, model, ContextChoice::Auto)
+        CustomModelEnrichment::knows_explore_drafter_fit(
+            enrichment,
+            model,
+            ContextChoice::Auto,
+            VisionChoice::Auto,
+        )
     };
     let enrichment = super::CandidateEnrichment::default();
     let model = qwen_catalog_id();
@@ -6684,46 +6700,53 @@ fn an_explore_drafter_fit_is_news_once_known_or_unreachable() {
     assert!(enrichment.record_explore_drafter_withheld(
         model.clone(),
         env_pending.clone(),
-        ContextChoice::Auto,
+        FitChoice::default(),
         None,
     ));
     assert!(knows(&enrichment, &model));
-    assert!(enrichment.has_explore_drafter_fit(&model, &env_pending, ContextChoice::Auto));
-    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured, ContextChoice::Auto));
+    assert!(enrichment.has_explore_drafter_fit(&model, &env_pending, FitChoice::default()));
+    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured, FitChoice::default()));
     assert!(!enrichment.record_explore_drafter_withheld(
         model.clone(),
         env_pending.clone(),
-        ContextChoice::Auto,
+        FitChoice::default(),
         None
     ));
     assert!(enrichment.record_explore_drafter_withheld(
         model.clone(),
         env_measured.clone(),
-        ContextChoice::Auto,
+        FitChoice::default(),
         Some(DrafterWithheldReason::DoesNotFit)
     ));
-    assert!(enrichment.has_explore_drafter_fit(&model, &env_measured, ContextChoice::Auto));
+    assert!(enrichment.has_explore_drafter_fit(&model, &env_measured, FitChoice::default()));
     assert!(CustomModelEnrichment::explore_drafter_withheld(
         &enrichment,
         &model,
         ContextChoice::Auto,
+        VisionChoice::Auto,
     ));
     assert_eq!(
         CustomModelEnrichment::explore_drafter_withheld_reason(
             &enrichment,
             &model,
             ContextChoice::Auto,
+            VisionChoice::Auto,
         ),
         Some(DrafterWithheldReason::DoesNotFit)
     );
     // Changing context choice invalidates the cached Explore fit until recomputed for that choice.
     let fixed = ContextChoice::Fixed { tokens: 65_536 };
+    let fixed_fit = FitChoice {
+        context: fixed,
+        vision: VisionChoice::Auto,
+    };
     assert!(!CustomModelEnrichment::knows_explore_drafter_fit(
         &enrichment,
         &model,
         fixed,
+        VisionChoice::Auto,
     ));
-    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured, fixed));
+    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured, fixed_fit));
 
     let unreachable = super::CandidateEnrichment::default();
     let other = qwen_catalog_id();
@@ -6874,6 +6897,7 @@ async fn explore_drafter_admission_keeps_fitting_drafter_after_environment_adopt
         .drafters(DrafterCandidatesRequest::Model {
             model_id: model_id.clone(),
             other: None,
+            vision: None,
         })
         .await
         .expect("drafter candidates")
@@ -7267,6 +7291,7 @@ async fn explicit_context_sheds_auto_drafter_consistently_body() {
         ._candidates
         .contexts(ContextCandidatesRequest::Model {
             model_id: model_id.clone(),
+            vision: None,
         })
         .await
         .expect("context candidates");
@@ -7374,6 +7399,7 @@ async fn explicit_context_sheds_auto_drafter_consistently_body() {
         .drafters(DrafterCandidatesRequest::Model {
             model_id: model_id.clone(),
             other: None,
+            vision: None,
         })
         .await
         .expect("drafters at 64K");
@@ -7462,6 +7488,7 @@ async fn explicit_context_sheds_auto_drafter_consistently_body() {
         ._candidates
         .contexts(ContextCandidatesRequest::Model {
             model_id: model_id.clone(),
+            vision: None,
         })
         .await
         .expect("pinned context candidates");
@@ -7779,6 +7806,7 @@ fn search_recommendation_early_exit_prunes_non_resident_and_probes_smallest_on_d
             projector: ProjectorVerdict::None,
             drafter: DrafterVerdict::None,
             tight_fit_context: None,
+            fits_without_vision: false,
         },
     };
 
@@ -8149,6 +8177,7 @@ async fn exact_catalog_target_discovers_local_sibling_drafter_and_explicit_other
         .drafters(DrafterCandidatesRequest::Model {
             model_id: fixture.catalog_id.clone(),
             other: Some(explicit_local.display().to_string()),
+            vision: None,
         })
         .await
         .expect("explicit local drafter on HF catalog model");
@@ -8266,6 +8295,7 @@ async fn hub_enrichment_failure_does_not_contaminate_local_fit_state() {
                 &hf_model.model_id,
                 &hf_target_id,
                 ContextChoice::Auto,
+                VisionChoice::Auto,
             ),
             "Reach::Hub enrichment failure must never call record_local_fit_failed"
         );

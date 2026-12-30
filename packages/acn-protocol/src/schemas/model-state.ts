@@ -1005,6 +1005,7 @@ export const LocalModelDoesNotFitAssessmentSchema = Schema.TaggedStruct("DoesNot
   deficitBytes: NonNegativeSafeInteger,
   limitingResource: NonEmptyString,
   tightFitContext: Schema.optionalWith(TightFitContextSchema, { as: "Option", exact: true }),
+  fitsWithoutVision: Schema.optionalWith(Schema.Boolean, { default: () => false }),
 }).pipe(Schema.filter((assessment) => assessment.totalRequiredBytes === assessment.memoryDomains
   .reduce((total, domain) => total + domain.requiredBytes, 0),
 { message: () => "non-fitting assessment memory total must match its domain evidence" }))
@@ -1273,6 +1274,13 @@ export const ContextChoiceSchema = Schema.Union(
 )
 export type ContextChoice = typeof ContextChoiceSchema.Type
 
+/** Whether a model's vision projector is served: automatic (use paired projector) or disabled. */
+export const VisionChoiceSchema = Schema.Union(
+  Schema.TaggedStruct("Auto", {}),
+  Schema.TaggedStruct("Disabled", {}),
+)
+export type VisionChoice = typeof VisionChoiceSchema.Type
+
 const finiteRange = (min: number, max: number) =>
   Schema.Number.pipe(Schema.finite(), Schema.between(min, max))
 const finitePositiveUpTo = (max: number) =>
@@ -1404,6 +1412,9 @@ export const LocalModelSchema = Schema.Struct({
   drafterWithheldReason: Schema.optional(DrafterWithheldReasonSchema),
   drafterChoice: DrafterChoiceSchema,
   contextChoice: Schema.optionalWith(ContextChoiceSchema, { default: () => ({ _tag: "Auto" as const }) }),
+  visionChoice: Schema.optionalWith(VisionChoiceSchema, { default: () => ({ _tag: "Auto" as const }) }),
+  projectorBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
+  projectorRejected: Schema.optionalWith(Schema.Boolean, { default: () => false }),
   recommendedDrafter: Schema.optionalWith(DrafterCandidateSchema, { as: "Option", exact: true }),
   missingProjectorBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
   acquisitionState: LocalModelAcquisitionStateSchema,
@@ -1644,7 +1655,10 @@ export type CandidateDrafter = typeof CandidateDrafterSchema.Type
 
 /** What a drafter list is for: an existing model, or a candidate's chosen files. */
 export const DrafterTargetSchema = Schema.Union(
-  Schema.TaggedStruct("Model", { modelId: ModelIdSchema }),
+  Schema.TaggedStruct("Model", {
+    modelId: ModelIdSchema,
+    vision: Schema.optional(VisionChoiceSchema),
+  }),
   Schema.TaggedStruct("Candidate", {
     source: CandidateSourceSchema,
     files: Schema.NonEmptyArray(NonEmptyString),

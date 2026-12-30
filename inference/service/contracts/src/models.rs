@@ -48,7 +48,8 @@ pub use schema::{
     SpeculativeMethod, StartModelDownloadRequest, StartModelDownloadResponse, StreamedBank,
     StreamingHostStatus, StreamingResize, StreamingTableStatus, StreamingTierStatus,
     TightFitContext,
-    UnrecognizedUnsupportedReason, UnsupportedLocalModel, WeightTypeCount,
+    UnrecognizedUnsupportedReason, UnsupportedLocalModel, VisionAttachment, VisionChoice,
+    WeightTypeCount,
 };
 
 /// The model contract types, in a module of their own for the lint their
@@ -557,6 +558,14 @@ mod schema {
         pub fn primary_weights(&self) -> Option<&ModelFile> {
             self.ordered_weights().into_iter().next()
         }
+
+        /// Whether the package carries a vision projector file.
+        #[must_use]
+        pub fn has_projector(&self) -> bool {
+            self.files
+                .iter()
+                .any(|file| file.role == ModelFileRole::Projector)
+        }
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -616,12 +625,16 @@ mod schema {
     pub enum ServableModelBundle {
         Standalone {
             package: ModelPackage,
+            #[serde(default, skip_serializing_if = "VisionChoice::is_auto")]
+            vision: VisionChoice,
         },
         #[serde(rename_all = "camelCase")]
         SpeculativeDecoding {
             target: ModelPackage,
             draft_source: SpeculativeDraftSource,
             method: SpeculativeMethod,
+            #[serde(default, skip_serializing_if = "VisionChoice::is_auto")]
+            vision: VisionChoice,
         },
     }
 
@@ -1196,6 +1209,35 @@ mod schema {
         pub context: ContextChoice,
     }
 
+    /// Whether a model's vision projector is served: automatic (use paired projector if present)
+    /// or disabled (never load or assess the projector).
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum VisionChoice {
+        #[default]
+        Auto,
+        Disabled,
+    }
+
+    impl VisionChoice {
+        pub fn is_auto(&self) -> bool {
+            matches!(self, Self::Auto)
+        }
+
+        pub fn is_disabled(&self) -> bool {
+            matches!(self, Self::Disabled)
+        }
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct VisionAttachment {
+        pub model_id: ModelId,
+        pub vision: VisionChoice,
+    }
+
     /// Per-model default sampling parameters applied by local inference APIs when a request omits them.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -1328,6 +1370,8 @@ mod schema {
         pub profile: ServingProfile,
         #[serde(default)]
         pub context_choice: ContextChoice,
+        #[serde(default)]
+        pub vision_choice: VisionChoice,
         pub state: LocalModelState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
@@ -1437,6 +1481,8 @@ mod schema {
         pub contexts: Vec<ContextAttachment>,
         #[serde(default)]
         pub sampling: Vec<SamplingAttachment>,
+        #[serde(default)]
+        pub vision: Vec<VisionAttachment>,
     }
 
     /// Files not yet added: a Hugging Face repository at a commit, or a local directory.
@@ -1610,6 +1656,9 @@ mod schema {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             #[cfg_attr(feature = "openapi", schema(nullable = false))]
             other: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            vision: Option<VisionChoice>,
         },
     }
 
@@ -1637,6 +1686,9 @@ mod schema {
         #[serde(rename_all = "camelCase")]
         Model {
             model_id: ModelId,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            vision: Option<VisionChoice>,
         },
     }
 
@@ -1725,12 +1777,18 @@ mod schema {
     #[serde(tag = "_tag", rename_all = "PascalCase")]
     pub enum ModelBundleInput {
         #[serde(rename_all = "camelCase")]
-        Standalone { package: ModelPackageOperand },
+        Standalone {
+            package: ModelPackageOperand,
+            #[serde(default, skip_serializing_if = "VisionChoice::is_auto")]
+            vision: VisionChoice,
+        },
         #[serde(rename_all = "camelCase")]
         SpeculativeDecoding {
             target: ModelPackageOperand,
             draft_source: SpeculativeDraftSourceInput,
             method: SpeculativeMethod,
+            #[serde(default, skip_serializing_if = "VisionChoice::is_auto")]
+            vision: VisionChoice,
         },
     }
 
@@ -1989,6 +2047,8 @@ mod schema {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             #[cfg_attr(feature = "openapi", schema(nullable = false))]
             tight_fit_context: Option<TightFitContext>,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            fits_without_vision: bool,
         },
         /// The engine cannot execute a custom model, with every reason it found. A catalog model is
         /// never unsupported: the pool drops a catalog target the engine cannot execute as a release
@@ -3022,10 +3082,55 @@ impl ServableModelBundle {
     /// The installed packages the bundle reads: its target, and a separate draft.
     pub fn package_ids(&self) -> Vec<ModelPackageId> {
         match self {
-            Self::Standalone { package } => vec![package.id.clone()],
+            Self::Standalone { package, .. } => vec![package.id.clone()],
             Self::SpeculativeDecoding { target, draft_source, .. } => match draft_source {
                 SpeculativeDraftSource::Embedded => vec![target.id.clone()],
                 SpeculativeDraftSource::Separate { draft } => vec![target.id.clone(), draft.id.clone()],
+            },
+        }
+    }
+
+    /// The bundle's target package.
+    pub fn target_package(&self) -> &ModelPackage {
+        match self {
+            Self::Standalone { package, .. } | Self::SpeculativeDecoding { target: package, .. } => {
+                package
+            }
+        }
+    }
+
+    /// Whether vision projector loading is allowed for this bundle.
+    pub fn vision(&self) -> VisionChoice {
+        match self {
+            Self::Standalone { vision, .. } | Self::SpeculativeDecoding { vision, .. } => *vision,
+        }
+    }
+
+    /// Whether this bundle serves its projector when the target carries one.
+    pub fn vision_enabled(&self) -> bool {
+        !self.vision().is_disabled()
+    }
+
+    /// This bundle with its vision choice replaced (normalized to `Auto` when the target has no
+    /// projector so text-only models never produce distinct bundle keys).
+    pub fn with_vision(self, choice: VisionChoice) -> Self {
+        let vision = if choice.is_disabled() && self.target_package().has_projector() {
+            VisionChoice::Disabled
+        } else {
+            VisionChoice::Auto
+        };
+        match self {
+            Self::Standalone { package, .. } => Self::Standalone { package, vision },
+            Self::SpeculativeDecoding {
+                target,
+                draft_source,
+                method,
+                ..
+            } => Self::SpeculativeDecoding {
+                target,
+                draft_source,
+                method,
+                vision,
             },
         }
     }

@@ -11,6 +11,7 @@ import {
   Models,
   SAMPLING_DEFAULT_KEYS,
   SamplingDefaultsSchema,
+  VisionChoiceSchema,
   type AutomaticModelLocationKind,
   type ContextCandidatesResponse,
   type ContextChoice,
@@ -21,6 +22,7 @@ import {
   type ModelLocationState,
   type SamplingDefaultKey,
   type SamplingDefaults,
+  type VisionChoice,
 } from "@magnitudedev/sdk"
 import {
   formatMemorySize,
@@ -173,6 +175,64 @@ export const renderSetContext = (result: SetContextResult): string =>
   result.context._tag === "Auto"
     ? `Context for ${result.modelId} set to automatic.\n`
     : `Context for ${result.modelId} set to ${formatContext(result.context.tokens)}.\n`
+
+export const SetVisionResultSchema = Schema.Struct({
+  modelId: ModelIdSchema,
+  vision: VisionChoiceSchema,
+  projectorDownloadStarted: Schema.Boolean,
+})
+export type SetVisionResult = typeof SetVisionResultSchema.Type
+
+export const parseVisionArgument = (input: string): Effect.Effect<VisionChoice, ModelCommandError> => {
+  switch (input.trim().toLowerCase()) {
+    case "on":
+    case "auto":
+    case "true":
+    case "enable":
+    case "enabled":
+      return Effect.succeed({ _tag: "Auto" as const })
+    case "off":
+    case "none":
+    case "false":
+    case "disable":
+    case "disabled":
+      return Effect.succeed({ _tag: "Disabled" as const })
+    default:
+      return Effect.fail(new ModelCommandError({
+        message: `Vision must be on or off, not ${input}.`,
+      }))
+  }
+}
+
+export const renderSetVision = (result: SetVisionResult): string =>
+  result.vision._tag === "Disabled"
+    ? `Vision disabled for ${result.modelId}.\n`
+    : ensureTrailingNewline([
+        `Vision enabled for ${result.modelId}.`,
+        ...(result.projectorDownloadStarted
+          ? [`Downloading its vision projector. Check progress: magnitude models status ${result.modelId}`]
+          : []),
+      ].join("\n"))
+
+export const setModelVision = (
+  modelInput: string,
+  stateInput: string,
+  options: JsonOption = {},
+) => commandEffect({
+  effect: Effect.gen(function* () {
+    const vision = yield* parseVisionArgument(stateInput)
+    return yield* withResolvedModelId(modelInput, (client, modelId) =>
+      client.models.setModelVision({ modelId, vision }).pipe(
+        Effect.map(({ vision: saved, projectorDownloadStarted }): SetVisionResult => ({
+          modelId,
+          vision: saved,
+          projectorDownloadStarted,
+        })),
+      ))
+  }),
+  render: renderSetVision,
+  json: asJson(options, jsonDocument(SetVisionResultSchema, (result: SetVisionResult) => result)),
+})
 
 export const manageModelContext = (
   modelInput: string,
