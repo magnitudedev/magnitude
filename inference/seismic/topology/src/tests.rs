@@ -13,7 +13,8 @@ use crate::fixtures::{
     CUDA_DEVICE_GRANULARITY, GB,
     GB10_CUDA_TOTAL, GB10_HOST, GB10_UUID, GB10_VULKAN_HEAP, LUNAR_LAKE_HEAP,
     LUNAR_LAKE_MAX_ALLOCATION, LUNAR_LAKE_UUID, LUNAR_LAKE_WINDOWS_DEDICATED,
-    LUNAR_LAKE_WINDOWS_HEAP, LUNAR_LAKE_WINDOWS_LUID, M4_PRO_REGISTRY, M4_PRO_WORKING_SET,
+    LUNAR_LAKE_WINDOWS_HEAP, LUNAR_LAKE_WINDOWS_HOST, LUNAR_LAKE_WINDOWS_LUID, M4_PRO_REGISTRY,
+    M4_PRO_WORKING_SET,
     RADEON_780M_WINDOWS_HEAPS, RADEON_780M_WINDOWS_UUID, RTX3090_CUDA_TOTAL, RTX3090_CUDA_USABLE,
     RTX3090_HOST, RTX3090_VULKAN_DRIVER, RTX3090_VULKAN_HEAP, RTX4070_HEAP, RTX4070_UUID,
     RTX_SPARK_N1X_WINDOWS_DEDICATED, RTX_SPARK_N1X_WINDOWS_UUID, RYZEN_7530U_WINDOWS_HEAPS, RYZEN_7530U_WINDOWS_UUID, RYZEN_IGPU_HEAPS, RYZEN_IGPU_UUID,
@@ -388,6 +389,10 @@ fn lunar_lake_on_windows_uses_shared_system_ram_beyond_128mb_dedicated() {
         Reported::new(LUNAR_LAKE_WINDOWS_DEDICATED, ReportedBy::DxgiDedicatedMemory)
     );
     let vulkan = topology.resolve(ExecutorSelector::Vulkan { uuid: gpu }).unwrap();
+    // LUNAR_LAKE_WINDOWS_HEAP (19.28 GB) exceeds WDDM's DXGI dedicated + shared
+    // (128 MiB + 16 GB); the unified HostBudget grant must cap at 128 MiB + 16 GB.
+    let expected_shared = LUNAR_LAKE_WINDOWS_HOST / 2;
+    assert!(LUNAR_LAKE_WINDOWS_HEAP > LUNAR_LAKE_WINDOWS_DEDICATED + expected_shared);
     for kind in Contract::ALL {
         assert_eq!(
             placement(&topology, vulkan, kind),
@@ -403,7 +408,7 @@ fn lunar_lake_on_windows_uses_shared_system_ram_beyond_128mb_dedicated() {
                 (
                     StoreKind::HostRam,
                     grant(
-                        LUNAR_LAKE_WINDOWS_HEAP - LUNAR_LAKE_WINDOWS_DEDICATED,
+                        expected_shared,
                         ReportedBy::VulkanHeapsBeyondDedicated,
                         GrantKind::HostBudget,
                     )
@@ -411,6 +416,81 @@ fn lunar_lake_on_windows_uses_shared_system_ram_beyond_128mb_dedicated() {
             ]
         );
     }
+}
+
+#[test]
+fn panther_lake_b390_57pct_shared_override_is_capped_to_wddm_half_ram_plus_dedicated() {
+    // Real Intel Arc B390 Win11 (32 GiB LPDDR5x, igvk64.dll 32.0.101.9033):
+    // Intel Core Ultra default 57% Shared GPU Memory Override reports
+    // SharedSystemMemory = 19,324,372,377 (57% of 33,902,407,680) and
+    // Vulkan heap[0] = 19,324,372,377, while WDDM hard-cliffs at
+    // 50% RAM + 128 MiB dedicated (~16.125 GiB).
+    const B390_HOST: u64 = 33_902_407_680;
+    const B390_DEDICATED: u64 = 128 << 20;
+    const B390_SHARED_57PCT: u64 = 19_324_372_377;
+    let mut reports = windows_host(B390_HOST, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(crate::reports::AdapterReport {
+        luid: LUNAR_LAKE_WINDOWS_LUID,
+        dedicated: B390_DEDICATED,
+        shared: B390_SHARED_57PCT,
+    });
+    reports.vulkan.push(vulkan(
+        uuid(LUNAR_LAKE_UUID),
+        "Intel(R) Arc(TM) B390 GPU",
+        "vulkan driver 5 version 101.9033.0",
+        true,
+        &[(B390_SHARED_57PCT, true)],
+        &[&["DL", "DL", "DL|HV|HC", "DL|HV|HC|C"]],
+        LUNAR_LAKE_MAX_ALLOCATION,
+        Some(LUNAR_LAKE_WINDOWS_LUID),
+    ));
+    let topo = topology(&reports);
+    assert_consistent(&topo);
+    let gpu = uuid(LUNAR_LAKE_UUID);
+    let arc = device_memory(&topo, gpu);
+    let exec = topo.resolve(ExecutorSelector::Vulkan { uuid: gpu }).unwrap();
+    let expected_shared = B390_HOST / 2;
+    assert_eq!(
+        placement(&topo, exec, Contract::DeviceOnly),
+        [
+            (
+                arc,
+                grant(B390_DEDICATED, ReportedBy::DxgiDedicatedMemory, GrantKind::HostBudget)
+            ),
+            (
+                StoreKind::HostRam,
+                grant(
+                    expected_shared,
+                    ReportedBy::VulkanHeapsBeyondDedicated,
+                    GrantKind::HostBudget,
+                )
+            ),
+        ]
+    );
+    let total_granted: u64 = topo
+        .grant_sources()
+        .filter(|(path, _, _)| path.executor() == exec.id())
+        .map(|(_, bytes, _)| bytes)
+        .sum();
+    assert_eq!(total_granted, B390_DEDICATED + expected_shared);
+}
+
+#[test]
+fn strix_halo_windows_preserves_full_bios_carveout_plus_shared_grant() {
+    let topo = topology(&strix_halo_windows());
+    assert_consistent(&topo);
+    let gpu = uuid(STRIX_HALO_WINDOWS_UUID);
+    let exec = topo.resolve(ExecutorSelector::Vulkan { uuid: gpu }).unwrap();
+    let expected_total: u64 = STRIX_HALO_WINDOWS_HEAPS.iter().sum();
+    let total_granted: u64 = topo
+        .grant_sources()
+        .filter(|(path, _, _)| path.executor() == exec.id())
+        .map(|(_, bytes, _)| bytes)
+        .sum();
+    assert_eq!(
+        total_granted, expected_total,
+        "Strix Halo Windows BIOS carve-out (96 GB + 16 GB = 112 GB) must preserve full 110.08 GB Vulkan heaps"
+    );
 }
 
 #[test]

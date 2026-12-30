@@ -7384,18 +7384,21 @@ mod tests {
         assert_eq!(r780_routes.device.route.id, 0);
         assert_eq!(r780_routes.device.capacity, seismic::fixtures::RADEON_780M_WINDOWS_HEAPS[0]);
 
-        // Windows Lunar Lake (128 MiB DXGI dedicated + 19.3 GiB unified heap)
-        // must see the full unified heap capacity, not 128 MiB.
+        // Windows Lunar Lake (128 MiB DXGI dedicated + 16 GB WDDM shared cap,
+        // below raw 19.28 GB heap) must see the DXGI-bounded unified capacity,
+        // not 128 MiB and not the over-reported raw Vulkan heap.
         let lnl = seismic::fixtures::recorded::lunar_lake_windows();
         let lnl_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
             seismic::fixtures::LUNAR_LAKE_UUID,
         ));
         let lnl_vk = seismic::fixtures::executor(&lnl, seismic::BackendName::Vulkan, &lnl_gpu);
         let (lnl_routes, _) = Route::all(&lnl, lnl_vk).unwrap();
-        assert_eq!(lnl_routes.device.capacity, seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP);
+        let expected_lnl_cap = seismic::fixtures::LUNAR_LAKE_WINDOWS_DEDICATED
+            + seismic::fixtures::LUNAR_LAKE_WINDOWS_HOST / 2;
+        assert_eq!(lnl_routes.device.capacity, expected_lnl_cap);
         assert_eq!(
             rotation_room(&lnl_routes.device),
-            seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP / ROTATION_SHARE
+            expected_lnl_cap / ROTATION_SHARE
         );
     }
 
