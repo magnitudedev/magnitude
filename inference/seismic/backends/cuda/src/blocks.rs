@@ -242,6 +242,11 @@ impl Range {
         driver::download(&self.blocks.context, self.pointer() + offset as u64, bytes)
     }
 
+    pub(crate) fn zero_bytes(&self, bytes: usize) -> Result<(), DriverError> {
+        self.assert_within(0, bytes, "zero_bytes");
+        driver::zero(&self.blocks.context, self.pointer(), bytes)
+    }
+
     fn assert_within(&self, offset: usize, length: usize, operation: &str) {
         assert_within(offset, length, self.bytes, &format!("Range::{operation}"));
     }
@@ -278,6 +283,11 @@ impl DeviceBlock {
     pub(crate) fn download_at(&self, offset: usize, bytes: &mut [u8]) -> Result<(), DriverError> {
         assert_within(offset, bytes.len(), self.bytes(), "DeviceBlock::download_at");
         driver::download(&self.backed.context, self.pointer() + offset as u64, bytes)
+    }
+
+    pub(crate) fn zero_bytes(&self, bytes: usize) -> Result<(), DriverError> {
+        assert_within(0, bytes, self.bytes(), "DeviceBlock::zero_bytes");
+        driver::zero(&self.backed.context, self.pointer(), bytes)
     }
 }
 

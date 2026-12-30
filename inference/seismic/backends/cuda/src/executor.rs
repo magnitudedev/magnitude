@@ -728,11 +728,13 @@ impl Device {
                 if self.allocations_in_process_footprint()
                     && crate::driver::can_alloc_managed(&self.context).map_err(submission_error)?
                 {
-                    crate::driver::ManagedBlock::new(&self.context, entry, bytes).map(Buffer::managed)
+                    crate::driver::ManagedBlock::new(&self.context, entry, bytes, fill)
+                        .map(Buffer::managed)
                 } else if self.allocations_in_process_footprint()
                     && crate::driver::can_create_host_node(&self.context).map_err(submission_error)?
                 {
-                    crate::driver::HostNodeBlock::new(&self.context, entry, bytes).map(Buffer::host_node)
+                    crate::driver::HostNodeBlock::new(&self.context, entry, bytes, fill)
+                        .map(Buffer::host_node)
                 } else {
                     crate::registered::RegisteredBlock::new(&self.context, entry, bytes).map(Buffer::registered)
                 }

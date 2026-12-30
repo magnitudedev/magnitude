@@ -39,13 +39,25 @@ pub struct ImportWorkspaceLease {
 
 /// An upload of `weight`'s source bytes on `device`, not yet written.
 ///
+/// On unified-memory CUDA (`BackendName::Cuda && !mirrors_upload_to_device()`),
+/// `Contract::DeviceOnly` (`cuMemAlloc`) has no host pointer, while
+/// `Contract::Upload` (`cuMemHostAlloc`) maps the same unified `HostRam` store
+/// directly for both host `O_DIRECT` reads and GPU-cached kernel reads,
+/// avoiding a heap bounce buffer plus synchronous `cuMemcpyHtoD` per weight.
+///
 /// # Safety
 /// The caller fills it
 /// ([`crate::programs::native_import::fill_staged_source`]) before binding
 /// it as a kernel source.
 pub(crate) unsafe fn import_upload(weight: &WeightPlan, charges: &seismic::Charges) -> Result<Tensor, AllocationError> {
-    unsafe { Tensor::uninitialized(charges, weight.upload, &source_extents(weight)?) }
-        .map_err(AllocationError::Tensor)
+    let device = charges.device();
+    let extents = source_extents(weight)?;
+    let tensor = if device.backend() == seismic::BackendName::Cuda && !device.mirrors_upload_to_device() {
+        unsafe { Tensor::upload_uninitialized(charges, weight.upload, &extents) }
+    } else {
+        unsafe { Tensor::uninitialized(charges, weight.upload, &extents) }
+    };
+    tensor.map_err(AllocationError::Tensor)
 }
 
 /// An upload of `weight`'s source bytes on `device`, filled from `stored`

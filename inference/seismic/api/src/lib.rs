@@ -2293,6 +2293,29 @@ impl Tensor {
             })
     }
 
+    /// Allocate an uninitialized tensor in upload storage (`Contract::Upload`).
+    ///
+    /// # Safety
+    /// The caller must initialize every byte before any host read or device
+    /// input use.
+    pub unsafe fn upload_uninitialized(
+        charges: &Charges,
+        element: Element,
+        extents: &[u64],
+    ) -> Result<Tensor, TensorError> {
+        // SAFETY: the caller upholds the initialization contract.
+        unsafe {
+            seismic_runtime::api::tensor::TensorInner::upload_uninitialized(
+                charges.inner(),
+                element.id(),
+                extents,
+            )
+        }
+        .map(|inner| Tensor {
+            inner: Arc::new(inner),
+        })
+    }
+
     /// Write `bytes` at `offset` bytes into this view without waiting for
     /// device work that uses its storage.
     ///

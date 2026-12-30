@@ -3096,6 +3096,22 @@ pub mod tensor {
             })
         }
 
+        /// Allocate an uninitialized tensor in host-mapped upload storage
+        /// (`Contract::Upload`).
+        ///
+        /// # Safety
+        /// The caller must initialize every byte before any host read or
+        /// device input use.
+        pub unsafe fn upload_uninitialized(
+            charges: &Charges,
+            representation: RepresentationId,
+            extents: &[u64],
+        ) -> Result<Self, TensorError> {
+            Self::canonical_in(charges, representation, extents, |charges, bytes, alignment| {
+                charges.allocate_mapped(Contract::Upload, bytes, alignment)
+            })
+        }
+
         /// Write `bytes` at `offset` bytes into this view without waiting
         /// for device work that uses its storage.
         ///
