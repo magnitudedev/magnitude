@@ -914,22 +914,22 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 //    optional drafter before evicting `GraphSlots` or `Prefix`.
                 if !head && self.drafter_is_runtime_yieldable() {
                     let would_evict = |device: &crate::memory::ledger::Ledger| {
-                        device.pool_alloc_would_evict_graph_slots_or_prefix(
+                        let history = device.pool_alloc_would_evict_graph_slots_or_prefix(
                             crate::memory::ledger::PoolClass::HistoryState,
                             history_alloc,
-                        ) || device.pool_alloc_would_evict_graph_slots_or_prefix(
+                        );
+                        let recurrent = device.pool_alloc_would_evict_graph_slots_or_prefix(
                             crate::memory::ledger::PoolClass::RecurrentState,
                             recurrent_alloc,
-                        )
+                        );
+                        history.into_iter().chain(recurrent).reduce(u64::saturating_add)
                     };
-                    if would_evict(self.resources.ledgers().device()) {
+                    if let Some(need) = would_evict(self.resources.ledgers().device()) {
                         let _ = self.reclaim_elastic_bank_before_drafter_yield(
-                            super::serving_heap::BankReclaimNeed::ForClaim(
-                                history_alloc.saturating_add(recurrent_alloc),
-                            ),
+                            super::serving_heap::BankReclaimNeed::Exact(need),
                             crate::memory::ledger::ReliefBoundary::Idle,
                         )?;
-                        if would_evict(self.resources.ledgers().device()) {
+                        if would_evict(self.resources.ledgers().device()).is_some() {
                             if choice == GrowthChoice::Preferred {
                                 break;
                             }
@@ -2164,15 +2164,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         !mandatory_single_place,
                     )
                 };
-                if !would_evict(self.resources.ledgers().device()) {
+                let Some(need) = would_evict(self.resources.ledgers().device()) else {
                     break;
-                }
+                };
                 if allow_bank {
                     let _ = self.reclaim_elastic_bank_before_drafter_yield(
-                        super::serving_heap::BankReclaimNeed::ForClaim(on_device),
+                        super::serving_heap::BankReclaimNeed::Exact(need),
                         crate::memory::ledger::ReliefBoundary::Idle,
                     )?;
-                    if !would_evict(self.resources.ledgers().device()) {
+                    if would_evict(self.resources.ledgers().device()).is_none() {
                         break;
                     }
                 }

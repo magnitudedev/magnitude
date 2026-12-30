@@ -1118,10 +1118,11 @@ impl Ledger {
         would_touch_graph_slots_or_prefix(&candidates, need, releasable_spare)
     }
 
-    /// Whether admitting `bytes` of `kind` via `claim_at` /
+    /// The bytes that admitting `bytes` of `kind` via `claim_at` /
     /// `claim_within_reserve_excluding_bank` (`is_units == false`) or
     /// `claim_units` / `claim_units_excluding_bank` (`is_units == true`) would
-    /// synchronously reclaim `CacheKind::GraphSlots` or `CacheKind::Prefix`.
+    /// synchronously reclaim, where `CacheKind::GraphSlots` or
+    /// `CacheKind::Prefix` would give some of them; `None` where neither would.
     /// Pure read-only query; mutates no ledger state.
     pub fn claim_would_evict_graph_slots_or_prefix(
         &self,
@@ -1129,9 +1130,9 @@ impl Ledger {
         bytes: u64,
         allow_bank: bool,
         is_units: bool,
-    ) -> bool {
+    ) -> Option<u64> {
         if bytes == 0 {
-            return false;
+            return None;
         }
         let state = self.state();
         let empty = BTreeSet::new();
@@ -1201,7 +1202,8 @@ impl Ledger {
                 &candidates,
                 need_backed,
                 estimate.releasable_spare(),
-            );
+            )
+            .then_some(need_backed);
         }
         let budget = if allow_bank {
             estimate.budget()
@@ -1243,15 +1245,16 @@ impl Ledger {
             ReliefBoundary::Idle,
             false,
         );
-        would_touch_graph_slots_or_prefix(&candidates, need_backed, estimate.releasable_spare())
+        would_touch_graph_slots_or_prefix(&candidates, need_backed, estimate.releasable_spare()).then_some(need_backed)
     }
 
-    /// Whether [`Self::reserve_pool_alloc`] for `alloc_bytes` in `class`'s
-    /// granule pool would synchronously reclaim `CacheKind::GraphSlots` or
-    /// `CacheKind::Prefix`. Pure read-only query; mutates no ledger state.
-    pub fn pool_alloc_would_evict_graph_slots_or_prefix(&self, class: PoolClass, alloc_bytes: u64) -> bool {
+    /// The bytes that [`Self::reserve_pool_alloc`] for `alloc_bytes` in
+    /// `class`'s granule pool would synchronously reclaim, where
+    /// `CacheKind::GraphSlots` or `CacheKind::Prefix` would give some of them;
+    /// `None` where neither would. Pure read-only query; mutates no ledger state.
+    pub fn pool_alloc_would_evict_graph_slots_or_prefix(&self, class: PoolClass, alloc_bytes: u64) -> Option<u64> {
         if alloc_bytes == 0 {
-            return false;
+            return None;
         }
         let state = self.state();
         let empty = BTreeSet::new();
@@ -1291,7 +1294,7 @@ impl Ledger {
             need_alloc.max(reserve_alloc_need)
         };
         if need_backed == 0 {
-            return false;
+            return None;
         }
         let candidates = state.reclaim_candidates(
             Some(key),
@@ -1301,7 +1304,7 @@ impl Ledger {
             ReliefBoundary::Idle,
             false,
         );
-        would_touch_graph_slots_or_prefix(&candidates, need_backed, estimate.releasable_spare())
+        would_touch_graph_slots_or_prefix(&candidates, need_backed, estimate.releasable_spare()).then_some(need_backed)
     }
 
     /// Hold up to `most` whole `unit`s of committed memory of `kind`,
