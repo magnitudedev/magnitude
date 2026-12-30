@@ -1056,7 +1056,7 @@ fn watch(
                 // residency-lock contention.
                 let k = plan.selected() as usize;
                 let decode_rows = usize::try_from(plan.decode_rows()).map_err(|_| "decode rows exceed the host")?;
-                let lookahead_layers = 1;
+                let lookahead_layers = crate::experts::DECODE_LOOKAHEAD_LAYERS;
                 let mut stage_slots = Vec::with_capacity(plan.groups().len());
                 for group in 0..plan.groups().len() {
                     let is_draft_group = plan.groups()[group]

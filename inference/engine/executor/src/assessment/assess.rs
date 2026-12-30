@@ -284,7 +284,7 @@ impl ExecutionFit {
         };
         Ok(Some(bank.held_slots_runtime(
             settled.slots.min(bank.slots),
-            settled.host_slots.min(bank.host_slots),
+            settled.host_slots.min(bank.host_admitted),
         )))
     }
 }
@@ -2349,8 +2349,6 @@ fn size_bank_with_host_tier(
     charge: &AssessmentMemoryCharge,
     budget: &crate::planning::MemoryBudget,
 ) -> Result<Result<crate::planning::ExpertBankPlan, crate::CapacityError>, AssessmentError> {
-    use crate::planning::{HostTier, PassLaunches};
-
     let mut bank = draft
         .load()
         .expert_bank()
@@ -2369,40 +2367,8 @@ fn size_bank_with_host_tier(
     // `may_hold_homes()` remains true whenever all experts fit in VRAM alone.
     bank.ceiling = bank.ceiling.max(slots).min(bank.max_slots());
     bank.resident = bank.whole_at(slots);
-    bank.pass = PassLaunches::FLOOR;
-    if draft.device().host_tier() != Some(HostTier::Linked) {
-        return Ok(Ok(bank));
-    }
-    let Some(ceiling) = bank.host_ceiling().filter(|&ceiling| ceiling > 0 && !bank.whole()) else {
-        return Ok(Ok(bank));
-    };
-    if let Some((required, available, _)) = budget.host_shortfall(draft, charge, 0)? {
-        return Ok(Err(crate::CapacityError::new(
-            crate::ResourceKind::HostStaging,
-            required,
-            available,
-        )));
-    }
-    let left = |host_slots: u64| -> Result<i64, AssessmentError> {
-        let growth = bank.host_cache(host_slots).map_err(AssessmentError::Memory)?;
-        Ok(budget.host_left(draft, charge, growth)?)
-    };
-    let most = if left(ceiling)? >= 0 {
-        ceiling
-    } else {
-        let (mut lo, mut hi) = (0u64, ceiling);
-        while lo + 1 < hi {
-            let mid = lo + (hi - lo) / 2;
-            if left(mid)? >= 0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-    };
-    bank.host_slots = most;
-    Ok(Ok(bank))
+    bank.pass = crate::planning::PassLaunches::FLOOR;
+    Ok(draft.host_tiered(bank, charge, budget, 0)?)
 }
 
 /// Binary-search the maximum bank slots in `floor..=ceiling_slots` that fit

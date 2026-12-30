@@ -322,11 +322,13 @@ pub(super) struct Wants {
 ///   after `demand_floor + members` without shrinking permanent capacity below
 ///   `floor_slots + demand_floor` (zero arbitrary `/ 2` or `/ 8` divisors).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::experts) struct DecodeTransientBudget {
+pub(crate) struct DecodeTransientBudget {
     pub demand_floor: usize,
     pub promote_headroom: usize,
     pub stage_slots: usize,
 }
+
+pub(crate) const DECODE_LOOKAHEAD_LAYERS: usize = 1;
 
 impl DecodeTransientBudget {
     /// Compute the per-group decode transient budget from model and group
@@ -343,7 +345,7 @@ impl DecodeTransientBudget {
     /// - `lookahead_layers`: active lookahead layers (`(HINT_LEADS + 1).min(members)`),
     /// - `floor_slots`: minimum permanent resident records the group must keep.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::experts) fn compute(
+    pub(crate) fn compute(
         m_max: usize,
         k: usize,
         e: usize,
@@ -392,7 +394,7 @@ impl DecodeTransientBudget {
         Self { demand_floor, promote_headroom, stage_slots }
     }
 
-    pub(in crate::experts) fn reserve(&self) -> usize {
+    pub(crate) fn reserve(&self) -> usize {
         self.demand_floor + self.promote_headroom
     }
 }

@@ -271,6 +271,7 @@ impl ModelLoadPlan {
             ceiling: slots,
             resident: false,
             host_slots: 0,
+            host_admitted: 0,
             host_cap: None,
             decode_stage_cap: None,
             places,
@@ -438,6 +439,7 @@ impl ModelLoadPlan {
         let built = load.bank.as_mut().expect("the load was just banked");
         (
             built.host_slots,
+            built.host_admitted,
             built.pass,
             built.direct_prefill_once,
             built.pass_chunk_div,
@@ -446,6 +448,7 @@ impl ModelLoadPlan {
             built.head_steps,
         ) = (
             bank.host_slots,
+            bank.host_admitted,
             bank.pass,
             bank.direct_prefill_once,
             bank.pass_chunk_div,

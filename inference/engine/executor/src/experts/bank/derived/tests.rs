@@ -3288,7 +3288,7 @@ fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_
 /// aperture (or even `0` when the aperture is saturated). `clamped_host_slots_for_share`
 /// must stay bounded by `plan.host_slots` for pinned `HostTier`, while
 /// `overflow_host_slots_for_share` must size total host coverage up to
-/// `plan.host_ceiling()` within live `HostRam` headroom so pageable
+/// `plan.host_ceiling_at(plan.slots)` within live `HostRam` headroom so pageable
 /// `HostOverflow` actually activates instead of staying permanently disabled.
 #[test]
 fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceiling() {
@@ -3329,6 +3329,9 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
     let mut plan = partial.expert_bank().unwrap().clone();
     plan.host_slots = GTT_CAPPED_SLOTS;
     assert_eq!(plan.host_ceiling(), Some(EXPERTS));
+    let useful = plan.host_ceiling_at(plan.slots).unwrap();
+    let between = (GTT_CAPPED_SLOTS + useful) / 2;
+    assert!(GTT_CAPPED_SLOTS < between && between < useful, "{useful} host slots are useful beside {VRAM_SLOTS}");
     let full_charge = plan.host_charge(EXPERTS).unwrap();
     let floor_charge = plan.host_charge(0).unwrap();
     let full_above_floor = full_charge - floor_charge;
@@ -3370,35 +3373,35 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
     };
 
     // 1. Abundant HostRam: pinned HostTier stays capped at `plan.host_slots` (64),
-    //    while pageable HostOverflow reaches the full `host_ceiling()` (128).
+    //    while pageable HostOverflow reaches every useful slot.
     let abundant = make_estimate(full_above_floor + 12 * GIB);
     assert_eq!(clamped_host_slots_for_share(&abundant, &plan, 1, 0), GTT_CAPPED_SLOTS);
     assert_eq!(
         overflow_host_slots_for_share(&abundant, &plan, 1, 0),
-        EXPERTS,
-        "overflow_host_slots_for_share must reach host_ceiling() past aperture-capped plan.host_slots"
+        useful,
+        "overflow_host_slots_for_share must reach every useful slot past aperture-capped plan.host_slots"
     );
 
-    // 2. Partial HostRam (room for ~96 slots above the 8 GiB OS working-set reserve):
-    //    overflow sizes strictly between `plan.host_slots` (64) and `host_ceiling()` (128).
-    let target_96_above_floor = plan.host_charge(96).unwrap() - floor_charge;
-    let partial_ram = make_estimate(target_96_above_floor + 8 * GIB + 64 * MIB + plan.tier_block_bytes(BankTier::Host));
+    // 2. Partial HostRam (room for `between` slots above the 8 GiB OS working-set reserve):
+    //    overflow sizes strictly between `plan.host_slots` (64) and the useful slots.
+    let target_above_floor = plan.host_charge(between).unwrap() - floor_charge;
+    let partial_ram = make_estimate(target_above_floor + 8 * GIB + 64 * MIB + plan.tier_block_bytes(BankTier::Host));
     assert_eq!(clamped_host_slots_for_share(&partial_ram, &plan, 1, 0), GTT_CAPPED_SLOTS);
     let overflow_partial = overflow_host_slots_for_share(&partial_ram, &plan, 1, 0);
     assert!(
-        overflow_partial >= 96 && overflow_partial < EXPERTS,
-        "expected overflow_partial in [96, {EXPERTS}), got {overflow_partial}"
+        overflow_partial >= between && overflow_partial < useful,
+        "expected overflow_partial in [{between}, {useful}), got {overflow_partial}"
     );
 
     // 3. Even when pinned GTT aperture is saturated (`plan.host_slots == 0`),
-    //    `overflow_host_slots_for_share` still covers up to `host_ceiling()`.
+    //    `overflow_host_slots_for_share` still covers every useful slot.
     let mut zero_plan = plan.clone();
     zero_plan.host_slots = 0;
     assert_eq!(clamped_host_slots_for_share(&abundant, &zero_plan, 1, 0), 0);
     assert_eq!(
         overflow_host_slots_for_share(&abundant, &zero_plan, 1, 0),
-        EXPERTS,
-        "zero pinned host_slots must still admit full HostOverflow up to host_ceiling()"
+        useful,
+        "zero pinned host_slots must still admit every useful HostOverflow slot"
     );
 }
 

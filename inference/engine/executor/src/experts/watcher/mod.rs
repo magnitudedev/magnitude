@@ -1331,7 +1331,7 @@ impl Watcher {
             core.directory.configure_decode_budget(
                 1,
                 core.extents.selected,
-                1,
+                crate::experts::DECODE_LOOKAHEAD_LAYERS,
             );
             for group in 0..core.groups.len() {
                 let active = !core.directory.group_fits_all_experts(group)

@@ -2790,7 +2790,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let host_ledger = self.resources.ledgers().host();
             if host_ledger.store() != device_ledger.store() {
                 let host_gs_marginal = if let Some(plan) = self.expert_bank_plan() {
-                    if let Some(host_ceiling) = plan.host_ceiling().filter(|&c| c > 0) {
+                    let useful = plan.host_ceiling_at(bank.slots()).map(|useful| useful.max(bank.host_slots()));
+                    if let Some(host_ceiling) = useful.filter(|&c| c > 0) {
                         let host_charge = |slots| {
                             plan.host_charge(slots)
                                 .expect("invariant violated: a bank plan charges every host size within its ceiling")
