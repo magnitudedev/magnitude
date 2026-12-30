@@ -2804,6 +2804,7 @@ impl ExecutionPlanDraft {
         budget: &super::MemoryBudget,
     ) -> Result<(Self, C), PlanError> {
         let linked = draft.device.host == Some(HostTier::Linked);
+        let mut covered = false;
         let (base_host_slots, host_slack_bytes) = if linked {
             match budget.host {
                 Some(_) => {
@@ -2812,6 +2813,7 @@ impl ExecutionPlanDraft {
                     } else {
                         let mut bank = draft.bank().clone();
                         bank.size_host_tier(|_, slots| draft.host_left(charge.charge(), budget, slots))?;
+                        covered = bank.host_covers();
                         let base_host_slots = bank.host_slots;
                         let left_above_tier = draft.host_left(charge.charge(), budget, base_host_slots)?;
                         let left_above_prefill = budget.host_left(&draft, charge.charge(), idle_host)?;
@@ -2866,9 +2868,13 @@ impl ExecutionPlanDraft {
         } else {
             (0, None)
         };
-        let widened_bank = draft
-            .bank()
-            .with_capacity_neutral_conveyor(host_slack_bytes, Some(budget.max_allocation_bytes));
+        let widened_bank = if covered {
+            draft.bank().with_covered_conveyor().map_err(PlanError::ResourcePlanning)?
+        } else {
+            draft
+                .bank()
+                .with_capacity_neutral_conveyor(host_slack_bytes, Some(budget.max_allocation_bytes))
+        };
         if widened_bank.conveyor_records() == draft.bank().conveyor_records() {
             return Ok((draft, charge));
         }
@@ -10686,12 +10692,10 @@ mod tests {
             "settled pass=8 with ample device room must keep pass_chunk_div=1"
         );
 
-        // Root cause 2 check: discrete Plain load widens conveyor well past
-        // baseline 8 with ZERO extra VRAM charge!
-        assert!(
-            settled_bank.conveyor_records() >= 64,
-            "discrete Plain load with 62 GiB host RAM must widen conveyor_records >= 64 (got {})",
-            settled_bank.conveyor_records()
+        assert_eq!(
+            settled_bank.conveyor_records(),
+            settled_bank.round_records(),
+            "a tier of 62 GiB host RAM covers the bank, so its conveyor keeps one round"
         );
         let widened_vram = planned
             .charge()

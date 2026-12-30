@@ -2460,6 +2460,22 @@ fn a_covering_host_tier_leaves_staging_to_the_load() {
     assert!(!unified.host_covers());
 }
 
+#[test]
+fn a_covering_host_tier_leaves_the_conveyor_one_round() {
+    let paths = BankPaths::Priced { line: LINE, records: magnitude_cost_model::PathRecords { ahead: 6, reserve: 6 } };
+    let short = target_and_draft_bank(10, 3, paths);
+    let covered = ExpertBankPlan { host_admitted: short.host_saturation_at(short.floor()), ..short.clone() };
+    let narrow = covered.with_covered_conveyor().unwrap();
+    let lender = covered.lender_group();
+    assert_eq!((covered.conveyor_records(), narrow.conveyor_records()), (2 * covered.round_records(), covered.round_records()));
+    assert!(narrow.host_covers());
+    assert_eq!(narrow.host_saturation_at(narrow.floor()), covered.host_saturation_at(covered.floor()));
+    assert_eq!((narrow.lent(lender), narrow.seeded_from(lender)), (covered.lent(lender), covered.seeded_from(lender)));
+    let slots = narrow.host_admitted;
+    assert_eq!(narrow.host_charge(slots).unwrap(), covered.host_charge(slots).unwrap());
+    assert!(narrow.host_lent(lender) < covered.host_lent(lender));
+}
+
 /// Draft-only staging pools omit `hint_records()` from their staging extent
 /// (`demand_records` only), draft groups omit `hint_records()` from their
 /// `host_records` floor (`choices` only), and `storage_demand_at` / `landing`
