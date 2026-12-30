@@ -1172,7 +1172,7 @@ impl Residency {
 
     /// Reclaim `Host::Ready` slots for active `tier_copy_dma` prefill demand
     /// when `ready.len() <= pool` (e.g. when `vram_slots == total_experts` and
-    /// `host_slots == 0` so `refill_short()` is gated by `vram_lacked_in_group`
+    /// `host_slots == 0` so `refill_short()` is gated by `file_lacked`
     /// or `Host::Graced` records).
     pub(super) fn reclaim_for_scratch_dma(&mut self) -> bool {
         if !self.core.extents.tier_copy_dma || !self.core.directory.needs_scratch_dma_reclaim() {

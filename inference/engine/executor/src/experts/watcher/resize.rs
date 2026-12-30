@@ -819,7 +819,11 @@ impl Residency {
                 // A victim whose exit writes it back holds its record until
                 // the copy ends: the shrink waits for write-backs to drain.
                 if !steps.unbegun(|at| directory.evict(&records, last_read, |staged| leaves_first(staged).map_or(at.into(), |first| first.min(at.into())), at)) {
-                    return Ok(ShrinkOutcome::WritingBack);
+                    return Ok(if directory.backs_queued().is_empty() && directory.backing().is_empty() {
+                        ShrinkOutcome::Unavailable
+                    } else {
+                        ShrinkOutcome::WritingBack
+                    });
                 }
                 None
             }

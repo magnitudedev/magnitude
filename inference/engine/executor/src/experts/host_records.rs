@@ -1489,6 +1489,10 @@ impl HostRecords {
         self.writing_back.contains_key(&staged)
     }
 
+    pub fn writing_back(&self) -> impl Iterator<Item = Staged> + '_ {
+        self.writing_back.keys().copied()
+    }
+
     /// The experts the tier lacks, but those writing back, that `skip` does
     /// not pass over, in layer and expert order.
     pub fn lacking_unskipped<'a>(&'a self, skip: impl Fn(Staged) -> bool + 'a) -> impl Iterator<Item = Staged> + 'a {

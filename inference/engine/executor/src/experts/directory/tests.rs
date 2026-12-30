@@ -1260,6 +1260,59 @@ fn a_shrink_writes_back_what_the_tiers_cover_would_read_again() {
     }
 }
 
+#[test]
+fn an_expert_stays_in_the_bank_until_a_tier_record_can_take_it() {
+    let scratch = crate::experts::watcher::ScratchGroup::at(65, 1);
+    let banked = |lent: usize, tier: u32, full: bool| {
+        let bank_maps = vec![StampedMap::new(cpu_words(&[8, magnitude_kernels::constants::MAP_WORDS], 0))];
+        let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[8], -1))];
+        let placement = Placement::Tier { bank_maps, tier_maps, lent: (0, lent), stage_slots: vec![0] };
+        let mut directory = Directory::new(&[8], &[0], &[8], HostTier { records: vec![tier], lent: vec![0], reserve: 1, placement });
+        directory.commit_group_home_experts(0, &std::array::from_fn::<_, 8, _>(|expert| ((0, expert), expert)));
+        directory.set_back_link_measured(true);
+        if full {
+            for expert in 2..8 {
+                assert!(directory.exit_now_for_test(0, expert, (0, expert)).back().is_some());
+            }
+        }
+        directory
+    };
+    for full in [false, true] {
+        let mut directory = banked(0, 6, full);
+        (1..=4).for_each(|step| log(&directory, step, 0, &[1, 2, 3, 4, 5, 6, 7]));
+        directory.reserve(0, 1);
+        let asked = played().unbegun(|at| directory.promotions(at, usize::MAX));
+        assert_eq!((asked.releases.len(), directory.held(0, 0).is_none()), (usize::from(!full), !full), "a release, full: {full}");
+
+        let mut directory = banked(0, 6, full);
+        assert!(!played().unbegun(|at| directory.evict(&[vec![0, 1]], |_, _| None, |_| at.into(), at)), "a shrink, full: {full}");
+        assert_eq!((directory.backs_queued().len(), directory.held_count(0)), if full { (0, 8) } else { (2, 6) }, "a shrink, full: {full}");
+
+        let mut directory = banked(2, 6, full);
+        directory.lease_bank_records(0, scratch, &[true; 2]);
+        assert_eq!((directory.backs_queued().len(), directory.held_count(0)), if full { (0, 8) } else { (2, 6) }, "a lease, full: {full}");
+        assert!(!directory.leased(0));
+    }
+}
+
+#[test]
+fn a_reserve_gives_up_no_copy_for_an_expert_writing_back() {
+    let bank_maps = vec![StampedMap::new(cpu_words(&[10, magnitude_kernels::constants::MAP_WORDS], 0))];
+    let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[10], -1))];
+    let placement = Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] };
+    let mut directory = Directory::new(&[8], &[0], &[10], HostTier { records: vec![4], lent: vec![0], reserve: 1, placement });
+    directory.commit_group_home_experts(0, &std::array::from_fn::<_, 8, _>(|expert| ((0, expert), expert)));
+    for expert in 8..10 {
+        let record = directory.land(0, expert, 0).unwrap();
+        directory.landed(0, record, expert, Some(1));
+    }
+    directory.set_back_link_measured(true);
+    assert!(!played().unbegun(|at| directory.evict(&[vec![6, 7]], |_, _| None, |_| at.into(), at)));
+    assert_eq!((directory.backs_queued().len(), directory.host(0).ready()), (2, 0));
+    assert!(!directory.refill_short() && directory.refill_victims(false)[0].is_empty());
+    assert_eq!(directory.scratch_dma_victims(false), [vec![]]);
+}
+
 /// Two layers of one group of four records.
 fn directory() -> Directory {
     Directory::new(&[4], &[0, 0], &[8, 8], HostTier::replay(vec![0; 1]))
