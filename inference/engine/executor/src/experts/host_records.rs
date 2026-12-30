@@ -1295,15 +1295,20 @@ impl HostRecords {
         if record < self.lent {
             return None;
         }
+        let (whole, answer) = self.regain(record);
+        let held = Whole { holds: whole.holds + 1, ..whole };
+        self.set(record, self.answering(held, answer));
+        Some(record)
+    }
+
+    fn regain(&self, record: u32) -> (Whole, Option<Point>) {
         let Host::Graced { whole, answer, .. } = self.records[record as usize] else {
             unreachable!("a graced record is listed graced");
         };
         if let Some(map) = &self.maps[whole.staged.0] {
             map.map_from(whole.staged.1, record, whole.from);
         }
-        let held = Whole { holds: whole.holds + 1, ..whole };
-        self.set(record, self.answering(held, answer));
-        Some(record)
+        (whole, answer)
     }
 
     /// A copy that held `record` ended: once no copy holds it, a transient
@@ -1352,10 +1357,8 @@ impl HostRecords {
         let (whole, past) = match content {
             Host::Kept(whole) => (whole, past),
             Host::Answering(whole, answering) => (whole, answering.max(past)),
-            Host::Graced { whole, answer, .. } => {
-                if let Some(map) = &self.maps[whole.staged.0] {
-                    map.map_from(whole.staged.1, record, whole.from);
-                }
+            Host::Graced { .. } => {
+                let (whole, answer) = self.regain(record);
                 (whole, answer.map_or(past, |answer| answer.max(past)))
             }
             other => panic!("host record {record} answers a request, holding {other:?}"),
@@ -2691,15 +2694,19 @@ impl HostRecords {
 
     /// The bank evicted `staged`, last read at `read`: a record keeping a
     /// copy it has yet to give up ([`Self::surrender`]) holds it alone
-    /// from now, ranked beside that read; without one only the file holds
-    /// it, or the write-back the eviction took a landing for.
+    /// from now, ranked beside that read, and one still graced after giving
+    /// it up is taken back whole ([`Self::regain`]); without one only the
+    /// file holds it, or the write-back the eviction took a landing for.
     pub fn evicted(&mut self, staged: Staged, read: Option<Step>) {
-        let Some(&record) = self.kept.get(&staged) else {
-            return;
-        };
-        let content = self.records[record as usize];
-        let whole = content.whole().expect("a record keeping an expert keeps it whole");
-        self.set(record, content.with(Whole { kept: Kept::Alone, read: whole.read.max(read), ..whole }));
+        let alone = |whole: Whole| Whole { kept: Kept::Alone, read: whole.read.max(read), ..whole };
+        if let Some(&record) = self.kept.get(&staged) {
+            let content = self.records[record as usize];
+            let whole = content.whole().expect("a record keeping an expert keeps it whole");
+            self.set(record, content.with(alone(whole)));
+        } else if let Some(record) = self.graced_record(staged) {
+            let (whole, answer) = self.regain(record);
+            self.set(record, self.answering(alone(whole), answer));
+        }
     }
 
     /// The bank holds `staged` now (a promotion or a seed committed it): a
@@ -3668,6 +3675,20 @@ mod tests {
         covering.land((0, 1));
         covering.banked((0, 1));
         assert!(!covering.surrenders() && covering.surrender(&Unbegun::at(5)).is_empty() && covering.keeps((0, 1)));
+    }
+
+    #[test]
+    fn a_tier_takes_back_a_graced_copy_the_bank_evicts() {
+        let (mut tier, maps) = mapped(3, 1, ONE, Resolution::AfterStore);
+        let record = tier.land((0, 1));
+        tier.banked((0, 1));
+        assert_eq!(tier.surrender(&Unbegun::at(5)), [(0, 1)]);
+        assert_eq!((maps.held((0, 1)), tier.graced()), (None, 1));
+        tier.evicted((0, 1), Some(4));
+        assert_eq!((maps.held((0, 1)), tier.graced()), (Some(record), 0));
+        assert!(tier.holds_alone((0, 1)));
+        assert!(!tier.retire(at(5), &played()), "no grace is left to end");
+        assert_eq!((tier.kept_record((0, 1)), tier.ready()), (Some(record), 2));
     }
 
     /// A landing displaces nothing while a ready record lies past the
