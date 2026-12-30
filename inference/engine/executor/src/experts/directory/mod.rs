@@ -1676,7 +1676,7 @@ impl Directory {
         let admit = (store_rank(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at), move |kept: Kept, victim: Rank| {
             let victim_uses = match kept {
                 Kept::Banked => 0.0,
-                Kept::Copied | Kept::Alone => victim.expected().uses(),
+                Kept::Copied(_) | Kept::Alone => victim.expected().uses(),
             };
             cand_uses > victim_uses + path_cost
         });
@@ -3089,23 +3089,23 @@ impl Directory {
         steps.unbegun(|at| self.bank.backed(group, record, at.into()));
     }
 
-    fn bank_copy(&mut self, staged @ (layer, _): Staged, progress: Point, steps: &Steps) {
-        if self.group_keeps_exits(self.bank.group(layer)) && !self.reads_bank(staged, progress, steps) {
-            self.tier(layer).copied(staged);
-        } else {
-            self.tier(layer).banked(staged);
+    fn bank_copy(&mut self, staged @ (layer, expert): Staged, progress: Point, steps: &Steps) {
+        let until = self.group_keeps_exits(self.bank.group(layer)).then(|| match self.bank.has_device_mirror() {
+            true => steps.unbegun(|at| at.next()),
+            false => self.bank.map_from(layer, expert),
+        });
+        match until.filter(|&until| !steps.served(0, until, self.last_visits[layer], progress)) {
+            Some(until) => self.tier(layer).copied(staged, until),
+            None => self.tier(layer).banked(staged),
         }
     }
 
-    fn reads_bank(&self, (layer, expert): Staged, progress: Point, steps: &Steps) -> bool {
-        steps.served(0, self.bank.map_from(layer, expert), self.last_visits[layer], progress)
-    }
-
     fn settle_copies(&mut self, progress: Point, steps: &Steps) {
-        for group in 0..self.host.len() {
-            let settled = self.host[group].copies().filter(|&staged| self.reads_bank(staged, progress, steps)).collect::<Vec<_>>();
-            for staged in settled {
-                self.host[group].banked(staged);
+        let last_visits = &self.last_visits;
+        for host in &mut self.host {
+            let settled = host.copies().filter(|&((layer, _), until)| steps.served(0, until, last_visits[layer], progress)).collect::<Vec<_>>();
+            for (staged, _) in settled {
+                host.banked(staged);
             }
         }
     }

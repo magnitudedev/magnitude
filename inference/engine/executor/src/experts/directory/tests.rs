@@ -1215,6 +1215,42 @@ fn a_seeded_expert_keeps_its_copy_until_no_step_before_its_entry_reads_it() {
 }
 
 #[test]
+fn a_promoted_expert_keeps_its_copy_while_a_step_begun_reads_the_map_as_it_was() {
+    for mirrored in [false, true] {
+        let steps = steps();
+        let bank_maps = match mirrored {
+            true => mirrored_maps(1, 8).1,
+            false => vec![StampedMap::new(cpu_words(&[8, magnitude_kernels::constants::MAP_WORDS], 0))],
+        };
+        let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[8], -1))];
+        let placement = Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] };
+        let mut directory = Directory::new(&[8], &[0], &[8], HostTier { records: vec![6], lent: vec![0], reserve: 1, placement });
+        directory.commit_group_home_experts(0, &std::array::from_fn::<_, 7, _>(|expert| ((0, expert), expert)));
+        directory.set_back_link_measured(true);
+        directory.price_copies(0, Some(0.0));
+        let record = directory.land(0, 7, 0).unwrap();
+        directory.landed(0, record, 7, Some(1));
+        let ended = steps.begin_group(1, None);
+        log(&directory, ended, 0, &[7]);
+        assert!(directory.settle_changes());
+        let asked = steps.unbegun(|at| directory.promotions(at, usize::MAX));
+        let [promotion] = &asked.promotions[..] else {
+            panic!("the expert the bank lacks is promoted: {} promotions", asked.promotions.len());
+        };
+        let tier = directory.hold_tier(0, 7).unwrap();
+        directory.copy(promotion.group, promotion.record, tier, 0);
+        steps.end_played(ended);
+        let running = steps.begin_group(1, None);
+        directory.promoted(vec![(promotion.group, promotion.record)], at(ended, 0), &steps);
+        let settled = |directory: &Directory| (directory.held_count(0), directory.alone(0), directory.host(0).banked_count());
+        assert!(directory.resolve(0, 7, running).is_some(), "mapped from the step running");
+        assert_eq!(settled(&directory), (8, 0, usize::from(!mirrored)), "a mirror synced before the mapping shows it to no step begun");
+        directory.retire(past(running), |_, _| crate::experts::watcher::low_word(1), |_| Ending::Ended, &steps);
+        assert_eq!(settled(&directory), (8, 0, 1), "the bank serves every step left");
+    }
+}
+
+#[test]
 fn a_shrink_writes_back_what_the_tiers_cover_would_read_again() {
     let shrink = |directory: &mut Directory| played().unbegun(|at| directory.evict(&[vec![6, 7]], |_, _| None, |_| at.into(), at));
     let terms = magnitude_cost_model::Terms { compute: 1., drive: 0., link: 0., cpu: 0., memory: 0. };
@@ -5417,25 +5453,12 @@ fn transient_prefill_landing_does_not_evict_hot_host_residents_and_recycles_on_u
     assert!(!directory.refill_short(), "recycled Ready slot keeps reserve satisfied");
 }
 
-/// Regression test for BUG-040: when `StampedMap` is backed by a discrete-GPU
-/// `DeviceTableMirror` (`map_dev` is only synced at step boundaries),
-/// `reclaim_served_demand_landings` MUST NOT reclaim held slots belonging to
-/// current or later layers (`v_last_visit >= progress.layer`), because `map_dev`
-/// still carries `until = MAX` for the remainder of the in-flight step. Earlier
-/// layers (`v_last_visit < progress.layer`) that every begun step has already
-/// passed remain reclaimable with `until = at.next()`.
-#[test]
-fn reclaim_served_demand_landings_never_reclaims_later_layers_when_map_is_mirrored() {
+fn mirrored_maps(layers: usize, experts: usize) -> (std::sync::Arc<crate::experts::mirror::DeviceTableMirror>, Vec<StampedMap>) {
     use std::sync::atomic::AtomicBool;
     use crate::experts::Words;
-    use crate::experts::host_records::{Claim, Taking};
     use crate::experts::mirror::{DeviceTableMirror, MapMirror};
     use magnitude_kernels::constants::{MAP_WORDS, POLICY_WORDS};
     use seismic::{Charges, Element, Tensor};
-
-    let layers = 3usize;
-    let experts = 16usize;
-    let present = 9usize; // 3 held per layer, 0 free once filled
 
     let device = crate::test_support::open_backend(
         &seismic::Devices::discover(&[]).unwrap(),
@@ -5482,6 +5505,25 @@ fn reclaim_served_demand_landings_never_reclaims_later_layers_when_map_is_mirror
         .enumerate()
         .map(|(layer, w)| StampedMap::new_mirrored(w, MapMirror::new(mirror.clone(), layer, 0), layer))
         .collect::<Vec<_>>();
+    (mirror, bank_maps)
+}
+
+/// Regression test for BUG-040: when `StampedMap` is backed by a discrete-GPU
+/// `DeviceTableMirror` (`map_dev` is only synced at step boundaries),
+/// `reclaim_served_demand_landings` MUST NOT reclaim held slots belonging to
+/// current or later layers (`v_last_visit >= progress.layer`), because `map_dev`
+/// still carries `until = MAX` for the remainder of the in-flight step. Earlier
+/// layers (`v_last_visit < progress.layer`) that every begun step has already
+/// passed remain reclaimable with `until = at.next()`.
+#[test]
+fn reclaim_served_demand_landings_never_reclaims_later_layers_when_map_is_mirrored() {
+    use crate::experts::host_records::{Claim, Taking};
+
+    let layers = 3usize;
+    let experts = 16usize;
+    let present = 9usize; // 3 held per layer, 0 free once filled
+
+    let (mirror, bank_maps) = mirrored_maps(layers, experts);
     let tier_maps = (0..layers)
         .map(|_| crate::experts::map::LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();

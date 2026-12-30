@@ -163,12 +163,12 @@ pub(super) enum Demand {
 
 /// What a kept record holds, which orders it for taking: a copy of an
 /// expert the bank holds too, which the tier gives up first (it serves
-/// nothing the bank does not), one the steps before the bank's entry still
+/// nothing the bank does not), one the steps before the named one may still
 /// read here, or an expert the tier holds alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kept {
     Banked,
-    Copied,
+    Copied(Step),
     Alone,
 }
 
@@ -176,7 +176,7 @@ impl Kept {
     fn taken(self) -> Self {
         match self {
             Self::Banked => Self::Banked,
-            Self::Copied | Self::Alone => Self::Alone,
+            Self::Copied(_) | Self::Alone => Self::Alone,
         }
     }
 }
@@ -799,7 +799,7 @@ impl HostRecords {
                         self.alone[staged.0] -= 1;
                         self.holdings += 1;
                     }
-                    Kept::Copied => assert!(self.copied.remove(&record), "a copied record is listed copied"),
+                    Kept::Copied(_) => assert!(self.copied.remove(&record), "a copied record is listed copied"),
                     Kept::Banked => assert!(self.banked.remove(&record), "a banked record is listed banked"),
                 }
                 if matches!(old, Host::Answering(..)) {
@@ -843,7 +843,7 @@ impl HostRecords {
                         self.alone[staged.0] += 1;
                         self.holdings += 1;
                     }
-                    Kept::Copied => assert!(self.copied.insert(record), "record {record} is listed copied once"),
+                    Kept::Copied(_) => assert!(self.copied.insert(record), "record {record} is listed copied once"),
                     Kept::Banked => {
                         assert!(self.banked.insert(record), "record {record} is listed banked once");
                         self.banked_gen = self.banked_gen.wrapping_add(1);
@@ -2737,12 +2737,15 @@ impl HostRecords {
         self.beside_bank(staged, Kept::Banked);
     }
 
-    pub fn copied(&mut self, staged: Staged) {
-        self.beside_bank(staged, Kept::Copied);
+    pub fn copied(&mut self, staged: Staged, until: Step) {
+        self.beside_bank(staged, Kept::Copied(until));
     }
 
-    pub fn copies(&self) -> impl Iterator<Item = Staged> + '_ {
-        self.copied.iter().map(|&record| self.records[record as usize].whole().expect("a copied record keeps its expert whole").staged)
+    pub fn copies(&self) -> impl Iterator<Item = (Staged, Step)> + '_ {
+        self.copied.iter().map(|&record| match self.records[record as usize].whole() {
+            Some(Whole { staged, kept: Kept::Copied(until), .. }) => (staged, until),
+            other => unreachable!("record {record} is listed copied, holding {other:?}"),
+        })
     }
 
     fn beside_bank(&mut self, staged: Staged, kept: Kept) {
@@ -2781,7 +2784,7 @@ impl HostRecords {
         assert_eq!(previous, Some(src), "{:?} was kept in {src}", whole.staged);
         match whole.kept {
             Kept::Alone => {}
-            Kept::Copied => {
+            Kept::Copied(_) => {
                 assert!(self.copied.remove(&src), "copied record {src} is listed copied");
                 assert!(self.copied.insert(dst), "relocate destination {dst} is listed copied once");
             }
@@ -3737,16 +3740,16 @@ mod tests {
     fn a_tier_holds_alone_nothing_the_bank_holds() {
         let (mut tier, maps) = mapped(2, 1, ONE, Resolution::AfterStore);
         let record = tier.land((0, 1));
-        tier.copied((0, 1));
-        assert_eq!((tier.alone(), tier.copies().collect::<Vec<_>>()), (&[0][..], vec![(0, 1)]));
+        tier.copied((0, 1), 5);
+        assert_eq!((tier.alone(), tier.copies().collect::<Vec<_>>()), (&[0][..], vec![((0, 1), 5)]));
         assert!(!tier.surrenders() && maps.held((0, 1)) == Some(record), "steps before the bank's entry read it");
         assert_eq!(tier.displaced(reads(&[]), 2), Some(Some((Kept::Alone, None))), "taken as one held alone");
         tier.evicted((0, 1), None);
         assert_eq!((tier.alone(), tier.copies().count()), (&[1][..], 0), "the bank gave it up");
-        for bank in [HostRecords::copied, HostRecords::banked] {
+        for kept in [Kept::Copied(5), Kept::Banked] {
             refill(&mut tier, 2, reads(&[]), &Unbegun::at(5));
             assert_eq!((tier.graced(), tier.alone()), (1, &[0][..]));
-            bank(&mut tier, (0, 1));
+            tier.beside_bank((0, 1), kept);
             tier.answer(record, at(4));
             assert_eq!((maps.held((0, 1)), tier.alone()), (Some(record), &[0][..]), "a request takes back what the bank holds too");
             tier.evicted((0, 1), None);
