@@ -42,7 +42,8 @@ describe("Bonsai compatibility transport", () => {
       headers: { authorization: "Bearer native-only", "content-type": "application/json" },
       body: JSON.stringify({ model: "bonsai", messages: [], stream: true }) })
     expect(calls[0]!.url).toBe("http://127.0.0.1:5678/v1/chat/completions")
-    expect(calls[0]!.headers.has("authorization")).toBe(false)
+    expect(calls[0]!.headers.get("authorization")).toMatch(/^Bearer [a-f0-9]{64}$/)
+    expect(calls[0]!.headers.get("authorization")).not.toBe("Bearer native-only")
     expect(await response.text()).toContain('"reasoning_content":"thinking","tool_calls"')
     expect((runtime as any).users).toBe(0)
   })
