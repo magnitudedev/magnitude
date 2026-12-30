@@ -15,8 +15,9 @@
 //! merged across every caller of a rule.
 use crate::{
     language::{Question, Regexes},
-    lexeme::{EdgeKind, LexemeEdge, Plan},
-    terminal::{intersects, union, Bytes, TermId, Terms},
+    lexeme::{self, Earley, EdgeKind, LexemeEdge, Plan, PlanKey},
+    network::{Network, RuleId},
+    terminal::{intersects, union, Allowance, Bytes, Class, TermId, Terms},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -1297,7 +1298,17 @@ fn simultaneity_with_limit(
     (pool.into_sets(), together)
 }
 
-/// Lexeme occurrences that must be rendered at character level; empty when
+struct Conflicts {
+    /// Continuing lexemes (`b`) that overrun a simultaneously allowed lexeme:
+    /// stepping down these edges alone resolves every conflict while sparing
+    /// ended prefixes (such as a scanner fused with its delimiter).
+    step: BTreeSet<LexemeEdge>,
+    /// Both ended (`a`) and continuing (`b`) lexemes involved in an overrun,
+    /// used to locate enclosing flattened structural rules for unflattening.
+    involved: BTreeSet<LexemeEdge>,
+}
+
+/// Lexeme occurrences involved in greedy-lexing overruns; `step` is empty when
 /// the plan is certified.
 fn conflicts(
     plan: &Plan,
@@ -1305,7 +1316,7 @@ fn conflicts(
     regexes: &mut Regexes,
     overlaps: &mut HashMap<(TermId, TermId), bool>,
     overruns: &mut HashMap<(TermId, TermId, Bytes), bool>,
-) -> BTreeSet<LexemeEdge> {
+) -> Conflicts {
     // Positions active together change which call sites share a callee, so
     // analysis and simultaneity are solved together.
     let mut together = Together::new();
@@ -1403,7 +1414,8 @@ fn conflicts(
     }
 
     let exhausted = regexes.exhausted();
-    let mut marked = BTreeSet::new();
+    let mut step = BTreeSet::new();
+    let mut involved = BTreeSet::new();
     for set in &sets {
         let mut by_ended: HashMap<(TermId, Bytes), Vec<usize>> = HashMap::new();
         let mut by_continued: HashMap<TermId, Vec<usize>> = HashMap::new();
@@ -1425,36 +1437,278 @@ fn conflicts(
                 };
                 if has_overrun {
                     for &occ in a_occs {
-                        if !occurrences[occ].single {
-                            marked.insert(occurrences[occ].edge);
-                        }
+                        involved.insert(occurrences[occ].edge);
                     }
                     for &occ in b_occs {
-                        marked.insert(occurrences[occ].edge);
+                        step.insert(occurrences[occ].edge);
+                        involved.insert(occurrences[occ].edge);
                     }
                 }
             }
         }
     }
-    marked
+    Conflicts { step, involved }
 }
 
-/// Render conflicting lexemes at character level until the plan is
-/// certified; the number of lexemes rendered.
-pub(crate) fn certify(plan: &mut Plan, terms: &mut Terms, regexes: &mut Regexes) -> usize {
-    let mut characters = 0;
-    let mut overlaps = HashMap::new();
-    let mut overruns = HashMap::new();
-    loop {
-        let marked = conflicts(plan, terms, regexes, &mut overlaps, &mut overruns);
-        if marked.is_empty() {
-            return characters;
-        }
-        characters += marked.len();
-        for edge in marked {
-            plan.characters(edge, terms);
+/// Boundaries reachable from `start` through zero or more `Eps` edges (in
+/// `forward` direction, or backward when `!forward`).
+fn eps_closure(rule: &Earley, start: u32, forward: bool) -> BTreeSet<u32> {
+    let mut visited = BTreeSet::from([start]);
+    let mut pending = vec![start];
+    while let Some(node) = pending.pop() {
+        for edge in &rule.edges {
+            if !matches!(edge.kind, EdgeKind::Eps) {
+                continue;
+            }
+            let (src, dst) = if forward {
+                (edge.from, edge.to)
+            } else {
+                (edge.to, edge.from)
+            };
+            if src == node && visited.insert(dst) {
+                pending.push(dst);
+            }
         }
     }
+    visited
+}
+
+/// Innermost, smallest flattened structural rule participating in a conflict.
+fn next_unflatten_candidate(
+    plan: &Plan,
+    found: &Conflicts,
+    kept: &BTreeSet<RuleId>,
+    rejected: &BTreeSet<RuleId>,
+    rank: &[(usize, u64, RuleId)],
+) -> Option<RuleId> {
+    let conflicting_rules: BTreeSet<usize> = found.step.iter().map(|e| e.rule()).collect();
+    let mut targeted = BTreeSet::new();
+    for edge in &found.involved {
+        if !conflicting_rules.contains(&edge.rule()) {
+            continue;
+        }
+        let earley = &plan.rules[edge.rule()];
+        if earley.flattened_rules.is_empty() {
+            continue;
+        }
+        let raw = earley.edges[edge.edge_index()];
+        for boundary in eps_closure(earley, raw.from, true)
+            .into_iter()
+            .chain(eps_closure(earley, raw.from, false))
+            .chain(eps_closure(earley, raw.to, true))
+            .chain(eps_closure(earley, raw.to, false))
+        {
+            if let Some(ancestors) = earley.call_ancestors.get(boundary as usize) {
+                for &r in ancestors {
+                    if !kept.contains(&r)
+                        && !rejected.contains(&r)
+                        && earley.flattened_rules.contains(&r)
+                    {
+                        targeted.insert(r);
+                    }
+                }
+            }
+        }
+    }
+    targeted.into_iter().min_by_key(|&r| rank[r])
+}
+
+/// Accept unflattening `candidate` when it strictly reduces conflicts in the
+/// callers that flattened it without exposing a conflicting prefix (such as a
+/// scanner separated from its delimiter) directly before `Call(candidate)`.
+fn unflatten_helps(
+    old_plan: &Plan,
+    old_found: &Conflicts,
+    trial_plan: &Plan,
+    trial_found: &Conflicts,
+    candidate: RuleId,
+) -> bool {
+    if trial_found.step.is_empty() {
+        return true;
+    }
+    let Some(candidate_earley) = trial_plan.rule_index(candidate) else {
+        return false;
+    };
+    for (caller_idx, caller) in trial_plan.rules.iter().enumerate() {
+        let mut call_entries = BTreeSet::new();
+        for edge in &caller.edges {
+            if let EdgeKind::Call { rule, .. } = edge.kind {
+                if rule == candidate_earley {
+                    call_entries.extend(eps_closure(caller, edge.from, false));
+                }
+            }
+        }
+        if call_entries.is_empty() {
+            continue;
+        }
+        for edge in &trial_found.step {
+            if edge.rule() == caller_idx && call_entries.contains(&caller.edges[edge.edge_index()].to)
+            {
+                return false;
+            }
+        }
+    }
+    let affected_keys: BTreeSet<PlanKey> = old_found
+        .step
+        .iter()
+        .filter_map(|e| {
+            let earley = &old_plan.rules[e.rule()];
+            earley
+                .flattened_rules
+                .contains(&candidate)
+                .then_some(earley.key)
+                .flatten()
+        })
+        .collect();
+    let old_count = old_found
+        .step
+        .iter()
+        .filter(|e| {
+            old_plan.rules[e.rule()]
+                .key
+                .is_some_and(|k| affected_keys.contains(&k))
+        })
+        .count();
+    let new_count = trial_found
+        .step
+        .iter()
+        .filter(|e| {
+            trial_plan.rules[e.rule()]
+                .key
+                .is_some_and(|k| affected_keys.contains(&k))
+        })
+        .count();
+    new_count < old_count
+}
+
+/// Maximum conflicting edges in one step-down wave before falling back to
+/// memoized character-level rendering (avoids expanding giant multi-tool
+/// lattices one level at a time).
+const STEP_DOWN_EDGE_LIMIT: usize = 64;
+/// Maximum incremental step-down waves before falling back to character-level
+/// rendering.
+const MAX_STEP_DOWN_WAVES: usize = 16;
+
+fn step_down_loop(
+    plan: &mut Plan,
+    terms: &mut Terms,
+    regexes: &mut Regexes,
+    overlaps: &mut HashMap<(TermId, TermId), bool>,
+    overruns: &mut HashMap<(TermId, TermId, Bytes), bool>,
+    mut found: Conflicts,
+) -> usize {
+    let mut characters = 0;
+    let mut waves = 0usize;
+    loop {
+        if found.step.is_empty() {
+            return characters;
+        }
+        let fallback_to_chars = regexes.exhausted()
+            || found.step.len() > STEP_DOWN_EDGE_LIMIT
+            || waves >= MAX_STEP_DOWN_WAVES;
+        if fallback_to_chars {
+            for edge in found.step {
+                plan.characters(edge, terms);
+                characters += 1;
+            }
+        } else {
+            waves += 1;
+            for edge in found.step {
+                if plan.step_down(edge, terms) {
+                    characters += 1;
+                }
+            }
+        }
+        found = conflicts(plan, terms, regexes, overlaps, overruns);
+    }
+}
+
+/// Build and certify a lexical plan: first iteratively unflatten innermost
+/// conflicting structural rules (keeping scanner-delimiting outer rules fused),
+/// then step down any remaining conflicting lexemes one AST level at a time.
+pub(crate) fn plan_and_certify(
+    network: &Network,
+    classes: &[Class],
+    terms: &mut Terms,
+    allowance: &mut Allowance,
+    regexes: &mut Regexes,
+) -> (Plan, usize) {
+    const MAX_UNFLATTEN_ATTEMPTS: usize = 8;
+    const MAX_UNFLATTEN_REJECTIONS: usize = 2;
+    let base_allowance = allowance.clone();
+    let mut kept = BTreeSet::new();
+    let mut rejected = BTreeSet::new();
+    let mut plan_allowance = base_allowance.clone();
+    let mut plan = Plan::build_with_kept(
+        network,
+        classes,
+        &kept,
+        terms,
+        &mut plan_allowance,
+        regexes,
+    );
+    let mut overlaps = HashMap::new();
+    let mut overruns = HashMap::new();
+    let mut found = conflicts(&plan, terms, regexes, &mut overlaps, &mut overruns);
+
+    if !found.step.is_empty() && !regexes.exhausted() {
+        let rank = lexeme::structural_rank(network, classes);
+        let mut attempts = 0usize;
+        let mut rejections = 0usize;
+        while !found.step.is_empty()
+            && !regexes.exhausted()
+            && attempts < MAX_UNFLATTEN_ATTEMPTS
+            && rejections < MAX_UNFLATTEN_REJECTIONS
+        {
+            let Some(candidate) = next_unflatten_candidate(&plan, &found, &kept, &rejected, &rank)
+            else {
+                break;
+            };
+            attempts += 1;
+            let mut trial_kept = kept.clone();
+            trial_kept.insert(candidate);
+            let mut trial_allowance = base_allowance.clone();
+            let trial_plan = Plan::build_with_kept(
+                network,
+                classes,
+                &trial_kept,
+                terms,
+                &mut trial_allowance,
+                regexes,
+            );
+            let trial_found = conflicts(&trial_plan, terms, regexes, &mut overlaps, &mut overruns);
+            if unflatten_helps(&plan, &found, &trial_plan, &trial_found, candidate) {
+                kept = trial_kept;
+                plan = trial_plan;
+                plan_allowance = trial_allowance;
+                found = trial_found;
+            } else {
+                rejected.insert(candidate);
+                rejections += 1;
+            }
+        }
+    }
+
+    *allowance = plan_allowance;
+    let characters = step_down_loop(
+        &mut plan,
+        terms,
+        regexes,
+        &mut overlaps,
+        &mut overruns,
+        found,
+    );
+    (plan, characters)
+}
+
+/// Step down conflicting lexemes on an existing plan until certified; returns
+/// the number of character-level degradations.
+#[cfg(test)]
+pub(crate) fn certify(plan: &mut Plan, terms: &mut Terms, regexes: &mut Regexes) -> usize {
+    let mut overlaps = HashMap::new();
+    let mut overruns = HashMap::new();
+    let found = conflicts(plan, terms, regexes, &mut overlaps, &mut overruns);
+    step_down_loop(plan, terms, regexes, &mut overlaps, &mut overruns, found)
 }
 
 #[cfg(test)]

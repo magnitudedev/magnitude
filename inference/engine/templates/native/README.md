@@ -366,6 +366,11 @@ synthesize a fake `enable_thinking: false` `[THINK][/THINK]` prefill or mutate t
 when `enable_thinking` is false, while older Ministral 3 templates (`!is_v15`) keep their existing
 behavior.
 
+Patch 0063 collapses `KIND_ANY_OF` directly to `KIND_ANY` in `common_chat_schema_builder::settle()`
+(`common/json-schema.cpp`) whenever any settled alternative is `KIND_ANY` (`ANY ∪ X = ANY`),
+avoiding redundant overlapping `value | null` GBNF alternations for unconstrained optional schemas
+such as `{"anyOf": [{}, {"type": "null"}]}` (#996).
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
