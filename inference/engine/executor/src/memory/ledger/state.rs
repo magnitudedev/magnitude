@@ -748,13 +748,13 @@ impl State {
         }
     }
 
-    /// Total `CacheKind::Prefix` bytes currently held inside state pool `key`.
-    pub(super) fn prefix_in_pool(&self, key: PoolKey) -> u64 {
+    /// Total bytes of cache of `kind` currently held inside state pool `key`.
+    pub(super) fn cached_in_pool(&self, kind: CacheKind, key: PoolKey) -> u64 {
         self.held
             .iter()
             .filter(|(&id, entry)| {
                 entry.bytes > 0
-                    && entry.holding == Holding::Cache(CacheKind::Prefix)
+                    && entry.holding == Holding::Cache(kind)
                     && self.entry_pool_key(id, entry.holding) == Some(key)
             })
             .map(|(_, entry)| entry.bytes)
