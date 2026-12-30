@@ -850,14 +850,64 @@ impl SharedHostMapping {
     }
 }
 
+/// Free-RAM cushion above a block's size required to fan `fault_in` across
+/// multiple threads on Linux: below this margin, faulting will drive kernel
+/// page-cache or ZFS ARC reclaim, where a multi-core thundering herd collides
+/// on direct-reclaim / `zfs_arc_shrinker_limit` locks before background
+/// reclaimers (`kswapd`, `arc_reap_zthr`) can drain.
+#[cfg(target_os = "linux")]
+const RECLAIM_FREE_MARGIN: usize = 256 << 20;
+
+/// Chunk size between cooperative yields when faulting sequentially against a
+/// throttled kernel shrinker (e.g. OpenZFS 2.1/2.2 `zfs_arc_shrinker_limit > 0`).
+const THROTTLED_RECLAIM_CHUNK_BYTES: usize = 16 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FaultPlan {
+    threads: usize,
+    yield_every_pages: Option<usize>,
+}
+
+/// Choose faulting concurrency for a block of `bytes` (`page`-byte pages).
+/// `reclaim_pressure` is `None` when `MemFree` comfortably covers the block
+/// (or on non-Linux hosts), `Some(false)` when faulting must drive standard
+/// reclaim, and `Some(true)` when a throttled shrinker (OpenZFS 2.1/2.2) is
+/// active under low `MemFree`.
+fn fault_plan(
+    bytes: usize,
+    page: usize,
+    max_threads: usize,
+    reclaim_pressure: Option<bool>,
+) -> FaultPlan {
+    let items = bytes / page;
+    if let Some(throttled_shrinker) = reclaim_pressure {
+        let yield_every_pages = throttled_shrinker
+            .then(|| (THROTTLED_RECLAIM_CHUNK_BYTES / page).max(1));
+        return FaultPlan {
+            threads: 1,
+            yield_every_pages,
+        };
+    }
+    let threads = max_threads
+        .min(items)
+        .min(bytes / MIN_PARALLEL_BYTES_PER_THREAD)
+        .max(1);
+    FaultPlan {
+        threads,
+        yield_every_pages: None,
+    }
+}
+
 /// Back every page of a fresh block of `bytes`, whole pages of `page`
 /// bytes starting at a page, at once: a write to the first byte of each
 /// makes the kernel back it with a zero page, so from a page-aligned start
-/// every page, the last included, is written. Faulted on every thread at
-/// once, so the kernel's zeroing, and the reclaim and compaction a large
-/// page's fault may run, go at memory speed rather than one core's. The
-/// ledger counts a block from the moment it is made, so a block backed
-/// later would read as other programs' memory falling and then rising.
+/// every page, the last included, is written. Faulted in parallel when free
+/// RAM comfortably covers the block so zeroing goes at memory speed; falls
+/// back to single-threaded (and chunk-yielding under a throttled ZFS shrinker)
+/// when faulting must drive reclaim, preventing a multi-core direct-reclaim
+/// thundering herd. The ledger counts a block from the moment it is made, so a
+/// block backed later would read as other programs' memory falling and then
+/// rising.
 fn fault_in(start: NonNull<u8>, bytes: usize, page: usize) {
     // The block's address, which every thread writes its own part of,
     // contiguous pages each.
@@ -866,7 +916,28 @@ fn fault_in(start: NonNull<u8>, bytes: usize, page: usize) {
         base % page == 0 && bytes % page == 0,
         "invariant violated: a block of {bytes} bytes at {base:#x} is not whole {page}-byte pages"
     );
-    parallel(bytes / page, bytes, |first, end| {
+    let reclaim_pressure = if bytes >= 2 * MIN_PARALLEL_BYTES_PER_THREAD {
+        host::fault_reclaim_pressure(bytes)
+    } else {
+        None
+    };
+    let plan = fault_plan(bytes, page, seismic_threads::share().get(), reclaim_pressure);
+    let pages = bytes / page;
+    if plan.threads == 1 {
+        let yield_every = plan.yield_every_pages;
+        for index in 0..pages {
+            // SAFETY: within the fresh block, which this call alone touches;
+            // zero is what it reads.
+            unsafe { std::ptr::write_volatile((base + index * page) as *mut u8, 0) };
+            if let Some(chunk) = yield_every {
+                if index + 1 < pages && (index + 1) % chunk == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        return;
+    }
+    parallel_with_threads(pages, plan.threads, |first, end| {
         for index in first..end {
             // SAFETY: within the fresh block, which this call alone touches,
             // each part on its own thread; zero is what it reads.
@@ -881,19 +952,12 @@ fn fault_in(start: NonNull<u8>, bytes: usize, page: usize) {
 /// 2 MiB up to `seismic_threads::share()`.
 const MIN_PARALLEL_BYTES_PER_THREAD: usize = 2 << 20;
 
-/// Run `work` over `[0, items)` covering `bytes` in contiguous parts across at
-/// most `seismic_threads::share()` threads (at least
-/// [`MIN_PARALLEL_BYTES_PER_THREAD`] per thread, and at most one thread per
-/// item): inline on the calling thread when one thread suffices, with the
-/// calling thread running the first slice and falling back inline for any
-/// remaining slices if the host refuses to start a thread.
-fn parallel(items: usize, bytes: usize, work: impl Fn(usize, usize) + Sync) {
-    let threads = seismic_threads::share()
-        .get()
-        .min(items)
-        .min(bytes / MIN_PARALLEL_BYTES_PER_THREAD)
-        .max(1);
-    if threads == 1 {
+/// Run `work` over `[0, items)` in contiguous parts across `threads` threads:
+/// inline on the calling thread when one thread suffices, with the calling
+/// thread running the first slice and falling back inline for any remaining
+/// slices if the host refuses to start a thread.
+fn parallel_with_threads(items: usize, threads: usize, work: impl Fn(usize, usize) + Sync) {
+    if threads <= 1 {
         return work(0, items);
     }
     let part = items.div_ceil(threads);
@@ -921,6 +985,36 @@ mod host {
     pub(super) fn page() -> Result<usize, AllocationFailure> {
         usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
             .map_err(|_| AllocationFailure::PageUnknown)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn fault_reclaim_pressure(bytes: usize) -> Option<bool> {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let mem_free = parse_mem_free_bytes(&meminfo)?;
+        let needed = (bytes as u64).saturating_add(super::RECLAIM_FREE_MARGIN as u64);
+        if mem_free >= needed {
+            return None;
+        }
+        let throttled = std::fs::read_to_string("/sys/module/zfs/parameters/zfs_arc_shrinker_limit")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .is_some_and(|limit| limit > 0);
+        Some(throttled)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn parse_mem_free_bytes(meminfo: &str) -> Option<u64> {
+        meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix("MemFree:"))
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .and_then(|kib| kib.checked_mul(1024))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn fault_reclaim_pressure(_bytes: usize) -> Option<bool> {
+        None
     }
 
     /// The kernel's transparent huge page size.
@@ -1366,6 +1460,10 @@ mod host {
     /// Windows backs no block in large pages.
     pub(super) fn large_page() -> Result<Option<usize>, AllocationFailure> {
         Ok(None)
+    }
+
+    pub(super) fn fault_reclaim_pressure(_bytes: usize) -> Option<bool> {
+        None
     }
 
     /// One committed allocation of `bytes`, reading zero, at the page:
@@ -1961,5 +2059,53 @@ mod thp_policy_tests {
             after + (SIZE as u64 / 2) <= during,
             "dropping 64 MiB TransientBuffer must return physical pages immediately on macOS (before={before}, during={during}, after={after})"
         );
+    }
+
+    #[test]
+    fn fault_plan_falls_back_to_sequential_and_chunk_yield_under_reclaim_pressure() {
+        use super::{FaultPlan, THROTTLED_RECLAIM_CHUNK_BYTES, fault_plan};
+
+        const PAGE: usize = 4096;
+        const BLOCK: usize = 64 << 20;
+
+        // Abundant free RAM (`None`): fans out in parallel with no yields.
+        assert_eq!(
+            fault_plan(BLOCK, PAGE, 16, None),
+            FaultPlan {
+                threads: 16,
+                yield_every_pages: None,
+            }
+        );
+
+        // Low free RAM (`Some(false)`): single-threaded so faulting never
+        // launches a multi-core direct-reclaim thundering herd.
+        assert_eq!(
+            fault_plan(BLOCK, PAGE, 16, Some(false)),
+            FaultPlan {
+                threads: 1,
+                yield_every_pages: None,
+            }
+        );
+
+        // Low free RAM + throttled shrinker (`Some(true)`, e.g. OpenZFS 2.1/2.2):
+        // single-threaded with cooperative yields every 16 MiB chunk.
+        assert_eq!(
+            fault_plan(BLOCK, PAGE, 16, Some(true)),
+            FaultPlan {
+                threads: 1,
+                yield_every_pages: Some(THROTTLED_RECLAIM_CHUNK_BYTES / PAGE),
+            }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_parse_mem_free_bytes_reads_meminfo_kib() {
+        let meminfo = "MemTotal:       268435456 kB\nMemFree:         12345678 kB\nMemAvailable:   200000000 kB\n";
+        assert_eq!(
+            super::host::parse_mem_free_bytes(meminfo),
+            Some(12_345_678u64 * 1024)
+        );
+        assert_eq!(super::host::parse_mem_free_bytes("MemTotal: 1024 kB\n"), None);
     }
 }

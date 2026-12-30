@@ -1914,6 +1914,7 @@ impl ExpertBank {
                         .map_or(host_headroom, |room| host_headroom.min(room));
                     let obs = HostGuardSample {
                         headroom,
+                        free_beyond_target: sample.supply.free_beyond_target,
                         pressure: sample.pressure,
                         psi_stall_us: sample.psi_stall_us,
                         at: sample.at,
@@ -2065,6 +2066,7 @@ impl ExpertBank {
                         };
                         let obs = HostGuardSample {
                             headroom,
+                            free_beyond_target: sample.supply.free_beyond_target,
                             pressure: sample.pressure,
                             psi_stall_us: sample.psi_stall_us,
                             at: sample.at,
@@ -3256,6 +3258,7 @@ const HOST_STALL_QUIET_PROBE: Duration = Duration::from_millis(25);
 #[derive(Clone, Copy, Debug)]
 struct HostGuardSample {
     headroom: u64,
+    free_beyond_target: i64,
     pressure: Option<seismic::PressureLevel>,
     psi_stall_us: Option<seismic::PsiStallUs>,
     at: Instant,
@@ -3295,10 +3298,13 @@ enum HostGuardDecision {
 ///   with zero quiet-probe delay in both `Startup` and `Serving`.
 /// - When `pressure == Critical` on Linux PSI (`psi_stall_us.is_some()`):
 ///   - In `GrowthMode::Startup` (one-time load settlement with zero user requests
-///     active), `headroom >= delta` already guarantees non-scarce immediate supply
-///     above the OS working-set/compaction reserve + `unit` + `planned_prefill` +
-///     `newly_evicted`; transient Linux high-order compaction bursts on fragmented
-///     hosts must not abort startup with tens of GiB free, so admit while capacity holds.
+///     active), when `free_beyond_target >= delta` (genuinely free non-cache RAM
+///     covers the next block), transient Linux high-order compaction bursts on
+///     fragmented hosts must not abort startup with tens of GiB free, so admit
+///     immediately. When `free_beyond_target < delta` (the next block relies on
+///     file-cache or ZFS ARC eviction), run the quiet probe below so slow
+///     reclaimers (`kswapd` / `arc_reap_zthr`) can drain and sustained stalls
+///     retreat cleanly instead of driving straight into OOM.
 ///   - In `GrowthMode::Serving`, pause with ZERO allocation in flight for
 ///     `HOST_STALL_QUIET_PROBE` (25 ms) and re-sample both capacity and raw
 ///     `PsiStallUs`: any capacity drop stops immediately (`CapacityRefused`), a
@@ -3334,7 +3340,9 @@ fn check_host_stall_guard<T>(
             last_ctx,
         );
     }
-    if mode == GrowthMode::Startup {
+    if mode == GrowthMode::Startup
+        && prev_obs.free_beyond_target >= i64::try_from(delta).unwrap_or(i64::MAX)
+    {
         return (HostGuardDecision::Admit, last_ctx);
     }
     if !wait_quiet(HOST_STALL_QUIET_PROBE) {
@@ -3812,6 +3820,7 @@ mod rise_gate_tests {
         let t0 = Instant::now();
         let obs = |headroom: u64, pressure: Option<PressureLevel>| HostGuardSample {
             headroom,
+            free_beyond_target: AMPLE as i64,
             pressure,
             psi_stall_us: None,
             at: t0,
@@ -3833,6 +3842,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: stall,
                         at: t0,
@@ -3842,6 +3852,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Normal),
                         psi_stall_us: stall,
                         at: t0 + HOST_STALL_QUIET_PROBE,
@@ -3877,6 +3888,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: stall,
                         at: t0,
@@ -3886,6 +3898,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: stall,
                         at: t0 + HOST_STALL_QUIET_PROBE,
@@ -3921,6 +3934,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: Some(PsiStallUs {
                             machine_full_us: Some(10_000),
@@ -3933,6 +3947,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Normal), // raw delta overrides stale pressure!
                         psi_stall_us: Some(PsiStallUs {
                             machine_full_us: Some(10_250), // +250 us over 25_000 us = 1.0% >= 0.5%
@@ -3967,9 +3982,10 @@ mod rise_gate_tests {
         }
         {
             // Startup on Linux PSI (`bench-5c8525` fragmented-GB10 regression):
-            // high-order compaction PSI bursts with ample non-scarce headroom
-            // (`headroom >= delta`) MUST NOT abort startup growth (avoiding
-            // leaving 130 slots empty and pushing compaction onto live requests).
+            // high-order compaction PSI bursts with ample non-scarce free RAM
+            // (`free_beyond_target >= delta` and `headroom >= delta`) MUST NOT
+            // abort startup growth (avoiding leaving 130 slots empty and pushing
+            // compaction onto live requests).
             let mut waits = Vec::new();
             let (decision, _) = check_host_stall_guard(
                 DELTA,
@@ -3978,6 +3994,7 @@ mod rise_gate_tests {
                     (
                         HostGuardSample {
                             headroom: AMPLE,
+                            free_beyond_target: AMPLE as i64,
                             pressure: Some(PressureLevel::Critical),
                             psi_stall_us: Some(PsiStallUs {
                                 machine_full_us: Some(10_000),
@@ -3995,6 +4012,104 @@ mod rise_gate_tests {
             );
             assert_eq!(decision, HostGuardDecision::Admit);
             assert!(waits.is_empty());
+        }
+        {
+            // Startup on Linux PSI when relying on cache/ARC reclaim
+            // (`free_beyond_target < delta`): must run the quiet probe rather than
+            // blindly fast-admitting into a slow/wedged shrinker (e.g. OpenZFS 2.1).
+            let mut samples = VecDeque::from([
+                (
+                    HostGuardSample {
+                        headroom: AMPLE,
+                        free_beyond_target: (DELTA / 2) as i64,
+                        pressure: Some(PressureLevel::Critical),
+                        psi_stall_us: Some(PsiStallUs {
+                            machine_full_us: Some(10_000),
+                            cgroup_full_us: None,
+                        }),
+                        at: t0,
+                    },
+                    "startup_reclaim_before",
+                ),
+                (
+                    HostGuardSample {
+                        headroom: AMPLE,
+                        free_beyond_target: (DELTA / 2) as i64,
+                        pressure: Some(PressureLevel::Critical),
+                        psi_stall_us: Some(PsiStallUs {
+                            machine_full_us: Some(10_300), // 1.2% >= 0.5%
+                            cgroup_full_us: None,
+                        }),
+                        at: t0 + HOST_STALL_QUIET_PROBE,
+                    },
+                    "startup_reclaim_sustained",
+                ),
+            ]);
+            let mut waits = Vec::new();
+            let (decision, tag) = check_host_stall_guard(
+                DELTA,
+                GrowthMode::Startup,
+                || samples.pop_front().expect("scripted sample"),
+                |d| {
+                    waits.push(d);
+                    true
+                },
+            );
+            assert_eq!(
+                decision,
+                HostGuardDecision::SustainedStall {
+                    quiet_elapsed: HOST_STALL_QUIET_PROBE,
+                    headroom: AMPLE,
+                    delta_full_us: Some(300),
+                    quiet_full_pct: Some(1.2),
+                },
+                "Startup must retreat when cache/ARC reclaim stall persists with free_beyond_target < delta"
+            );
+            assert_eq!(tag, "startup_reclaim_sustained");
+            assert_eq!(waits, vec![HOST_STALL_QUIET_PROBE]);
+
+            // And if the shrinker drains cleanly during the quiet probe, Startup admits.
+            let mut drained = VecDeque::from([
+                (
+                    HostGuardSample {
+                        headroom: AMPLE,
+                        free_beyond_target: 0,
+                        pressure: Some(PressureLevel::Critical),
+                        psi_stall_us: Some(PsiStallUs {
+                            machine_full_us: Some(10_000),
+                            cgroup_full_us: None,
+                        }),
+                        at: t0,
+                    },
+                    "before",
+                ),
+                (
+                    HostGuardSample {
+                        headroom: AMPLE,
+                        free_beyond_target: DELTA as i64,
+                        pressure: Some(PressureLevel::Normal),
+                        psi_stall_us: Some(PsiStallUs {
+                            machine_full_us: Some(10_000),
+                            cgroup_full_us: None,
+                        }),
+                        at: t0 + HOST_STALL_QUIET_PROBE,
+                    },
+                    "drained",
+                ),
+            ]);
+            let mut drained_waits = Vec::new();
+            let (decision, tag) = check_host_stall_guard(
+                DELTA,
+                GrowthMode::Startup,
+                || drained.pop_front().expect("scripted sample"),
+                |d| {
+                    drained_waits.push(d);
+                    true
+                },
+            );
+            assert_eq!(decision, HostGuardDecision::Admit);
+            assert_eq!(tag, "drained");
+            assert_eq!(drained_waits, vec![HOST_STALL_QUIET_PROBE]);
         }
 
         // 4. Non-PSI platforms (e.g. Windows unwired UMA where `psi_stall_us` is
@@ -4031,6 +4146,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: Some(PsiStallUs {
                             machine_full_us: Some(10_000),
@@ -4043,6 +4159,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Normal),
                         psi_stall_us: Some(PsiStallUs {
                             machine_full_us: Some(10_000),
@@ -4077,6 +4194,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: Some(PsiStallUs { machine_full_us: Some(10_000), cgroup_full_us: None }),
                         at: t0,
@@ -4086,6 +4204,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: DELTA - 1,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Normal),
                         psi_stall_us: Some(PsiStallUs { machine_full_us: Some(10_000), cgroup_full_us: None }),
                         at: t0 + HOST_STALL_QUIET_PROBE,
@@ -4113,6 +4232,7 @@ mod rise_gate_tests {
         let mut samples = VecDeque::from([(
             HostGuardSample {
                 headroom: AMPLE,
+                free_beyond_target: AMPLE as i64,
                 pressure: Some(PressureLevel::Critical),
                 psi_stall_us: Some(PsiStallUs { machine_full_us: Some(10_000), cgroup_full_us: None }),
                 at: t0,
@@ -4265,6 +4385,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom,
+                        free_beyond_target: sample.supply.free_beyond_target,
                         pressure: sample.pressure,
                         psi_stall_us: sample.psi_stall_us,
                         at: sample.at,
@@ -4296,6 +4417,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom,
+                        free_beyond_target: s_initial.supply.free_beyond_target,
                         pressure: s_initial.pressure,
                         psi_stall_us: s_initial.psi_stall_us,
                         at: s_initial.at,
@@ -4410,6 +4532,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom,
+                        free_beyond_target: s.supply.free_beyond_target,
                         pressure: s.pressure,
                         psi_stall_us: s.psi_stall_us,
                         at: s.at,
@@ -4446,6 +4569,7 @@ mod rise_gate_tests {
                     (
                         HostGuardSample {
                             headroom,
+                            free_beyond_target: s.supply.free_beyond_target,
                             pressure: s.pressure,
                             psi_stall_us: s.psi_stall_us,
                             at: s.at,
@@ -4488,6 +4612,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom,
+                        free_beyond_target: s_swap.supply.free_beyond_target,
                         pressure: s_swap.pressure,
                         psi_stall_us: s_swap.psi_stall_us,
                         at: s_swap.at,
