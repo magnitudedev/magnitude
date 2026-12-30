@@ -689,10 +689,10 @@ impl ExecutorCosts {
         activation: f64,
         format: Element,
     ) -> Option<f64> {
-        fn pick<'a>(
-            list: &'a [(Element, FormatRates)],
+        fn pick(
+            list: &[(Element, FormatRates)],
             is_trellis: bool,
-        ) -> Option<(Element, &'a FormatRates)> {
+        ) -> Option<(Element, &FormatRates)> {
             if is_trellis {
                 if let Some((f, r)) = list.iter().find(|(f, _)| f.is_trellis()) {
                     return Some((*f, r));

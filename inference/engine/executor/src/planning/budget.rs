@@ -3734,7 +3734,7 @@ mod elastic_bank_budget_tests {
         assert!(live_idle.live_below_capacity());
         let workload_14_2g = StoreDemands::Split {
             device: 14_200_000_000,
-            host: 1 * GIB,
+            host: GIB,
         };
         assert!(
             live_idle.fit_demands(workload_14_2g).short.is_none(),

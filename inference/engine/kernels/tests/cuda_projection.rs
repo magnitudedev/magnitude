@@ -2880,6 +2880,7 @@ fn cuda_elastic_residual_super_word_boundary_gemm() {
 /// and `SegmentsPointReaders` at Muse-Glimmer's `H = 6656` width:
 /// - `dense_expand` (`(IQ3_XXS, IQ3_XXS)`, `(IQ2_XS, IQ2_XS)`, mixed `(IQ1_M, Q3_K)`)
 /// - `attention_project` (`(IQ3_XXS, IQ3_XXS, IQ3_XXS)`, `(IQ2_XS, IQ2_XS, IQ2_XS)`)
+///
 /// M=1 (`shared_row`) must run without trapping and match row 0 of M=2 bit-for-bit.
 #[test]
 fn cuda_iq2_iq3_deduplicated_shared_row_and_records_tables() {
