@@ -3659,6 +3659,25 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
             &mut tier_recorded,
         )
         .expect("tier-placed bank carves its Bank and Host record holdings cleanly");
+        let evicted_into = bank.plan().host_saturation_at(floor);
+        let grow_settled = |holding: crate::BankHolding, tier: crate::planning::BankTier, to: u64| {
+            use crate::domain::ElasticBank as _;
+            let wake = || crate::CompletionWake::new(|| {});
+            assert_eq!(
+                served.grow(&tier_ledgers, holding, to, crate::domain::GrowthMode::Serving, wake()).unwrap(),
+                crate::domain::BankStep::Begun(tier),
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while served.advance(wake()).unwrap().is_none() {
+                assert!(std::time::Instant::now() < deadline, "{holding:?} growth should settle promptly");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let grow_whole = || {
+            let ceiling = bank.plan().ceiling;
+            grow_settled(crate::BankHolding::Experts, crate::planning::BankTier::Bank, ceiling);
+            assert_eq!(bank.slots(), ceiling);
+        };
         if host_slots == 0 {
             use crate::domain::ElasticBank as _;
             use crate::planning::BankTier;
@@ -3722,17 +3741,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
             assert!(!served.growth_waits(BankTier::Bank).unwrap());
             assert!(!served.growth_waits(BankTier::Host).unwrap());
 
-            let ceiling = bank.plan().ceiling;
-            assert_eq!(
-                served.grow(&tier_ledgers, crate::BankHolding::Experts, ceiling, crate::domain::GrowthMode::Serving, wake()).unwrap(),
-                crate::domain::BankStep::Begun(BankTier::Bank),
-            );
-            while served.advance(wake()).unwrap().is_none() {
-                assert!(std::time::Instant::now() < deadline, "Bank growth should settle promptly");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert_eq!(bank.slots(), ceiling);
-            let evicted_into = bank.plan().host_saturation_at(floor);
+            grow_whole();
             assert!(bank.host_slots() < evicted_into);
             let beside_planned = bank.plan().host_saturation_at(planned);
             assert!(beside_planned < evicted_into);
@@ -3748,6 +3757,49 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
             drop(measuring);
             assert_eq!(bank.host_slots(), evicted_into, "the host tier takes the evicted experts before the bank shrinks");
             assert!(served.advance(wake()).unwrap().is_some());
+        } else {
+            use crate::domain::ElasticBank as _;
+            use crate::planning::BankTier;
+            served.seal_load(crate::LoadComplete::sealed());
+            let wake = || crate::CompletionWake::new(|| {});
+            let shrink_begun = |holding: crate::BankHolding, tier: BankTier, to: u64| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    match served.shrink(holding, to, &mut || Ok(()), wake()).unwrap() {
+                        crate::domain::BankStep::Deferred | crate::domain::BankStep::Running => {
+                            assert!(std::time::Instant::now() < deadline, "{holding:?} shrink should begin promptly");
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        step => {
+                            assert_eq!(step, crate::domain::BankStep::Begun(tier));
+                            break;
+                        }
+                    }
+                }
+            };
+            grow_settled(crate::BankHolding::Host, BankTier::Host, evicted_into);
+            assert_eq!(bank.host_slots(), evicted_into);
+            grow_whole();
+            let (running, _, _) = bank
+                .begin(
+                    crate::programs::Chain::one(()),
+                    |_| crate::experts::StepRoute::Decode,
+                    |_| crate::operation::LaunchWork::Generation,
+                )
+                .map_err(|(error, _)| error)
+                .unwrap();
+            shrink_begun(crate::BankHolding::Host, BankTier::Host, 0);
+            let shrunk = (bank.slots(), bank.host_slots());
+            assert!(shrunk.1 < evicted_into);
+            assert_eq!(
+                served.shrink(crate::BankHolding::Experts, floor, &mut || Ok(()), wake()).unwrap(),
+                crate::domain::BankStep::Deferred,
+                "the bank shrinks after the host tier's own shrink frees what a running step may read",
+            );
+            assert_eq!((bank.slots(), bank.host_slots()), shrunk);
+            drop(running);
+            shrink_begun(crate::BankHolding::Experts, BankTier::Bank, floor);
+            assert_eq!(bank.host_slots(), evicted_into, "the host tier regrows into what its shrink freed");
         }
     }
 

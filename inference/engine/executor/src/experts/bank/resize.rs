@@ -696,6 +696,10 @@ impl TierResize {
         }
     }
 
+    fn retires_past(&self, frontier: crate::experts::watcher::Step) -> bool {
+        matches!(self, Self::RetiringInFlight(retiring) if frontier < retiring.release_at)
+    }
+
     fn take_retiring_if(&mut self, ready: impl FnOnce(&Retiring) -> bool) -> Option<Retiring> {
         if matches!(self, Self::RetiringInFlight(retiring) if ready(retiring)) {
             self.take_retiring()
@@ -760,6 +764,11 @@ impl TierResize {
             other => *self = other,
         }
     }
+}
+
+enum HostAhead {
+    Settled,
+    AwaitsSteps,
 }
 
 struct ReclaimGuard<'a> {
@@ -1572,21 +1581,25 @@ impl ExpertBank {
         crate::experts::derived::BankShape::host(block, ceiling, lacked, self.plan.host_slots)
     }
 
-    fn grow_host_ahead(&self, to: u64) -> Result<(), String> {
+    fn grow_host_ahead(&self, to: u64) -> Result<HostAhead, String> {
         let (Some((_, ceiling)), Some(ledger)) = (self.host_tier(), self.cache.ledger(BankTier::Host)) else {
-            return Ok(());
+            return Ok(HostAhead::Settled);
         };
         if !self.is_serving() {
-            return Ok(());
+            return Ok(HostAhead::Settled);
         }
         self.least_slots.fetch_min(to, Ordering::AcqRel);
         let wanted = self.counts.host_saturation_at(to).min(ceiling);
         if self.host_slots() >= wanted {
-            return Ok(());
+            return Ok(HostAhead::Settled);
         }
         let reclaim_lock = self.host().expect("a host tier").commitment.reclaim_lock.clone();
         let _reclaim_lock = reclaim_lock.lock().expect("bank reclaim");
-        let (_reclaiming, _) = self.begin_reclaiming(BankTier::Host)?;
+        let frontier = self.watcher.shared().frontier();
+        if self.with_commitment(BankTier::Host, |commitment| commitment.resize.retires_past(frontier)) {
+            return Ok(HostAhead::AwaitsSteps);
+        }
+        let _reclaiming = self.begin_reclaiming(BankTier::Host)?;
         let reserved = (self.host_slots() + 1..=wanted).rev().find(|&slots| {
             let short = self.cache.deficit(BankHolding::Host, self.above_floor(BankTier::Host, slots));
             let blocks = self.new_block_bytes(BankTier::Host, slots);
@@ -1620,10 +1633,10 @@ impl ExpertBank {
         } else {
             tracing::info!("the host tier grew to {held} slots ahead of a bank shrink to {to}");
         }
-        Ok(())
+        Ok(HostAhead::Settled)
     }
 
-    fn begin_reclaiming(&self, tier: BankTier) -> Result<(ReclaimGuard<'_>, Option<Retiring>), String> {
+    fn begin_reclaiming(&self, tier: BankTier) -> Result<ReclaimGuard<'_>, String> {
         let ReclaimPreempt { growing, rehoming, retiring } = match tier {
             BankTier::Bank => {
                 let mut commitment = self.commitment();
@@ -1653,14 +1666,33 @@ impl ExpertBank {
                 self.with_commitment(tier, |commitment| commitment.resize.set_reclaim_report(resized));
             }
         }
-        Ok((reclaiming, retiring))
+
+        if let Some(retiring) = retiring {
+            match self.retired_tier(tier, &self.tier_stores(tier), retiring) {
+                Ok(shrunk) => self.with_commitment(tier, |commitment| commitment.resize.set_reclaim_report(shrunk)),
+                Err(error) => {
+                    let reason = error.to_string();
+                    self.with_commitment(tier, |commitment| commitment.resize = TierResize::Broken(reason.clone()));
+                    return Err(reason);
+                }
+            }
+        }
+        Ok(reclaiming)
+    }
+
+    fn tier_stores(&self, tier: BankTier) -> Arc<Stores> {
+        match tier {
+            BankTier::Bank => self.stores.clone(),
+            BankTier::Host => self.host().expect("a host tier").stores.clone(),
+        }
     }
 
     fn finish_growth(&self, tier: BankTier, growing: &Growing) -> Result<BankResized, String> {
-        let (holding, stores) = match tier {
-            BankTier::Bank => (BankHolding::Experts, self.stores.clone()),
-            BankTier::Host => (BankHolding::Host, self.host().expect("a host tier").stores.clone()),
+        let holding = match tier {
+            BankTier::Bank => BankHolding::Experts,
+            BankTier::Host => BankHolding::Host,
         };
+        let stores = self.tier_stores(tier);
         let outcome = growing.done.wait();
         match growing.finish(holding, outcome, || stores.charged()) {
             Ok((resized, _)) => {
@@ -2825,8 +2857,10 @@ impl ExpertBank {
                     }
                     commitment.rehome_headroom_block = None;
                     commitment.rehome_deferred_disk = None;
-                    if tier == BankTier::Bank {
-                        self.grow_host_ahead(cuts.1).map_err(DomainError::invariant)?;
+                    if tier == BankTier::Bank
+                        && matches!(self.grow_host_ahead(cuts.1).map_err(DomainError::invariant)?, HostAhead::AwaitsSteps)
+                    {
+                        return Ok(BankStep::Deferred);
                     }
                     let (from, charged) = (commitment.slots.load(Ordering::Acquire), stores.charged());
                     let Some(Evicted { slots, records, release_at, trip, .. }) =
@@ -2897,9 +2931,13 @@ impl ExpertBank {
                                 return Ok(ShrinkOutcome::InFlight(None));
                             }
                         };
-                        if let Err(reason) = self.grow_host_ahead(deepest) {
-                            commitment.resize = TierResize::Broken(reason);
-                            return Ok(ShrinkOutcome::InFlight(None));
+                        match self.grow_host_ahead(deepest) {
+                            Ok(HostAhead::Settled) => {}
+                            Ok(HostAhead::AwaitsSteps) => return Ok(ShrinkOutcome::InFlight(None)),
+                            Err(reason) => {
+                                commitment.resize = TierResize::Broken(reason);
+                                return Ok(ShrinkOutcome::InFlight(None));
+                            }
                         }
                         let charged = self.charged();
                         match self.watcher.shared().shrink(self.evicting(BankTier::Bank), candidates, Some(chain)) {
@@ -2998,42 +3036,14 @@ impl ExpertBank {
 
                 // 1. Transition the tier into `TierResize::Reclaiming`,
                 //    stopping any in-flight `Growing` or `Rehoming` and
-                //    capturing any `RetiringInFlight` to flush outside the
-                //    commitment lock.
-                let (_reclaiming, retiring) = self
+                //    flushing any `RetiringInFlight` outside the commitment
+                //    lock (safe here because `steps_idle()` holds above, so
+                //    `frontier() >= retiring.release_at`).
+                let _reclaiming = self
                     .begin_reclaiming(tier)
                     .map_err(|reason| ShrinkError::Reclaim(ReclaimError::Invariant(reason)))?;
 
-                // 2. Flush any pending `RetiringInFlight` shrink on `tier`
-                //    (safe here because `steps_idle()` holds above, so
-                //    `frontier() >= retiring.release_at`), recording its report
-                //    so `advance()` / `advance_host()` pairs cleanly.
-                if let Some(retiring) = retiring {
-                    match self.retired_tier(tier, &stores, retiring) {
-                        Ok(shrunk) => match tier {
-                            BankTier::Bank => self.commitment().resize.set_reclaim_report(shrunk),
-                            BankTier::Host => {
-                                if let Some(mut host) = self.host() {
-                                    host.commitment.resize.set_reclaim_report(shrunk);
-                                }
-                            }
-                        },
-                        Err(error) => {
-                            let reason = error.to_string();
-                            match tier {
-                                BankTier::Bank => self.commitment().resize = TierResize::Broken(reason.clone()),
-                                BankTier::Host => {
-                                    if let Some(mut host) = self.host() {
-                                        host.commitment.resize = TierResize::Broken(reason.clone());
-                                    }
-                                }
-                            }
-                            return Err(ShrinkError::Reclaim(ReclaimError::Invariant(reason)));
-                        }
-                    }
-                }
-
-                // 3. Loop across eviction passes until `total_returned >= need`,
+                // 2. Loop across eviction passes until `total_returned >= need`,
                 //    the tier reaches its floor, or nothing further can evict.
                 let reclaim_started = Instant::now();
                 let mut wait_quiet_ms = 0.0f64;
@@ -3102,8 +3112,15 @@ impl ExpertBank {
                         break;
                     };
 
-                    if tier == BankTier::Bank {
-                        self.grow_host_ahead(deepest).map_err(|reason| ShrinkError::Reclaim(ReclaimError::Invariant(reason)))?;
+                    if tier == BankTier::Bank
+                        && matches!(
+                            self.grow_host_ahead(deepest)
+                                .map_err(|reason| ShrinkError::Reclaim(ReclaimError::Invariant(reason)))?,
+                            HostAhead::AwaitsSteps
+                        )
+                    {
+                        transiently_unavailable = true;
+                        break;
                     }
                     let evicting = self.evicting(tier);
                     let charged = stores.charged();
