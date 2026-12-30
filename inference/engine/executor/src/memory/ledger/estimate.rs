@@ -1598,8 +1598,8 @@ impl Estimate {
     ///   `cache_reserve` and one `unit` cushion (and `grant - cache_reserve - unit`);
     /// - on discrete stores, delegates to
     ///   [`DiscreteCacheReservePolicy::safe_occupancy`] (`WddmLocal` reserves
-    ///   `wddm_local_cache_reserve` below `budget()`, `TtmSpill` enforces
-    ///   `discrete_device_safe_occupancy`, and `Fixed` subtracts `cache_reserve`).
+    ///   `wddm_local_cache_reserve` below `budget()`, and `Fixed` subtracts
+    ///   `cache_reserve`).
     pub fn bank_budget(&self) -> u64 {
         self.headroom(false).elastic_bank_budget
     }
@@ -1615,9 +1615,9 @@ impl Estimate {
 
     /// Bytes by which live physical residency exceeds `min(bank_hold_ceiling(), cap())`:
     /// on Windows WDDM discrete devices (`WddmLocal`), equals `wddm_reserve - live_left`
-    /// at the reading instant; on Linux Vulkan (`TtmSpill`), equals TTM spill excess;
-    /// on Linux CUDA (`Fixed`), equals external-context headroom deficit; on UMA/Metal,
-    /// equals compaction / wired / reclaim-band excess.
+    /// at the reading instant; on non-WDDM discrete CUDA/Vulkan (`Fixed`), equals
+    /// fixed elastic-headroom deficit; on UMA/Metal, equals compaction / wired /
+    /// reclaim-band excess.
     pub fn bank_reserve_excess(&self) -> u64 {
         let ceiling = self.bank_hold_ceiling();
         let limit = self.cap().map_or(ceiling, |cap| ceiling.min(cap));
@@ -1628,7 +1628,7 @@ impl Estimate {
     /// proactively preserve by reclaiming backed elastic cache before eating
     /// into the store's reserve band:
     /// - On discrete device stores (`StoreReserveKind::Discrete`: Windows WDDM
-    ///   `WddmLocal`, Linux Vulkan `TtmSpill`, Linux CUDA `Fixed`), which have
+    ///   `WddmLocal`, Linux CUDA/Vulkan `Fixed`), which have
     ///   no OS paging/pressure `Boundary`, returns [`Self::bank_hold_ceiling`]
     ///   so committed KV/scratch/component allocations never silently push VRAM
     ///   into WDDM VidMm or AMDGPU TTM paging while backed elastic cache sits
@@ -1897,8 +1897,6 @@ impl Estimate {
                 cap: self.cap(),
                 user_cap: self.read.effective_user_cap().or(sample.user_cap),
                 discrete_live: None,
-                total: sample.total,
-                others: self.read.others,
             },
         )
     }
@@ -1958,8 +1956,6 @@ impl Estimate {
             cap: self.cap(),
             user_cap: self.read.effective_user_cap(),
             discrete_live: Some((live_budget, live_left)),
-            total: self.read.total,
-            others: self.read.others,
         })
     }
 
@@ -2059,8 +2055,6 @@ impl Estimate {
             cap: self.cap(),
             user_cap: self.read.effective_user_cap(),
             discrete_live: None,
-            total: self.read.total,
-            others: self.read.others,
         })
     }
 
@@ -2302,8 +2296,6 @@ impl Estimate {
             cap: self.cap(),
             user_cap: self.read.effective_user_cap().or(sample.user_cap),
             discrete_live: None,
-            total: sample.total,
-            others: self.read.others,
         })
     }
 

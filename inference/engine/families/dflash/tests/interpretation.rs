@@ -879,6 +879,27 @@ fn draft_readout_transforms_are_explicit_and_do_not_inherit_target_softcap() {
     assert_eq!(inspect_qwen(&directory, &model).unwrap().logit_softcap, None);
     headers::set(&mut directory, "dflash.embedding_scale", Value::Scalar(Scalar::Float(0.0)));
     assert!(inspect_qwen(&directory, &model).is_err());
+
+    // Issue #1006: `dflash.logit_scale = 1.0` (neutral) inspects cleanly;
+    // non-1.0 positive scales return `Error::Geometry` (not `Error::Unadmitted`),
+    // and non-positive/non-finite values return `Error::Metadata`.
+    let (mut dir_ls, model_ls) = qwen_draft();
+    headers::set(&mut dir_ls, "dflash.logit_scale", Value::Scalar(Scalar::Float(1.0)));
+    inspect_qwen(&dir_ls, &model_ls).expect("dflash.logit_scale = 1.0 must inspect cleanly");
+    for non_unit in [0.5, 2.0] {
+        headers::set(&mut dir_ls, "dflash.logit_scale", Value::Scalar(Scalar::Float(non_unit)));
+        assert!(
+            matches!(inspect_qwen(&dir_ls, &model_ls), Err(Error::Geometry(_))),
+            "dflash.logit_scale = {non_unit} must fail with Error::Geometry, not Unadmitted"
+        );
+    }
+    for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        headers::set(&mut dir_ls, "dflash.logit_scale", Value::Scalar(Scalar::Float(invalid)));
+        assert!(
+            matches!(inspect_qwen(&dir_ls, &model_ls), Err(Error::Metadata { .. })),
+            "dflash.logit_scale = {invalid} must fail with Error::Metadata"
+        );
+    }
 }
 
 #[test]

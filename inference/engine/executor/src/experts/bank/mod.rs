@@ -1304,9 +1304,20 @@ impl ExpertBank {
 
     /// Record `resize` as the last of `slots`, its experts' or its host
     /// tier's ([`ElasticBank::record_resize`]).
+    ///
+    /// Expert-slot resizes arrive in raw 1D `ResidencyOrder` coordinates and
+    /// are projected once into `0..=self.plan.widest()` via
+    /// [`ExpertBankPlan::project_target_resize`] so `ExpertResidency::last_resize`
+    /// shares the exact coordinate space of `slots`/`floor`/`ceiling` (#1006).
+    /// Resizes that only move non-target (e.g. MTP/draft) slots preserve the
+    /// previous target-slot resize.
     pub fn record_resize(&self, slots: BankSlots, resize: BankResize) {
         match slots {
-            BankSlots::Experts => *self.last_resize.lock().expect("the experts' last resize") = Some(resize),
+            BankSlots::Experts => {
+                if let Some(projected) = self.plan.project_target_resize(resize) {
+                    *self.last_resize.lock().expect("the experts' last resize") = Some(projected);
+                }
+            }
             BankSlots::Host => {
                 let tier = self.host.as_ref().expect("a host tier's resize is of a bank with one");
                 tier.lock().expect("host tier").last_resize = Some(resize);

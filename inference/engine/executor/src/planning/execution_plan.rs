@@ -2280,7 +2280,8 @@ impl ExecutionPlanDraft {
             let policy = crate::memory::supply::DiscreteCacheReservePolicy::for_discrete_executor(
                 executor,
             );
-            bound.room.min(policy.safe_occupancy(bound.room, 0, bound.room, 0))
+            let fixed_reserve = policy.fixed_elastic_reserve(executor, bound.room, 0);
+            bound.room.min(policy.safe_occupancy(bound.room, fixed_reserve))
         } else {
             bound.room
         };
@@ -9720,6 +9721,116 @@ mod tests {
             "whole-resident bank must keep 0 B vram_stage"
         );
         assert!(whole_bank.layout().unwrap().vram_stage.is_none());
+    }
+
+    /// Issue #1006 regression: on a 16 GB Linux discrete Vulkan GPU (`!is_wddm()`),
+    /// `tighten_reachable_ceiling` uses `DiscreteCacheReservePolicy::Fixed`
+    /// (512 MiB headroom instead of the legacy ~3.07 GiB `TtmSpill` ramp), so a
+    /// model whose `whole_min_steady` sits ~1.5 GiB below physical capacity keeps
+    /// `ceiling == max_slots()` (100%) and `may_hold_homes() == true` even when
+    /// live headroom is reduced by desktop `others`.
+    #[test]
+    fn linux_discrete_vulkan_fixed_headroom_unlocks_100pct_ceiling_and_may_hold_homes() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let (_, _, device) = recorded(
+            seismic::fixtures::recorded::rtx3090(),
+            BackendName::Vulkan,
+            64 * GIB,
+            seismic::GraphCost::None,
+        );
+        assert!(!device.info.is_wddm(), "setup: Linux discrete Vulkan must be non-WDDM");
+        let mut def = routed_fixture_definition(RoutedShape {
+            layers: 8,
+            experts: 64,
+            selected: 4,
+            hidden: 2048,
+            intermediate: 1024,
+        });
+        def.decoder.context_limit = 65_536;
+        let manifest = gemma_moe_fixture_manifest(&def);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &def,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+        let prices = synthetic();
+        let large_cap = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let BankCeiling { whole, ceiling: whole_max, .. } = draft
+            .bank_ceiling(&def, HeldBound::room(large_cap), Some(&prices))
+            .unwrap()
+            .unwrap();
+        let floor_direct = !whole.device.backend().graphs_update_in_flight();
+        let floor_draft = whole
+            .resized_with(
+                whole.bank().floor(),
+                whole_max,
+                PassLaunches::FLOOR,
+                floor_direct,
+                1,
+                false,
+                false,
+                &def,
+            )
+            .unwrap();
+        let stable_budget = super::MemoryBudget::of_stable(draft.device()).unwrap();
+        let floor_charge = crate::assessment::StructuralCharge::of_for_budget(&def, &floor_draft, &stable_budget)
+            .unwrap()
+            .charge(&def, &floor_draft)
+            .unwrap();
+        let whole_above = whole
+            .bank()
+            .resident_charge(whole_max)
+            .unwrap()
+            .saturating_sub(whole.bank().resident_charge(whole.bank().floor()).unwrap());
+        let whole_min_steady = floor_charge
+            .min_reachable_bank_steady_bytes(whole_above, draft.device().topology(), draft.device().executor())
+            .unwrap();
+
+        // Place `room` 600 MiB above `whole_min_steady`: well above `Fixed`'s
+        // bounded <=512 MiB headroom so `structural_room >= whole_min_steady`
+        // unlocks `ceiling == max_slots()` and `may_hold_homes() == true`
+        // (whereas legacy ~3.07 GiB `TtmSpill` would have clamped
+        // `structural_room < whole_min_steady` and stripped `may_hold_homes()`).
+        assert!(
+            stable_budget.elastic_bank_reserve_bytes() > 0,
+            "setup: Linux discrete Vulkan stable budget must carry non-zero Fixed elastic reserve"
+        );
+        let policy = crate::memory::supply::DiscreteCacheReservePolicy::for_discrete_executor(
+            draft.device().executor(),
+        );
+        assert_eq!(policy, crate::memory::supply::DiscreteCacheReservePolicy::Fixed);
+        let room = whole_min_steady.saturating_add(600 * MIB);
+        let fixed_reserve = policy.fixed_elastic_reserve(draft.device().executor(), room, 0);
+        assert!(fixed_reserve <= 512 * MIB);
+        assert!(
+            policy.safe_occupancy(room, fixed_reserve) >= whole_min_steady,
+            "Fixed structural_room must accommodate whole_min_steady"
+        );
+        let (settled, ()) = draft
+            .with_held_experts(&def, HeldBound::room(room), &prices, &stable_budget, |_, _| {
+                Ok::<_, PlanError>(Ok(()))
+            })
+            .unwrap()
+            .unwrap_or_else(|no| panic!("Linux discrete Vulkan bank must settle: {no:?}"));
+        let settled_bank = settled.draft().load().expert_bank().expect("banked plan");
+        assert_eq!(
+            settled_bank.ceiling,
+            settled_bank.max_slots(),
+            "Linux discrete Vulkan with Fixed headroom must unlock 100% ceiling (#1006)"
+        );
+        assert!(
+            settled_bank.may_hold_homes(),
+            "Linux discrete Vulkan with Fixed headroom must unlock may_hold_homes() (#1006)"
+        );
     }
 
     /// Issue #671 regression: when `tighten_reachable_ceiling` lowers a partial

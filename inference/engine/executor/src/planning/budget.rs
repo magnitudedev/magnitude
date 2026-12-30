@@ -116,8 +116,8 @@ pub struct MemoryBudget {
     /// Elastic-bank device ceiling (`bank_budget()` / `import_room()` on live
     /// ledgers, or `DiscreteCacheReservePolicy::safe_occupancy` on static and
     /// device-free live status budgets) for discrete GPUs whose elastic bank
-    /// reserve sits below full resident `device.available` (e.g. Windows WDDM
-    /// `WddmLocal` and Linux Vulkan `TtmSpill`). Used by
+    /// reserve sits below full resident `device.available` (Windows WDDM
+    /// `WddmLocal` and non-WDDM discrete CUDA/Vulkan `Fixed`). Used by
     /// [`Self::for_elastic_bank`] so `settle_bank_at` and
     /// `fit_bank_slots_at_paths` bound elastic slots above the bank floor
     /// without restricting resident or bank-floor admissibility.
@@ -1739,7 +1739,7 @@ mod elastic_bank_budget_tests {
     /// VRAM capacity (`16 GiB`) while `MemoryBudget::live_status` tracks live
     /// dynamic `DxgiLocalBudget` (recovering when a low startup dip lifts) and
     /// bounds `for_elastic_bank()` via `DiscreteCacheReservePolicy::WddmLocal`;
-    /// Linux discrete CUDA applies `discrete_cuda_elastic_headroom` to
+    /// Linux discrete CUDA and Vulkan apply `discrete_fixed_elastic_headroom` to
     /// `for_elastic_bank()` while keeping full physical VRAM for resident plans.
     #[test]
     fn memory_budget_for_elastic_bank_matches_wddm_and_linux_cuda_policies() {
@@ -1853,7 +1853,7 @@ mod elastic_bank_budget_tests {
         );
 
         // Linux discrete CUDA (`!is_wddm()`, `DiscreteCacheReservePolicy::Fixed`):
-        // `for_elastic_bank()` applies `discrete_cuda_elastic_headroom` while
+        // `for_elastic_bank()` applies `discrete_fixed_elastic_headroom` while
         // `device.available` keeps full physical VRAM for resident plans.
         let linux_top = seismic::fixtures::recorded::rtx3090();
         let linux_cuda = linux_top
@@ -1877,8 +1877,34 @@ mod elastic_bank_budget_tests {
         assert_eq!(
             linux_stable.for_elastic_bank().device.available,
             linux_stable.device.available
-                - crate::memory::supply::discrete_cuda_elastic_headroom(linux_stable.device.available),
-            "Linux discrete CUDA elastic bank budget applies discrete_cuda_elastic_headroom"
+                - crate::memory::supply::discrete_fixed_elastic_headroom(linux_stable.device.available),
+            "Linux discrete CUDA elastic bank budget applies discrete_fixed_elastic_headroom"
+        );
+
+        // Linux discrete Vulkan (`!is_wddm()`, `DiscreteCacheReservePolicy::Fixed`, #1006):
+        // shares the exact same bounded 512 MiB `discrete_fixed_elastic_headroom` as Linux CUDA.
+        let linux_vk = linux_top
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Vulkan && !e.is_wddm())
+            .expect("Linux RTX 3090 Vulkan executor");
+        let linux_vk_status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: status.sample.host,
+                volumes: Vec::new(),
+                executors: vec![linux_vk.id()],
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+        let vk_stable = MemoryBudget::stable(&linux_top, linux_vk, &linux_vk_status).expect("linux vk stable");
+        assert_eq!(
+            vk_stable.for_elastic_bank().device.available,
+            vk_stable.device.available
+                - crate::memory::supply::discrete_fixed_elastic_headroom(vk_stable.device.available),
+            "Linux discrete Vulkan elastic bank budget applies discrete_fixed_elastic_headroom (#1006)"
         );
     }
 
@@ -1886,12 +1912,12 @@ mod elastic_bank_budget_tests {
     /// `MemoryBudget::live_ledger`, and runtime `Estimate::bank_budget()` /
     /// `pinned_budget()` share the single `memory::headroom::StoreReservePolicy`
     /// authority across `Host`, `WiredUnified` (Metal), `UnwiredUnified` (Linux UMA),
-    /// and `Discrete::{Fixed, WddmLocal, TtmSpill}`, including `Critical` pressure vetoes.
+    /// and `Discrete::{Fixed, WddmLocal}`, including `Critical` pressure vetoes.
     #[test]
     fn unified_headroom_parity_across_stable_live_status_live_ledger_and_estimate() {
         use crate::memory::ledger::{DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
         use crate::memory::supply::{
-            DiscreteCacheReservePolicy, discrete_device_safe_occupancy, unified_gpu_bank_reserve,
+            DiscreteCacheReservePolicy, discrete_fixed_elastic_headroom, unified_gpu_bank_reserve,
             wddm_local_cache_reserve,
         };
         use std::sync::Arc;
@@ -2045,16 +2071,17 @@ mod elastic_bank_budget_tests {
         assert_eq!(m4_live_status.for_elastic_bank().device.available, m4_est.bank_budget());
         assert_eq!(m4_live_ledger.for_elastic_bank().device.available, m4_est.bank_budget());
 
-        // 3. Discrete GPU (`Fixed`, `WddmLocal`, `TtmSpill`) + `Host` staging parity.
+        // 3. Discrete GPU (`Fixed`, `WddmLocal`) + `Host` staging parity.
         let rtx = seismic::fixtures::recorded::rtx3090();
         let rtx_cuda = rtx.executors().iter().find(|e| e.backend() == BackendName::Cuda).unwrap();
         let rtx_vk = rtx.executors().iter().find(|e| e.backend() == BackendName::Vulkan).unwrap();
         let split_host = make_host(64 * GIB, 20 * GIB, 8 * GIB, 256 * MIB);
 
-        // Discrete TtmSpill (Linux Vulkan) + Host pinned parity:
+        // Discrete Fixed (Linux Vulkan, #1006) + Host pinned parity:
         let vk_path = rtx_vk.paths(Contract::DeviceOnly)[0];
         let vk_cap = rtx.store(rtx.access_path(vk_path).unwrap().store()).unwrap().capacity().value;
         let vk_free = vk_cap - 2 * GIB;
+        let vk_reserve = discrete_fixed_elastic_headroom(vk_cap);
         let vk_status = make_status(
             split_host,
             rtx_vk.id(),
@@ -2068,15 +2095,15 @@ mod elastic_bank_budget_tests {
             DeviceGrant::Own {
                 capacity: vk_cap,
                 free: vk_free,
-                cache_reserve: 0,
-                reserve_policy: DiscreteCacheReservePolicy::TtmSpill,
+                cache_reserve: vk_reserve,
+                reserve_policy: DiscreteCacheReservePolicy::Fixed,
             },
         );
         let vk_live_ledger = MemoryBudget::live_ledger(&rtx, rtx_vk, &vk_reading, &vk_ledgers, 0);
         let vk_est = vk_ledgers.device().estimate();
         assert_eq!(
             vk_live_status.for_elastic_bank().device.available,
-            discrete_device_safe_occupancy(vk_cap, 2 * GIB, vk_free),
+            vk_free - vk_reserve,
         );
         assert_eq!(vk_live_status.for_elastic_bank().device.available, vk_est.bank_budget());
         assert_eq!(vk_live_ledger.for_elastic_bank().device.available, vk_est.bank_budget());
@@ -2685,7 +2712,7 @@ mod elastic_bank_budget_tests {
                 capacity: vram,
                 free: 23 * GIB,
                 cache_reserve: 0,
-                reserve_policy: DiscreteCacheReservePolicy::TtmSpill,
+                reserve_policy: DiscreteCacheReservePolicy::Fixed,
             },
         );
         let reading = reading.with_host_aperture_room(expected_usable);
@@ -3535,7 +3562,7 @@ mod elastic_bank_budget_tests {
             runtime: seismic::RuntimeStatus::default(),
         };
         let expected_wsl2_elastic =
-            crate::memory::headroom::discrete_cuda_elastic_headroom(wsl2_vram);
+            crate::memory::headroom::discrete_fixed_elastic_headroom(wsl2_vram);
         assert_eq!(expected_wsl2_elastic, wsl2_vram / 32);
         let wsl2_stable = MemoryBudget::stable(&wsl2_topo, wsl2_cuda, &wsl2_status).unwrap();
         assert_eq!(wsl2_stable.device.capacity, wsl2_vram);
