@@ -476,8 +476,6 @@
 [data-theme=dark] .chat-prose pre, [data-theme=dark] .chat-prose :not(pre) > code { background: var(--magnitude-slate-850); }
 [data-theme=dark] .chat-prose a { color: var(--magnitude-blue-400); }
 [data-theme=dark] .chat-prose th, [data-theme=dark] .chat-prose td { border-color: var(--magnitude-slate-750); }
-.chat-status-shimmer { color: var(--magnitude-text-600); }
-[data-theme=dark] .chat-status-shimmer { color: var(--magnitude-text-300); }
 @media (prefers-reduced-motion: no-preference) {
   .chat-status-shimmer { background-image: linear-gradient(105deg, var(--magnitude-text-600) 25%, var(--magnitude-text-400) 45%, var(--magnitude-text-600) 65%); background-size: 250% 100%; background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: chat-status-sheen 2.8s linear infinite; }
   [data-theme=dark] .chat-status-shimmer { background-image: linear-gradient(105deg, var(--magnitude-text-400) 25%, var(--magnitude-text-100) 45%, var(--magnitude-text-400) 65%); }
@@ -942,6 +940,8 @@
   .chat-prose table {font-variant-numeric:tabular-nums}
   .chat-hover-group>.whitespace-pre-wrap {background:var(--wash);border-radius:15px 15px 4px 15px;color:var(--ink);font-size:15px;letter-spacing:-.012em}
   .chat-tool-label,.chat-turn-end {color:var(--quiet)}
+  /* Without motion there is no sheen, so the accent marks what is running. */
+  .chat-status-shimmer {color:var(--signal)}
   /* The inline status element is a sibling of the actual row container. */
   [data-loading-region][aria-label="Choosing models for your machine"] {margin-block:0}
   [data-loading-region][aria-label="Choosing models for your machine"]>div {display:grid;gap:8px}
