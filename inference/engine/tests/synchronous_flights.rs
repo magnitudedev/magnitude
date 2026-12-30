@@ -54,6 +54,7 @@ fn each_run_reconciles_at_most_one_cpu_flight() {
             record_routes: false,
         },
         context_tokens: Some(1024),
+        image_cells: None,
         service: limits.clone(),
         path: ExecutionPath::Native,
         device: "cpu".parse::<DeviceRequest>().unwrap(),

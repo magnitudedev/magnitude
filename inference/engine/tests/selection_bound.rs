@@ -55,6 +55,7 @@ fn plain_owner(limits: ServiceLimits) -> (Host, usize, std::sync::Arc<ByteBpeTok
             record_routes: false,
         },
         context_tokens: Some(1024),
+        image_cells: None,
         service: limits.clone(),
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,
@@ -211,6 +212,7 @@ fn plain_domain(bound: usize, exported: usize) -> (Box<ExecutorDomain>, StateBin
             record_routes: false,
         },
         context_tokens: Some(1024),
+        image_cells: None,
         service: ServiceLimits {
             prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
             decode_tokens: bound,

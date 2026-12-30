@@ -28,7 +28,8 @@ use magnitude_service_contracts::models::{
     CandidateInspectionProgressSink, CandidateInspectionRequest, ContextAttachment,
     ContextCandidatesRequest, ContextCandidatesResponse, ContextChoice, ContextDrafterEffect,
     ContextRungPreview, DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterPruning,
-    DrafterWithheldReason, ExploreCatalog, ExploreResponse, FoundSource, LocalModel,
+    DrafterWithheldReason, ExploreCatalog, ExploreResponse, FoundSource, ImageTokensAttachment,
+    LocalModel,
     LocalModelOrigin, LocalModelRemoval, LocalModelState, LocalModels, LocalModelsConfiguration,
     LocalModelsResponse, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState,
     ModelAssessmentSubject, ModelAssessments, ModelAssessmentsSnapshot, ModelCandidate,
@@ -2017,6 +2018,7 @@ mod document {
             VisionAttachment,
             SamplingParameters,
             SamplingAttachment,
+            ImageTokensAttachment,
             TightFitContext,
             ContextCandidatesRequest,
             ContextDrafterEffect,
@@ -3710,7 +3712,9 @@ mod tests {
             "hidden": [local_model_id()],
             "drafters": [{ "modelId": local_model_id(), "drafter": { "_tag": "None" } }],
             "contexts": [{ "modelId": local_model_id(), "context": { "_tag": "Fixed", "tokens": 24576 } }],
-            "sampling": [{ "modelId": local_model_id(), "sampling": { "temperature": 0.75, "repetitionPenalty": 1.125 } }]
+            "sampling": [{ "modelId": local_model_id(), "sampling": { "temperature": 0.75, "repetitionPenalty": 1.125 } }],
+            "vision": [],
+            "imageTokens": [{ "modelId": local_model_id(), "tokens": 280 }]
         });
         let (status, body) = send(
             test_app(state.clone()),

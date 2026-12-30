@@ -22,7 +22,7 @@ use magnitude_family_contracts::{
     FamilyError, MarkerTokens, ModelDefinition, ModelFamily, ModelInputAdapter,
     PreparedModelInput, TokenPlan,
 };
-use std::{fmt, ops::Range, path::{Path, PathBuf}, sync::Arc};
+use std::{fmt, num::NonZeroUsize, ops::Range, path::{Path, PathBuf}, sync::Arc};
 
 /// The package's chat and input semantics: tokenizer, templates, media
 /// processor and the recognized family's input adapter. Holds only pure
@@ -279,13 +279,13 @@ impl HostArtifacts {
     /// Interpret an opened package: family recognition, definition,
     /// tokenizer, templates, media processor and input adapter.
     /// `served_context` bounds the served definition within the declared one;
-    /// `launch_rows`, a load's launch row bound, bounds its image resize to the
-    /// cells a load on any device encodes ([`Self::within_image_cells`]
-    /// bounds it to one device's).
+    /// `served_images`, a load's image cell bound (none: the model's own),
+    /// bounds its image resize to the cells a load on any device encodes
+    /// ([`Self::within_image_cells`] bounds it to one device's).
     pub(crate) fn interpret(
         package: Package,
         served_context: Option<usize>,
-        launch_rows: Option<usize>,
+        served_images: Option<Option<NonZeroUsize>>,
     ) -> Result<Self, ResolveError> {
         let (family, admitted) = package_definition(&package)?;
         let AdmittedDefinition {
@@ -304,8 +304,15 @@ impl HostArtifacts {
             resolve_served_context(served_context, declared.decoder.context_limit)?;
         let unsupported =
             |detail: String| ResolveError::Unsupported(UnsupportedModel::unreadable(detail));
-        if let Some(launch_rows) = launch_rows {
-            let cells = image_cell_limit(&definition, launch_rows, MAX_IMAGE_CELLS)
+        if let Some(image_cells) = served_images {
+            let served =
+                image_cells.map_or(MAX_IMAGE_CELLS, |cells| cells.get().min(MAX_IMAGE_CELLS));
+            if let (Some(_), Some(vision)) = (image_cells, definition.vision.as_deref_mut()) {
+                vision
+                    .select_cells(served as u64)
+                    .map_err(|error| unsupported(error.to_string()))?;
+            }
+            let cells = image_cell_limit(&definition, served)
                 .map_err(|error| unsupported(error.to_string()))?;
             bound_images(&mut definition, cells).map_err(unsupported)?;
         }
@@ -777,7 +784,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let any_device = image_cell_limit(&resolved, 512, MAX_IMAGE_CELLS).unwrap();
+        let any_device = image_cell_limit(&resolved, MAX_IMAGE_CELLS).unwrap();
         bound_images(&mut resolved, any_device).unwrap();
         let cell = {
             let p = &resolved.vision.as_deref().unwrap().preprocessing;
@@ -798,7 +805,7 @@ mod tests {
             (BackendName::Cuda, 4000, 64),
             (BackendName::Vulkan, 4000, 64),
         ] {
-            let cells = image_cell_limit(&resolved, 512, max_image_cells(backend)).unwrap();
+            let cells = image_cell_limit(&resolved, max_image_cells(backend)).unwrap();
             let mut load = resolved.clone();
             bound_images(&mut load, cells).unwrap();
             let resized = encoded(&load, 1600, 2560);

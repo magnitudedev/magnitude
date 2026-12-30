@@ -84,6 +84,7 @@ fn configuration(arguments: &Arguments) -> EngineConfiguration {
         ),
         model: ModelPolicy::default(),
         context_tokens: Some(4096),
+        image_cells: None,
         service: standard_service_limits(),
         path: ExecutionPath::Native,
         device: arguments.device,

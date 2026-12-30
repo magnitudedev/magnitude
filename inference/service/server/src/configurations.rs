@@ -4,6 +4,7 @@
 //! request preparation share it; there is no second tokenizer, template or properties path.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -134,9 +135,11 @@ impl ResolvedConfigurations {
             let material = self.models.resolve_bundle(input).await?;
             let paths = engine_material(&material)?;
             let context_tokens = configuration.profile.context_length;
+            let image_tokens = configuration.image_tokens;
             let key = ResolutionKey {
                 bundle: servable_model_bundle_key_for_bundle(&configuration.bundle),
                 context_tokens,
+                image_tokens,
                 files: paths
                     .target_shards
                     .iter()
@@ -147,7 +150,9 @@ impl ResolvedConfigurations {
             };
             let configuration = self
                 .cache
-                .resolve(key, || self.resolve_material(paths, package_ids, context_tokens))
+                .resolve(key, || {
+                    self.resolve_material(paths, package_ids, context_tokens, image_tokens)
+                })
                 .await?;
             Ok(HeldConfiguration { configuration, _material: material })
         })
@@ -158,6 +163,7 @@ impl ResolvedConfigurations {
         paths: ModelPackagePaths,
         package_ids: Vec<ModelPackageId>,
         context_tokens: u32,
+        image_tokens: Option<NonZeroU32>,
     ) -> Result<Arc<ResolvedConfiguration>, InventoryError> {
         let device_selection = self.serving.device_selection();
         let configuration = engine_configuration(
@@ -167,6 +173,7 @@ impl ResolvedConfigurations {
             &self.serving,
             self.bounds,
             context_tokens,
+            image_tokens,
         );
         let resolved = magnitude_service_utils::blocking::run(move || configuration.resolve())
             .await
@@ -215,6 +222,7 @@ fn engine_configuration(
     serving: &ServingDevice,
     bounds: LoadBounds,
     served: u32,
+    image_tokens: Option<NonZeroU32>,
 ) -> EngineConfiguration {
     EngineConfiguration {
         package: PackageOptions {
@@ -233,6 +241,8 @@ fn engine_configuration(
         context_tokens: bounds
             .context_tokens
             .or((served > 0).then_some(served as usize)),
+        image_cells: image_tokens
+            .map(|tokens| NonZeroUsize::try_from(tokens).unwrap_or(NonZeroUsize::MAX)),
         service: standard_service_limits(),
         path: ExecutionPath::Native,
         device: serving.request(),
@@ -289,6 +299,7 @@ pub fn resolve_failure(error: ResolveError) -> InventoryError {
 struct ResolutionKey {
     bundle: ServableModelBundleKey,
     context_tokens: u32,
+    image_tokens: Option<NonZeroU32>,
     files: Vec<PathBuf>,
 }
 
@@ -449,6 +460,7 @@ mod tests {
             &serving,
             LoadBounds::default(),
             0,
+            None,
         )
         .resolve()
         .unwrap();
@@ -472,6 +484,7 @@ mod tests {
                 &serving,
                 LoadBounds::default(),
                 0,
+                None,
             )
             .resolve() else {
                 panic!("{method:?} resolved over a DSpark draft")
@@ -501,6 +514,7 @@ mod tests {
             &serving,
             LoadBounds::default(),
             0,
+            None,
         );
         assert_eq!(configuration.device, serving.request());
     }
