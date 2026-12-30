@@ -1604,10 +1604,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         let est = ledger.estimate();
         let (held, physical) = (est.held_now(), est.physical_resident());
-        let held_after = held.saturating_add(reserved.saturating_sub(est.releasable_spare()));
-        let physical_after = [history, recurrent, head_history, head_recurrent]
+        let allocated = [history, recurrent, head_history, head_recurrent]
             .into_iter()
-            .fold(physical, u64::saturating_add);
+            .fold(0, u64::saturating_add);
+        let held_after = held.saturating_add(allocated.max(reserved.saturating_sub(est.releasable_spare())));
+        let physical_after = physical.saturating_add(allocated);
         Ok(held_after.max(physical_after).saturating_sub(held.max(physical)))
     }
 

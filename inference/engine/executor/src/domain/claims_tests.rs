@@ -979,7 +979,13 @@ fn a_prompt_reads_in_narrower_launches_before_its_state_takes_a_resident_banks_s
         let total = ledger.estimate().held_now() + 4 * 1024 * 1024 * 1024;
         let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
         crate::domain::fixtures::read_device_with_pressure_reserve(&domain, total, at);
+        let _unallocated = ledger
+            .change(|keeping| {
+                ledger.claim_at(&keeping.claims(), None, crate::memory::ledger::CommittedKind::Load, 64 * 1024 * 1024)
+            })
+            .unwrap();
         let opened = ledger.estimate();
+        assert!(opened.held_now() > opened.physical_resident(), "{backend:?}: a claim stands unallocated");
         let room = opened.admission_reserve_ceiling() - opened.held_now().max(opened.physical_resident());
         let _others = crate::domain::fixtures::take_committed_pageable(&domain, room - opened.guarantee() - widest);
 
@@ -1021,11 +1027,19 @@ fn a_prompt_reads_in_narrower_launches_before_its_state_takes_a_resident_banks_s
             "{backend:?}: the wide class held gives the state no room"
         );
         let mut position = 0;
-        let mut closed_wide = false;
+        let (mut closed_wide, mut grew) = (false, false);
+        let taken = || ledger.estimate().held_now().max(ledger.estimate().physical_resident());
         while position < PROMPT_ROWS {
             let fitting = domain.fitting_prompt_rows(&mut bindings, LAUNCH_ROWS, &reads(PROMPT_ROWS));
             let rows = fitting.min(PROMPT_ROWS - position);
+            let growth = domain.prompt_growth_bytes(&mut bindings, &reads(PROMPT_ROWS), fitting).unwrap();
+            let (class, before) = (domain.group_class.as_ref().map(|class| class.arena_bytes), taken());
             domain.provision(&mut bindings, &[launch(rows, position)], None).unwrap();
+            if domain.group_class.as_ref().map(|class| class.arena_bytes) == class {
+                let grown = taken().saturating_sub(before);
+                assert!(grown <= growth, "{backend:?}: the state grew by {grown} at row {position}, {growth} expected");
+                grew |= grown > 0;
+            }
             assert_eq!(
                 domain.family.expert_bank().unwrap().slots(),
                 slots,
@@ -1041,6 +1055,7 @@ fn a_prompt_reads_in_narrower_launches_before_its_state_takes_a_resident_banks_s
             position += rows;
         }
         assert!(closed_wide, "{backend:?}: the wide class gave the prompt's state its room");
+        assert!(grew, "{backend:?}: the state grew beside the class held");
 
         fake_bank(&domain).set_all_whole(false);
         assert_eq!(
