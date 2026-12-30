@@ -6515,38 +6515,16 @@ enum SharedRowTableBit : u32 {
     TABLE_UNKNOWN_GRID = 1u << 11, // 16384 B: conservative upper bound for any future grid
 };
 
-static_assert(packets::detail::PointsTable<SEISMIC_GRID_IQ3XXS>::SIZE * sizeof(uint2) == 2048ull,
-              "TABLE_IQ3XXS must match op_block_points<Op, IQ3XXS>");
-static_assert(packets::detail::PointsTable<SEISMIC_GRID_IQ3S>::SIZE * sizeof(uint2) == 4096ull,
-              "TABLE_IQ3S must match op_block_points<Op, IQ3S>");
-static_assert(packets::detail::PointsTable<SEISMIC_GRID_IQ2S>::SIZE *
-                      sizeof(packets::detail::PointsTable<SEISMIC_GRID_IQ2S>::Element) ==
-                  8192ull,
-              "TABLE_IQ2S must match block_points<IQ2S>");
-static_assert(packets::detail::PointsTable<SEISMIC_GRID_IQ2XS>::SIZE *
-                      sizeof(packets::detail::PointsTable<SEISMIC_GRID_IQ2XS>::Element) ==
-                  4096ull,
-              "TABLE_IQ2XS_RAW must match block_points<IQ2XS>");
-static_assert(packets::detail::PointsTable<SEISMIC_GRID_IQ2XXS>::SIZE *
-                      sizeof(packets::detail::PointsTable<SEISMIC_GRID_IQ2XXS>::Element) ==
-                  2048ull,
-              "TABLE_IQ2XXS_RAW must match block_points<IQ2XXS>");
-static_assert(packets::detail::PointsTable<SEISMIC_GRID_IQ1S>::SIZE *
-                      sizeof(packets::detail::PointsTable<SEISMIC_GRID_IQ1S>::Element) ==
-                  16384ull,
-              "TABLE_IQ1S_RAW must match block_points<IQ1S>");
-static_assert(packets::detail::PointsTable<SEISMIC_GRID_ELASTIC_OFF8>::SIZE * sizeof(uint2) == 8192ull,
-              "TABLE_TRELLIS_OP must match op_block_points<Op, ELASTIC_OFF8>");
-static_assert(packets::detail::PointsTable<SEISMIC_GRID_ELASTIC_OFF8>::SIZE *
-                      sizeof(packets::detail::PointsTable<SEISMIC_GRID_ELASTIC_OFF8>::Element) ==
-                  4096ull,
-              "TABLE_TRELLIS_RAW must match block_points<ELASTIC_OFF8>");
-
 // Table bitmask for one weight W under pairing mode `MODE`:
 //   MODE == 0: unpaired or homogeneous pair (`GemvRecords` uses `Records::Table` only)
 //   MODE == 1: mixed pair (`GemvRecords` falls back to raw `block_points` only)
 //   MODE == 2: paired segment / routed pair where pair homogeneity is not tracked
 //              per-pair (`GemvRecords` reserves both `Records::Table` and raw `block_points`)
+//
+// Dispatches on `packets::op_grid_of<W>`, `packets::trellis_op_grid_of<W>`, and
+// `packets::detail::PointsTable<G>` byte size rather than naming `SEISMIC_GRID_*`
+// directly, because entries that never bind IQ/trellis grids (e.g. `stream_mix_*`,
+// `vision_linear`) do not emit those macros in their native ABI preamble.
 template <class W, int MODE = 0> __host__ __device__ constexpr u32 weight_table_mask() {
     if constexpr (Same<W, NoWeight>::value) {
         return 0u;
@@ -6555,31 +6533,38 @@ template <class W, int MODE = 0> __host__ __device__ constexpr u32 weight_table_
     } else if constexpr (packets::grid_of<W> == 0) {
         return 0u;
     } else {
-        constexpr u32 G = packets::grid_of<W>;
-        if constexpr (G == SEISMIC_GRID_IQ3XXS) {
-            return TABLE_IQ3XXS;
-        } else if constexpr (G == SEISMIC_GRID_IQ3S) {
-            return TABLE_IQ3S;
-        } else if constexpr (G == SEISMIC_GRID_IQ2S) {
-            return TABLE_IQ2S;
-        } else if constexpr (G == SEISMIC_GRID_IQ2XS) {
-            if constexpr (GemvRecords<W>::value)
-                return MODE == 0 ? TABLE_IQ2XS_REC : (MODE == 1 ? TABLE_IQ2XS_RAW : (TABLE_IQ2XS_REC | TABLE_IQ2XS_RAW));
-            else
-                return TABLE_IQ2XS_RAW;
-        } else if constexpr (G == SEISMIC_GRID_IQ2XXS) {
-            if constexpr (GemvRecords<W>::value)
-                return MODE == 0 ? TABLE_IQ2XXS_REC
-                                 : (MODE == 1 ? TABLE_IQ2XXS_RAW : (TABLE_IQ2XXS_REC | TABLE_IQ2XXS_RAW));
-            else
-                return TABLE_IQ2XXS_RAW;
-        } else if constexpr (G == SEISMIC_GRID_IQ1S) {
-            if constexpr (GemvRecords<W>::value)
-                return MODE == 0 ? TABLE_IQ1M_REC : (MODE == 1 ? TABLE_IQ1S_RAW : (TABLE_IQ1M_REC | TABLE_IQ1S_RAW));
-            else
-                return TABLE_IQ1S_RAW;
+        if constexpr (packets::op_grid_of<W> != 0) {
+            constexpr u64 op_bytes = packets::op_block_points_bytes_of<W>;
+            if constexpr (op_bytes == 2048ull) {
+                return TABLE_IQ3XXS;
+            } else if constexpr (op_bytes == 4096ull) {
+                return TABLE_IQ3S;
+            } else {
+                return TABLE_UNKNOWN_GRID;
+            }
         } else {
-            return TABLE_UNKNOWN_GRID;
+            constexpr u64 raw_bytes = packets::block_points_bytes_of<W>;
+            if constexpr (raw_bytes == 8192ull) {
+                return TABLE_IQ2S;
+            } else if constexpr (raw_bytes == 4096ull) {
+                if constexpr (GemvRecords<W>::value)
+                    return MODE == 0 ? TABLE_IQ2XS_REC : (MODE == 1 ? TABLE_IQ2XS_RAW : (TABLE_IQ2XS_REC | TABLE_IQ2XS_RAW));
+                else
+                    return TABLE_IQ2XS_RAW;
+            } else if constexpr (raw_bytes == 2048ull) {
+                if constexpr (GemvRecords<W>::value)
+                    return MODE == 0 ? TABLE_IQ2XXS_REC
+                                     : (MODE == 1 ? TABLE_IQ2XXS_RAW : (TABLE_IQ2XXS_REC | TABLE_IQ2XXS_RAW));
+                else
+                    return TABLE_IQ2XXS_RAW;
+            } else if constexpr (raw_bytes == 16384ull) {
+                if constexpr (GemvRecords<W>::value)
+                    return MODE == 0 ? TABLE_IQ1M_REC : (MODE == 1 ? TABLE_IQ1S_RAW : (TABLE_IQ1M_REC | TABLE_IQ1S_RAW));
+                else
+                    return TABLE_IQ1S_RAW;
+            } else {
+                return TABLE_UNKNOWN_GRID;
+            }
         }
     }
 }
