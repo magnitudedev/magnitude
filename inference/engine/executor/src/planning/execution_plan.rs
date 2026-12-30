@@ -5465,6 +5465,24 @@ mod tests {
         Priced::Unavailable("the test places from memory alone".into())
     }
 
+    /// The host bytes `draft` holds where no host tier covers its bank: its
+    /// demand staging and its conveyor whole.
+    fn uncovered_host_bytes(definition: &ModelDefinition, topology: &seismic::DeviceTopology, draft: &ExecutionPlanDraft, budget: &super::MemoryBudget) -> u64 {
+        let mut uncovered = draft.bank().clone();
+        uncovered.host_admitted = 0;
+        let conveyor = (2 * uncovered.round_records()).min(uncovered.window_slots());
+        let mut load = (*draft.load()).clone();
+        load.bank = Some(uncovered.with_conveyor_records(conveyor).unwrap());
+        let programs = load.program_plan(definition, draft.policy().codec).unwrap();
+        let draft = draft.clone().with_load_and_programs(load, programs).with_chain(draft.bank().places).unwrap();
+        crate::assessment::execution_memory_charge_for_budget(definition, &draft, budget)
+            .unwrap()
+            .store_demands(topology, draft.device().executor())
+            .unwrap()
+            .host_store_bytes()
+            .unwrap()
+    }
+
     /// The plan's prices on the synthetic machine's measurements.
     fn synthetic() -> Priced<super::super::PlanPrices> {
         Priced::Measured(crate::assessment::synthetic::plan_prices())
@@ -8741,12 +8759,7 @@ mod tests {
             .unwrap()
             .expect("ample host RAM settles cleanly");
         let large_bank = large_plan.draft().bank();
-        let large_host_req = large_plan
-            .charge()
-            .store_demands(&topology, large_plan.draft().device().executor())
-            .unwrap()
-            .host_store_bytes()
-            .unwrap();
+        let large_host_req = uncovered_host_bytes(&definition, &topology, large_plan.draft(), &ample_budget);
         assert!(
             large_bank.pass > PassLaunches::FLOOR,
             "ample host RAM should choose pass > 1, got {:?}",
@@ -8770,12 +8783,8 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let (floor_draft, floor_charge, ()) = floor_settled.expect("floor pass settles");
-        let floor_host_req = floor_charge
-            .store_demands(&topology, floor_draft.device().executor())
-            .unwrap()
-            .host_store_bytes()
-            .unwrap();
+        let (floor_draft, _, ()) = floor_settled.expect("floor pass settles");
+        let floor_host_req = uncovered_host_bytes(&definition, &topology, &floor_draft, &floor_only_budget);
         let floor_slots_settled = floor_draft.bank().slots;
         assert!(
             floor_slots_settled >= large_bank.slots,
@@ -10747,12 +10756,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let tight_bank = tight_planned.draft().load().expert_bank().unwrap();
-        assert!(
-            tight_bank.conveyor_records() < settled_bank.conveyor_records(),
-            "tight host RAM must bound discrete conveyor widening ({} < {})",
-            tight_bank.conveyor_records(),
-            settled_bank.conveyor_records()
-        );
+        assert_eq!(tight_bank.conveyor_records(), 8, "tight host RAM keeps the baseline conveyor, neither covered nor widened");
     }
 
     /// Regression for issue #378 (Bugs A & B): a 1M-context streamed MoE model
