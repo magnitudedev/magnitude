@@ -199,6 +199,7 @@ pub struct ExpertBankPlan {
     /// [`Self::layer_slots`]): a bank of the widest layer's experts in slots
     /// holds every expert.
     pub slots: u64,
+    pub planned_slots: u64,
     /// The most slots growth reaches: every expert, or what a weight
     /// cap bounds of its weights (`ExecutionPlanDraft::with_held_experts`),
     /// the one owner of the slots' upper bound; at least `slots`.

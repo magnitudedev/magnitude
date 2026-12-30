@@ -501,6 +501,7 @@ impl ExecutionPlanDraft {
             ));
         }
         bank.slots = slots;
+        bank.planned_slots = slots;
         bank.ceiling = bank.ceiling.max(slots).min(bank.max_slots());
         bank.resident = bank.whole_at(slots);
         bank.pass = PassLaunches::FLOOR;

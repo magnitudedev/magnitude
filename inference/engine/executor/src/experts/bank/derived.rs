@@ -288,7 +288,7 @@ pub fn clamped_host_slots_for_share(
 }
 
 /// Total host coverage slots (`pinned HostTier + pageable HostOverflow`) in
-/// `[0, plan.host_ceiling_at(plan.slots)]` admitted by live `HostRam` headroom (excluding
+/// `[0, plan.host_ceiling_at(plan.planned_slots)]` admitted by live `HostRam` headroom (excluding
 /// driver-imposed pinned host apertures like Linux Vulkan 50% GTT or Windows
 /// WDDM 50% `SharedSystemMemory`, which already bounded `plan.host_slots`
 /// during `MemoryBudget::live_ledger`).
@@ -301,7 +301,7 @@ pub fn overflow_host_slots_for_share(
     host_slots_for_share_up_to(
         host_estimate,
         plan,
-        plan.host_ceiling_at(plan.slots).unwrap_or(0),
+        plan.host_ceiling_at(plan.planned_slots).unwrap_or(0),
         shared_host_ranks,
         extra_host_reserve,
     )

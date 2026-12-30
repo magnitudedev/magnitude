@@ -308,6 +308,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
         allocations,
         blocks,
         slots,
+        planned_slots: slots,
         ceiling: slots,
         resident: false,
         host_slots: 0,

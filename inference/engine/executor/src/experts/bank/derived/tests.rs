@@ -3403,6 +3403,12 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
         useful,
         "zero pinned host_slots must still admit every useful HostOverflow slot"
     );
+
+    let floor = plan.floor();
+    let opened = partial.with_load_slots(floor, 0).unwrap();
+    let opened = opened.expert_bank().unwrap();
+    assert!(opened.slots < VRAM_SLOTS && opened.host_ceiling_at(opened.slots).unwrap() > useful);
+    assert_eq!(overflow_host_slots_for_share(&abundant, opened, 1, 0), useful, "a load opened at its floor covers what its planned bank lacks");
 }
 
 /// Issue #614 regression: when `Experts` shrinks and its freed granules sit

@@ -268,6 +268,7 @@ impl ModelLoadPlan {
             allocations,
             blocks,
             slots,
+            planned_slots: slots,
             ceiling: slots,
             resident: false,
             host_slots: 0,
@@ -339,6 +340,7 @@ impl ModelLoadPlan {
             ));
         }
         bank.slots = slots;
+        bank.planned_slots = slots;
         bank.ceiling = ceiling;
         bank.resident = bank.whole_at(slots);
         for (index, layer) in bank.layers().iter().enumerate() {
@@ -363,12 +365,13 @@ impl ModelLoadPlan {
     /// to it while it serves, and the programs planned are the load's.
     pub fn with_load_slots(self, slots: u64, host_slots: u64) -> Result<Self, PlanError> {
         let bank = self.bank.as_ref().ok_or(PlanError::Topology("a plan without a bank has no slots"))?;
-        let (ceiling, resident, planned_host) = (bank.ceiling, bank.resident, bank.host_slots);
+        let (planned_slots, ceiling, resident, planned_host) = (bank.planned_slots, bank.ceiling, bank.resident, bank.host_slots);
         if host_slots > planned_host {
             return Err(PlanError::Topology("load host slots exceed the planned host tier"));
         }
         let mut load = self.with_bank_slots(slots, ceiling)?;
         let built = load.bank.as_mut().expect("the load was just resized");
+        built.planned_slots = planned_slots;
         built.resident = resident;
         built.host_slots = host_slots;
         Ok(load)
@@ -438,6 +441,7 @@ impl ModelLoadPlan {
             .with_bank_paths(bank.paths)?;
         let built = load.bank.as_mut().expect("the load was just banked");
         (
+            built.planned_slots,
             built.host_slots,
             built.host_admitted,
             built.pass,
@@ -447,6 +451,7 @@ impl ModelLoadPlan {
             built.resident,
             built.head_steps,
         ) = (
+            bank.planned_slots,
             bank.host_slots,
             bank.host_admitted,
             bank.pass,

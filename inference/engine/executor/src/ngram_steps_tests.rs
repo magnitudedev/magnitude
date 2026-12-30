@@ -3627,9 +3627,12 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
         .load()
         .bank_floor(&definition, 1, limits.flights(), linked)
         .unwrap();
+    let planned = 15;
     for host_slots in [0u64, 4u64] {
         let tier_draft = base_draft
-            .with_test_bank(&definition, linked, floor, 16, host_slots, Some(8))
+            .with_test_bank(&definition, linked, planned, 16, host_slots, None)
+            .unwrap()
+            .with_load_slots(floor, host_slots)
             .unwrap();
         assert_eq!(tier_draft.load().expert_bank().map(|b| b.whole()), Some(false));
         assert_eq!(tier_draft.load().expert_bank().map(|b| b.tiered()), Some(true));
@@ -3648,7 +3651,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
         assert_eq!(empty_tier.extents()[0], 0);
         let sub_tier = tier_up.slice_leading(0, 2).unwrap();
         assert_eq!(sub_tier.extents()[0], 2);
-        assert_eq!(bank.host_tier(), Some((bank.host_slots(), 8)));
+        assert_eq!(bank.host_tier(), Some((bank.host_slots(), 16)));
         let served = crate::experts::ServedBank::new(
             bank.clone(),
             Vec::new(),
@@ -3729,8 +3732,14 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             assert_eq!(bank.slots(), ceiling);
-            let evicted_into = bank.plan().host_saturation_at(floor).min(8);
+            let evicted_into = bank.plan().host_saturation_at(floor);
             assert!(bank.host_slots() < evicted_into);
+            let beside_planned = bank.plan().host_saturation_at(planned);
+            assert!(beside_planned < evicted_into);
+            let targets = served.targets().unwrap();
+            let host = targets.iter().find(|target| target.holding == crate::BankHolding::Host).unwrap();
+            assert_eq!(host.shape.saturation_slots(), beside_planned, "the host tier stays what the planned bank lacks");
+            drop(targets);
             let measuring = served.hold_traffic();
             assert_eq!(
                 served.shrink(crate::BankHolding::Experts, floor, &mut || Ok(()), wake()).unwrap(),
