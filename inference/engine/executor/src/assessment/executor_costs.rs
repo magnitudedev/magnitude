@@ -689,8 +689,11 @@ impl ExecutorCosts {
         activation: f64,
         format: Element,
     ) -> Option<f64> {
-        let pick = |list: &[(Element, FormatRates)]| -> Option<(Element, &FormatRates)> {
-            if format.is_trellis() {
+        fn pick<'a>(
+            list: &'a [(Element, FormatRates)],
+            is_trellis: bool,
+        ) -> Option<(Element, &'a FormatRates)> {
+            if is_trellis {
                 if let Some((f, r)) = list.iter().find(|(f, _)| f.is_trellis()) {
                     return Some((*f, r));
                 }
@@ -701,11 +704,12 @@ impl ExecutorCosts {
             list.iter()
                 .find(|(f, _)| f.logical_group().is_some())
                 .map(|(f, r)| (*f, r))
-        };
-        let (ref_fmt, ref_rates, ref_act) = if let Some((f, r)) = pick(route_formats) {
+        }
+        let is_trellis = format.is_trellis();
+        let (ref_fmt, ref_rates, ref_act) = if let Some((f, r)) = pick(route_formats, is_trellis) {
             (f, r, activation)
         } else {
-            let (f, r) = pick(&self.first.formats)?;
+            let (f, r) = pick(&self.first.formats, is_trellis)?;
             (f, r, self.first.activation.bytes_per_second.value)
         };
         let ref_rate = ref_rates.streamed.as_ref().map_or_else(
