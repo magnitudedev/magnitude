@@ -161,6 +161,7 @@ fn exact<T>(vector: Vec<T>) -> Vec<T> {
 pub struct SealedNodeShape {
     /// Buffers in ABI order: tensor parameters, tensor results, scratch.
     buffers: usize,
+    records: usize,
     /// The buffers the kernel binds: all but its host ports.
     arguments: usize,
     /// Argument words.
@@ -184,6 +185,7 @@ impl SealedNodeShape {
         let conditions = implementation.launches.iter().map(|l| l.conditions.len()).sum();
         Self {
             buffers: sealed_buffers(schema, implementation),
+            records: implementation.declared_records().len(),
             arguments,
             words,
             launches: implementation.launches.len(),
@@ -1415,6 +1417,7 @@ impl MetadataNode {
     fn plan_heap_node(&self) -> PlanHeapNode {
         PlanHeapNode {
             buffers: self.shape.buffers,
+            records: self.shape.records,
             arguments: self.shape.arguments,
             words: self.shape.words,
             launches: self.shape.launches,
@@ -1822,6 +1825,7 @@ pub fn recorded_census_of(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlanHeapNode {
     pub buffers: usize,
+    pub records: usize,
     pub arguments: usize,
     pub words: usize,
     pub launches: usize,
@@ -1835,6 +1839,7 @@ struct PlanHeapCounts {
     nodes: usize,
     ports: usize,
     total_sites: usize,
+    total_records: usize,
     total_results: usize,
     extents_and_strides: usize,
     total_words: usize,
@@ -1850,7 +1855,7 @@ fn plan_heap_from_counts(c: PlanHeapCounts) -> HostHeap {
     heap.hold(c.nodes, size_of::<u64>());
     heap.hold(c.total_sites, size_of::<u64>());
     heap.hold(c.total_sites, size_of::<u64>());
-    heap.hold(c.total_sites, size_of::<SiteRecords>());
+    heap.hold(c.total_records, size_of::<SiteRecords>());
     heap.hold(c.ports, size_of::<PortUse>());
     heap.hold(c.ports, size_of::<u64>());
     heap.hold(c.total_results, size_of::<u64>());
@@ -1881,6 +1886,7 @@ pub fn plan_heap_of(
         nodes: nodes.len(),
         ports: port_ranks.len(),
         total_sites: nodes.iter().map(|s| s.buffers).sum(),
+        total_records: nodes.iter().map(|s| s.records).sum(),
         total_results: result_ranks.iter().map(|row| row.len()).sum(),
         extents_and_strides: 2 * (port_total_ranks + result_total_ranks),
         total_words: nodes.iter().map(|s| s.words).sum(),
@@ -4979,6 +4985,7 @@ fn plan_storage<N: AsRef<PlannedNode>, R: AsRef<[Option<NativeTensorSpec>]>>(
 struct StaticSite {
     region: Region,
     next_external: Option<u32>,
+    record: Option<u16>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -4987,6 +4994,7 @@ struct StaticNode {
     representations: Box<[&'static str]>,
     exclusive: Option<ExternalPairs>,
     site_base: usize,
+    record_base: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -5114,19 +5122,25 @@ impl SealedTopology {
         let mut condition_ends = Vec::new();
         let mut static_nodes = Vec::with_capacity(executable.nodes.len());
         for node in executable.nodes {
-            kernels.push(node.kernel);
             rounds.push(node.launches.rounds);
             let site_base = site_bytes.len();
+            let record_base = site_records.len();
             let mut static_sites = Vec::with_capacity(node.sites.len());
-            for site in node.sites {
+            for (buffer, site) in node.sites.into_iter().enumerate() {
                 site_bytes.push(site.bytes);
                 site_offsets.push(site.offset);
-                site_records.push(site.records);
+                let record = node.kernel.declares_records(buffer).then(|| {
+                    let record = site_records.len() - record_base;
+                    site_records.push(site.records);
+                    u16::try_from(record).expect("a node's record ports fit u16")
+                });
                 static_sites.push(StaticSite {
                     region: site.region,
                     next_external: site.next_external,
+                    record,
                 });
             }
+            kernels.push(node.kernel);
             words.extend_from_slice(&node.words);
             word_ends.push(u32::try_from(words.len()).expect("plan words fit u32"));
             launches.extend(node.launches.geometry);
@@ -5140,6 +5154,7 @@ impl SealedTopology {
                 representations: node.representations.into_boxed_slice(),
                 exclusive: node.exclusive,
                 site_base,
+                record_base,
             });
         }
 
@@ -5294,11 +5309,18 @@ impl NativeGraphPlan {
             nodes: self.kernels.len(),
             ports: self.port_byte_lens.len(),
             total_sites: self.site_bytes.len(),
+            total_records: self.site_records.len(),
             total_results: self.result_byte_lens.len(),
             extents_and_strides: self.extents_and_strides.len(),
             total_words: self.words.len(),
             total_launches: self.launches.len(),
             total_conditions: self.conditions.len(),
+        })
+    }
+
+    fn bound_records(&self, node: &StaticNode, site: &StaticSite) -> SiteRecords {
+        site.record.map_or(SiteRecords::None, |record| {
+            self.site_records[node.record_base + usize::from(record)]
         })
     }
 
@@ -5845,9 +5867,9 @@ impl NativeGraphPlan {
             .nodes
             .iter()
             .flat_map(|node| {
-                node.sites.iter().enumerate().map(move |(i, _)| {
+                node.sites.iter().enumerate().map(move |(i, site)| {
                     let idx = node.site_base + i;
-                    (self.site_offsets[idx], self.site_bytes[idx], self.site_records[idx])
+                    (self.site_offsets[idx], self.site_bytes[idx], self.bound_records(node, site))
                 })
             })
             .filter_map(|(offset, bytes, records)| match records {
@@ -9484,7 +9506,7 @@ impl QueuedRun {
                     site.region,
                     self.plan.site_offsets[idx],
                     self.plan.site_bytes[idx],
-                    self.plan.site_records[idx],
+                    self.plan.bound_records(node, site),
                 );
                 (resolved.allocation, resolved.offset)
             }),
@@ -9515,7 +9537,7 @@ impl QueuedRun {
                     site.region,
                     self.plan.site_offsets[idx],
                     self.plan.site_bytes[idx],
-                    self.plan.site_records[idx],
+                    self.plan.bound_records(node, site),
                 );
                 (resolved.abi_bytes, resolved.lease)
             }),
@@ -9628,8 +9650,7 @@ impl SequenceAccessSummary {
             }
             for (buffer, site) in static_node.sites.iter().enumerate() {
                 let writes = kernel.writes(buffer);
-                let idx = static_node.site_base + buffer;
-                match (site.region, run.plan.site_records[idx]) {
+                match (site.region, run.plan.bound_records(static_node, site)) {
                     (Region::External(port), SiteRecords::Port(_)) => {
                         let records = run.records(port);
                         if let Some(slab) = run.slab(port) {
@@ -9826,7 +9847,7 @@ impl DispatchList for PlaceholderRun<'_> {
             let idx = static_node.site_base + buffer;
             let site_bytes = self.plan.site_bytes[idx];
             let site_offset = self.plan.site_offsets[idx];
-            let site_records = self.plan.site_records[idx];
+            let site_records = self.plan.bound_records(static_node, site);
             let (allocation, offset, bytes, through) = match (site.region, site_records) {
                 (Region::External(port), SiteRecords::Port(count)) => {
                     if count == 0 {
@@ -9949,7 +9970,7 @@ impl DispatchList for SequenceList<'_> {
             let idx = static_node.site_base + buffer;
             let site_bytes = run.plan.site_bytes[idx];
             let site_offset = run.plan.site_offsets[idx];
-            let site_records = run.plan.site_records[idx];
+            let site_records = run.plan.bound_records(static_node, site);
             let (allocation, offset, bytes) = match (site.region, site_records) {
                 (Region::External(port), SiteRecords::Port(count)) => {
                     let records = run.records(port);
@@ -10337,6 +10358,7 @@ mod layout_certificate_tests {
         let f32s = seismic_lang::registry::representation("f32").unwrap();
         let shape = SealedNodeShape {
             buffers: 2,
+            records: 0,
             arguments: 2,
             words: 4,
             launches: 4,
@@ -10437,6 +10459,7 @@ mod layout_certificate_tests {
         let f32s = seismic_lang::registry::representation("f32").unwrap();
         let shape = SealedNodeShape {
             buffers: 2,
+            records: 0,
             arguments: 2,
             words: 0,
             launches: 1,
@@ -12911,11 +12934,15 @@ mod conditional_publish_tests {
     };
 
     fn noop_kernel(device: &Arc<DeviceInner>) -> Arc<NativePreparedAny> {
+        noop_kernel_of(
+            device,
+            "fn noop(policy: &tensor[16] i32, x: &mut tensor[4] f32):\n    return\n\nnative noop for cpu from \"noop.rs\":\n    launch noop:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n",
+        )
+    }
+
+    fn noop_kernel_of(device: &Arc<DeviceInner>, text: &str) -> Arc<NativePreparedAny> {
         let module = check_source_with(
-            SourceSet::new(vec![SourceFile {
-                path: "noop.seismic".into(),
-                text: "fn noop(policy: &tensor[16] i32, x: &mut tensor[4] f32):\n    return\n\nnative noop for cpu from \"noop.rs\":\n    launch noop:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
-            }]),
+            SourceSet::new(vec![SourceFile { path: "noop.seismic".into(), text: text.into() }]),
             &mut |_entry: &str, _native: &NativeImplementation| {
                 Ok::<_, std::convert::Infallible>(Some(std::borrow::Cow::Borrowed("")))
             },
@@ -12933,6 +12960,50 @@ mod conditional_publish_tests {
             )
             .expect("noop prepares"),
         })
+    }
+
+    #[test]
+    fn plan_holds_records_of_record_ports_alone_and_matches_planned_heap() {
+        let device = crate::devices::Devices::discover(&[])
+            .expect("device discovery")
+            .open_backend(BackendName::Cpu)
+            .expect("CPU device");
+        let kernel = noop_kernel_of(
+            &device,
+            "fn noop(x: &mut tensor[4] f32, held: &tensor[2, 4] f32):\n    return\n\nnative noop for cpu from \"noop.rs\":\n    records (held)\n    launch noop:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n",
+        );
+        let f32s = seismic_lang::registry::dense(seismic_lang::types::DType::F32);
+        let shape = SealedNodeShape::of(kernel.inner.schema(), kernel.inner.implementation());
+
+        let mut draft = NativeGraphDraft::new(&device);
+        let mut metadata = NativeGraphMetadataDraft::new(BackendName::Cpu);
+        let ports = [draft.port(f32s, &[4]).unwrap(), draft.port(f32s, &[2, 4]).unwrap()];
+        let m_ports = [
+            metadata.port(f32s, &[4], false, false).unwrap(),
+            metadata.port(f32s, &[2, 4], false, false).unwrap(),
+        ];
+        let make_args = |[x, held]: [NativePort; 2]| {
+            let mut args = EncodedWorkflowArgs::new();
+            args.push_result_tensor(x.reference);
+            args.push_result_tensor(held.reference);
+            args
+        };
+        for _ in 0..2 {
+            draft.enqueue(&kernel, make_args(ports)).unwrap();
+            let param_shapes = vec![Some((f32s, vec![4])), Some((f32s, vec![2, 4]))];
+            metadata
+                .enqueue("noop", make_args(m_ports), param_shapes, vec![], vec![], None, shape.clone(), None)
+                .unwrap();
+        }
+
+        let plan = draft.seal().expect("graph with record ports seals");
+        assert_eq!(plan.host_heap(), metadata.plan_heap());
+        assert_eq!(plan.topology_heap(), metadata.topology_heap());
+        assert_eq!(*plan.site_records, [SiteRecords::Port(2); 2]);
+        for node in &plan.topology.nodes {
+            let bound: Vec<SiteRecords> = node.sites.iter().map(|site| plan.bound_records(node, site)).collect();
+            assert_eq!(bound, [SiteRecords::None, SiteRecords::Port(2)]);
+        }
     }
 
     /// A conditional `Publish` (`WhileClear(WHOLE) && WhileSet(RESOLVED)`)
