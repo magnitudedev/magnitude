@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { Effect, Exit, Cause } from "effect"
+import { Cause, Duration, Effect, Exit, Fiber, TestClock, TestContext } from "effect"
 import { Command } from "@commander-js/extra-typings"
 import type { ApplicationSnapshot } from "@magnitudedev/sdk/desktop-host"
 import { ApplicationControlClosed, ApplicationControlUnavailable } from "@magnitudedev/daemon-management/desktop-native"
@@ -113,6 +113,20 @@ describe("magnitude serve stop", () => {
     })
     fake.quit = Effect.suspend(() => { fake.quitCalls += 1; return Effect.fail(new ApplicationControlClosed()) })
     expect(await Effect.runPromise(stopServe)).toBe("Magnitude server stopped.")
+    expect(fake.quitCalls).toBe(1)
+  })
+
+  it("times out after a minute if the server never stops answering", async () => {
+    fake.quitCalls = 0
+    fake.observe = Effect.succeed(snapshot({ _tag: "Headless", service: false }))
+    fake.quit = Effect.sync(() => { fake.quitCalls += 1; return snapshot({ _tag: "Headless", service: false }) })
+    await Effect.runPromise(Effect.gen(function* () {
+      const fiber = yield* stopServe.pipe(Effect.fork)
+      yield* TestClock.adjust(Duration.seconds(61))
+      const exit = yield* Fiber.await(fiber)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) expect((Cause.squash(exit.cause) as { readonly message?: string }).message).toContain("has not finished stopping")
+    }).pipe(Effect.provide(TestContext.TestContext)))
     expect(fake.quitCalls).toBe(1)
   })
 })
