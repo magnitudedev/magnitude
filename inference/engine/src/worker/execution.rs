@@ -702,7 +702,15 @@ struct ShardedRequest {
     branches: Vec<usize>,
     user_branch: Option<usize>,
     prompt_boundary_retained: bool,
+    /// Most prompt rows one round may launch: lowered each time the devices
+    /// refuse a prefill round's memory ([`smaller_sharded_prefill_rows`]).
+    prefill_rows_cap: usize,
 }
+
+/// A refused target step: the sequence where the step returned it unchanged
+/// (`None` once a later stage consumed it), the round's generation as it was
+/// before the round, and the error.
+type ShardedRoundRefusal = (Option<MeshSequenceState>, Generation, String);
 
 struct ShardedPrefixPlan {
     seq: MeshSequenceState,
@@ -1080,6 +1088,15 @@ fn clamped_sharded_round_allowance(
         }
     }
     allowance.max(1)
+}
+
+/// The next smaller row count for a prefill round of `rows` rows whose device
+/// memory was refused after every reclaim: the largest power of two below it,
+/// or `None` once the round is no wider than the widest verify step, whose rows
+/// decode needs anyway. The multi-GPU counterpart of
+/// `ExecutorDomain::smaller_prefill_rows`.
+fn smaller_sharded_prefill_rows(rows: usize) -> Option<usize> {
+    (rows > usize::from(magnitude_executor::MAX_DRAFT_PROPOSALS) + 1).then(|| 1 << (rows - 1).ilog2())
 }
 
 /// Retain `seq.checkpoint()` in `prefix_cache` at `point` if eligible, and
@@ -2141,7 +2158,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         selects: &[SelectSpec],
         launch_work: magnitude_executor::LaunchWork,
         req_held_ids: &BTreeSet<u64>,
-    ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
+    ) -> Result<(MeshSequenceState, Generation, MethodEffects), ShardedRoundRefusal> {
         let verify_res = {
             let mut cur_seq = seq;
             let mut pressure_reclaims = 0usize;
@@ -2182,8 +2199,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         let (advance, verify_out) = match verify_res {
             Ok(ok) => ok,
             Err((seq_back, err)) => {
-                drop(seq_back);
-                return Err((started.abandon(), err));
+                return Err((Some(seq_back), started.abandon(), err));
             }
         };
 
@@ -2208,7 +2224,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             Err(err) => {
                 let seq_back = executor.abort_verify(advance);
                 drop(seq_back);
-                return Err((started.abandon(), err));
+                return Err((None, started.abandon(), err));
             }
         };
 
@@ -2222,7 +2238,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                     Err(err) => {
                         let seq_back = executor.abort_verify(advance);
                         drop(seq_back);
-                        return Err((started.abandon(), err.to_string()));
+                        return Err((None, started.abandon(), err.to_string()));
                     }
                 }
             }
@@ -2240,13 +2256,13 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             Err(err) => {
                 let seq_back = executor.abort_verify(advance);
                 drop(seq_back);
-                return Err((started.abandon(), err));
+                return Err((None, started.abandon(), err));
             }
         };
         let accepted_rows = transition.decision().accepted_rows;
         let seq_after = match executor.commit_verify(advance, accepted_rows) {
             Ok(s) => s,
-            Err(err) => return Err((started.abandon(), err)),
+            Err(err) => return Err((None, started.abandon(), err)),
         };
         let (generation, effects) = started.commit(transition);
         Ok((seq_after, generation, effects))
@@ -2269,7 +2285,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         select_spec: Option<&SelectSpec>,
         launch_work: magnitude_executor::LaunchWork,
         req_held_ids: &BTreeSet<u64>,
-    ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
+    ) -> Result<(MeshSequenceState, Generation, MethodEffects), ShardedRoundRefusal> {
         let step_res = {
             let mut cur_seq = seq;
             let mut pressure_reclaims = 0usize;
@@ -2306,8 +2322,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         let (seq_after, step_out) = match step_res {
             Ok(ok) => ok,
             Err((seq_back, err)) => {
-                drop(seq_back);
-                return Err((started.abandon(), err));
+                return Err((Some(seq_back), started.abandon(), err));
             }
         };
 
@@ -2317,7 +2332,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             {
                 match select_token_from_spec_owned(logits, spec) {
                     Ok(tok) => tok,
-                    Err(err) => return Err((started.abandon(), err)),
+                    Err(err) => return Err((None, started.abandon(), err)),
                 }
             } else {
                 TokenId(step_out.argmax_token)
@@ -2336,7 +2351,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             &mut reader,
         ) {
             Ok(t) => t,
-            Err(err) => return Err((started.abandon(), err)),
+            Err(err) => return Err((None, started.abandon(), err)),
         };
         let (generation, effects) = started.commit(transition);
         Ok((seq_after, generation, effects))
@@ -2689,6 +2704,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                     branches: plan.branches,
                     user_branch: plan.user_branch,
                     prompt_boundary_retained: plan.prompt_boundary_retained,
+                    prefill_rows_cap: usize::MAX,
                 }));
                 self.wakes.completion().complete();
                 Ok(WorkerReply::Admitted { request, receiver })
@@ -2975,7 +2991,10 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             &req.branches,
             req.prompt_boundary_retained,
             self.prefix_cache.thresholds().min_prefix_hit,
-            self.service.prefill_tokens().saturating_mul(prefill_places),
+            self.service
+                .prefill_tokens()
+                .saturating_mul(prefill_places)
+                .min(req.prefill_rows_cap),
             self.service.decode_tokens,
         );
         let req_held_ids: BTreeSet<u64> = if req.retain {
@@ -3203,8 +3222,30 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         drop(overlays);
         let (seq_after, generation, effects) = match step_result {
             Ok(ok) => ok,
-            Err((generation, err)) => {
+            Err((seq_back, generation, err)) => {
                 req.generation = generation;
+                let prefilling =
+                    req.generation.resident_position() < req.generation.prompt().len();
+                if let (Some(seq), true, Some(rows)) = (
+                    seq_back,
+                    prefilling && is_sharded_state_pressure_error(&err),
+                    smaller_sharded_prefill_rows(tokens_i32.len()),
+                ) {
+                    if !self.is_executor_quarantined() {
+                        tracing::info!(
+                            request = req.id.0,
+                            refused_rows = tokens_i32.len(),
+                            rows,
+                            error = %err,
+                            "sharded prefill round refused device memory; retrying with fewer rows"
+                        );
+                        req.seq = Some(seq);
+                        req.prefill_rows_cap = rows;
+                        self.active.push_front(req);
+                        self.wakes.completion().complete();
+                        return Ok(Reread::Settled);
+                    }
+                }
                 return self.fail_active_request(req, err);
             }
         };
@@ -6559,6 +6600,9 @@ mod tests {
         struct OomOnceExecutor {
             inner: Box<magnitude_executor::ShardedMeshExecutor>,
             fail_first_step: bool,
+            /// The widest step the devices have memory for, whatever is reclaimed.
+            widest_step: usize,
+            stepped_rows: Vec<usize>,
             reclaim_pressure_calls: usize,
             reclaim_pool_calls: usize,
         }
@@ -6689,6 +6733,13 @@ mod tests {
                         "allocate output slot: the driver refused an allocation of 1073741824 bytes: the device has 610861056 of its 33711521792 bytes free".into(),
                     ));
                 }
+                if tokens.len() > self.widest_step {
+                    return Err((
+                        seq,
+                        "allocate output slot: stream arena 1 (20971520 B): allocation requires 20971520 bytes; 18612224 bytes available".into(),
+                    ));
+                }
+                self.stepped_rows.push(tokens.len());
                 self.inner.step_tokens_with_work_recoverable(
                     seq,
                     tokens,
@@ -6704,6 +6755,8 @@ mod tests {
         let exec = Box::new(OomOnceExecutor {
             inner: fixture.build_executor(false, 256),
             fail_first_step: true,
+            widest_step: usize::MAX,
+            stepped_rows: Vec::new(),
             reclaim_pressure_calls: 0,
             reclaim_pool_calls: 0,
         });
@@ -6769,6 +6822,57 @@ mod tests {
             "transient completion must reclaim idle state pools"
         );
         assert_eq!(exec.mesh_state_occupied_bytes(), 0);
+
+        // A refusal no reclaim relieves steps the prompt's rounds down
+        // (50 -> 32 -> 16 rows) instead of failing the request, with the
+        // same output as full-width rounds.
+        let mut outputs = Vec::new();
+        for (widest_step, prefill_rounds) in [(usize::MAX, vec![50]), (16, vec![16, 16, 16, 2])] {
+            let exec = owner.executor.as_mut().unwrap();
+            exec.widest_step = widest_step;
+            exec.stepped_rows.clear();
+            let prompt: Vec<TokenId> = (0..50).map(|i| TokenId(i % 15 + 1)).collect();
+            let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+            let seed = GenerationSeed::new(prompt, layout, fixture.make_options(3, 256), None).unwrap();
+            let WorkerReply::Admitted { mut receiver, .. } = owner
+                .command(
+                    WorkerCommand::Admit(AdmitRequest {
+                        seed,
+                        input: PreparedModelInput::continuation_only(),
+                        retention: PrefixRetention::Transient,
+                        output_capacity: 16,
+                    }),
+                    0,
+                )
+                .unwrap()
+            else {
+                panic!("Admit must succeed");
+            };
+            let mut emitted = Vec::new();
+            let mut finished = None;
+            for tick in 0..16 {
+                owner.run(tick).unwrap();
+                while let Poll::Ready(Some(item)) = receiver.poll_next(&mut cx) {
+                    match item {
+                        Publication::Output(toks) => {
+                            emitted.extend(toks.into_iter().map(|token| token.token));
+                        }
+                        Publication::Completed { finish, .. } => finished = Some(finish),
+                        Publication::Failed(err) => panic!("unexpected failure: {err:?}"),
+                    }
+                }
+                if finished.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(finished, Some(FinishReason::Length));
+            let exec = owner.executor.as_ref().unwrap();
+            assert_eq!(exec.stepped_rows[..prefill_rounds.len()], prefill_rounds);
+            assert_eq!(exec.mesh_state_occupied_bytes(), 0);
+            outputs.push(emitted);
+        }
+        assert_eq!(outputs[0].len(), 3);
+        assert_eq!(outputs[0], outputs[1]);
     }
 
     /// Regression test (T4 P=2 MTP VRAM refusal class):
