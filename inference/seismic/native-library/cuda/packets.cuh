@@ -5487,6 +5487,19 @@ template <class O, bool INCLUDE_MAG, u32... SEEN> struct OpPointsStager {
     }
 };
 
+template <u32 GRID> struct BlockPointsBytes {
+    static constexpr u64 value = (u64)PointsTable<GRID>::SIZE * sizeof(typename PointsTable<GRID>::Element);
+};
+template <> struct BlockPointsBytes<0> {
+    static constexpr u64 value = 0;
+};
+template <u32 GRID> struct OpBlockPointsBytes {
+    static constexpr u64 value = (u64)PointsTable<GRID>::SIZE * sizeof(uint2);
+};
+template <> struct OpBlockPointsBytes<0> {
+    static constexpr u64 value = 0;
+};
+
 } // namespace detail
 
 // The grid weights W decode (its `SEISMIC_GRID_*` id), 0 for weights that
@@ -5494,6 +5507,10 @@ template <class O, bool INCLUDE_MAG, u32... SEEN> struct OpPointsStager {
 template <class W> constexpr u32 grid_of = detail::GridOf<W>::value;
 template <class W> constexpr u32 op_grid_of = detail::OpGridOf<W>::value;
 template <class W> constexpr u32 trellis_op_grid_of = detail::TrellisOpGridOf<W>::value;
+// Static shared-memory byte size of `block_points<grid_of<W>>()` and
+// `op_block_points<O, op_grid_of<W>>()`, 0 when W does not use that table.
+template <class W> constexpr u64 block_points_bytes_of = detail::BlockPointsBytes<grid_of<W>>::value;
+template <class W> constexpr u64 op_block_points_bytes_of = detail::OpBlockPointsBytes<op_grid_of<W>>::value;
 // Where the decoders of weights Ws read grid points when one block runs them
 // all (their `decode`'s and `s8_half`'s `Src`): the block's own copy where any
 // reads a grid (`stage_points` fills it), else global memory. `points_of<>`

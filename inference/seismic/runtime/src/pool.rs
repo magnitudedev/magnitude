@@ -1375,6 +1375,20 @@ pub(crate) struct Slots {
     inject_point_error: Mutex<Option<ExecutionError>>,
 }
 
+/// Whether a [`Slots::point_many`] call writes only newly claimed, previously
+/// unbacked slots (`Fresh`) or overwrites entries that in-flight device work
+/// may still read (`Live`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointKind {
+    /// Every slot in `updates` was previously unbacked (`self.absent`), so no
+    /// in-flight device work reads its prior address as live data.
+    Fresh,
+    /// One or more slots were live (`free_slabs`, `permute_slots`,
+    /// `flush_pending_absent`): never overwritten via an unordered host store
+    /// while device work may use the pool's hazard domain.
+    Live,
+}
+
 impl Slots {
     fn mutate(&self) -> MutexGuard<'_, ()> {
         seismic_memory::assert_blocking_allocation_allowed("Slots::mutate");
@@ -1531,10 +1545,10 @@ impl Slots {
         if !self.has_pending_absent() {
             return Ok(());
         }
-        self.point_many(&[])
+        self.point_many(&[], PointKind::Live)
     }
 
-    fn point_many(&self, updates: &[(usize, u64)]) -> Result<(), ExecutionError> {
+    fn point_many(&self, updates: &[(usize, u64)], kind: PointKind) -> Result<(), ExecutionError> {
         #[cfg(test)]
         if let Some(error) = self.inject_point_error.lock().expect("inject lock").clone() {
             return Err(error);
@@ -1546,13 +1560,33 @@ impl Slots {
         }
         let mut repointed = self.repointed();
         let pending = repointed.as_ref().is_some_and(|written| matches!(written.completed(), Ok(false)));
-        match self.table.storage().host_address().filter(|_| !pending) {
-            Some(base) => {
+        // Overwriting a previously live table entry (`PointKind::Live`, or any
+        // piggybacked `pending_absent` repair) via an unordered host store
+        // would race in-flight GPU work still reading that entry (#991). Only
+        // use the host-store fast path when either:
+        // - every slot is newly claimed from `self.absent` (`PointKind::Fresh`)
+        //   with no piggybacked `dirty` slots, or
+        // - `self.table.try_acquire(true)` proves zero device work is in flight
+        //   or currently encoding on the pool's `AccessGroup` and holds an
+        //   exclusive host write permit across the stores + fence.
+        // Otherwise route through queue-ordered `moves::submit` so the repoint
+        // executes strictly after all already-submitted device work.
+        let must_order = kind == PointKind::Live || !dirty.is_empty();
+        let host_write = self.table.storage().host_address().filter(|_| !pending).and_then(|base| {
+            if !must_order {
+                Some((base, None))
+            } else {
+                self.table.try_acquire(true).map(|permit| (base, Some(permit)))
+            }
+        });
+        match host_write {
+            Some((base, _permit)) => {
                 let write_slot = |slot: usize, base_address: u64| {
                     for (region, &region_offset) in self.offsets.iter().enumerate() {
                         let offset = self.entry(region, slot);
                         // SAFETY: an 8-byte-aligned entry inside the table,
-                        // which lives as `self` does; device work only reads it.
+                        // which lives as `self` does; device work only reads it
+                        // and `_permit` excludes device work when `must_order`.
                         unsafe {
                             AtomicU64::from_ptr(base.as_ptr().add(offset as usize).cast())
                                 .store(base_address + region_offset, Ordering::Release);
@@ -2433,7 +2467,7 @@ impl SlabStore {
             slots.clear_pending_absent(claimed.iter().map(|item| item.slot).chain(dirty));
         } else {
             let updates: Vec<(usize, u64)> = claimed.iter().map(|item| (item.slot, item.address)).collect();
-            slots.point_many(&updates)?;
+            slots.point_many(&updates, PointKind::Fresh)?;
         }
         {
             let mut slabs = slots.slabs();
@@ -2525,7 +2559,7 @@ impl SlabStore {
                 (slot, address)
             })
             .collect();
-        slots.point_many(&updates)?;
+        slots.point_many(&updates, PointKind::Fresh)?;
         {
             let mut slabs = slots.slabs();
             for i in 0..count {
@@ -2721,7 +2755,7 @@ impl SlabStore {
             // Repoint the slab address table first so any `point_many` error
             // leaves `pool` granule holders, `slabs`, and `generation`
             // completely untouched.
-            slots.point_many(&updates)?;
+            slots.point_many(&updates, PointKind::Live)?;
             // Update pool granule holder records (leaf lock, never nested with `slabs`).
             {
                 let mut state = pool.state();
@@ -2960,7 +2994,7 @@ impl SlabStore {
             return Ok(0);
         }
         let updates: Vec<(usize, u64)> = present.iter().map(|&slot| (slot, slots.absent)).collect();
-        if let Err(error) = slots.point_many(&updates) {
+        if let Err(error) = slots.point_many(&updates, PointKind::Live) {
             tracing::warn!(
                 slots = present.len(),
                 "deferring absent-slab table repoint for freed slots after device error: {error}"
@@ -5260,5 +5294,214 @@ mod tests {
             "return_empty_blocks must drop idle empty blocks synchronously before returning"
         );
         assert!(!pool.releasing());
+    }
+
+    /// Issue #991 regression: on a host-mapped (`Contract::Upload`) `SlabStore`,
+    /// overwriting live table entries (`free_slabs`, `permute_slots`) while
+    /// device work is in flight on the pool's `AccessGroup` must route through
+    /// ordered `moves::submit` (`device_repoints` increments) rather than an
+    /// unordered host `AtomicU64::store`. When idle, `add_slabs` and
+    /// `free_slabs` take the host fast path without incrementing
+    /// `device_repoints`.
+    #[test]
+    fn host_mapped_live_repoints_order_behind_in_flight_work_on_upload_store() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let topology = catalog.topology();
+        let store = topology.first_store(topology.executor(id).unwrap(), Contract::Upload).unwrap();
+        let tally = crate::memory::Tally::unbounded(topology.store_identity(store).unwrap());
+        let (granule, block) = (1 << 16, 1 << 18);
+        let pool_charges = PoolCharges::one(&Charges::in_store(&device, Contract::Upload, Arc::new(tally)));
+        let pool = Pool::open(&pool_charges, Contract::Upload, granule, block).unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 32,
+            capacity: 8,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[]).unwrap();
+        assert!(
+            slabs.slots.table.storage().host_address().is_some(),
+            "Upload table must be host-addressable"
+        );
+
+        let read_entry = |slot: usize| -> u64 {
+            let base = slabs.slots.table.storage().host_address().unwrap();
+            let offset = slabs.slots.entry(0, slot) as usize;
+            unsafe { AtomicU64::from_ptr(base.as_ptr().add(offset).cast()).load(Ordering::Acquire) }
+        };
+
+        // Idle `add_slabs` and `free_slabs` use the host fast path (zero `device_repoints`).
+        assert_eq!(slabs.add_slabs(4, SlabFill::Unwritten).unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(slabs.device_repoints(), 0, "idle add_slabs uses host fast path");
+        assert_ne!(read_entry(3), slabs.slots.absent);
+
+        assert_eq!(slabs.free_slabs(&[3]).unwrap(), 1);
+        assert_eq!(slabs.device_repoints(), 0, "idle free_slabs takes exclusive try_acquire fast path");
+        assert_eq!(read_entry(3), slabs.slots.absent);
+
+        // Record in-flight GPU work on the pool's AccessGroup (on an independent
+        // queue so CPU's synchronous `moves::submit` completion on `Compute` does
+        // not replace the synthetic in-flight fence between checks).
+        let flight = Arc::new(Flight::default());
+        pool.0.absent.allocation.record_device_use(
+            DeviceQueue::Transfer(0),
+            Arc::new(InFlight(flight.clone())),
+            false,
+        );
+
+        // `free_slabs` on a live slot must route through ordered `moves::submit`.
+        let repoints_before_free = slabs.device_repoints();
+        assert_eq!(slabs.free_slabs(&[2]).unwrap(), 1);
+        assert_eq!(
+            slabs.device_repoints(),
+            repoints_before_free + 1,
+            "free_slabs with in-flight work must submit an ordered repoint"
+        );
+        assert_eq!(read_entry(2), slabs.slots.absent);
+
+        // `permute_slots` on live slots must also route through ordered `moves::submit`.
+        let addr_0 = read_entry(0);
+        let addr_1 = read_entry(1);
+        let repoints_before_perm = slabs.device_repoints();
+        slabs.permute_slots(&[(0, 1), (1, 0)], None, &charges).unwrap();
+        assert_eq!(
+            slabs.device_repoints(),
+            repoints_before_perm + 1,
+            "permute_slots with in-flight work must submit an ordered repoint"
+        );
+        assert_eq!(read_entry(0), addr_1);
+        assert_eq!(read_entry(1), addr_0);
+
+        // `add_slabs` on previously unbacked slots while `InFlight` is still active
+        // succeeds cleanly via the host fast path (no prior device repoint still pending).
+        let repoints_before_add = slabs.device_repoints();
+        let added = slabs.add_slabs(1, SlabFill::Unwritten).unwrap();
+        assert_eq!(added, vec![2]);
+        assert_eq!(
+            slabs.device_repoints(),
+            repoints_before_add,
+            "add_slabs on previously unbacked slot does not need ordered repoint when no prior repoint is pending"
+        );
+        assert_ne!(read_entry(2), slabs.slots.absent);
+
+        flight.complete();
+    }
+
+    /// Issue #991 live GPU regression: on a host-mapped (`Contract::Upload`)
+    /// `SlabStore` on Metal (and any GPU backend supporting `Contract::Upload`),
+    /// `free_slabs` while in-flight GPU work is active on the pool's
+    /// `AccessGroup` must NOT mutate the host-visible table entry until that
+    /// in-flight work completes.
+    #[test]
+    fn host_mapped_free_slabs_does_not_overwrite_table_entry_while_gpu_work_in_flight() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let topology = catalog.topology();
+        let Some(id) = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() != seismic_lang::registry::BackendName::Cpu)
+            .map(|executor| executor.id())
+        else {
+            return;
+        };
+        let Ok(device) = catalog.open(id) else {
+            return;
+        };
+        let Some(store) = topology.first_store(topology.executor(id).unwrap(), Contract::Upload) else {
+            return;
+        };
+        let tally = crate::memory::Tally::unbounded(topology.store_identity(store).unwrap());
+        let (granule, block) = (1 << 16, 1 << 18);
+        let pool_charges = PoolCharges::one(&Charges::in_store(&device, Contract::Upload, Arc::new(tally)));
+        let pool = Pool::open(&pool_charges, Contract::Upload, granule, block).unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 32,
+            capacity: 8,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = Arc::new(SlabStore::in_pool(&charges, &pool, geometry, &[]).unwrap());
+        let Some(table_base) = slabs.slots.table.storage().host_address() else {
+            return;
+        };
+        let read_entry = |slot: usize| -> u64 {
+            let offset = slabs.slots.entry(0, slot) as usize;
+            unsafe { AtomicU64::from_ptr(table_base.as_ptr().add(offset).cast()).load(Ordering::Acquire) }
+        };
+
+        assert_eq!(slabs.add_slabs(2, SlabFill::Unwritten).unwrap(), vec![0, 1]);
+        let live_addr = read_entry(1);
+        assert_ne!(live_addr, slabs.slots.absent);
+
+        #[cfg(target_os = "macos")]
+        if matches!(device.kind, crate::backends::OpenedKind::Metal(_)) {
+            let flight = Arc::new(Flight::default());
+            pool.0.absent.allocation.record_device_use(
+                DeviceQueue::Native(crate::native::NativeQueue::Compute),
+                Arc::new(InFlight(flight.clone())),
+                false,
+            );
+            let slabs_bg = Arc::clone(&slabs);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let res = slabs_bg.free_slabs(&[1]);
+                let _ = done_tx.send(res);
+            });
+            // While `flight` is still running, Metal's `moves::submit` holds off
+            // behind `domain.acquire(true)` and must not overwrite `table[1]`.
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            assert_eq!(
+                read_entry(1),
+                live_addr,
+                "Metal free_slabs must not overwrite live table entry while GPU work is in flight"
+            );
+            assert!(
+                done_rx.try_recv().is_err(),
+                "Metal ordered repoint must wait for in-flight GPU work before mutating table"
+            );
+            flight.complete();
+            assert_eq!(
+                done_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("Metal free_slabs completes once in-flight work finishes")
+                    .unwrap(),
+                1
+            );
+            handle.join().unwrap();
+            assert_eq!(
+                read_entry(1),
+                slabs.slots.absent,
+                "table entry points to absent once in-flight work completed"
+            );
+            return;
+        }
+
+        // On non-Metal GPU backends (Vulkan/CUDA), verify `free_slabs` submits
+        // a device-ordered repoint (`device_repoints += 1`) without blocking on
+        // the mock `InFlight` completion.
+        let flight = Arc::new(Flight::default());
+        pool.0.absent.allocation.record_device_use(
+            DeviceQueue::Native(crate::native::NativeQueue::Compute),
+            Arc::new(InFlight(flight.clone())),
+            false,
+        );
+        let before = slabs.device_repoints();
+        assert_eq!(slabs.free_slabs(&[1]).unwrap(), 1);
+        assert_eq!(
+            slabs.device_repoints(),
+            before + 1,
+            "GPU free_slabs with in-flight work must submit an ordered device repoint"
+        );
+        flight.complete();
     }
 }

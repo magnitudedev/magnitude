@@ -7,7 +7,9 @@
 //! measured kernel costs).
 
 use super::demand::{DecodeDemand, DraftDemand};
-use super::estimate::{estimate_decode_speculative, performance_depths, PerformanceEstimate};
+use super::estimate::{
+    estimate_decode_speculative_with_target_io, performance_depths, PerformanceEstimate,
+};
 use magnitude_cost_model::{Census, DraftCensus, LaunchPrices, TargetCensus};
 use seismic::measure::pricing::Pricing;
 use super::executor_costs::ExecutorCosts;
@@ -220,6 +222,31 @@ impl ExecutionFit {
     /// and streaming only if actual KV grows past resident headroom.
     pub fn runs_resident_at_short_context(&self) -> bool {
         self.short_context_resident
+    }
+
+    /// Whether this fit preserves healthy streamed expert-bank residency by
+    /// keeping full-context KV/state demand within 20% (`1/5`) of total device
+    /// allocation capacity (`breakdown.context_bytes <= device_capacity / 5`).
+    ///
+    /// Always `true` when the fit already runs resident at short contexts
+    /// ([`Self::runs_resident_at_short_context`]) or carries no allocation
+    /// domain capacity (synthetic tests). Monotone in `fit_context_tokens`
+    /// because `device_capacity` is constant across context rungs while
+    /// `breakdown.context_bytes` is non-decreasing, keeping `served_tier`
+    /// bisection exact and `O(log R)`.
+    pub fn preserves_streamed_bank_residency(&self) -> bool {
+        if self.runs_resident_at_short_context() {
+            return true;
+        }
+        let device_capacity: u64 = self
+            .domains
+            .iter()
+            .filter(|d| d.role == crate::platform::DomainRole::Allocation)
+            .fold(0u64, |acc, d| acc.saturating_add(d.capacity_bytes));
+        if device_capacity == 0 {
+            return true;
+        }
+        u128::from(self.breakdown.context_bytes) * 5 <= u128::from(device_capacity)
     }
 
     /// How the fit holds its routed experts ([`Residency::of_bank`]).
@@ -748,6 +775,22 @@ impl PreparedExecutionAssessment {
             Ok(sized) => Ok(Some(sized)),
             Err(_) => Ok(None),
         }
+    }
+
+    /// Expected uncached SSD lookup time per decode/verify launch of `rows`
+    /// rows when `lookup_disk_bytes > 0` (streamed lookup tables such as
+    /// Qwen4's n-gram `StoredTable` or host/device embedding tables that do not
+    /// fit in OS RAM cache). Returns `0.0` when `lookup_disk_bytes == 0`.
+    pub fn lookup_disk_step_seconds(
+        &self,
+        lookup_disk_bytes: u64,
+        read: magnitude_cost_model::ReadLine,
+        rows: u64,
+    ) -> f64 {
+        if lookup_disk_bytes == 0 || rows == 0 {
+            return 0.0;
+        }
+        self.draft().load().lookup_disk_step_seconds(&self.definition, read, rows)
     }
 
     /// Projected per-layer `(vram, host)` holdings ([`HeldSlots`]) at live
@@ -3117,6 +3160,18 @@ pub fn estimate_execution(
     costs: &ExecutorCosts,
     request: &AssessmentRequest,
 ) -> Result<Vec<PerformanceEstimate>, AssessmentError> {
+    estimate_execution_with_lookup(prepared, costs, request, 0, None)
+}
+
+/// [`estimate_execution`], additionally pricing uncached SSD lookup-table
+/// reads along `read` whenever `lookup_disk_bytes > 0`.
+pub fn estimate_execution_with_lookup(
+    prepared: &PreparedExecutionAssessment,
+    costs: &ExecutorCosts,
+    request: &AssessmentRequest,
+    lookup_disk_bytes: u64,
+    read: Option<magnitude_cost_model::ReadLine>,
+) -> Result<Vec<PerformanceEstimate>, AssessmentError> {
     let census = match prepared.target_census() {
         TargetCensus::Resident(census) => census,
         TargetCensus::Banked { resident, .. } => resident,
@@ -3127,12 +3182,16 @@ pub fn estimate_execution(
         censuses.extend(draft.censuses());
     }
     let figures = costs.figures(&censuses);
-    estimate_decode_speculative(
+    estimate_decode_speculative_with_target_io(
         census,
         draft,
         &Pricing { figures: &figures, lookahead: lookahead(prepared.draft()) },
         u64::from(request.sequences),
         &performance_depths(request.context_limit, &request.performance_depths),
+        |rows| match read {
+            Some(read) => prepared.lookup_disk_step_seconds(lookup_disk_bytes, read, rows),
+            None => 0.0,
+        },
     )
 }
 

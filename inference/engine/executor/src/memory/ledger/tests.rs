@@ -3755,8 +3755,8 @@ fn metal_transient_async_drop_lag_does_not_permanently_pin_wired_grant() {
 }
 
 /// Reproduces F-050 on discrete CUDA/Vulkan GPUs (A10G 23 GiB / RTX 4090 /
-/// RTX A4000 16 GiB): `Reading::with_cache_reserve` reserves
-/// `discrete_device_cache_reserve(capacity)` strictly from elastic bank cache
+/// RX 9070 XT 16 GiB): `Reading::with_cache_reserve` reserves
+/// `discrete_fixed_elastic_headroom(capacity)` strictly from elastic bank cache
 /// sizing (`import_room`, `hold_room`, `target`) so background VRAM bank growth
 /// leaves enough free VRAM for external CUDA primary contexts and Vulkan
 /// serving-time ReBAR `argument_chunk` / driver allocations, while leaving
@@ -3764,7 +3764,7 @@ fn metal_transient_async_drop_lag_does_not_permanently_pin_wired_grant() {
 /// admission.
 #[test]
 fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_admission() {
-    use crate::memory::supply::{discrete_cuda_elastic_headroom, discrete_device_cache_reserve};
+    use crate::memory::supply::{discrete_fixed_elastic_headroom, DiscreteCacheReservePolicy};
 
     const MIB: u64 = 1 << 20;
     const VRAM: u64 = 23 * GB; // A10G 23 GiB
@@ -3772,91 +3772,65 @@ fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_a
     const COMMITTED: u64 = 10 * GB;
     const EXTERNAL_CTX: u64 = 260 * MIB;
 
-    assert_eq!(discrete_cuda_elastic_headroom(8 * GB), 256 * MIB);
-    assert_eq!(discrete_cuda_elastic_headroom(12 * GB), 384 * MIB);
-    assert_eq!(discrete_cuda_elastic_headroom(VRAM), RESERVE);
-    assert_eq!(discrete_cuda_elastic_headroom(32 * GB), RESERVE);
-    use crate::memory::supply::discrete_device_safe_occupancy;
-    // Below 75% spill point: keeps only the baseline (capacity / 32).min(512 MiB).
-    assert_eq!(discrete_device_cache_reserve(8 * GB, 0), (8 * GB) / 32);
-    assert_eq!(discrete_device_cache_reserve(8 * GB, 6 * GB), (8 * GB) / 32);
-    assert_eq!(discrete_device_cache_reserve(VRAM, 12 * GB), 512 * MIB);
-    // Above 75% spill point: ramps smoothly at 2x excess up to 2560 MiB extra.
-    assert!(
-        discrete_device_cache_reserve(8 * GB, 7 * GB) > discrete_device_cache_reserve(8 * GB, 6 * GB),
-        "projected occupancy above 75% spill point must reserve more headroom"
-    );
-    // Monotonicity around 4 GiB for both unpressured reserve and safe-occupancy ceiling.
+    assert_eq!(discrete_fixed_elastic_headroom(8 * GB), 256 * MIB);
+    assert_eq!(discrete_fixed_elastic_headroom(12 * GB), 384 * MIB);
+    assert_eq!(discrete_fixed_elastic_headroom(16 * GB), RESERVE);
+    assert_eq!(discrete_fixed_elastic_headroom(VRAM), RESERVE);
+    assert_eq!(discrete_fixed_elastic_headroom(32 * GB), RESERVE);
+    // Monotonicity across VRAM tiers.
     let below_4g = 4 * GB - 1;
     let at_4g = 4 * GB;
     let above_4g = 4 * GB + 1;
-    for &(lo, hi) in &[(below_4g, at_4g), (at_4g, above_4g), (8 * GB, 12 * GB)] {
+    for &(lo, hi) in &[(below_4g, at_4g), (at_4g, above_4g), (8 * GB, 12 * GB), (12 * GB, 16 * GB)] {
         assert!(
-            lo - discrete_device_cache_reserve(lo, 0) <= hi - discrete_device_cache_reserve(hi, 0),
-            "unpressured usable cache must be monotone across {lo} -> {hi}"
-        );
-        assert!(
-            discrete_device_safe_occupancy(lo, 0, lo) <= discrete_device_safe_occupancy(hi, 0, hi),
-            "safe occupancy ceiling must be monotone across {lo} -> {hi}"
+            lo - discrete_fixed_elastic_headroom(lo) <= hi - discrete_fixed_elastic_headroom(hi),
+            "usable elastic VRAM must be monotone across {lo} -> {hi}"
         );
     }
 
-    // Same 8 GiB Vulkan grant (`2 GiB` committed):
-    // - Shared ceiling between `import_room` and `hold_room`: a fitting 3 GiB
-    //   bank fits unshrunk (`<= import_room`), while saturating growth stops at
-    //   `discrete_device_safe_occupancy(8 GiB, 0, 8 GiB)` without reducing
-    //   resident admission (`budget()`, `room()`).
-    // - External occupancy (`2 GiB` held by another process, `budget = 6 GiB`):
-    //   `u + reserve(8 GiB, 2 GiB + u) <= 6 GiB` leaves full TTM headroom
-    //   (`external + owned <= safe_occupancy(8 GiB, 0, 8 GiB)`), never 0.25 GiB.
+    // 16 GiB Linux discrete Vulkan grant (`2 GiB` committed, `1.3 GiB` external):
+    // uses `DiscreteCacheReservePolicy::Fixed` (512 MiB headroom, #1006) without
+    // double-subtracting `others` or reducing resident admission (`budget()`, `room()`).
     let (_vk_scope, vk_ledger, _vk_pool) = host();
     let mut vk_clock = Clock::new();
     let vk_t0 = vk_clock.next();
-    let vk_cap = 8 * GB;
+    let vk_cap = 16 * GB;
     let vk_committed = 2 * GB;
+    let vk_reserve = discrete_fixed_elastic_headroom(vk_cap);
     vk_ledger.read(
         vk_ledger.sampled(vk_t0),
         Reading::device(vk_cap, vk_cap, NOW)
-            .with_cache_reserve(discrete_device_cache_reserve(vk_cap, 0))
-            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
+            .with_cache_reserve(vk_reserve)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
     );
     let _vk_weights = commit(&vk_ledger, vk_committed);
     let vk_est = vk_ledger.estimate();
     assert_eq!(vk_est.budget(), vk_cap, "resident admission budget unaffected");
     assert_eq!(vk_est.room(), vk_cap - vk_committed, "resident admission room unaffected");
-    let solo_ceiling = discrete_device_safe_occupancy(vk_cap, 0, vk_cap);
+    let solo_ceiling = vk_cap - vk_reserve;
     assert_eq!(vk_est.import_room(), solo_ceiling - vk_committed);
     assert_eq!(vk_est.hold_room(), solo_ceiling - vk_committed);
-    assert!(vk_est.import_room() >= 4 * GB, "fitting 4 GiB bank fits unshrunk on 8 GiB Vulkan GPU");
 
-    // Same 8 GiB Vulkan grant with 2 GiB already held by another process
-    // (`free = 6 GiB` at open => `others = 2 GiB`, `budget = 6 GiB`): owned
-    // ceiling solves `u + reserve(8 GiB, 2 GiB + u) <= 6 GiB` for both import
-    // and later growth.
-    let vk_external = 2 * GB;
+    let vk_external = 1300 * MIB;
     let (_ext_scope, ext_ledger, _ext_pool) = host();
     let mut ext_clock = Clock::new();
     let ext_t0 = ext_clock.next();
     ext_ledger.read(
         ext_ledger.sampled(ext_t0),
         Reading::device(vk_cap, vk_cap - vk_external, NOW)
-            .with_cache_reserve(discrete_device_cache_reserve(vk_cap, vk_external))
-            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
+            .with_cache_reserve(vk_reserve)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
     );
     let _ext_weights = commit(&ext_ledger, vk_committed);
     let vk_ext_est = ext_ledger.estimate();
     let ext_budget = vk_cap - vk_external;
-    let ext_ceiling = discrete_device_safe_occupancy(vk_cap, vk_external, ext_budget);
+    let ext_ceiling = ext_budget - vk_reserve;
     assert_eq!(vk_ext_est.budget(), ext_budget);
     assert_eq!(vk_ext_est.import_room(), ext_ceiling - vk_committed);
     assert_eq!(vk_ext_est.hold_room(), ext_ceiling - vk_committed);
     assert!(
-        ext_ceiling + discrete_device_cache_reserve(vk_cap, vk_external + ext_ceiling) <= ext_budget,
-        "owned + reserve(cap, external + owned) must stay within process budget"
-    );
-    assert!(
-        vk_cap - (vk_external + ext_ceiling) >= 1 * GB,
-        "external 2 GiB occupancy must preserve full TTM headroom, not 0.25 GiB"
+        ext_ceiling >= 14 * GB,
+        "16 GiB Linux discrete Vulkan with 1.3 GiB external keeps ~14.2 GiB safe occupancy, not ~11.7 GiB"
     );
 
     let (_scope, ledger, _pool) = host();
@@ -3912,13 +3886,13 @@ fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_a
 /// `cache_reserve` and double-subtract it from elastic bank sizing.
 #[test]
 fn issue_431_discrete_cuda_external_contention_does_not_double_subtract_others() {
-    use crate::memory::supply::{discrete_cuda_elastic_headroom, DiscreteCacheReservePolicy};
+    use crate::memory::supply::{discrete_fixed_elastic_headroom, DiscreteCacheReservePolicy};
 
     const MIB: u64 = 1 << 20;
     const CAPACITY: u64 = 10_790 * MIB; // ~10.79 GiB usable on 12 GiB RTX 3060
     const OTHERS: u64 = 4_608 * MIB;    // 4.5 GiB held by external CUDA process
     const COMMITTED: u64 = 2_048 * MIB; // 2 GiB resident weights/state
-    let reserve = discrete_cuda_elastic_headroom(CAPACITY);
+    let reserve = discrete_fixed_elastic_headroom(CAPACITY);
 
     let (_scope, ledger, _pool) = host();
     let mut clock = Clock::new();
@@ -3948,13 +3922,13 @@ fn issue_431_discrete_cuda_external_contention_does_not_double_subtract_others()
 /// headroom, elastic bank room stays `budget - headroom - committed`.
 #[test]
 fn issue_431_discrete_cuda_others_over_half_capacity_keeps_remaining_room() {
-    use crate::memory::supply::{discrete_cuda_elastic_headroom, DiscreteCacheReservePolicy};
+    use crate::memory::supply::{discrete_fixed_elastic_headroom, DiscreteCacheReservePolicy};
 
     const MIB: u64 = 1 << 20;
     const CAPACITY: u64 = 12 * GB;
     const OTHERS: u64 = 7 * GB; // > 50% of 12 GiB
     const COMMITTED: u64 = 1 * GB;
-    let reserve = discrete_cuda_elastic_headroom(CAPACITY);
+    let reserve = discrete_fixed_elastic_headroom(CAPACITY);
     assert_eq!(reserve, 384 * MIB);
 
     let (_scope, ledger, _pool) = host();
@@ -3980,13 +3954,13 @@ fn issue_431_discrete_cuda_others_over_half_capacity_keeps_remaining_room() {
 /// full `capacity - headroom`.
 #[test]
 fn issue_431_discrete_cuda_recovers_full_vram_when_external_process_exits() {
-    use crate::memory::supply::{discrete_cuda_elastic_headroom, DiscreteCacheReservePolicy};
+    use crate::memory::supply::{discrete_fixed_elastic_headroom, DiscreteCacheReservePolicy};
 
     const MIB: u64 = 1 << 20;
     const CAPACITY: u64 = 12 * GB;
     const OTHERS: u64 = 4_608 * MIB;
     const COMMITTED: u64 = 2 * GB;
-    let reserve = discrete_cuda_elastic_headroom(CAPACITY);
+    let reserve = discrete_fixed_elastic_headroom(CAPACITY);
 
     let (_scope, ledger, _pool) = host();
     let mut clock = Clock::new();
@@ -4024,7 +3998,7 @@ fn issue_431_discrete_cuda_recovers_full_vram_when_external_process_exits() {
 /// sees full `capacity`.
 #[test]
 fn issue_431_discrete_cuda_solo_preserves_f050_idle_cushion() {
-    use crate::memory::supply::{discrete_cuda_elastic_headroom, DiscreteCacheReservePolicy};
+    use crate::memory::supply::{discrete_fixed_elastic_headroom, DiscreteCacheReservePolicy};
 
     const MIB: u64 = 1 << 20;
     for &(cap, expected_cushion) in &[
@@ -4034,7 +4008,7 @@ fn issue_431_discrete_cuda_solo_preserves_f050_idle_cushion() {
         (24 * GB, 512 * MIB),
         (32 * GB, 512 * MIB),
     ] {
-        let reserve = discrete_cuda_elastic_headroom(cap);
+        let reserve = discrete_fixed_elastic_headroom(cap);
         assert_eq!(reserve, expected_cushion);
 
         let (_scope, ledger, _pool) = host();
@@ -5047,7 +5021,7 @@ fn records_backing_and_restore_enforce_bank_budget_and_pinned_budget() {
         ledger.read(
             ledger.sampled(clock.next()),
             Reading::device(total, available, NOW)
-                .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
+                .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal),
         )
     };
     let e0 = read_wddm(total, &mut clock);
@@ -6177,7 +6151,7 @@ fn backing_pinned_reclaims_host_overflow_table_cache_synchronously() {
         capacity: 12 * GB,
         free: 12 * GB,
         cache_reserve: 0,
-        reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill,
+        reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::Fixed,
     };
     let sample = Sample::scripted(scope.changes(), host_sample(total, 10 * GB));
     let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape()).read_granted(&sample, grant);
@@ -8391,16 +8365,52 @@ fn discrete_user_cap_subtracts_nvml_own_untracked_and_never_overshoots() {
         "mid-run own_untracked growth must raise bank_reserve_excess() by exact delta"
     );
 
-    // WDDM fallback when NVML is Unobserved: per-process `others` becomes `own_untracked`.
+    // WDDM when footprint is truly Unobserved: falls back to `0` instead of
+    // charging external desktop/DWM `others` against `user_cap`.
+    const DWM_EXTERNAL: u64 = 2 * GIB;
     *fp.0.lock().unwrap() = seismic::ProcessFootprint::Unobserved;
     ledger.read(
         ledger.sampled(clock.next()),
-        Reading::device_with_limits(TOTAL, TOTAL - fill - OWN_UNTRACKED_2, NOW, limit)
-            .with_reserve_policy(DiscreteCacheReservePolicy::WddmLocal),
+        Reading::device_with_limits(
+            TOTAL,
+            TOTAL - fill - OWN_UNTRACKED_2 - DWM_EXTERNAL,
+            NOW,
+            limit,
+        )
+        .with_reserve_policy(DiscreteCacheReservePolicy::WddmLocal),
+    );
+    let est_wddm_unobserved = ledger.estimate();
+    assert_eq!(
+        est_wddm_unobserved.own_untracked(),
+        0,
+        "Unobserved WDDM footprint must not double-subtract external DWM/browser others from user_cap"
+    );
+    assert_eq!(est_wddm_unobserved.budget(), USER_CAP);
+
+    // WDDM with observed DXGI CurrentUsage (`fill + OWN_UNTRACKED_2`):
+    // isolates our own untracked VRAM from DWM_EXTERNAL, bounds `budget()` and
+    // `wddm_resident_room()` directly by `effective_user_cap`, and keeps
+    // `bank_hold_ceiling()` at `effective_user_cap - unit` (without subtracting
+    // a second full 1 GiB `wddm_local_cache_reserve`).
+    *fp.0.lock().unwrap() = seismic::ProcessFootprint::Observed(fill + OWN_UNTRACKED_2);
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(
+            TOTAL,
+            TOTAL - fill - OWN_UNTRACKED_2 - DWM_EXTERNAL,
+            NOW,
+            limit,
+        )
+        .with_reserve_policy(DiscreteCacheReservePolicy::WddmLocal),
     );
     let est_wddm = ledger.estimate();
     assert_eq!(est_wddm.own_untracked(), OWN_UNTRACKED_2);
     assert_eq!(est_wddm.budget(), USER_CAP - OWN_UNTRACKED_2);
+    assert_eq!(
+        est_wddm.bank_hold_ceiling(),
+        (USER_CAP - OWN_UNTRACKED_2).saturating_sub(est_wddm.block_unit()),
+        "WDDM bank_hold_ceiling under --vram-max must not subtract a second full 1 GiB reserve from effective_user_cap"
+    );
 }
 
 #[test]

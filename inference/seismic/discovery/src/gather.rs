@@ -59,6 +59,21 @@ pub(crate) struct Natives {
 /// are read from `store` and run only where it lacks them, and a discrete
 /// CUDA device's usable memory, which needs its context (once per process).
 pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gathered, DiscoveryError> {
+    gather_with(paths, store, false)
+}
+
+/// Re-gather topology for [`crate::Inventory::refresh`], creating a fresh
+/// Vulkan instance so a live GPU driver upgrade or TDR cannot leave
+/// discovery reusing a poisoned cached `VkInstance`.
+pub(crate) fn refresh(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gathered, DiscoveryError> {
+    gather_with(paths, store, true)
+}
+
+fn gather_with(
+    paths: &[PathBuf],
+    store: &dyn ArtifactStore,
+    fresh_vulkan: bool,
+) -> Result<Gathered, DiscoveryError> {
     tracing::debug!(served_paths = paths.len(), "starting host discovery");
     let HostReports {
         host,
@@ -107,8 +122,12 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
 
     #[cfg(not(target_os = "macos"))]
     let vulkan = {
-        tracing::debug!("starting Vulkan device discovery");
-        let described = seismic_vulkan::topology::describe(&mut diagnostics);
+        tracing::debug!(fresh_vulkan, "starting Vulkan device discovery");
+        let described = if fresh_vulkan {
+            seismic_vulkan::topology::describe_fresh(&mut diagnostics)
+        } else {
+            seismic_vulkan::topology::describe(&mut diagnostics)
+        };
         natives.vulkan = described
             .iter()
             .map(|(report, handle, _)| (report.uuid, handle.clone()))

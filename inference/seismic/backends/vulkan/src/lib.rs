@@ -61,11 +61,18 @@ pub(crate) fn discover_reported() -> Result<(Vec<Description>, Vec<String>), Loa
     discover_with(instance::instance()?)
 }
 
+/// Re-enumerate every Vulkan 1.3+ physical device alongside diagnostic
+/// messages on a freshly created Vulkan instance, bypassing any cached
+/// instance that may have been poisoned by a live driver upgrade or TDR.
+pub(crate) fn discover_reported_fresh() -> Result<(Vec<Description>, Vec<String>), LoaderError> {
+    discover_with(instance::fresh()?)
+}
+
 /// Re-enumerate physical devices on a freshly created Vulkan instance,
 /// bypassing any cached instance that may have been poisoned by a GPU driver
 /// timeout / TDR.
 pub(crate) fn discover_fresh() -> Result<Vec<Description>, LoaderError> {
-    discover_with(instance::fresh()?).map(|(descriptions, _)| descriptions)
+    discover_reported_fresh().map(|(descriptions, _)| descriptions)
 }
 
 fn discover_with(

@@ -74,7 +74,7 @@ constexpr bool CHOICE_RHT_STAGED = false;
                     0) != 0)                                                                                    \
         return;                                                                                                 \
     /* Block-collective: before any warp leaves. */                                                             \
-    constexpr bool USE_SHARED_ROW = projection::shared_row_fits<SEISMIC_DIM_H, packets::W0, packets::W1>();     \
+    constexpr bool USE_SHARED_ROW = projection::shared_row_fits_paired<SEISMIC_DIM_H, packets::W0, packets::W1>(); \
     constexpr bool CHOICE_INLINE_RHT = (SEISMIC_STATIC_RHT != 0) && USE_SHARED_ROW;                             \
     constexpr bool CHOICE_STAGED_RHT = (SEISMIC_STATIC_RHT != 0) && !USE_SHARED_ROW;                            \
     static_assert(!CHOICE_INLINE_RHT || !STAGED_OPERANDS,                                                       \

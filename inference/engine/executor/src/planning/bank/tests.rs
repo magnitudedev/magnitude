@@ -1501,17 +1501,18 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
         "decode_dma_enabled must be true for Vulkan"
     );
 
-    // Boundary-parked Vulkan disables decode_dma only when the backed host
-    // tier guarantees full expert coverage even across allowed runtime shrink
-    // to `floor()` (no mandatory 3-tier SSD file CE waves) AND even at maximum
-    // promotion reuse (`2 * sm_pull <= h2d`, e.g. V710 26.69 vs 3.38 GB/s)
-    // CE DMA can never beat SM pull. Near-parity links (`sm <= h2d < 2 * sm`),
-    // uncapped RAM-limited partial host (`host_cap = None, host_slots = 0`),
-    // host tiers that only cover current `slots` but not `floor()` after
-    // runtime shrink, and 3-tier SSD-capped banks all keep decode_dma enabled.
+    // Boundary-parked Vulkan disables decode_dma when the backed host tier
+    // guarantees full expert coverage through `floor()` (no mandatory 3-tier
+    // SSD file CE waves) AND every group routes decode misses directly via
+    // SM-pull (`ce_min_experts() > selected`, e.g. slow SDMA V710 3.38 vs
+    // 26.69 GB/s OR near-parity RX 9070 XT 28.63 vs 28.68 GB/s, #1006).
+    // Uncapped RAM-limited partial host (`host_cap = None, host_slots = 0`),
+    // host tiers that only cover current `slots` but not `floor()`, 3-tier
+    // SSD-capped banks, and fast-SDMA links where `ce_min_experts() <= selected`
+    // all keep decode_dma enabled.
     let mut vk_slow_sdma = with_side_linked.expert_bank().unwrap().clone();
     vk_slow_sdma.prefill_stage = Some(crate::planning::PrefillStageRates {
-        h2d: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 3.38e9).unwrap(),
+        h2d: magnitude_cost_model::ReadLine::new(10e-6, 1.0 / 3.38e9).unwrap(),
         sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
         vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
         stall_share: None,
@@ -1542,12 +1543,12 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
         "host_slots below host_saturation_at(floor()) must keep decode_dma enabled for runtime shrink"
     );
 
-    // Full host coverage through `floor()` with `2 * sm_pull <= h2d` disables
-    // boundary-parked Vulkan decode_dma while keeping CUDA enabled.
+    // Full host coverage through `floor()` when all groups are `direct_tier`
+    // disables boundary-parked Vulkan decode_dma while keeping CUDA enabled.
     vk_slow_sdma.host_slots = required_at_floor;
     assert!(
         !vk_slow_sdma.decode_dma(seismic::BackendName::Vulkan),
-        "boundary-parked Vulkan must skip decode_dma when 2 * sm_pull <= h2d and host covers all through floor"
+        "boundary-parked Vulkan must skip decode_dma when all groups are direct_tier and host covers all through floor"
     );
     assert!(
         vk_slow_sdma.decode_dma(seismic::BackendName::Cuda),
@@ -1555,7 +1556,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
     );
 
     // 3-tier host cap (mandatory SSD file CE waves) keeps decode_dma enabled
-    // even when 2 * sm_pull <= h2d.
+    // even when all groups are direct_tier.
     let mut vk_three_tier = vk_slow_sdma.clone();
     vk_three_tier.host_cap = Some(0);
     assert!(
@@ -1563,26 +1564,47 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
         "3-tier Vulkan bank with SSD file misses must keep decode_dma enabled"
     );
 
-    // Near-parity link (`h2d = 20 GB/s`, `sm_pull = 26.69 GB/s` -> `sm < h2d`
-    // raw, but `2 * sm_pull > h2d` under promotion reuse) keeps decode_dma
-    // enabled so promotion reuse can still cross over.
-    let mut vk_near_parity = with_side_linked.expert_bank().unwrap().clone();
-    vk_near_parity.prefill_stage = Some(crate::planning::PrefillStageRates {
-        h2d: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 20.0e9).unwrap(),
-        sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
-        vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
+    // Issue #1006 regression (RX 9070 XT: h2d = 28.63 GB/s, sm_pull = 28.68 GB/s,
+    // host covers all): `ce_min_experts() > selected` so every group is
+    // `direct_tier` and CE DMA can never fire on decode; Vulkan must disable
+    // `decode_dma` to collapse into single-CB execution (zero per-layer
+    // `vkQueueSubmit2` cuts), while partial host still keeps `decode_dma`.
+    let mut vk_rx9070xt = with_side_linked.expert_bank().unwrap().clone();
+    vk_rx9070xt.host_slots = required_at_floor;
+    vk_rx9070xt.prefill_stage = Some(crate::planning::PrefillStageRates {
+        h2d: magnitude_cost_model::ReadLine::new(10e-6, 1.0 / 28.63e9).unwrap(),
+        sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 28.68e9).unwrap(),
+        vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 600.0e9).unwrap(),
         stall_share: None,
         sm_stage: None,
         step_round_trip: None,
     });
     assert!(
-        vk_near_parity.decode_dma(seismic::BackendName::Vulkan),
-        "Vulkan near-parity link where promotion reuse can pay off (2 * sm > h2d) must keep decode_dma enabled"
+        (0..vk_rx9070xt.groups().len()).all(|g| vk_rx9070xt.direct_tier_for_group(g)),
+        "RX 9070 XT near-parity link must classify every group as direct_tier"
+    );
+    assert!(
+        !vk_rx9070xt.decode_dma(seismic::BackendName::Vulkan),
+        "RX 9070 XT Vulkan with host_covers_all and all groups direct_tier must disable decode_dma (#1006)"
+    );
+    assert!(
+        vk_rx9070xt.decode_dma(seismic::BackendName::Cuda),
+        "CUDA parks in kernels and keeps decode_dma enabled"
+    );
+    let mut vk_rx9070xt_partial = vk_rx9070xt.clone();
+    vk_rx9070xt_partial.host_slots = required_at_floor - 1;
+    assert!(
+        vk_rx9070xt_partial.decode_dma(seismic::BackendName::Vulkan),
+        "RX 9070 XT Vulkan without full host coverage must keep decode_dma enabled for file misses"
     );
 
+    // Fast SDMA link (`h2d = 53 GB/s >> sm_pull = 26.69 GB/s` with positive
+    // CE latency so `ce_min_experts() <= selected`): even with full host
+    // coverage, CE DMA beats SM pull and must keep `decode_dma` enabled.
     let mut vk_fast_sdma = with_side_linked.expert_bank().unwrap().clone();
+    vk_fast_sdma.host_slots = required_at_floor;
     vk_fast_sdma.prefill_stage = Some(crate::planning::PrefillStageRates {
-        h2d: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 53.0e9).unwrap(),
+        h2d: magnitude_cost_model::ReadLine::new(1e-6, 1.0 / 53.0e9).unwrap(),
         sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
         vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
         stall_share: None,
@@ -1591,7 +1613,11 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
     });
     assert!(
         vk_fast_sdma.decode_dma(seismic::BackendName::Vulkan),
-        "discrete Vulkan must keep decode_dma enabled when h2d beats sm_pull"
+        "discrete Vulkan must keep decode_dma enabled when ce_min_experts <= selected"
+    );
+    assert!(
+        !(0..vk_fast_sdma.groups().len()).all(|g| vk_fast_sdma.direct_tier_for_group(g)),
+        "fast SDMA link must have at least one non-direct_tier group"
     );
 }
 
@@ -3249,6 +3275,61 @@ fn multi_group_raw_slots_exceeding_target_experts_reports_actual_target_vram_slo
     let table = plan.target_vram_slots_table();
     assert_eq!(table[raw_slots as usize], target_vram);
     assert!(!plan.whole_at(raw_slots), "raw_slots={raw_slots} > 384 must NOT be treated as whole");
+
+    // Issue #1006: `project_target_resize` projects raw 1D `ResidencyOrder`
+    // resizes into `0..=widest` (matching `slots`/`floor`/`ceiling`) and
+    // returns `None` when a resize only moved draft/MTP slots without changing
+    // target VRAM slots.
+    let widest = plan.widest().get();
+    let raw_shrank = crate::BankResize::Shrank {
+        to: raw_slots - 20,
+        by: std::num::NonZeroU64::new(20).unwrap(),
+        at_unix_ms: 42,
+    };
+    let proj_shrank = plan
+        .project_target_resize(raw_shrank)
+        .expect("multi-group target shrink must project to non-zero target delta");
+    match proj_shrank {
+        crate::BankResize::Shrank { to, by, at_unix_ms } => {
+            assert_eq!(to, plan.target_vram_slots(raw_slots - 20));
+            assert_eq!(to + by.get(), plan.target_vram_slots(raw_slots));
+            assert!(to + by.get() <= widest, "projected shrink must stay <= widest ({widest})");
+            assert_eq!(at_unix_ms, 42);
+        }
+        other => panic!("expected projected Shrank, got {other:?}"),
+    }
+    let raw_grew = crate::BankResize::Grew {
+        from: raw_slots - 20,
+        by: std::num::NonZeroU64::new(20).unwrap(),
+        at_unix_ms: 99,
+    };
+    let proj_grew = plan
+        .project_target_resize(raw_grew)
+        .expect("multi-group target growth must project to non-zero target delta");
+    match proj_grew {
+        crate::BankResize::Grew { from, by, at_unix_ms } => {
+            assert_eq!(from, plan.target_vram_slots(raw_slots - 20));
+            assert_eq!(from + by.get(), plan.target_vram_slots(raw_slots));
+            assert!(from + by.get() <= widest, "projected growth must stay <= widest ({widest})");
+            assert_eq!(at_unix_ms, 99);
+        }
+        other => panic!("expected projected Grew, got {other:?}"),
+    }
+    // Find a raw step that only moves draft slots (projected target slots unchanged):
+    // `project_target_resize` must return `None` so `by > 0` holds and previous
+    // target-slot `last_resize` is preserved.
+    let draft_only_raw = (1..plan.max_slots())
+        .find(|&s| plan.target_vram_slots(s) == plan.target_vram_slots(s - 1))
+        .expect("multi-group schedule with draft group has steps where target_vram_slots is unchanged");
+    assert_eq!(
+        plan.project_target_resize(crate::BankResize::Shrank {
+            to: draft_only_raw - 1,
+            by: std::num::NonZeroU64::new(1).unwrap(),
+            at_unix_ms: 100,
+        }),
+        None,
+        "draft-only resize with unchanged projected target slots must return None"
+    );
 
     let experts: Vec<u64> = plan.layers().iter().map(|l| l.experts).collect();
     let lines: std::sync::Arc<[ExpertLines]> = vec![ExpertLines::reference(1_000_000); experts.len()].into();

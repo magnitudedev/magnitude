@@ -1074,13 +1074,32 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
 
     /// Serve the actor until its client and every load completion are gone.
     pub async fn run(mut self, mut inbox: ResidencyInbox<D::Resident>) {
+        let mut retirement_retry_deadline: Option<tokio::time::Instant> = None;
         loop {
             let idle_deadline = match &self.state {
                 ResidencyState::Ready(ready) => ready.idle_deadline,
                 _ => None,
             };
+            if matches!(
+                &self.state,
+                ResidencyState::Releasing(ReleasingResidency {
+                    operation: ReleaseOperation::RetirementFailed { .. },
+                    ..
+                })
+            ) {
+                retirement_retry_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + worker::RETIREMENT_RETRY);
+            } else {
+                retirement_retry_deadline = None;
+            }
             let idle = async move {
                 match idle_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let retry_retirement = async move {
+                match retirement_retry_deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
                     None => std::future::pending().await,
                 }
@@ -1092,6 +1111,10 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                     None => break,
                 },
                 () = idle => {}
+                () = retry_retirement => {
+                    retirement_retry_deadline = None;
+                    self.reconcile_retirement_failure();
+                }
             }
             self.idle_expired();
             self.publish_idle();
@@ -2464,7 +2487,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             ModelInstanceLifecycle::Ready { .. } => (ModelLoadStage::Finalizing, 1.0),
             _ => return,
         };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(stage, fraction, details.cloned())));
+        let _ = seismic_threads::recoverable(|| observer(stage, fraction, details.cloned()));
     }
 
     fn inventory_failure(failure: &ModelOperationFailure) -> InventoryError {
@@ -2559,6 +2582,7 @@ mod tests {
                         intrinsic_quality_id: None,
                     },
                 },
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             profile: magnitude_service_contracts::models::ServingProfile {
                 context_length: 8_192,
@@ -5569,6 +5593,128 @@ mod tests {
         .await
         .expect("unrelated package must not block on releasing model-a")
         .expect("unrelated package release ok");
+        actor.abort();
+    }
+
+    /// Issue #807: When `release_worker_process` times out after `POST_KILL_REAP`
+    /// and leaves `ReleaseOperation::RetirementFailed`, `ModelResidency::run`
+    /// must autonomously poll `reconcile_retirement_failure()` every
+    /// `worker::RETIREMENT_RETRY` with zero incoming commands, transitioning
+    /// from `Stopping` (`RetirementFailed`) to `Vacant`, releasing `file_hold`
+    /// and the worker (`DeviceHold`), calling `demand_ended()`, and broadcasting
+    /// a `ModelInstancesInvalidation` with a terminal `Failed` instance as soon
+    /// as `try_wait()` begins returning `Ok(Some(_))`.
+    #[tokio::test(start_paused = true)]
+    async fn retirement_failed_polls_autonomously_and_recovers_without_incoming_commands() {
+        let (client, inbox) = ResidencyClient::channel();
+        let (loads_tx, mut loads) = tokio::sync::mpsc::unbounded_channel();
+        let demand_ends = Arc::new(AtomicUsize::new(0));
+        let driver = TestResidencyDriver {
+            client: client.clone(),
+            next_instance_id: Arc::new(AtomicU64::new(1)),
+            loads: loads_tx,
+            auto_ready: false,
+            workers: Arc::default(),
+            idle_timeout: Arc::new(Mutex::new(None)),
+            idles: Arc::default(),
+            sequences: Arc::default(),
+            demand_ends: Arc::clone(&demand_ends),
+        };
+        let actor = tokio::spawn(ModelResidency::new(driver).run(inbox));
+        let mut invalidations = client.subscribe();
+
+        let hold_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold: Arc<dyn Send + Sync> = Arc::new(DropFlag(Arc::clone(&hold_dropped)));
+        let (instance_id, worker) =
+            load_ready_with_hold(&client, &mut loads, "model-a", "pkg-a", Some(hold)).await;
+        worker.fail_retirement.store(true, Ordering::Release);
+
+        // Fail the ready worker -> begin_failed_release -> start_worker_release -> ReleaseFinished.
+        // Because `worker.retired` stays false, `verify_worker_retirement` fails and residency
+        // enters `ReleaseOperation::RetirementFailed` while staying in `Stopping`.
+        client.notifier().send(ResidencyNotification::WorkerFailed {
+            instance_id: instance_id.clone(),
+            failure: ModelOperationFailure::new(
+                "worker_stalled",
+                "inference worker stalled",
+                true,
+            ),
+        });
+        // Let the actor process WorkerFailed + the spawned ReleaseFinished notification.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // Drain invalidations emitted during load + failure transitions.
+        while invalidations.try_recv().is_ok() {}
+        assert!(
+            !hold_dropped.load(Ordering::Acquire),
+            "file_hold must stay held while worker retirement is unproven"
+        );
+        assert_eq!(
+            demand_ends.load(Ordering::Acquire),
+            0,
+            "demand must remain active while in RetirementFailed"
+        );
+
+        // Advance one RETIREMENT_RETRY tick while the worker is still NOT retired:
+        // must poll cleanly without transitioning or emitting an invalidation.
+        tokio::time::advance(worker::RETIREMENT_RETRY).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            invalidations.try_recv().is_err(),
+            "must not emit terminal invalidation while worker is still unreaped"
+        );
+        assert!(!hold_dropped.load(Ordering::Acquire));
+        assert_eq!(demand_ends.load(Ordering::Acquire), 0);
+
+        // Now the OS finally finishes tearing down the worker (`try_wait()` -> `Ok(Some(_))`).
+        // Send ZERO incoming commands to the actor — recovery must happen purely on the timer!
+        worker.retired.store(true, Ordering::Release);
+        tokio::time::advance(worker::RETIREMENT_RETRY).await;
+
+        let invalidation = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            invalidations.recv(),
+        )
+        .await
+        .expect("residency must autonomously broadcast invalidation without incoming commands")
+        .expect("invalidation channel open");
+        assert!(invalidation.revision > 0);
+        assert!(
+            hold_dropped.load(Ordering::Acquire),
+            "file_hold must be dropped upon autonomous retirement recovery"
+        );
+        assert_eq!(
+            demand_ends.load(Ordering::Acquire),
+            1,
+            "demand_ended() must fire once residency autonomously returns to Vacant"
+        );
+        assert_eq!(
+            Arc::strong_count(&worker),
+            1,
+            "residency must drop its Arc<dyn ResidencyWorker> (and DeviceHold) upon recovery"
+        );
+
+        let snapshot = client.snapshot().await.expect("snapshot");
+        assert_eq!(snapshot.revision, invalidation.revision);
+        assert!(
+            snapshot.instances.iter().all(|inst| !matches!(
+                inst.lifecycle,
+                ModelInstanceLifecycle::Stopping { .. }
+            )),
+            "no instance may remain stuck in Stopping: {:?}",
+            snapshot.instances
+        );
+        assert!(
+            snapshot.instances.iter().any(|inst| {
+                inst.id == instance_id
+                    && matches!(inst.lifecycle, ModelInstanceLifecycle::Failed { .. })
+            }),
+            "recovered instance must publish terminal Failed lifecycle: {:?}",
+            snapshot.instances
+        );
         actor.abort();
     }
 }

@@ -703,6 +703,13 @@ pub fn inspect(
     }
     binder.finish()?;
 
+    if let Some(logit_scale) = m.optional_positive_number("logit_scale")? {
+        if logit_scale != 1.0 {
+            return Err(Error::Geometry(format!(
+                "draft logit_scale ({logit_scale}) other than 1.0 is not admitted"
+            )));
+        }
+    }
     let draft = DraftDefinition {
         method,
         taps,

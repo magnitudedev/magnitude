@@ -368,6 +368,7 @@ pub(super) fn encode(
             for (calls, boundary) in &segments {
                 if !calls.is_empty() {
                     let (((calls, shaped), ind_deps), &identity) = graphs.next().expect("a graph per segment of calls");
+                    let mut needs_harvest = false;
                     replays.graphs.replay(
                         shaped,
                         identity,
@@ -376,9 +377,64 @@ pub(super) fn encode(
                             Ok(())
                         },
                         |divided| {
+                            let all_measured = divided.measured
+                                || divided
+                                    .launches
+                                    .iter()
+                                    .all(|key| replays.costs.estimate_one(*key).is_some());
+                            if !all_measured {
+                                // Cold unmeasured discovery: execute directly into
+                                // primary command buffers without allocating
+                                // throwaway 1-launch secondary command buffers
+                                // (which would otherwise blow up `VkCommandPool` on
+                                // deep single-graph encoders like 27-layer Vision
+                                // and immediately be discarded once costs are
+                                // learned). Harvest on first repeat or batch cap so
+                                // repeated layers inside the same graph coalesce
+                                // right away.
+                                needs_harvest = true;
+                                divided.stale = false;
+                                let stamps = keys.stamps(list, calls);
+                                let mut launch_index = 0usize;
+                                let mut mark_idx = 0usize;
+                                each_scheduled_launch_call(
+                                    list,
+                                    calls.start,
+                                    &divided.schedule,
+                                    |launch, repeating, barrier| {
+                                        while !stamps.is_empty()
+                                            && divided.marks.get(mark_idx) == Some(&launch_index)
+                                        {
+                                            queued.stamp_one(stamps[mark_idx])?;
+                                            mark_idx += 1;
+                                        }
+                                        let kind = CostKey {
+                                            launch: launch.kind(),
+                                            repeating,
+                                        };
+                                        let mut estimate = replays.costs.estimate_one(kind);
+                                        if estimate.is_none()
+                                            && queued.should_harvest_before_unmeasured(&[(kind, 1)])
+                                            && queued.harvest_unmeasured()?
+                                        {
+                                            estimate = replays.costs.estimate_one(kind);
+                                        }
+                                        let emit_barrier = barrier || launch_index == 0;
+                                        queued.add_direct(launch, emit_barrier, kind, estimate)?;
+                                        launch_index += 1;
+                                        Ok(())
+                                    },
+                                )?;
+                                while !stamps.is_empty() && mark_idx < divided.marks.len() {
+                                    queued.stamp_one(stamps[mark_idx])?;
+                                    mark_idx += 1;
+                                }
+                                return Ok(());
+                            }
                             if divided.refresh(device, list, calls.start, &replays.costs, watchdog, ind_deps)? {
                                 replays.graphs.count_recorded(&shaped.key);
                             }
+                            needs_harvest = !divided.measured;
                             // The launches' argument blocks as this run
                             // binds them, in scheduled launch order, which its
                             // first part rewrites.
@@ -395,14 +451,27 @@ pub(super) fn encode(
                             let Divided { parts, graph, .. } = divided;
                             let graph = graph.as_mut().expect("a refreshed division is recorded");
                             for part in parts.iter() {
-                                queued.add(graph, part, &stamps, replays.costs.estimate(&part.kinds), rebind.take())?;
+                                let mut estimate = replays.costs.estimate(&part.kinds);
+                                if estimate.is_none()
+                                    && queued.should_harvest_before_unmeasured(&part.kinds)
+                                    && queued.harvest_unmeasured()?
+                                {
+                                    estimate = replays.costs.estimate(&part.kinds);
+                                }
+                                queued.add(graph, part, &stamps, estimate, rebind.take())?;
                             }
                             Ok(())
                         },
                     )?;
+                    queued.stamps(list.stamps(*boundary))?;
+                    if needs_harvest {
+                        queued.harvest_unmeasured()?;
+                    }
+                    queued.timelines(list.timelines(*boundary))?;
+                } else {
+                    queued.stamps(list.stamps(*boundary))?;
+                    queued.timelines(list.timelines(*boundary))?;
                 }
-                queued.stamps(list.stamps(*boundary))?;
-                queued.timelines(list.timelines(*boundary))?;
             }
         }
         // A division is recorded at its replay: the budget holds it there.
@@ -724,6 +793,28 @@ fn fits_submission(queued: Option<f64>, estimate: Option<f64>, budget: WatchdogB
     fits_submission_within(queued, estimate, budget.submission_seconds)
 }
 
+/// Maximum unharvested unmeasured submissions queued before draining their
+/// completion and teaching [`LaunchCosts`], even when every launch has a
+/// distinct [`CostKey`]. Keeps live timestamp slices and unretired
+/// `vkQueueSubmit2` bursts bounded during cold first-request encoding.
+const UNMEASURED_HARVEST_BATCH: usize = 32;
+
+/// Whether any launch kind in `kinds` already appears among unobserved queued
+/// batches (`pending` + optional `open` batch).
+fn overlaps_unobserved<K: Eq>(
+    kinds: &[(K, u32)],
+    pending: &[Vec<(K, u32)>],
+    open: Option<&[(K, u32)]>,
+) -> bool {
+    kinds.iter().any(|(needle, _)| {
+        pending
+            .iter()
+            .flat_map(|batch| batch.iter())
+            .chain(open.into_iter().flatten())
+            .any(|(seen, _)| seen == needle)
+    })
+}
+
 /// Parts queued into batches: consecutive parts share a queue submission
 /// while their estimated time fits [`WatchdogBudget::submission_seconds`]; a
 /// part of unmeasured launches is submitted alone. Each batch is committed as
@@ -737,12 +828,25 @@ struct Queued<'a> {
     open: Option<(QueueBatch, Option<f64>, Vec<(CostKey, u32)>)>,
     /// Gates the next batch opened waits on.
     gates: Vec<TimelineOperation>,
+    /// Set once any `TimelineAction::Wait` is queued in this `encode()` call:
+    /// submissions behind a host gate cannot be synchronously harvested here
+    /// without deadlocking the thread that would raise the gate.
+    host_gated: bool,
     /// Device-signalled timeline semaphores the first batch opened waits on
     /// (from `after` fill copies and `after_transfers`), retaining their
     /// owners until the waiting submission retires.
     device_waits: Vec<DeviceWait>,
     submissions: Issuing,
     kinds: Vec<Vec<(CostKey, u32)>>,
+    /// Index in `submissions` / `kinds` up to which feedback has already been
+    /// harvested into `costs` (only nonzero when `observed == true`).
+    observed_up_to: usize,
+    /// Committed unharvested submissions since the last harvest.
+    unobserved_submissions: usize,
+    /// Latest already-completed submission retained when `!observed` drains
+    /// `submissions` during cold cost harvesting, so `finish()` never emits
+    /// an empty dummy submission if nothing follows.
+    completed_anchor: Option<QueueSubmission>,
 }
 
 struct QueuedSubmissions {
@@ -765,10 +869,75 @@ impl<'a> Queued<'a> {
             observed,
             open: None,
             gates: Vec::new(),
+            host_gated: false,
             device_waits,
             submissions: Issuing::default(),
             kinds: Vec::new(),
+            observed_up_to: 0,
+            unobserved_submissions: 0,
+            completed_anchor: None,
         }
+    }
+
+    fn can_harvest(&self) -> bool {
+        !self.host_gated && !self.device.has_parked_host_gate()
+    }
+
+    fn should_harvest_before_unmeasured(&self, kinds: &[(CostKey, u32)]) -> bool {
+        if !self.can_harvest() {
+            return false;
+        }
+        let open_kinds = self.open.as_ref().map(|(_, _, k)| k.as_slice());
+        let pending_count = self.unobserved_submissions + usize::from(open_kinds.is_some());
+        pending_count >= UNMEASURED_HARVEST_BATCH
+            || overlaps_unobserved(kinds, &self.kinds[self.observed_up_to..], open_kinds)
+    }
+
+    /// Wait for committed unharvested submissions and teach `self.costs`
+    /// immediately so subsequent parts and layers see `measured = true` and
+    /// coalesce into batched submissions instead of flooding the Vulkan queue
+    /// with 1-launch submissions. Returns `Ok(true)` if any submissions were
+    /// harvested.
+    fn harvest_unmeasured(&mut self) -> Result<bool, CallError> {
+        if !self.can_harvest() {
+            return Ok(false);
+        }
+        self.commit()?;
+        if self.submissions.0.len() <= self.observed_up_to {
+            return Ok(false);
+        }
+        let last = self
+            .submissions
+            .0
+            .last()
+            .expect("non-empty unharvested submissions");
+        last.finish().map_err(CallError::Execution)?;
+        observe_submissions(
+            self.submissions.0[self.observed_up_to..]
+                .iter()
+                .zip(&self.kinds[self.observed_up_to..]),
+            |submission| match submission {
+                QueueSubmission::Measured(submission) => Some(submission.device_seconds()),
+                QueueSubmission::Timed(submission) => Some(submission.device_seconds()),
+                QueueSubmission::Unmeasured(_) => None,
+            },
+            |kinds, seconds| self.costs.observe(kinds, seconds),
+        )
+        .map_err(CallError::Execution)?;
+        if self.observed {
+            for kinds in &mut self.kinds[self.observed_up_to..] {
+                kinds.clear();
+            }
+            self.observed_up_to = self.submissions.0.len();
+        } else {
+            self.kinds.clear();
+            let last = self.submissions.0.pop();
+            self.submissions.0.clear();
+            self.completed_anchor = last;
+            self.observed_up_to = 0;
+        }
+        self.unobserved_submissions = 0;
+        Ok(true)
     }
 
     /// Open a batch, which waits on the gates of the boundary before it:
@@ -786,6 +955,16 @@ impl<'a> Queued<'a> {
             batch.wait_device_wait(wait);
         }
         self.open = Some((batch, Some(0.0), Vec::new()));
+        Ok(())
+    }
+
+    /// Stamp one mark in the open batch (an empty one when none is open).
+    fn stamp_one(&mut self, stamp: &super::spans::Stamp) -> Result<(), CallError> {
+        if self.open.is_none() {
+            self.open(None)?;
+        }
+        let (batch, ..) = self.open.as_mut().expect("a batch is open");
+        batch.stamp(vulkan_stamps(stamp), stamp.mark);
         Ok(())
     }
 
@@ -827,12 +1006,52 @@ impl<'a> Queued<'a> {
             }
         }
         self.commit()?;
+        let has_wait = operations
+            .iter()
+            .any(|operation| operation.action == TimelineAction::Wait);
+        if has_wait {
+            self.host_gated = true;
+        }
         self.gates.extend(
             operations
                 .iter()
                 .filter(|operation| operation.action == TimelineAction::Wait)
                 .cloned(),
         );
+        Ok(())
+    }
+
+    /// Queue one launch directly into the open primary batch (used during cold
+    /// unmeasured discovery so no throwaway 1-launch secondary command buffers
+    /// are allocated while learning `CostKey`s).
+    fn add_direct(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        barrier_before: bool,
+        kind: CostKey,
+        estimate: Option<f64>,
+    ) -> Result<(), CallError> {
+        let joins = self
+            .open
+            .as_ref()
+            .is_some_and(|(_, queued, _)| fits_submission(*queued, estimate, self.watchdog));
+        if !joins {
+            self.commit()?;
+            self.open(Some(estimate))?;
+        } else if let (Some((QueueBatch::Unmeasured(_), ..)), Some(estimate)) = (&self.open, estimate) {
+            self.costs.accrue(estimate);
+        }
+        let (batch, queued, kinds) = self.open.as_mut().expect("a batch is open");
+        batch
+            .launch_with_barrier(launch, barrier_before)
+            .map_err(CallError::Execution)?;
+        *queued = queued
+            .zip(estimate)
+            .map(|(queued, estimate)| queued + estimate);
+        match kinds.iter_mut().find(|(seen, _)| *seen == kind) {
+            Some((_, count)) => *count += 1,
+            None => kinds.push((kind, 1)),
+        }
         Ok(())
     }
 
@@ -888,18 +1107,34 @@ impl<'a> Queued<'a> {
             self.submissions
                 .push(batch.commit().map_err(CallError::Execution)?);
             self.kinds.push(kinds);
+            self.unobserved_submissions += 1;
         }
         Ok(())
     }
 
     fn finish(&mut self) -> Result<QueuedSubmissions, CallError> {
-        if self.open.is_none() && (self.submissions.is_empty() || !self.gates.is_empty()) {
-            // Nothing was queued (no repetition), or gates end the list: an
-            // empty batch still orders the submission, waits on them and
-            // reports its completion.
-            self.open(None)?;
-        }
         self.commit()?;
+        if self.submissions.is_empty() {
+            if !self.gates.is_empty() {
+                // Gates end the list: an empty batch still orders the
+                // submission, waits on them and reports its completion.
+                self.open(None)?;
+                self.commit()?;
+            } else if let Some(anchor) = self.completed_anchor.take() {
+                // Earlier unmeasured work already completed and taught costs;
+                // hand back its final completed submission instead of issuing
+                // an extra empty `vkQueueSubmit2`.
+                self.submissions.push(anchor);
+                self.kinds.push(Vec::new());
+            } else {
+                // Nothing was queued (no repetition): an empty batch still
+                // orders the submission and reports its completion.
+                self.open(None)?;
+                self.commit()?;
+            }
+        } else {
+            self.completed_anchor = None;
+        }
         Ok(QueuedSubmissions {
             submissions: std::mem::take(&mut self.submissions),
             kinds: std::mem::take(&mut self.kinds),
@@ -1268,6 +1503,17 @@ impl QueueBatch {
         match self {
             Self::Measured(batch) => batch.stamp(stamps, mark),
             Self::Unmeasured(batch) => batch.stamp(stamps, mark),
+        }
+    }
+
+    fn launch_with_barrier(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        barrier_before: bool,
+    ) -> Result<(), ExecutionError> {
+        match self {
+            Self::Measured(batch) => batch.launch_with_barrier(launch, barrier_before),
+            Self::Unmeasured(batch) => batch.launch_with_barrier(launch, barrier_before),
         }
     }
 
@@ -1734,6 +1980,17 @@ fn each_scheduled_launch(
     schedule: &[LevelLaunch],
     mut visit: impl FnMut(&DirectLaunch<'_>, bool, bool) -> Result<(), ExecutionError>,
 ) -> Result<(), CallError> {
+    each_scheduled_launch_call(list, base, schedule, |launch, repeating, barrier| {
+        visit(launch, repeating, barrier).map_err(CallError::Execution)
+    })
+}
+
+fn each_scheduled_launch_call(
+    list: &impl DispatchList,
+    base: usize,
+    schedule: &[LevelLaunch],
+    mut visit: impl FnMut(&DirectLaunch<'_>, bool, bool) -> Result<(), CallError>,
+) -> Result<(), CallError> {
     let mut buffers = Vec::new();
     let mut typed = Vec::new();
     for &LevelLaunch { offset, ordinal, barrier, .. } in schedule {
@@ -1765,7 +2022,7 @@ fn each_scheduled_launch(
             groups: launch.groups,
             grid: launch.grid.map(|buffer| typed[dispatch.kernel.argument(buffer)]),
         };
-        visit(&direct, dispatch.rounds > 1, barrier).map_err(CallError::Execution)?;
+        visit(&direct, dispatch.rounds > 1, barrier)?;
     }
     Ok(())
 }
@@ -2199,5 +2456,15 @@ mod tests {
             vec![(10, 0.01)],
             "must stop observing immediately on DeviceLost"
         );
+    }
+
+    #[test]
+    fn overlaps_unobserved_detects_repeated_unmeasured_cost_keys() {
+        let pending = vec![vec![(1u32, 1u32)], vec![(2, 1)]];
+        let open = [(3u32, 1u32)];
+        assert!(overlaps_unobserved(&[(1, 1)], &pending, Some(&open)));
+        assert!(overlaps_unobserved(&[(3, 1)], &pending, Some(&open)));
+        assert!(!overlaps_unobserved(&[(4, 1)], &pending, Some(&open)));
+        assert!(!overlaps_unobserved(&[(4, 1)], &[], None));
     }
 }

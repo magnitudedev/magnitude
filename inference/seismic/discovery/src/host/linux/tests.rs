@@ -1879,3 +1879,192 @@ fn linux_7x_gpu_reclaim_transition_to_gpu_active_conserves_supply_without_double
     assert_eq!(s1.supply.clean_cache, 1_800_000u64 * 1024);
     assert!(s1.supply.total() <= s1.total);
 }
+
+#[test]
+fn zfs_arc_cold_to_warm_conserves_supply_and_reserves_c_min_floor() {
+    // Debian 12 + OpenZFS 2.1.11 on a 256 GiB host:
+    // - `c_min` = 8 GiB (hard minimum ZFS refuses to shrink below)
+    // - `c_max` = 128 GiB
+    // - `zfs_arc_shrinker_limit` = 10000 (default in OpenZFS 2.1/2.2 -> 4 GiB shrinker cushion)
+    // - 10 GiB active anon + 4 GiB SUnreclaim + 2 GiB file cache = 16 GiB non-ARC used/cached.
+    const TOTAL_KIB: u64 = 256 * 1024 * 1024;
+    const TOTAL: u64 = TOTAL_KIB * 1024;
+    const C_MIN: u64 = 8 * GB;
+    const C_MAX: u64 = 128 * GB;
+    let arcstats = |size: u64| {
+        format!(
+            "5 1 0x01 99 4752 4651961209 398123456789\n\
+             name                            type data\n\
+             hits                            4    12345\n\
+             c                               4    {size}\n\
+             c_min                           4    {C_MIN}\n\
+             c_max                           4    {C_MAX}\n\
+             size                            4    {size}\n"
+        )
+    };
+    let make_host = |name: &str, arc_size: u64, slab_arc_kib: u64, shrinker_limit: &str| {
+        let m = Machine::new(name);
+        let arc_kib = arc_size / 1024;
+        // Scatter-ABD pages (`arc_kib - slab_arc_kib`) leave MemFree without appearing
+        // in file LRU, SReclaimable, or KReclaimable; slab ARC appears in SReclaimable.
+        let free_kib = TOTAL_KIB - (10 * 1024 * 1024) - (4 * 1024 * 1024) - (2 * 1024 * 1024) - arc_kib;
+        m.file(
+            "/proc/meminfo",
+            &format!(
+                "MemTotal:       {TOTAL_KIB} kB\n\
+                 MemFree:         {free_kib} kB\n\
+                 Active(file):    1048576 kB\n\
+                 Inactive(file):  1048576 kB\n\
+                 Active(anon):   10485760 kB\n\
+                 Inactive(anon):        0 kB\n\
+                 Dirty:                 0 kB\n\
+                 Writeback:             0 kB\n\
+                 SReclaimable:   {slab_arc_kib} kB\n\
+                 SUnreclaim:      4194304 kB\n\
+                 KReclaimable:   {slab_arc_kib} kB\n\
+                 SwapTotal:       8388604 kB\n\
+                 SwapFree:        8388604 kB\n"
+            ),
+        );
+        m.file("/proc/spl/kstat/zfs/arcstats", &arcstats(arc_size));
+        m.file(
+            "/sys/module/zfs/parameters/zfs_arc_shrinker_limit",
+            &format!("{shrinker_limit}\n"),
+        );
+        m
+    };
+
+    let cold = sample(&*make_host("zfs-cold", 0, 0, "10000"));
+    let at_min = sample(&*make_host("zfs-at-min", C_MIN, 512 * 1024, "10000"));
+    let warm = sample(&*make_host("zfs-warm-80g", 80 * GB, 4 * 1024 * 1024, "10000"));
+    let unthrottled = sample(&*make_host("zfs-unthrottled-80g", 80 * GB, 4 * 1024 * 1024, "0"));
+
+    // Expected floor: oom_floor(256 GiB, swap) = 2 GiB + shrinker cushion min(256/32, 4 GiB) = 4 GiB -> 6 GiB.
+    let expected_floor = oom_floor(TOTAL, false) + 4 * GB;
+    assert_eq!(cold.applied_floor, expected_floor);
+    assert_eq!(at_min.applied_floor, expected_floor);
+    assert_eq!(warm.applied_floor, expected_floor);
+    assert_eq!(
+        unthrottled.applied_floor,
+        oom_floor(TOTAL, false),
+        "zfs_arc_shrinker_limit=0 (OpenZFS 2.3+ / tuned) must not add shrinker cushion"
+    );
+
+    // Immediate supply is strictly conserved across cold (0) -> c_min (8 GiB) -> warm (80 GiB):
+    // 256 - 10 anon - 4 SUnreclaim - 8 c_min - 6 floor = 228 GiB.
+    let imm = |s: &crate::HostSample| {
+        u64::try_from(s.supply.free_beyond_target).unwrap() + s.supply.clean_cache
+    };
+    assert_eq!(imm(&cold), 228 * GB, "cold ARC must withhold unallocated c_min from supply");
+    assert_eq!(imm(&at_min), 228 * GB, "reaching c_min must conserve supply exactly");
+    assert_eq!(imm(&warm), 228 * GB, "growing ARC to 80 GiB must conserve supply exactly");
+    assert_eq!(cold.supply.clean_cache, 2 * GB);
+    assert_eq!(at_min.supply.clean_cache, 2 * GB);
+    assert_eq!(warm.supply.clean_cache, 2 * GB + (80 * GB - C_MIN));
+    assert_eq!(imm(&unthrottled), 232 * GB);
+    assert!(cold.supply.total() <= cold.total);
+    assert!(warm.supply.total() <= warm.total);
+}
+
+#[test]
+fn zfs_arc_bounded_against_disjoint_buckets_and_ignored_under_lxcfs() {
+    // 1. Proxmox/LXC container (`fuse.lxcfs`): host-wide arcstats must be ignored so
+    //    host ARC neither inflates container supply nor steals container c_min.
+    const TOTAL_KIB: u64 = 64 * 1024 * 1024;
+    let lxc = Machine::new("zfs-under-lxcfs");
+    lxc.file(
+        "/proc/self/mountinfo",
+        "88 21 0:42 /proc/meminfo /proc/meminfo rw,nosuid,nodev,relatime - fuse.lxcfs lxcfs rw\n",
+    );
+    lxc.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal:       {TOTAL_KIB} kB\n\
+             MemFree:        60000000 kB\n\
+             Active(file):    2000000 kB\n\
+             Inactive(file):        0 kB\n\
+             Dirty:                 0 kB\n\
+             Writeback:             0 kB\n\
+             SwapTotal:       8388604 kB\n\
+             SwapFree:        8388604 kB\n"
+        ),
+    );
+    lxc.file(
+        "/proc/spl/kstat/zfs/arcstats",
+        "name type data\nsize 4 128849018880\nc_min 4 8589934592\nc_max 4 137438953472\n",
+    );
+    lxc.file("/sys/module/zfs/parameters/zfs_arc_shrinker_limit", "10000\n");
+    lxc.file("/sys/module/zfs/version", "2.1.11-1+deb12u1\n");
+    let s_lxc = sample(&*lxc);
+    assert_eq!(s_lxc.supply.clean_cache, 2_000_000u64 * 1024);
+    assert_eq!(s_lxc.applied_floor, oom_floor(TOTAL_KIB * 1024, false));
+    assert!(s_lxc.supply.total() <= s_lxc.total);
+    assert!(
+        diagnostics(&*lxc).is_empty(),
+        "virtualized lxcfs container must not emit host-global ZFS diagnostics"
+    );
+
+    // 2. Non-virtualized host where KReclaimable already accounts for large kernel misc
+    //    pools: ZFS ARC crediting must stay strictly disjoint and never exceed MemTotal.
+    let disjoint = Machine::new("zfs-disjoint-bound");
+    disjoint.file(
+        "/proc/meminfo",
+        "MemTotal:       67108864 kB\n\
+         MemFree:        20000000 kB\n\
+         Active(file):    1000000 kB\n\
+         Inactive(file):        0 kB\n\
+         Active(anon):   20000000 kB\n\
+         Inactive(anon):        0 kB\n\
+         Dirty:                 0 kB\n\
+         Writeback:             0 kB\n\
+         SReclaimable:     500000 kB\n\
+         SUnreclaim:       500000 kB\n\
+         KReclaimable:   20500000 kB\n\
+         SwapTotal:       8388604 kB\n\
+         SwapFree:        8388604 kB\n",
+    );
+    disjoint.file(
+        "/proc/spl/kstat/zfs/arcstats",
+        "name type data\nsize 4 32212254720\nc_min 4 2147483648\nc_max 4 34359738368\n",
+    );
+    let s_disjoint = sample(&*disjoint);
+    assert!(
+        s_disjoint.supply.total() <= s_disjoint.total,
+        "clean_cache + free_beyond_target must never exceed MemTotal"
+    );
+}
+
+#[test]
+fn zfs_diagnostics_reports_openzfs_21_direct_io_and_throttled_shrinker() {
+    let make = |name: &str, version: &str, shrinker_limit: &str| {
+        let m = Machine::new(name);
+        m.file(
+            "/proc/meminfo",
+            "MemTotal:       268435456 kB\n\
+             MemFree:        200000000 kB\n\
+             SwapTotal:        8388604 kB\n\
+             SwapFree:         8388604 kB\n",
+        );
+        m.file(
+            "/proc/spl/kstat/zfs/arcstats",
+            "name type data\nsize 4 42949672960\nc_min 4 8589934592\nc_max 4 137438953472\n",
+        );
+        m.file("/sys/module/zfs/version", &format!("{version}\n"));
+        m.file(
+            "/sys/module/zfs/parameters/zfs_arc_shrinker_limit",
+            &format!("{shrinker_limit}\n"),
+        );
+        m
+    };
+
+    // Debian 12 / OpenZFS 2.1.11 default: reports both O_DIRECT and shrinker_limit=10000.
+    let deb12 = diagnostics(&*make("zfs-deb12", "2.1.11-1+deb12u1", "10000"));
+    assert_eq!(deb12.len(), 1);
+    assert!(deb12[0].message.contains("OpenZFS 2.1.11-1+deb12u1 ignores O_DIRECT"));
+    assert!(deb12[0].message.contains("zfs_arc_shrinker_limit=10000"));
+    assert!(deb12[0].message.contains("primarycache=metadata"));
+
+    // OpenZFS 2.3.0 with shrinker_limit=0: clean, emits no ZFS warning.
+    let zfs23 = diagnostics(&*make("zfs-23", "2.3.0-1", "0"));
+    assert!(zfs23.is_empty(), "OpenZFS 2.3+ with unthrottled shrinker needs no warning: {zfs23:?}");
+}

@@ -1298,7 +1298,7 @@ impl ManagedModelStore {
             ModelSource::HuggingFace {
                 repository: repository.clone(),
                 requested_revision: revision.clone(),
-                commit,
+                commit: commit.clone(),
                 metadata: None,
             },
             ModelLocation::MagnitudeCache {
@@ -1319,7 +1319,7 @@ impl ManagedModelStore {
             resumable: true,
         })?;
         let ready = self
-            .complete_and_publish_model(model)
+            .reconcile_managed_snapshot(&repository, &commit, &model_id, model)
             .await
             .map_err(|error| DownloadError {
                 kind: DownloadErrorKind::Internal,
@@ -4140,6 +4140,7 @@ mod tests {
                     target,
                     draft_source: SpeculativeDraftSource::Separate { draft },
                     method: SpeculativeMethod::DFlash,
+                    vision: magnitude_service_contracts::models::VisionChoice::Auto,
                 },
                 model.clone(),
                 RequestedDownload {
@@ -4218,6 +4219,7 @@ mod tests {
                         draft: draft.clone(),
                     },
                     method: SpeculativeMethod::DSpark,
+                    vision: magnitude_service_contracts::models::VisionChoice::Auto,
                 },
                 model.clone(),
                 RequestedDownload {

@@ -288,22 +288,26 @@ fn begin(
     inheritance: Option<&vk::CommandBufferInheritanceInfo<'_>>,
 ) -> Result<(), ExecutionError> {
     let mut info = vk::CommandBufferBeginInfo::default().flags(flags);
-    if let Some(inheritance) = inheritance {
+    let label = if let Some(inheritance) = inheritance {
         info = info.inheritance_info(inheritance);
-    }
+        "vkBeginCommandBuffer (secondary)"
+    } else {
+        "vkBeginCommandBuffer (primary)"
+    };
     memory_call(
         unsafe { device.inner.device.begin_command_buffer(command, &info) },
-        "vkBeginCommandBuffer",
+        label,
         0,
-        &device.inner.memory,
+        &device.inner,
         ExecutionError::SubmissionFailed,
     )
 }
 
-/// Allocate and begin the secondary command buffer of one graph segment.
-fn open_segment(device: &Device) -> Result<vk::CommandBuffer, ExecutionError> {
+/// Allocate and begin the secondary command buffer of one graph segment from
+/// a sharded secondary `VkCommandPool`.
+fn open_segment(device: &Device) -> Result<(vk::CommandPool, vk::CommandBuffer), ExecutionError> {
     let mut recording = device.recording()?;
-    let command = device.command(&mut recording, vk::CommandBufferLevel::SECONDARY)?;
+    let (pool, command) = device.secondary_command(&mut recording)?;
     let inheritance = vk::CommandBufferInheritanceInfo::default();
     let begun = begin(
         device,
@@ -316,14 +320,14 @@ fn open_segment(device: &Device) -> Result<vk::CommandBuffer, ExecutionError> {
     if let Err(error) = begun {
         device.retire(Retired {
             value: 0,
-            command: Some(RetiredCommand::Secondary(command)),
+            command: Some(RetiredCommand::Secondary { pool, command }),
             queries: None,
             arguments: Vec::new(),
             _wait_owners: Vec::new(),
         });
         return Err(error);
     }
-    Ok(command)
+    Ok((pool, command))
 }
 
 /// Forms a [`DirectGraph`]: the launches of one submission, in order, with
@@ -376,9 +380,9 @@ impl DirectGraphBuilder {
         let recording = self.device.locked();
         let ended = memory_call(
             unsafe { self.device.inner.device.end_command_buffer(command) },
-            "vkEndCommandBuffer",
+            "vkEndCommandBuffer (secondary)",
             0,
-            &self.device.inner.memory,
+            &self.device.inner,
             ExecutionError::SubmissionFailed,
         );
         drop(recording);
@@ -417,12 +421,12 @@ impl DirectGraphBuilder {
         let current = match self.current {
             Some(command) => command,
             None => {
-                let command = open_segment(&self.device)?;
+                let (pool, command) = open_segment(&self.device)?;
                 *self
                     .graph
                     .commands
                     .last_mut()
-                    .expect("a graph builder always has a current segment") = Some(command);
+                    .expect("a graph builder always has a current segment") = Some((pool, command));
                 self.current = Some(command);
                 command
             }
@@ -542,7 +546,7 @@ impl DirectGraph {
 /// argument blocks outlive every replay.
 struct GraphInner {
     device: Device,
-    commands: Vec<Option<vk::CommandBuffer>>,
+    commands: Vec<Option<(vk::CommandPool, vk::CommandBuffer)>>,
     arguments: Vec<Range>,
     /// Timeline value of the latest submission that replays it.
     last_use: AtomicU64,
@@ -552,10 +556,10 @@ impl Drop for GraphInner {
     fn drop(&mut self) {
         let value = self.last_use.load(Ordering::Acquire);
         let mut arguments = std::mem::take(&mut self.arguments);
-        for command in self.commands.drain(..).flatten() {
+        for (pool, command) in self.commands.drain(..).flatten() {
             self.device.retire(Retired {
                 value,
-                command: Some(RetiredCommand::Secondary(command)),
+                command: Some(RetiredCommand::Secondary { pool, command }),
                 queries: None,
                 arguments: std::mem::take(&mut arguments),
                 _wait_owners: Vec::new(),
@@ -1115,9 +1119,11 @@ impl<T: Timing> DirectBatch<T> {
         open: impl FnOnce(&Device, &mut Recording) -> Result<T, ExecutionError>,
     ) -> Result<Self, ExecutionError> {
         // Apply backpressure before allocating driver command buffers when the
-        // host hold behind a shut gate is full.
+        // host hold behind a shut gate is full or unretired GPU submissions
+        // hit the in-flight submission window.
         if wait_held_room {
             device.wait_held_room()?;
+            device.wait_in_flight_room()?;
         }
         let mut recording = device.recording()?;
         let command = device.command(&mut recording, vk::CommandBufferLevel::PRIMARY)?;
@@ -1426,7 +1432,7 @@ impl<T: Timing> DirectBatch<T> {
             );
         }
         let stamps = self.timing.end(raw, self.command);
-        let ended = device.inner.vk("vkEndCommandBuffer", |raw| unsafe {
+        let ended = device.inner.vk("vkEndCommandBuffer (primary)", |raw| unsafe {
             raw.end_command_buffer(self.command)
         });
         drop(recording);
@@ -1547,9 +1553,9 @@ impl<T: Replayable> DirectBatch<T> {
     fn execute(
         &mut self,
         graph: &DirectGraph,
-        commands: &[Option<vk::CommandBuffer>],
+        commands: &[Option<(vk::CommandPool, vk::CommandBuffer)>],
     ) -> Result<(), ExecutionError> {
-        let active: Vec<vk::CommandBuffer> = commands.iter().flatten().copied().collect();
+        let active: Vec<vk::CommandBuffer> = commands.iter().flatten().map(|&(_, cmd)| cmd).collect();
         if active.is_empty() {
             return Ok(());
         }

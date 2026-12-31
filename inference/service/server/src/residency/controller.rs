@@ -952,14 +952,10 @@ fn residency_target(
     let auto_context = context_choice.is_auto();
     let stable_auto_key = (auto_drafter || auto_context).then(|| {
         let bundle_key = if auto_drafter {
-            let target_package = match &configuration.bundle {
-                ServableModelBundle::Standalone { package }
-                | ServableModelBundle::SpeculativeDecoding { target: package, .. } => {
-                    package.clone()
-                }
-            };
+            let target_package = configuration.bundle.target_package().clone();
             servable_model_bundle_key_for_bundle(&ServableModelBundle::Standalone {
                 package: target_package,
+                vision: configuration.bundle.vision(),
             })
         } else {
             servable_model_bundle_key_for_bundle(&configuration.bundle)
@@ -1021,10 +1017,11 @@ fn live_fallback_configurations(
         }
     }
     if *drafter_choice == DrafterChoice::Auto
-        && let ServableModelBundle::SpeculativeDecoding { target, .. } = &initial.bundle
+        && let ServableModelBundle::SpeculativeDecoding { target, vision, .. } = &initial.bundle
     {
         let standalone = ServableModelBundle::Standalone {
             package: target.clone(),
+            vision: *vision,
         };
         let standalone_contexts: Vec<u32> = match context_choice {
             ContextChoice::Auto => magnitude_engine::assessment::served_contexts(initial_ctx),
@@ -3161,6 +3158,7 @@ mod tests {
         let standalone = ModelServingConfiguration {
             bundle: ServableModelBundle::Standalone {
                 package: test_package("target-v1"),
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             profile: ServingProfile { context_length: 131_072 },
         };
@@ -3945,6 +3943,7 @@ mod tests {
         let standalone = ModelServingConfiguration {
             bundle: ServableModelBundle::Standalone {
                 package: target_v1.clone(),
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             profile: profile_32k.clone(),
         };
@@ -3955,6 +3954,7 @@ mod tests {
                     draft: draft.clone(),
                 },
                 method: magnitude_service_contracts::models::SpeculativeMethod::DFlash,
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             profile: profile_32k.clone(),
         };
@@ -4055,7 +4055,10 @@ mod tests {
         let auto_v2 = residency_target(
             id,
             ModelServingConfiguration {
-                bundle: ServableModelBundle::Standalone { package: target_v2 },
+                bundle: ServableModelBundle::Standalone {
+                    package: target_v2,
+                    vision: magnitude_service_contracts::models::VisionChoice::Auto,
+                },
                 profile: profile_32k,
             },
             DrafterChoice::Auto,
@@ -4076,6 +4079,7 @@ mod tests {
                     draft: draft.clone(),
                 },
                 method: magnitude_service_contracts::models::SpeculativeMethod::DFlash2,
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             profile: ServingProfile {
                 context_length: 196_608,
@@ -4115,6 +4119,7 @@ mod tests {
         let ceiling = ModelServingConfiguration {
             bundle: ServableModelBundle::Standalone {
                 package: test_package("target-v1"),
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             profile: ServingProfile {
                 context_length: 131_072,
@@ -4153,6 +4158,7 @@ mod tests {
                     draft: draft_pkg,
                 },
                 method: magnitude_service_contracts::models::SpeculativeMethod::DFlash2,
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             profile: ServingProfile {
                 context_length: 262_144,
@@ -4212,6 +4218,68 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![196_608, 131_072, 98_304, 65_536, 49_152, 32_768]
         );
+
+        // VisionChoice::Disabled on a projector-bearing target must be preserved on every fallback
+        // configuration, including after shedding an Auto drafter to Standalone, and must
+        // invalidate both configuration_key and stable_auto_key so a resident VLM reloads cleanly.
+        let mut vlm_pkg = target_pkg.clone();
+        vlm_pkg.files.push(magnitude_service_contracts::models::ModelFile {
+            id: magnitude_service_contracts::models::ModelFileId("file_mmproj".to_owned()),
+            path: std::path::PathBuf::from("mmproj.gguf"),
+            role: magnitude_service_contracts::models::ModelFileRole::Projector,
+            size_bytes: 512,
+            tensor_storage_bytes: None,
+            sha256: "b".repeat(64),
+        });
+        let drafted_no_vision = ModelServingConfiguration {
+            bundle: ServableModelBundle::SpeculativeDecoding {
+                target: vlm_pkg.clone(),
+                draft_source: magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
+                    draft: test_package("draft-v1"),
+                },
+                method: magnitude_service_contracts::models::SpeculativeMethod::DFlash2,
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
+            }
+            .with_vision(magnitude_service_contracts::models::VisionChoice::Disabled),
+            profile: drafted_256k.profile.clone(),
+        };
+        let fallback_no_vision = live_fallback_configurations(
+            &drafted_no_vision,
+            &DrafterChoice::Auto,
+            ContextChoice::Auto,
+        );
+        assert!(
+            fallback_no_vision.iter().all(|c| !c.bundle.vision_enabled()),
+            "fallback configurations must preserve VisionChoice::Disabled"
+        );
+        let id = model_id(MODEL);
+        let vlm_auto = residency_target(
+            id.clone(),
+            ModelServingConfiguration {
+                bundle: ServableModelBundle::Standalone {
+                    package: vlm_pkg.clone(),
+                    vision: magnitude_service_contracts::models::VisionChoice::Auto,
+                },
+                profile: ServingProfile { context_length: 32_768 },
+            },
+            DrafterChoice::Auto,
+            ContextChoice::Auto,
+        );
+        let vlm_disabled = residency_target(
+            id,
+            ModelServingConfiguration {
+                bundle: ServableModelBundle::Standalone {
+                    package: vlm_pkg,
+                    vision: magnitude_service_contracts::models::VisionChoice::Disabled,
+                },
+                profile: ServingProfile { context_length: 32_768 },
+            },
+            DrafterChoice::Auto,
+            ContextChoice::Auto,
+        );
+        assert_ne!(vlm_auto.configuration_key, vlm_disabled.configuration_key);
+        assert_ne!(vlm_auto.stable_auto_key, vlm_disabled.stable_auto_key);
+        assert!(!vlm_auto.matches(&vlm_disabled));
 
         // 3. (Auto drafter, Fixed context): NEVER drop Fixed context; only shed Auto drafter at
         //    that exact fixed context.

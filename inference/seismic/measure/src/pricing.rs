@@ -268,17 +268,30 @@ pub struct Rates {
     pub decode: Option<DecodeLine>,
 }
 
-/// What a decode form's rows cost in arithmetic, whatever the weights'
-/// format: a decode form (a GEMV over a few rows) issues each row's
-/// activation words apart, so its arithmetic grows by a fixed time a FLOP
-/// per row from its intercept (`fixed + row · rows` seconds a FLOP of one
-/// row), not at the matrix units' throughput. Measured on a projection's
-/// slope over its decode rows; none where it was not, a decode form's rows
-/// then priced at the matrix throughput alone.
+/// What a decode form's rows cost in arithmetic: a decode form (a GEMV over a
+/// few rows) issues each row's activation words apart, so its arithmetic grows
+/// by a fixed time a FLOP per row from its intercept (`fixed + row · rows`
+/// seconds a FLOP of one row), not at the matrix units' throughput. Measured on
+/// the chain format's projection slope over its decode rows (`[4, 8, 16]`);
+/// none where it was not, a decode form's rows then priced at the matrix
+/// throughput alone.
+///
+/// When `reference_flops` records the chain format's measured matrix
+/// throughput, calls using slower quantized formats scale their decode-line
+/// time proportionally so heavier dequantization (such as trellis or low-bit
+/// LUT formats) is never priced at `Q4_K`'s speed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecodeLine {
     pub fixed: f64,
     pub row: f64,
+    pub reference_flops: Option<f64>,
+}
+
+impl DecodeLine {
+    /// A decode row line with no per-format reference scaling.
+    pub const fn new(fixed: f64, row: f64) -> Self {
+        Self { fixed, row, reference_flops: None }
+    }
 }
 
 impl Rates {
@@ -351,20 +364,42 @@ impl Rates {
         flops.iter().fold(0.0, |seconds, flops| seconds + scale * flops.flops as f64 / self.matrix_flops(flops.format))
     }
 
+    /// How much slower `format`'s dequantization/arithmetic is than the chain
+    /// format `line` was measured on (`>= 1.0`): the unquantized activation
+    /// format (`self.activation`) and formats as fast as or faster than the
+    /// chain format scale by `1.0`, while heavier quantized formats scale by
+    /// their matrix-throughput ratio relative to the chain format.
+    ///
+    /// Device weight bandwidth (`weight_rate`, in bytes/s) is intentionally
+    /// excluded: `DecodeLine` is in seconds per FLOP (weights/s), whereas
+    /// `weight_rate` scales linearly with bits-per-weight and is already priced
+    /// independently in `CallSeconds.bytes`.
+    fn decode_format_scale(&self, line: DecodeLine, format: Format) -> f64 {
+        if format == self.activation {
+            return 1.0;
+        }
+        line.reference_flops
+            .filter(|&r| r.is_finite() && r > 0.0)
+            .map_or(1.0, |ref_flops| (ref_flops / self.matrix_flops(format)).max(1.0))
+    }
+
     /// The seconds of `rows` rows of `flops` each in a decode form: at a
     /// single row (`rows <= 1`), single-row GEMV is priced by its own format's
     /// weight rate and matrix throughput alone (never by the multi-row
-    /// [`DecodeLine`] fitted at 4 and 8 rows); at multiple rows (`rows > 1`),
-    /// no faster than the matrix throughput nor than the decode row line
-    /// where it was measured.
+    /// [`DecodeLine`] fitted at 4, 8, and 16 rows); at multiple rows
+    /// (`rows > 1`), no faster than the matrix throughput nor than the
+    /// format-scaled decode row line where it was measured.
     pub fn decode_compute(&self, flops: &[Flops], rows: f64) -> f64 {
         let matrix = self.compute(flops, rows);
         if rows <= 1.0 {
             return matrix;
         }
         self.decode.map_or(matrix, |line| {
-            let one = flops.iter().map(|flops| flops.flops as f64).sum::<f64>();
-            matrix.max(one * (line.fixed + line.row * rows))
+            let per_row = line.fixed + line.row * rows;
+            let decode = flops.iter().fold(0.0, |seconds, flops| {
+                seconds + flops.flops as f64 * per_row * self.decode_format_scale(line, flops.format)
+            });
+            matrix.max(decode)
         })
     }
 
@@ -374,16 +409,19 @@ impl Rates {
     /// routed GEMV is priced by its own format's weight rate and matrix
     /// throughput alone; when slabs average more than one row
     /// (`picks > experts`), its decode-line time is
-    /// `one * (experts * line.fixed + picks * line.row)`, no faster than the
-    /// matrix throughput `compute(slab_flops, picks)`.
+    /// `Σ flop_f * (experts * line.fixed + picks * line.row) * scale(f)`, no
+    /// faster than the matrix throughput `compute(slab_flops, picks)`.
     pub fn decode_expert_compute(&self, slab_flops: &[Flops], experts: f64, picks: f64) -> f64 {
         let matrix = self.compute(slab_flops, picks);
         if picks <= experts {
             return matrix;
         }
         self.decode.map_or(matrix, |line| {
-            let one = slab_flops.iter().map(|flops| flops.flops as f64).sum::<f64>();
-            matrix.max(one * (experts * line.fixed + picks * line.row))
+            let base = experts * line.fixed + picks * line.row;
+            let decode = slab_flops.iter().fold(0.0, |seconds, flops| {
+                seconds + flops.flops as f64 * base * self.decode_format_scale(line, flops.format)
+            });
+            matrix.max(decode)
         })
     }
 
@@ -615,4 +653,95 @@ pub fn compose(calls: Vec<CallTerm>, boundaries: u64, pricing: &Pricing<'_>) -> 
 fn composed(calls: Vec<CallTerm>, boundaries: u64, pricing: &Pricing<'_>, composition: f64) -> LaunchSeconds {
     let figures = pricing.figures;
     LaunchSeconds { calls, composition, step: figures.step_seconds(pricing.lookahead), boundaries: boundaries as f64 * figures.step_round_trip }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_compute_scales_slower_quantized_formats_without_double_counting_chain() {
+        let bf16 = Format("bf16");
+        let q4k = Format("q4k");
+        let eq3 = Format("el4p3");
+        let line = DecodeLine {
+            fixed: 0.25e-12,
+            row: 0.05e-12,
+            reference_flops: Some(45e12),
+        };
+        let rates = Rates {
+            activation: bf16,
+            weights: Storage::ALL
+                .iter()
+                .flat_map(|&s| [(s, bf16, 850e9), (s, q4k, 550e9), (s, eq3, 275e9)])
+                .collect(),
+            flops: vec![(bf16, 80e12), (q4k, 45e12), (eq3, 25e12)],
+            history: Vec::new(),
+            launch: 5e-6,
+            decode: Some(line),
+        };
+        let f = 1_000_000_000_u64;
+        let base_16 = f as f64 * (line.fixed + 16.0 * line.row);
+        let expected_scale = 45e12 / 25e12; // 1.8x from matrix_flops only (not 2.0x from weight_rate)
+        // Chain format (Q4K) and faster format (BF16) keep scale = 1.0.
+        assert!((rates.decode_compute(&[Flops { format: q4k, flops: f }], 16.0) - base_16).abs() < 1e-15);
+        assert!((rates.decode_compute(&[Flops { format: bf16, flops: f }], 16.0) - base_16).abs() < 1e-15);
+        // Slower quantized format (EQ3: 1.8x slower matrix) scales by 1.8x without double-counting weight_rate.
+        assert!((rates.decode_compute(&[Flops { format: eq3, flops: f }], 16.0) - expected_scale * base_16).abs() < 1e-15);
+        // Single-row decode still uses matrix throughput directly (no DecodeLine).
+        assert!((rates.decode_compute(&[Flops { format: eq3, flops: f }], 1.0) - f as f64 / 25e12).abs() < 1e-15);
+        // Routed expert decode compute applies the same format scale when picks > experts.
+        let expert_base = f as f64 * (8.0 * line.fixed + 16.0 * line.row);
+        assert!((rates.decode_expert_compute(&[Flops { format: q4k, flops: f }], 8.0, 16.0) - expert_base).abs() < 1e-15);
+        assert!((rates.decode_expert_compute(&[Flops { format: eq3, flops: f }], 8.0, 16.0) - expected_scale * expert_base).abs() < 1e-15);
+    }
+
+    #[test]
+    fn decode_format_scale_ignores_narrow_bpw_weight_rate_when_matrix_flops_match() {
+        let bf16 = Format("bf16");
+        let q4k = Format("q4k");
+        let eq2 = Format("el4p2");
+        let iq2xxs = Format("iq2xxs");
+        let line = DecodeLine {
+            fixed: 0.25e-12,
+            row: 0.05e-12,
+            reference_flops: Some(45e12),
+        };
+        // Narrow 2-bit formats stream fewer bytes/s than q4k (proportional to
+        // bits-per-weight) even when their decoded weights/s and matrix FLOP/s
+        // match q4k. DecodeLine scaling must remain 1.0 rather than inflating
+        // by bpw(q4k) / bpw(format).
+        let rates = Rates {
+            activation: bf16,
+            weights: Storage::ALL
+                .iter()
+                .flat_map(|&s| [
+                    (s, bf16, 850e9),
+                    (s, q4k, 550e9),
+                    (s, eq2, 240e9),
+                    (s, iq2xxs, 220e9),
+                ])
+                .collect(),
+            flops: vec![(bf16, 80e12), (q4k, 45e12), (eq2, 45e12), (iq2xxs, 45e12)],
+            history: Vec::new(),
+            launch: 5e-6,
+            decode: Some(line),
+        };
+        let f = 1_000_000_000_u64;
+        let base_16 = f as f64 * (line.fixed + 16.0 * line.row);
+        assert!((rates.decode_compute(&[Flops { format: eq2, flops: f }], 16.0) - base_16).abs() < 1e-15);
+        assert!((rates.decode_compute(&[Flops { format: iq2xxs, flops: f }], 16.0) - base_16).abs() < 1e-15);
+        let expert_base = f as f64 * (8.0 * line.fixed + 16.0 * line.row);
+        assert!((rates.decode_expert_compute(&[Flops { format: eq2, flops: f }], 8.0, 16.0) - expert_base).abs() < 1e-15);
+        assert!((rates.decode_expert_compute(&[Flops { format: iq2xxs, flops: f }], 8.0, 16.0) - expert_base).abs() < 1e-15);
+
+        // The unquantized activation format (bf16) has no dequantization overhead
+        // and keeps scale = 1.0 even when its matrix_flops is lower than q4k's
+        // (while still bounded below by its own matrix_flops via matrix.max(decode)).
+        let slow_act_rates = Rates {
+            flops: vec![(bf16, 20e12), (q4k, 45e12)],
+            ..rates
+        };
+        assert!((slow_act_rates.decode_compute(&[Flops { format: bf16, flops: f }], 16.0) - base_16).abs() < 1e-15);
+    }
 }

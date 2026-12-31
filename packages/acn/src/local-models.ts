@@ -42,6 +42,7 @@ import {
   type ModelResidency,
   type ResolvedModelInstallation,
   type UnsupportedLocalModel,
+  type VisionChoice,
 } from "@magnitudedev/acn-protocol"
 import { IcnDownloads, IcnHardware, IcnInstances, IcnModelAssessments } from "@magnitudedev/icn"
 import type {
@@ -65,7 +66,7 @@ import {
   type LocalModelSource,
   type LocalModelSourcesState,
 } from "./local-model-sources"
-import { configuredContextChoice, configuredDrafterChoice, CustomModels } from "./custom-models"
+import { configuredContextChoice, configuredDrafterChoice, configuredVisionChoice, CustomModels } from "./custom-models"
 import {
   drafterReferenceKey,
   drafterReferenceNaming,
@@ -150,6 +151,7 @@ type CoordinatedLocalModelAssessment =
       readonly drafter: DrafterVerdict | undefined
       readonly drafterWithheld: boolean
       readonly drafterWithheldReason?: "DoesNotFit" | undefined
+      readonly projectorRejected?: boolean | undefined
     }
   | { readonly _tag: "Dropped" }
 
@@ -242,6 +244,7 @@ export const projectAssessment = (
           },
         }),
       }),
+      ...(assessment.fitsWithoutVision !== undefined && Option.getOrElse(assessment.fitsWithoutVision, () => false) ? { fitsWithoutVision: true } : {}),
     })
   }
   return decodeLocalModelAssessment({
@@ -279,6 +282,7 @@ export const coordinatedAssessment = (
         drafterWithheldReason: entry.state.drafterWithheldReason !== undefined
           ? Option.getOrUndefined(entry.state.drafterWithheldReason)
           : undefined,
+        projectorRejected: assessment._tag !== "Unsupported" && assessment.projector?._tag === "Rejected",
       }
 }
 
@@ -349,15 +353,19 @@ const localModelServingState = (
   unavailable: ModelFailure | undefined,
   assessment: VisibleCoordinatedLocalModelAssessment | undefined,
   drafterWithheld: boolean,
+  visionChoice: VisionChoice,
 ): LocalModelServingState => {
   if (unavailable !== undefined) return { _tag: "Failed", profile: Option.some(profile), failure: unavailable }
   if (ready === undefined || assessment === undefined || assessment._tag === "Assessing") {
     return { _tag: "Assessing", profile: ready?.profile ?? profile }
   }
+  const capabilities = visionChoice._tag === "Disabled"
+    ? { ...assessment.capabilities, vision: false }
+    : assessment.capabilities
   return {
     _tag: "Assessed",
     metadata: ready.metadata,
-    capabilities: assessment.capabilities,
+    capabilities,
     speculativeMethod: !drafterWithheld && assessment.drafter?._tag === "Bound"
       ? Option.some(assessment.drafter.method)
       : Option.none(),
@@ -374,6 +382,7 @@ export interface LocalModelInputs {
   readonly related: readonly RelatedDownload[]
   readonly drafterChoice: DrafterChoice
   readonly contextChoice?: ContextChoice
+  readonly visionChoice?: VisionChoice
   readonly memoryDomainFold?: MemoryDomainFold
 }
 
@@ -539,17 +548,28 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
     : Option.isSome(explore) && entry.source.state._tag === "NotInstalled"
       ? exploreDesiredModel(explore.value, drafterWithheld)
       : undefined
+  const visionChoice = inputs.visionChoice ?? { _tag: "Auto" as const }
   const servingState: LocalModelServingState = assessment?._tag === "Dropped"
     ? { _tag: "Failed", profile: Option.some(entry.source.profile), failure: unavailableAssessment }
-    : localModelServingState(entry.source.profile, ready, unavailable, visible, drafterWithheld)
+    : localModelServingState(entry.source.profile, ready, unavailable, visible, drafterWithheld, visionChoice)
   const exploreData = Option.map(explore, projectExploreData)
   const legacyAliases = [...new Set([
     ...Option.getOrElse(entry.source.legacyAliases, () => []),
     ...Option.match(explore, { onNone: () => [], onSome: (e) => Option.getOrElse(e.source.legacyAliases, () => []) }),
   ])]
-  const missingProjectorBytes = Option.isNone(entry.source.projector)
-    ? Option.flatMap(exploreData, (e) => Option.map(e.projector, (p) => p.sizeBytes))
-    : Option.none<number>()
+  const projectorBytes = Option.map(entry.source.projector, (p) => p.sizeBytes)
+  const projectorRejected = visible?._tag === "Assessed" && (visible.projectorRejected ?? false)
+  const projectorDownload = currentDownload(related, "Projector")
+  const missingProjectorBytes = visionChoice._tag === "Disabled" || Option.isSome(entry.source.projector)
+    ? Option.none<number>()
+    : Option.orElse(
+        Option.flatMap(exploreData, (e) => Option.map(e.projector, (p) => p.sizeBytes)),
+        () => Option.flatMap(projectorDownload, (download) =>
+          "totalBytes" in download.state && typeof download.state.totalBytes === "number"
+            ? Option.some(download.state.totalBytes)
+            : Option.none(),
+        ),
+      )
   const exploreUrls = Option.match(explore, { onNone: () => [], onSome: (e) => e.source.sourceUrls })
   return Option.some(validateLocalModel({
     modelId: entry.id,
@@ -589,6 +609,9 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
     ...(drafterWithheldReason !== undefined ? { drafterWithheldReason } : {}),
     drafterChoice: inputs.drafterChoice,
     contextChoice: inputs.contextChoice ?? { _tag: "Auto" },
+    visionChoice,
+    projectorBytes,
+    projectorRejected,
     recommendedDrafter: Option.flatMap(entry.source.recommendedDrafter, (candidate) =>
       productDrafterCandidate(candidate, allExplore)),
     missingProjectorBytes,
@@ -607,6 +630,7 @@ const projectUninstalledExploreModel = (
   related: readonly RelatedDownload[],
   drafterChoice: DrafterChoice,
   contextChoice: ContextChoice,
+  visionChoice: VisionChoice,
 ): Option.Option<LocalModel> => {
   if (assessment?._tag === "Dropped") return Option.none()
   const exploreData = projectExploreData(entry)
@@ -638,6 +662,7 @@ const projectUninstalledExploreModel = (
     undefined,
     assessment,
     drafterWithheld,
+    visionChoice,
   )
   return Option.some(validateLocalModel({
     modelId: entry.id,
@@ -660,6 +685,9 @@ const projectUninstalledExploreModel = (
     ...(drafterWithheldReason !== undefined ? { drafterWithheldReason } : {}),
     drafterChoice,
     contextChoice,
+    visionChoice,
+    projectorBytes: Option.none(),
+    projectorRejected: false,
     recommendedDrafter: Option.none(),
     missingProjectorBytes: Option.none(),
     acquisitionState,
@@ -772,6 +800,7 @@ export const projectLocalModels = (inputs: LocalModelsInputs): LocalModelsState 
     related: modelDownloadsFor(entry.id, downloads),
     drafterChoice: configuredDrafterChoice(config, entry.id),
     contextChoice: configuredContextChoice(config, entry.id),
+    visionChoice: configuredVisionChoice(config, entry.id),
     memoryDomainFold,
   })
 
@@ -789,6 +818,7 @@ export const projectLocalModels = (inputs: LocalModelsInputs): LocalModelsState 
         modelDownloadsFor(exploreEntry.id, downloads),
         configuredDrafterChoice(config, exploreEntry.id),
         configuredContextChoice(config, exploreEntry.id),
+        configuredVisionChoice(config, exploreEntry.id),
       )
       if (Option.isSome(row)) exploreRows.push(row.value)
     }

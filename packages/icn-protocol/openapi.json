@@ -4388,6 +4388,9 @@
               "modelId": {
                 "$ref": "#/components/schemas/ModelId"
               },
+              "vision": {
+                "$ref": "#/components/schemas/VisionChoice"
+              },
               "_tag": {
                 "type": "string",
                 "enum": [
@@ -4949,6 +4952,9 @@
               },
               "other": {
                 "type": "string"
+              },
+              "vision": {
+                "$ref": "#/components/schemas/VisionChoice"
               },
               "_tag": {
                 "type": "string",
@@ -7496,6 +7502,9 @@
           "contextChoice": {
             "$ref": "#/components/schemas/ContextChoice"
           },
+          "visionChoice": {
+            "$ref": "#/components/schemas/VisionChoice"
+          },
           "state": {
             "$ref": "#/components/schemas/LocalModelState"
           },
@@ -7712,6 +7721,12 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/SamplingAttachment"
+            }
+          },
+          "vision": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VisionAttachment"
             }
           }
         },
@@ -8245,6 +8260,9 @@
               },
               "tightFitContext": {
                 "$ref": "#/components/schemas/TightFitContext"
+              },
+              "fitsWithoutVision": {
+                "type": "boolean"
               },
               "_tag": {
                 "type": "string",
@@ -11905,6 +11923,9 @@
               "package": {
                 "$ref": "#/components/schemas/ModelPackage"
               },
+              "vision": {
+                "$ref": "#/components/schemas/VisionChoice"
+              },
               "_tag": {
                 "type": "string",
                 "enum": [
@@ -11930,6 +11951,9 @@
               },
               "method": {
                 "$ref": "#/components/schemas/SpeculativeMethod"
+              },
+              "vision": {
+                "$ref": "#/components/schemas/VisionChoice"
               },
               "_tag": {
                 "type": "string",
@@ -12775,6 +12799,55 @@
         }
       },
       "Value": {},
+      "VisionAttachment": {
+        "type": "object",
+        "required": [
+          "modelId",
+          "vision"
+        ],
+        "properties": {
+          "modelId": {
+            "$ref": "#/components/schemas/ModelId"
+          },
+          "vision": {
+            "$ref": "#/components/schemas/VisionChoice"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VisionChoice": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Auto"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Disabled"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Whether a model's vision projector is served: automatic (use paired projector if present)\nor disabled (never load or assess the projector)."
+      },
       "WeightTypeCount": {
         "type": "object",
         "required": [

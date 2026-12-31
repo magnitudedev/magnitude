@@ -7,9 +7,9 @@
 // the Vulkan spec makes no host write visible to running work, so the call that
 // waits follows a park, a submission boundary the host opens once the answer
 // is written, and reads the awaited words once. Host-shared words are host-coherent memory, read and written
-// through coherent, volatile references, and an awaited word is read by a
-// device-scope acquire load (the Vulkan memory model's `atomicLoad`), so
-// every read after it sees what the host wrote before the park's answer.
+// through `devicecoherent` references, ordered with device-scope buffer memory
+// barriers (never 64-bit buffer atomics: `shaderBufferInt64Atomics` is not in
+// the Vulkan floor, #891).
 // Words are addressed by their device addresses.
 //
 // A call's group words are its group memory as `seismic_shared_i32` (the
@@ -91,8 +91,23 @@ int streaming_load_acquire(uint64_t word) {
     return atomicLoad(streaming_word_t(word).v, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
 }
 
+void streaming_acquire_fence() {
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+}
+
+// Orders this invocation's accesses of host-shared words.
+void streaming_system_fence() {
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+}
+
 // One 64-bit access of the u64 at an even word, at device scope: a relaxed
-// load/store, an acquire load, and a release store.
+// load/store, an acquire load, and a release store. Vulkan does not require
+// `shaderBufferInt64Atomics` (Intel Windows Xe-LP reports it false, #891):
+// Vulkan is boundary-parked (`SEISMIC_PARKS_IN_KERNELS == 0`), host-device
+// visibility comes from command-buffer barriers and timeline semaphores, and
+// `streaming_pair_t` is an 8-byte-aligned `devicecoherent uint64_t`.
 uint64_t streaming_load_u64(uint64_t word) {
     return streaming_pair_t(word).v;
 }
@@ -102,16 +117,14 @@ void streaming_store_u64(uint64_t word, uint64_t value) {
 }
 
 uint64_t streaming_load_u64_acquire(uint64_t word) {
-    return atomicLoad(streaming_pair_t(word).v, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+    const uint64_t value = streaming_pair_t(word).v;
+    streaming_acquire_fence();
+    return value;
 }
 
 void streaming_store_u64_release(uint64_t word, uint64_t value) {
-    atomicStore(streaming_pair_t(word).v, value, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
-}
-
-void streaming_acquire_fence() {
-    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
-        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    streaming_system_fence();
+    streaming_pair_t(word).v = value;
 }
 
 int streaming_device_load(uint64_t word) {
@@ -146,12 +159,6 @@ int streaming_atomic_exchange(uint64_t word, int value) {
 }
 
 void streaming_device_fence() {
-    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
-        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
-}
-
-// Orders this invocation's accesses of host-shared words.
-void streaming_system_fence() {
     memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
         gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
 }

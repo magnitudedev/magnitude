@@ -34,6 +34,7 @@
     "clsx": "^2.1.1",
     "effect": "^3.21.2",
     "highlight.js": "~11.11.1",
+    "katex": "^0.19.5",
     "lowlight": "^3.3.0",
     "papaparse": "^5.7.1",
     "pdfjs-dist": "^6.5.438",
@@ -47,6 +48,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",
+    "@types/katex": "^0.16.8",
     "@types/papaparse": "^5.5.2",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

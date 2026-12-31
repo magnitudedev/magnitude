@@ -39,8 +39,8 @@ fn unrolled(min: u32, max: Option<u32>) -> Option<u64> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PlanKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PlanKey {
     Rule(RuleId),
     Repeat(RepeatId),
 }
@@ -57,6 +57,9 @@ pub(crate) struct LexemeEdge {
 impl LexemeEdge {
     pub(crate) fn rule(self) -> usize {
         self.rule
+    }
+    pub(crate) fn edge_index(self) -> usize {
+        self.edge
     }
 }
 
@@ -86,17 +89,106 @@ pub(crate) struct Edge {
 pub(crate) struct Earley {
     pub boundaries: u32,
     pub edges: Vec<Edge>,
+    /// Source key when assembled from the rule network (`None` for synthetic
+    /// rules created by step-down or test helpers).
+    pub key: Option<PlanKey>,
+    /// Enclosing flattened structural rules for each call boundary (outer to
+    /// inner), used to target conflict-driven unflattening.
+    pub call_ancestors: Vec<Vec<RuleId>>,
+    /// Structural rules flattened into this Earley rule during assembly.
+    pub flattened_rules: BTreeSet<RuleId>,
 }
 
 pub(crate) struct Plan {
     pub rules: Vec<Earley>,
-    /// Character-level Earley rules indexed by their region terminal.
+    /// Earley rule index for each `PlanKey::Rule` assembled into the plan.
+    rule_indices: HashMap<RuleId, usize>,
+    /// Single-step Earley rules created for stepped-down `Seq`/`Alt`/`Literal`/
+    /// optional regions, memoized by `TermId` so shared DAGs expand linearly.
+    stepped: HashMap<TermId, usize>,
+    /// Single-edge Earley rules wrapping a `Term::Repeat` body before it is
+    /// stepped down.
+    repeat_bodies: HashMap<TermId, usize>,
+    /// Character-level Earley rules indexed by their region terminal (used by
+    /// the character-level fallback and test oracle).
     twins: HashMap<TermId, usize>,
     pub unflattened: usize,
     pub hubs: usize,
     /// Unbounded repetitions built with their first iteration before the
     /// loop head.
     pub peeled: usize,
+}
+
+/// SCC index of each rule (in reverse topological order: callees have smaller
+/// indices than callers) and which recursive `Alt` dispatch rules may be
+/// unfolded one step outside their SCC.
+struct Dispatch {
+    scc_of: Vec<usize>,
+    unfoldable: Vec<bool>,
+}
+
+impl Dispatch {
+    fn new(network: &Network, regular: &[Option<TermId>], classes: &[Class]) -> Self {
+        let mut scc_of = vec![0; network.bodies.len()];
+        for (scc_id, component) in network.components().into_iter().enumerate() {
+            for rule in component {
+                scc_of[rule] = scc_id;
+            }
+        }
+        let unfoldable = (0..network.bodies.len())
+            .map(|rule| {
+                if classes[rule] != Class::Recursive {
+                    return false;
+                }
+                let Node::Alt(parts) = &network.bodies[rule] else {
+                    return false;
+                };
+                if !parts.iter().any(|part| is_regular(part, regular)) {
+                    return false;
+                }
+                let mut refs = BTreeSet::new();
+                network.bodies[rule].references(&mut refs);
+                !refs.contains(&rule)
+            })
+            .collect();
+        Self { scc_of, unfoldable }
+    }
+
+    fn can_unfold(&self, rule: RuleId, current_scc: usize) -> bool {
+        self.unfoldable[rule] && current_scc != self.scc_of[rule]
+    }
+}
+
+/// Ordering key `(topo_rank, unflattened_body_cost, rule_id)` for selecting
+/// the innermost, smallest structural rule to unflatten on a conflict.
+pub(crate) fn structural_rank(network: &Network, classes: &[Class]) -> Vec<(usize, u64, RuleId)> {
+    let regular = classes
+        .iter()
+        .map(|class| match class {
+            Class::Regular(term) => Some(*term),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let dispatch = Dispatch::new(network, &regular, classes);
+    let empty = BTreeSet::new();
+    let mut memo = HashMap::new();
+    (0..network.bodies.len())
+        .map(|rule| {
+            let cost = size(
+                &network.bodies[rule],
+                network,
+                &regular,
+                classes,
+                &empty,
+                &dispatch,
+                dispatch.scc_of[rule],
+                false,
+                &mut memo,
+            )
+            .cost();
+            (dispatch.scc_of[rule], cost, rule)
+        })
+        .collect()
 }
 
 enum Raw {
@@ -112,6 +204,10 @@ struct Skeleton {
     /// a lexeme spans one iteration rather than any number of the part's
     /// regular iterations around the calls.
     heads: Vec<(u32, Head)>,
+    /// Enclosing flattened structural rules recorded at call endpoints.
+    call_ancestors: Vec<(u32, Vec<RuleId>)>,
+    /// Structural rules flattened while building this skeleton.
+    flattened_rules: BTreeSet<RuleId>,
 }
 
 /// A loop head's repetition, and the terminals its part leads with (`EMPTY`
@@ -127,11 +223,14 @@ struct Builder<'n, 'b> {
     regular: &'b [Option<TermId>],
     classes: &'b [Class],
     flattened: &'b BTreeSet<RuleId>,
+    dispatch: &'b Dispatch,
+    current_scc: usize,
+    structural_stack: Vec<RuleId>,
     peeled: &'b BTreeSet<RepeatId>,
-    repeats: &'b mut BTreeMap<RepeatId, &'n Node>,
+    repeats: &'b mut BTreeMap<RepeatId, (usize, &'n Node)>,
     terms: &'b mut Terms,
     skeleton: Skeleton,
-    shared: HashMap<(RuleId, u32), u32>,
+    shared: HashMap<(RuleId, u32, bool), u32>,
     limit: usize,
 }
 
@@ -147,6 +246,14 @@ impl<'n> Builder<'n, '_> {
     /// lexeme where the call starts or ends.
     fn call(&mut self, from: u32, to: u32, key: PlanKey, min: u32, max: Option<u32>) {
         let (enter, exit) = (self.state(), self.state());
+        if !self.structural_stack.is_empty() {
+            self.skeleton
+                .call_ancestors
+                .push((enter, self.structural_stack.clone()));
+            self.skeleton
+                .call_ancestors
+                .push((exit, self.structural_stack.clone()));
+        }
         self.eps(from, enter);
         self.skeleton
             .edges
@@ -174,7 +281,7 @@ impl<'n> Builder<'n, '_> {
             self.terms.alt(leading)
         }
     }
-    fn build(&mut self, node: &'n Node, from: u32, to: u32) {
+    fn build(&mut self, node: &'n Node, from: u32, to: u32, unfold_alt: bool) {
         if self.skeleton.edges.len() > self.limit {
             return;
         }
@@ -189,12 +296,36 @@ impl<'n> Builder<'n, '_> {
                 // reuses that copy: every path through it ends where the
                 // first one does, so the language is unchanged.
                 Class::Structural if self.flattened.contains(rule) => {
-                    let entry = match self.shared.get(&(*rule, to)) {
+                    self.skeleton.flattened_rules.insert(*rule);
+                    let entry = match self.shared.get(&(*rule, to, unfold_alt)) {
                         Some(&entry) => entry,
                         None => {
                             let entry = self.state();
-                            self.shared.insert((*rule, to), entry);
-                            self.build(&self.network.bodies[*rule], entry, to);
+                            self.shared.insert((*rule, to, unfold_alt), entry);
+                            self.structural_stack.push(*rule);
+                            self.build(&self.network.bodies[*rule], entry, to, unfold_alt);
+                            self.structural_stack.pop();
+                            entry
+                        }
+                    };
+                    self.eps(from, entry);
+                }
+                // A non-self-recursive `Alt` dispatch rule referenced directly
+                // alongside a regular alternative outside its SCC is unfolded
+                // one step so its regular alternatives stay inline instead of
+                // hiding behind a recursive call boundary.
+                Class::Recursive
+                    if unfold_alt && self.dispatch.can_unfold(*rule, self.current_scc) =>
+                {
+                    let entry = match self.shared.get(&(*rule, to, true)) {
+                        Some(&entry) => entry,
+                        None => {
+                            let entry = self.state();
+                            self.shared.insert((*rule, to, true), entry);
+                            let previous = self.current_scc;
+                            self.current_scc = self.dispatch.scc_of[*rule];
+                            self.build(&self.network.bodies[*rule], entry, to, false);
+                            self.current_scc = previous;
                             entry
                         }
                     };
@@ -213,18 +344,20 @@ impl<'n> Builder<'n, '_> {
                     } else {
                         self.state()
                     };
-                    self.build(part, current, next);
+                    self.build(part, current, next, false);
                     current = next;
                 }
             }
             Node::Alt(parts) => {
+                let child_unfold =
+                    unfold_alt || parts.iter().any(|part| is_regular(part, self.regular));
                 for part in parts {
-                    self.build(part, from, to);
+                    self.build(part, from, to, child_unfold);
                 }
             }
             Node::Repeat { id, part, min, max } => {
                 if unrolled(*min, *max).is_none() {
-                    self.repeats.insert(*id, part);
+                    self.repeats.insert(*id, (self.current_scc, part));
                     self.call(from, to, PlanKey::Repeat(*id), *min, *max);
                     return;
                 }
@@ -235,7 +368,7 @@ impl<'n> Builder<'n, '_> {
                     } else {
                         self.state()
                     };
-                    self.build(part, current, next);
+                    self.build(part, current, next, false);
                     current = next;
                 }
                 match max {
@@ -246,13 +379,13 @@ impl<'n> Builder<'n, '_> {
                         if *min == 0 && self.peeled.contains(id) {
                             let first = self.state();
                             self.eps(current, to);
-                            self.build(part, current, first);
+                            self.build(part, current, first, false);
                             current = first;
                         }
                         let repeat = self.state();
                         self.eps(current, repeat);
                         let built = self.skeleton.edges.len();
-                        self.build(part, repeat, repeat);
+                        self.build(part, repeat, repeat, false);
                         let leading = self.leading(repeat, built);
                         self.skeleton.heads.push((
                             repeat,
@@ -272,7 +405,7 @@ impl<'n> Builder<'n, '_> {
                             for step in *min..*max {
                                 let next = if step + 1 == *max { to } else { self.state() };
                                 self.eps(current, to);
-                                self.build(part, current, next);
+                                self.build(part, current, next, false);
                                 current = next;
                             }
                         }
@@ -314,20 +447,24 @@ impl Size {
 
 const CALL: Size = Size { edges: 3, calls: 1 };
 
+#[allow(clippy::too_many_arguments)]
 fn size(
     node: &Node,
     network: &Network,
     regular: &[Option<TermId>],
     classes: &[Class],
     flattened: &BTreeSet<RuleId>,
-    memo: &mut HashMap<RuleId, Size>,
+    dispatch: &Dispatch,
+    current_scc: usize,
+    unfold_alt: bool,
+    memo: &mut HashMap<(RuleId, bool), Size>,
 ) -> Size {
     if is_regular(node, regular) {
         return Size { edges: 1, calls: 0 };
     }
     match node {
         Node::Rule(rule) if classes[*rule] == Class::Structural && flattened.contains(rule) => {
-            if let Some(&size) = memo.get(rule) {
+            if let Some(&size) = memo.get(&(*rule, unfold_alt)) {
                 return size;
             }
             let body = size(
@@ -336,21 +473,79 @@ fn size(
                 regular,
                 classes,
                 flattened,
+                dispatch,
+                dispatch.scc_of[*rule],
+                unfold_alt,
                 memo,
             );
-            memo.insert(*rule, body);
+            memo.insert((*rule, unfold_alt), body);
             body
         }
-        Node::Seq(parts) | Node::Alt(parts) => parts.iter().fold(Size::default(), |total, part| {
-            total.plus(size(part, network, regular, classes, flattened, memo))
+        Node::Rule(rule) if unfold_alt && dispatch.can_unfold(*rule, current_scc) => {
+            if let Some(&size) = memo.get(&(*rule, true)) {
+                return size;
+            }
+            let body = size(
+                &network.bodies[*rule],
+                network,
+                regular,
+                classes,
+                flattened,
+                dispatch,
+                dispatch.scc_of[*rule],
+                false,
+                memo,
+            );
+            memo.insert((*rule, true), body);
+            body
+        }
+        Node::Seq(parts) => parts.iter().fold(Size::default(), |total, part| {
+            total.plus(size(
+                part,
+                network,
+                regular,
+                classes,
+                flattened,
+                dispatch,
+                current_scc,
+                false,
+                memo,
+            ))
         }),
+        Node::Alt(parts) => {
+            let child_unfold =
+                unfold_alt || parts.iter().any(|part| is_regular(part, regular));
+            parts.iter().fold(Size::default(), |total, part| {
+                total.plus(size(
+                    part,
+                    network,
+                    regular,
+                    classes,
+                    flattened,
+                    dispatch,
+                    current_scc,
+                    child_unfold,
+                    memo,
+                ))
+            })
+        }
         Node::Repeat { part, min, max, .. } => match unrolled(*min, *max) {
-            Some(copies) => size(part, network, regular, classes, flattened, memo)
-                .times(copies)
-                .plus(Size {
-                    edges: copies + 1,
-                    calls: 0,
-                }),
+            Some(copies) => size(
+                part,
+                network,
+                regular,
+                classes,
+                flattened,
+                dispatch,
+                current_scc,
+                false,
+                memo,
+            )
+            .times(copies)
+            .plus(Size {
+                edges: copies + 1,
+                calls: 0,
+            }),
             None => CALL,
         },
         _ => CALL,
@@ -358,17 +553,20 @@ fn size(
 }
 
 /// Bodies that become Earley rules: the root, recursive and unflattened
-/// structural rules, and every repetition too large to unroll.
+/// structural rules, and every repetition too large to unroll, paired with
+/// their owning SCC index.
 fn earley_bodies<'n>(
     network: &'n Network,
     regular: &[Option<TermId>],
     classes: &[Class],
     flattened: &BTreeSet<RuleId>,
-) -> Vec<&'n Node> {
+    dispatch: &Dispatch,
+) -> Vec<(usize, &'n Node)> {
     fn repeated<'n>(
         node: &'n Node,
+        scc: usize,
         regular: &[Option<TermId>],
-        parts: &mut BTreeMap<RepeatId, &'n Node>,
+        parts: &mut BTreeMap<RepeatId, (usize, &'n Node)>,
     ) {
         if is_regular(node, regular) {
             return;
@@ -376,14 +574,14 @@ fn earley_bodies<'n>(
         match node {
             Node::Seq(children) | Node::Alt(children) => {
                 for child in children {
-                    repeated(child, regular, parts);
+                    repeated(child, scc, regular, parts);
                 }
             }
             Node::Repeat { id, part, min, max } => {
                 if unrolled(*min, *max).is_none() {
-                    parts.insert(*id, part);
+                    parts.insert(*id, (scc, part));
                 }
-                repeated(part, regular, parts);
+                repeated(part, scc, regular, parts);
             }
             _ => {}
         }
@@ -391,13 +589,14 @@ fn earley_bodies<'n>(
     let mut bodies = Vec::new();
     let mut parts = BTreeMap::new();
     for (rule, body) in network.bodies.iter().enumerate() {
+        let scc = dispatch.scc_of[rule];
         if rule == network.root
             || classes[rule] == Class::Recursive
             || (classes[rule] == Class::Structural && !flattened.contains(&rule))
         {
-            bodies.push(body);
+            bodies.push((scc, body));
         }
-        repeated(body, regular, &mut parts);
+        repeated(body, scc, regular, &mut parts);
     }
     bodies.extend(parts.into_values());
     bodies
@@ -409,26 +608,61 @@ fn copies(
     regular: &[Option<TermId>],
     classes: &[Class],
     flattened: &BTreeSet<RuleId>,
+    dispatch: &Dispatch,
 ) -> BTreeMap<RuleId, u64> {
+    #[allow(clippy::too_many_arguments)]
     fn count(
         node: &Node,
         weight: u64,
         regular: &[Option<TermId>],
         classes: &[Class],
         flattened: &BTreeSet<RuleId>,
+        dispatch: &Dispatch,
+        current_scc: usize,
+        unfold_alt: bool,
         references: &mut BTreeMap<RuleId, u64>,
     ) {
         if is_regular(node, regular) {
             return;
         }
         match node {
-            Node::Rule(rule) if classes[*rule] == Class::Structural && flattened.contains(rule) => {
+            Node::Rule(rule)
+                if (classes[*rule] == Class::Structural && flattened.contains(rule))
+                    || (unfold_alt && dispatch.can_unfold(*rule, current_scc)) =>
+            {
                 let entry = references.entry(*rule).or_default();
                 *entry = entry.saturating_add(weight);
             }
-            Node::Seq(parts) | Node::Alt(parts) => {
+            Node::Seq(parts) => {
                 for part in parts {
-                    count(part, weight, regular, classes, flattened, references);
+                    count(
+                        part,
+                        weight,
+                        regular,
+                        classes,
+                        flattened,
+                        dispatch,
+                        current_scc,
+                        false,
+                        references,
+                    );
+                }
+            }
+            Node::Alt(parts) => {
+                let child_unfold =
+                    unfold_alt || parts.iter().any(|part| is_regular(part, regular));
+                for part in parts {
+                    count(
+                        part,
+                        weight,
+                        regular,
+                        classes,
+                        flattened,
+                        dispatch,
+                        current_scc,
+                        child_unfold,
+                        references,
+                    );
                 }
             }
             Node::Repeat { part, min, max, .. } => {
@@ -440,6 +674,9 @@ fn copies(
                         regular,
                         classes,
                         flattened,
+                        dispatch,
+                        current_scc,
+                        false,
                         references,
                     );
                 }
@@ -447,27 +684,43 @@ fn copies(
             _ => {}
         }
     }
-    // Direct references from Earley bodies, then propagate through
-    // flattened rules in reverse topological order (callers first).
+    // Direct references from Earley bodies, then propagate through flattened
+    // structural and unfolded dispatch rules in reverse topological order.
     let mut totals = BTreeMap::new();
-    for body in earley_bodies(network, regular, classes, flattened) {
-        count(body, 1, regular, classes, flattened, &mut totals);
+    for (scc, body) in earley_bodies(network, regular, classes, flattened, dispatch) {
+        count(
+            body,
+            1,
+            regular,
+            classes,
+            flattened,
+            dispatch,
+            scc,
+            false,
+            &mut totals,
+        );
     }
     for component in network.components().into_iter().rev() {
-        let rule = component[0];
-        if !(classes[rule] == Class::Structural && flattened.contains(&rule)) {
-            continue;
-        }
-        let weight = totals.get(&rule).copied().unwrap_or(0);
-        if weight > 0 {
-            count(
-                &network.bodies[rule],
-                weight,
-                regular,
-                classes,
-                flattened,
-                &mut totals,
-            );
+        for rule in component {
+            let expanded = (classes[rule] == Class::Structural && flattened.contains(&rule))
+                || dispatch.unfoldable[rule];
+            if !expanded {
+                continue;
+            }
+            let weight = totals.get(&rule).copied().unwrap_or(0);
+            if weight > 0 {
+                count(
+                    &network.bodies[rule],
+                    weight,
+                    regular,
+                    classes,
+                    flattened,
+                    dispatch,
+                    dispatch.scc_of[rule],
+                    false,
+                    &mut totals,
+                );
+            }
         }
     }
     totals
@@ -482,11 +735,14 @@ fn costliest(
     regular: &[Option<TermId>],
     classes: &[Class],
     flattened: &BTreeSet<RuleId>,
+    dispatch: &Dispatch,
 ) -> Option<RuleId> {
     let mut memo = HashMap::new();
-    copies(network, regular, classes, flattened)
+    copies(network, regular, classes, flattened, dispatch)
         .iter()
-        .filter(|(_, &count)| count > 1)
+        .filter(|(rule, &count)| {
+            count > 1 && classes[**rule] == Class::Structural && flattened.contains(*rule)
+        })
         .max_by_key(|(rule, &count)| {
             let body = size(
                 &network.bodies[**rule],
@@ -494,6 +750,9 @@ fn costliest(
                 regular,
                 classes,
                 flattened,
+                dispatch,
+                dispatch.scc_of[**rule],
+                false,
                 &mut memo,
             );
             (body.cost(), count, std::cmp::Reverse(**rule))
@@ -504,23 +763,27 @@ fn costliest(
 /// Edges and call sites of every Earley body's skeleton, built as assembly
 /// builds it, flattened rules shared where assembly shares them; `None` once
 /// either exceeds its limit, which bounds the work of measuring.
-fn measure<'n>(
-    network: &'n Network,
+fn measure(
+    network: &Network,
     regular: &[Option<TermId>],
     classes: &[Class],
     flattened: &BTreeSet<RuleId>,
+    dispatch: &Dispatch,
     terms: &mut Terms,
     limit: Size,
 ) -> Option<Size> {
     let peeled = BTreeSet::new();
     let mut total = Size::default();
-    for body in earley_bodies(network, regular, classes, flattened) {
+    for (scc, body) in earley_bodies(network, regular, classes, flattened, dispatch) {
         let mut repeats = BTreeMap::new();
         let mut builder = Builder {
             network,
             regular,
             classes,
             flattened,
+            dispatch,
+            current_scc: scc,
+            structural_stack: Vec::new(),
             peeled: &peeled,
             repeats: &mut repeats,
             terms,
@@ -528,15 +791,20 @@ fn measure<'n>(
                 states: 2,
                 edges: Vec::new(),
                 heads: Vec::new(),
+                call_ancestors: Vec::new(),
+                flattened_rules: BTreeSet::new(),
             },
             shared: HashMap::new(),
             limit: limit.edges.saturating_sub(total.edges) as usize,
         };
-        builder.build(body, 0, 1);
+        builder.build(body, 0, 1, false);
         let edges = &builder.skeleton.edges;
         total = total.plus(Size {
             edges: edges.len() as u64,
-            calls: edges.iter().filter(|(_, _, raw)| matches!(raw, Raw::Call(..))).count() as u64,
+            calls: edges
+                .iter()
+                .filter(|(_, _, raw)| matches!(raw, Raw::Call(..)))
+                .count() as u64,
         });
         if total.edges > limit.edges || total.calls > limit.calls {
             return None;
@@ -552,14 +820,25 @@ fn choose_flattened(
     network: &Network,
     regular: &[Option<TermId>],
     classes: &[Class],
+    dispatch: &Dispatch,
     kept: &BTreeSet<RuleId>,
     terms: &mut Terms,
 ) -> BTreeSet<RuleId> {
     // Without flattening, every reference is one call: the baseline.
-    let baseline = earley_bodies(network, regular, classes, &BTreeSet::new())
+    let baseline = earley_bodies(network, regular, classes, &BTreeSet::new(), dispatch)
         .into_iter()
-        .fold(Size::default(), |total, body| {
-            total.plus(size(body, network, regular, classes, &BTreeSet::new(), &mut HashMap::new()))
+        .fold(Size::default(), |total, (scc, body)| {
+            total.plus(size(
+                body,
+                network,
+                regular,
+                classes,
+                &BTreeSet::new(),
+                dispatch,
+                scc,
+                false,
+                &mut HashMap::new(),
+            ))
         });
     let limit = Size {
         edges: Allowance::limit(network.symbols, FLATTEN_FACTOR) as u64,
@@ -571,10 +850,10 @@ fn choose_flattened(
         })
         .collect();
     loop {
-        if measure(network, regular, classes, &flattened, terms, limit).is_some() {
+        if measure(network, regular, classes, &flattened, dispatch, terms, limit).is_some() {
             return flattened;
         }
-        match costliest(network, regular, classes, &flattened) {
+        match costliest(network, regular, classes, &flattened, dispatch) {
             Some(rule) => {
                 flattened.remove(&rule);
             }
@@ -590,6 +869,9 @@ impl Plan {
     pub(crate) fn from_rules_for_test(rules: Vec<Earley>) -> Self {
         Self {
             rules,
+            rule_indices: HashMap::new(),
+            stepped: HashMap::new(),
+            repeat_bodies: HashMap::new(),
             twins: HashMap::new(),
             unflattened: 0,
             hubs: 0,
@@ -597,11 +879,29 @@ impl Plan {
         }
     }
 
+    pub(crate) fn rule_index(&self, rule: RuleId) -> Option<usize> {
+        self.rule_indices.get(&rule).copied()
+    }
+
     /// Flatten what the allowance permits; while some boundary would start
     /// more than `FANOUT` lexemes, keep the costliest copied rule as a call.
+    #[cfg(test)]
     pub(crate) fn build(
         network: &Network,
         classes: &[Class],
+        terms: &mut Terms,
+        allowance: &mut Allowance,
+        regexes: &mut Regexes,
+    ) -> Self {
+        Self::build_with_kept(network, classes, &BTreeSet::new(), terms, allowance, regexes)
+    }
+
+    /// Like [`Plan::build`], starting with `initial_kept` structural rules
+    /// held as explicit Earley calls.
+    pub(crate) fn build_with_kept(
+        network: &Network,
+        classes: &[Class],
+        initial_kept: &BTreeSet<RuleId>,
         terms: &mut Terms,
         allowance: &mut Allowance,
         regexes: &mut Regexes,
@@ -613,12 +913,13 @@ impl Plan {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        let dispatch = Dispatch::new(network, &regular, classes);
         let structural = (0..network.bodies.len())
             .filter(|&rule| classes[rule] == Class::Structural && rule != network.root)
             .count();
-        let mut kept = BTreeSet::new();
+        let mut kept = initial_kept.clone();
         loop {
-            let flattened = choose_flattened(network, &regular, classes, &kept, terms);
+            let flattened = choose_flattened(network, &regular, classes, &dispatch, &kept, terms);
             // Check fanout before spending regex fuel on loop peeling; peeling
             // only adds paths, so any flattening that already exceeds `FANOUT`
             // unpeeled will be discarded.
@@ -628,12 +929,13 @@ impl Plan {
                 &regular,
                 classes,
                 &flattened,
+                &dispatch,
                 terms,
                 &mut unpeeled_allowance,
                 None,
             );
             if plan.fanout() > FANOUT {
-                if let Some(rule) = costliest(network, &regular, classes, &flattened) {
+                if let Some(rule) = costliest(network, &regular, classes, &flattened, &dispatch) {
                     kept.insert(rule);
                     continue;
                 }
@@ -645,6 +947,7 @@ impl Plan {
                     &regular,
                     classes,
                     &flattened,
+                    &dispatch,
                     terms,
                     &mut attempt,
                     Some(regexes),
@@ -655,7 +958,7 @@ impl Plan {
             };
             plan.unflattened = structural - flattened.len();
             let next = if plan.fanout() > FANOUT {
-                costliest(network, &regular, classes, &flattened)
+                costliest(network, &regular, classes, &flattened, &dispatch)
             } else {
                 None
             };
@@ -688,17 +991,22 @@ impl Plan {
             .unwrap_or(0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         network: &Network,
         regular: &[Option<TermId>],
         classes: &[Class],
         flattened: &BTreeSet<RuleId>,
+        dispatch: &Dispatch,
         terms: &mut Terms,
         allowance: &mut Allowance,
         mut regexes: Option<&mut Regexes>,
     ) -> (Self, bool) {
         let mut plan = Self {
             rules: Vec::new(),
+            rule_indices: HashMap::new(),
+            stepped: HashMap::new(),
+            repeat_bodies: HashMap::new(),
             twins: HashMap::new(),
             unflattened: 0,
             hubs: 0,
@@ -706,23 +1014,27 @@ impl Plan {
         };
         let mut has_heads = false;
         let mut index: HashMap<PlanKey, usize> = HashMap::new();
-        let mut repeats: BTreeMap<RepeatId, &Node> = BTreeMap::new();
+        let mut repeats: BTreeMap<RepeatId, (usize, &Node)> = BTreeMap::new();
         let mut pending = VecDeque::from([PlanKey::Rule(network.root)]);
         index.insert(PlanKey::Rule(network.root), 0);
+        plan.rule_indices.insert(network.root, 0);
         plan.rules.push(Earley {
             boundaries: 0,
             edges: Vec::new(),
+            key: Some(PlanKey::Rule(network.root)),
+            call_ancestors: Vec::new(),
+            flattened_rules: BTreeSet::new(),
         });
         while let Some(key) = pending.pop_front() {
-            let body: &Node = match key {
-                PlanKey::Rule(rule) => &network.bodies[rule],
+            let (current_scc, body): (usize, &Node) = match key {
+                PlanKey::Rule(rule) => (dispatch.scc_of[rule], &network.bodies[rule]),
                 PlanKey::Repeat(id) => repeats[&id],
             };
             // A loop head that splits text from what its part leads with is
             // peeled and the rule planned again, while the allowance pays for
             // the copy.
             let mut peeled = BTreeSet::new();
-            let (boundaries, edges, hubs) = loop {
+            let (boundaries, edges, call_ancestors, flattened_rules, hubs) = loop {
                 let mut discovered = BTreeMap::new();
                 let skeleton = {
                     let mut builder = Builder {
@@ -730,6 +1042,9 @@ impl Plan {
                         regular,
                         classes,
                         flattened,
+                        dispatch,
+                        current_scc,
+                        structural_stack: Vec::new(),
                         peeled: &peeled,
                         repeats: &mut discovered,
                         terms,
@@ -737,11 +1052,13 @@ impl Plan {
                             states: 2,
                             edges: Vec::new(),
                             heads: Vec::new(),
+                            call_ancestors: Vec::new(),
+                            flattened_rules: BTreeSet::new(),
                         },
                         shared: HashMap::new(),
                         limit: usize::MAX,
                     };
-                    builder.build(body, 0, 1);
+                    builder.build(body, 0, 1, false);
                     builder.skeleton
                 };
                 let size = skeleton.edges.len();
@@ -751,15 +1068,21 @@ impl Plan {
                     }
                     let rule = plan.rules.len();
                     index.insert(key, rule);
+                    if let PlanKey::Rule(rule_id) = key {
+                        plan.rule_indices.insert(rule_id, rule);
+                    }
                     plan.rules.push(Earley {
                         boundaries: 0,
                         edges: Vec::new(),
+                        key: Some(key),
+                        call_ancestors: Vec::new(),
+                        flattened_rules: BTreeSet::new(),
                     });
                     pending.push_back(key);
                     rule
                 };
                 let mut attempt = allowance.clone();
-                let (boundaries, edges, heads, hubs) =
+                let (boundaries, edges, heads, call_ancestors, flattened_rules, hubs) =
                     regions(skeleton, terms, &mut attempt, resolve);
                 has_heads |= !heads.is_empty();
                 let delimiting = match regexes.as_deref_mut() {
@@ -773,13 +1096,15 @@ impl Plan {
                     *allowance = attempt;
                     repeats.extend(discovered);
                     plan.peeled += peeled.len();
-                    break (boundaries, edges, hubs);
+                    break (boundaries, edges, call_ancestors, flattened_rules, hubs);
                 }
                 peeled.extend(delimiting);
             };
             let rule = index[&key];
             plan.rules[rule].boundaries = boundaries;
             plan.rules[rule].edges = edges;
+            plan.rules[rule].call_ancestors = call_ancestors;
+            plan.rules[rule].flattened_rules = flattened_rules;
             plan.hubs += hubs;
         }
         (plan, has_heads)
@@ -808,6 +1133,195 @@ impl Plan {
         })
     }
 
+    fn push_eps_edge(&mut self, rule: usize, from: u32, to: u32) {
+        if from == to {
+            return;
+        }
+        let edge = Edge {
+            from,
+            to,
+            kind: EdgeKind::Eps,
+        };
+        if !self.rules[rule].edges.contains(&edge) {
+            self.rules[rule].edges.push(edge);
+        }
+    }
+
+    fn push_region_edge(
+        &mut self,
+        rule: usize,
+        from: u32,
+        to: u32,
+        region: TermId,
+        terms: &mut Terms,
+    ) {
+        debug_assert_ne!(region, EMPTY);
+        self.rules[rule].edges.push(Edge {
+            from,
+            to,
+            kind: EdgeKind::Lexeme {
+                lexeme: terms.non_empty(region),
+                region,
+            },
+        });
+        if terms.nullable(region) {
+            self.push_eps_edge(rule, from, to);
+        }
+    }
+
+    fn push_chain(
+        &mut self,
+        rule: usize,
+        from: u32,
+        to: u32,
+        parts: &[TermId],
+        terms: &mut Terms,
+    ) {
+        debug_assert!(parts.len() >= 2);
+        let mut current = from;
+        for (index, &part) in parts.iter().enumerate() {
+            let next = if index + 1 == parts.len() {
+                to
+            } else {
+                let boundary = self.rules[rule].boundaries;
+                self.rules[rule].boundaries += 1;
+                boundary
+            };
+            self.push_region_edge(rule, current, next, part, terms);
+            current = next;
+        }
+    }
+
+    fn repeat_body(&mut self, region: TermId, terms: &mut Terms) -> usize {
+        if let Some(&index) = self.repeat_bodies.get(&region) {
+            return index;
+        }
+        let index = self.rules.len();
+        self.repeat_bodies.insert(region, index);
+        self.rules.push(Earley {
+            boundaries: 2,
+            edges: Vec::new(),
+            key: None,
+            call_ancestors: Vec::new(),
+            flattened_rules: BTreeSet::new(),
+        });
+        self.push_region_edge(index, 0, 1, region, terms);
+        index
+    }
+
+    /// Split a conflicting lexeme one AST level into a memoized Earley rule
+    /// instead of collapsing the entire term tree into single-character rules
+    /// or duplicating shared `Terms` DAGs inline. Preserves the exact language
+    /// and existing edge indices. Returns `true` when this step degrades a
+    /// literal or single-character repetition to character level.
+    pub(crate) fn step_down(&mut self, lexeme: LexemeEdge, terms: &mut Terms) -> bool {
+        let rule = lexeme.rule;
+        let edge_idx = lexeme.edge;
+        let region = lexeme.region;
+        if let Term::Repeat(part, min, max) = *terms.get(region) {
+            if (min, max) != (0, Some(1)) {
+                let sub = self.repeat_body(part, terms);
+                self.rules[rule].edges[edge_idx].kind = EdgeKind::Call {
+                    rule: sub,
+                    min,
+                    max,
+                };
+                return match terms.get(part) {
+                    Term::Chars(_) => true,
+                    Term::Literal(text) => text.chars().nth(1).is_none(),
+                    Term::Alt(parts) => parts.iter().all(|&p| terms.single_character(p)),
+                    _ => false,
+                };
+            }
+        }
+        let is_char = matches!(terms.get(region), Term::Literal(_));
+        if let Some(&sub) = self.stepped.get(&region) {
+            self.rules[rule].edges[edge_idx].kind = EdgeKind::Call {
+                rule: sub,
+                min: 1,
+                max: Some(1),
+            };
+            return is_char;
+        }
+        let sub = self.rules.len();
+        self.stepped.insert(region, sub);
+        self.rules.push(Earley {
+            boundaries: 2,
+            edges: Vec::new(),
+            key: None,
+            call_ancestors: Vec::new(),
+            flattened_rules: BTreeSet::new(),
+        });
+        match terms.get(region).clone() {
+            Term::Seq(parts) => {
+                debug_assert!(parts.len() >= 2);
+                // Prefer cuts that neither split an unbounded loop from its
+                // closing delimiter nor break an opening delimiter off a framed
+                // loop (e.g. `"` + `[^"]*` + `"`); if none exist, fall back to
+                // preserving closing delimiters, and finally to direct children.
+                let group = |terms: &mut Terms, allow: fn(&Terms, TermId, TermId) -> bool| {
+                    let mut chunks = Vec::new();
+                    let mut start = 0;
+                    for cut in 1..parts.len() {
+                        if allow(terms, parts[cut - 1], parts[cut]) {
+                            chunks.push(terms.seq(parts[start..cut].iter().copied()));
+                            start = cut;
+                        }
+                    }
+                    if !chunks.is_empty() {
+                        chunks.push(terms.seq(parts[start..].iter().copied()));
+                    }
+                    chunks
+                };
+                let mut chunks = group(terms, |t, left, right| {
+                    !t.ends_unbounded(left) && !t.starts_unbounded(right)
+                });
+                if chunks.is_empty() {
+                    if let Some(cut) = (1..parts.len())
+                        .rev()
+                        .find(|&cut| !terms.ends_unbounded(parts[cut - 1]))
+                    {
+                        chunks = vec![
+                            terms.seq(parts[..cut].iter().copied()),
+                            terms.seq(parts[cut..].iter().copied()),
+                        ];
+                    }
+                }
+                if chunks.is_empty() {
+                    chunks = parts;
+                }
+                self.push_chain(sub, 0, 1, &chunks, terms);
+            }
+            Term::Alt(parts) => {
+                debug_assert!(parts.len() >= 2);
+                for part in parts {
+                    self.push_region_edge(sub, 0, 1, part, terms);
+                }
+            }
+            Term::Repeat(part, 0, Some(1)) => {
+                self.push_region_edge(sub, 0, 1, part, terms);
+                self.push_eps_edge(sub, 0, 1);
+            }
+            Term::Literal(text) => {
+                let chars: Vec<TermId> = text
+                    .chars()
+                    .map(|character| terms.literal(&character.to_string()))
+                    .collect();
+                debug_assert!(chars.len() >= 2);
+                self.push_chain(sub, 0, 1, &chars, terms);
+            }
+            Term::Repeat(_, _, _) => unreachable!("non-optional repeats handled above"),
+            Term::Chars(_) => unreachable!("single-character lexemes never conflict"),
+            Term::NonEmpty(_) => unreachable!("regions never contain non-empty restrictions"),
+        }
+        self.rules[rule].edges[edge_idx].kind = EdgeKind::Call {
+            rule: sub,
+            min: 1,
+            max: Some(1),
+        };
+        is_char
+    }
+
     /// Render the lexeme identified by `lexeme` at character level.
     pub(crate) fn characters(&mut self, lexeme: LexemeEdge, terms: &mut Terms) {
         let twin = self.twin(lexeme.region, terms);
@@ -828,6 +1342,9 @@ impl Plan {
         self.rules.push(Earley {
             boundaries: 2,
             edges: Vec::new(),
+            key: None,
+            call_ancestors: Vec::new(),
+            flattened_rules: BTreeSet::new(),
         });
         let mut boundaries = 2;
         let mut edges = Vec::new();
@@ -929,22 +1446,33 @@ impl Boundaries {
     }
 }
 
+type RegionsResult = (
+    u32,
+    Vec<Edge>,
+    BTreeMap<u32, Head>,
+    Vec<Vec<RuleId>>,
+    BTreeSet<RuleId>,
+    usize,
+);
+
 /// Collapse a skeleton to its boundaries: calls keep their endpoints; every
 /// regular path between two boundaries becomes one lexeme. Returns the
-/// boundary count, the edges, the loop heads by boundary, and how many
-/// states the allowance kept.
+/// boundary count, the edges, the loop heads by boundary, call ancestors,
+/// flattened structural rules, and how many states the allowance kept.
 fn regions(
     skeleton: Skeleton,
     terms: &mut Terms,
     allowance: &mut Allowance,
     mut resolve: impl FnMut(PlanKey) -> usize,
-) -> (u32, Vec<Edge>, BTreeMap<u32, Head>, usize) {
+) -> RegionsResult {
     let mut boundaries = Boundaries::new(skeleton.states);
     let heads = skeleton
         .heads
         .into_iter()
         .map(|(state, head)| (boundaries.mark(state), head))
         .collect();
+    let flattened_rules = skeleton.flattened_rules;
+    let raw_ancestors = skeleton.call_ancestors;
     let mut edges = Vec::new();
     let mut regular = Vec::new();
     for (from, to, raw) in skeleton.edges {
@@ -968,6 +1496,13 @@ fn regions(
     for &hub in &eliminated.kept {
         boundaries.mark(hub);
     }
+    let mut call_ancestors = vec![Vec::new(); boundaries.count as usize];
+    for (state, ancestors) in raw_ancestors {
+        let boundary = boundaries.get(state) as usize;
+        if call_ancestors[boundary].is_empty() {
+            call_ancestors[boundary] = ancestors;
+        }
+    }
     let mut eps = BTreeSet::new();
     for (from, to, region) in eliminated.edges {
         let (from, to) = (boundaries.get(from), boundaries.get(to));
@@ -990,7 +1525,14 @@ fn regions(
         to,
         kind: EdgeKind::Eps,
     }));
-    (boundaries.count, edges, heads, eliminated.kept.len())
+    (
+        boundaries.count,
+        edges,
+        heads,
+        call_ancestors,
+        flattened_rules,
+        eliminated.kept.len(),
+    )
 }
 
 /// Repetitions whose loop head ends a lexeme that a lexeme starting with it

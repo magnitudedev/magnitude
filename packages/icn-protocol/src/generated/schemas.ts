@@ -814,6 +814,10 @@ export const ContextCandidatesRequest = S.Union(
   S.extend(
     S.TaggedStruct("Model", {
       modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+      vision: S.optionalWith(
+        S.suspend((): S.Schema<VisionChoice, VisionChoiceEncoded> => VisionChoice),
+        { exact: true, as: "Option" },
+      ),
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
@@ -1032,6 +1036,10 @@ export const DrafterCandidatesRequest = S.Union(
     S.TaggedStruct("Model", {
       modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
       other: S.optionalWith(S.String, { exact: true, as: "Option" }),
+      vision: S.optionalWith(
+        S.suspend((): S.Schema<VisionChoice, VisionChoiceEncoded> => VisionChoice),
+        { exact: true, as: "Option" },
+      ),
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
@@ -2120,6 +2128,10 @@ export const LocalModel = S.Struct({
     S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
     { exact: true, as: "Option" },
   ),
+  visionChoice: S.optionalWith(
+    S.suspend((): S.Schema<VisionChoice, VisionChoiceEncoded> => VisionChoice),
+    { exact: true, as: "Option" },
+  ),
 })
 export type LocalModel = S.Schema.Type<typeof LocalModel>
 export type LocalModelEncoded = S.Schema.Encoded<typeof LocalModel>
@@ -2174,6 +2186,10 @@ export const LocalModelsConfiguration = S.Struct({
   roots: S.Array(S.suspend((): S.Schema<ModelRoot, ModelRootEncoded> => ModelRoot)),
   sampling: S.optionalWith(
     S.Array(S.suspend((): S.Schema<SamplingAttachment, SamplingAttachmentEncoded> => SamplingAttachment)),
+    { exact: true, as: "Option" },
+  ),
+  vision: S.optionalWith(
+    S.Array(S.suspend((): S.Schema<VisionAttachment, VisionAttachmentEncoded> => VisionAttachment)),
     { exact: true, as: "Option" },
   ),
 })
@@ -2387,6 +2403,7 @@ export const ModelAssessment = S.Union(
       assessmentId: S.suspend((): S.Schema<ModelAssessmentId, ModelAssessmentIdEncoded> => ModelAssessmentId),
       deficitBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
       drafter: S.suspend((): S.Schema<DrafterVerdict, DrafterVerdictEncoded> => DrafterVerdict),
+      fitsWithoutVision: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
       limitingResource: S.String,
       memory: S.Array(S.suspend((): S.Schema<MemoryAssessment, MemoryAssessmentEncoded> => MemoryAssessment)),
       profile: S.suspend((): S.Schema<ServingProfile, ServingProfileEncoded> => ServingProfile),
@@ -3981,6 +3998,10 @@ export const ServableModelBundle = S.Union(
   S.extend(
     S.TaggedStruct("Standalone", {
       package: S.suspend((): S.Schema<ModelPackage, ModelPackageEncoded> => ModelPackage),
+      vision: S.optionalWith(
+        S.suspend((): S.Schema<VisionChoice, VisionChoiceEncoded> => VisionChoice),
+        { exact: true, as: "Option" },
+      ),
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
@@ -3991,6 +4012,10 @@ export const ServableModelBundle = S.Union(
       ),
       method: S.suspend((): S.Schema<SpeculativeMethod, SpeculativeMethodEncoded> => SpeculativeMethod),
       target: S.suspend((): S.Schema<ModelPackage, ModelPackageEncoded> => ModelPackage),
+      vision: S.optionalWith(
+        S.suspend((): S.Schema<VisionChoice, VisionChoiceEncoded> => VisionChoice),
+        { exact: true, as: "Option" },
+      ),
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
@@ -4321,6 +4346,20 @@ export type UsageResponseEncoded = S.Schema.Encoded<typeof UsageResponse>
 export const Value = JsonValue
 export type Value = S.Schema.Type<typeof Value>
 export type ValueEncoded = S.Schema.Encoded<typeof Value>
+
+export const VisionAttachment = S.Struct({
+  modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+  vision: S.suspend((): S.Schema<VisionChoice, VisionChoiceEncoded> => VisionChoice),
+})
+export type VisionAttachment = S.Schema.Type<typeof VisionAttachment>
+export type VisionAttachmentEncoded = S.Schema.Encoded<typeof VisionAttachment>
+
+export const VisionChoice = S.Union(
+  S.extend(S.TaggedStruct("Auto", {}), S.Record({ key: S.String, value: JsonValue })),
+  S.extend(S.TaggedStruct("Disabled", {}), S.Record({ key: S.String, value: JsonValue })),
+)
+export type VisionChoice = S.Schema.Type<typeof VisionChoice>
+export type VisionChoiceEncoded = S.Schema.Encoded<typeof VisionChoice>
 
 export const WeightTypeCount = S.Struct({
   ggmlType: S.String,

@@ -30,13 +30,14 @@ impl VulkanOpened {
         info: &Executor,
         memory: Arc<DeviceStores>,
         probed: &seismic_vulkan::Probed,
+        unified_heap_cap: Option<u64>,
     ) -> Result<Self, OpenError> {
         let stores = seismic_vulkan::MemoryStores {
             // The store of every kind the device's placements allocate in.
             kinds: memory.kind_stores(),
             host: memory.host_store(),
         };
-        let service = seismic_vulkan::Device::open(uuid, stores, probed).map_err(|error| match error {
+        let service = seismic_vulkan::Device::open_with_heap_cap(uuid, stores, probed, unified_heap_cap).map_err(|error| match error {
             seismic_vulkan::OpenError::Missing => OpenError::IdentityChanged(info.selector()),
             busy @ seismic_vulkan::OpenError::Busy(_) => OpenError::Backend(TargetError::DeviceBusy(busy.to_string())),
             lost @ seismic_vulkan::OpenError::DeviceLost(_) => {

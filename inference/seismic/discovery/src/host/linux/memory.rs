@@ -102,27 +102,55 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
         (zone_floor, host_reclaim_band, cma_free, cma_total.saturating_sub(cma_free))
     };
     let free = raw_free.saturating_sub(cma_free);
+    let zfs = if virtualized_meminfo {
+        None
+    } else {
+        ZfsArc::read(sys)
+    };
+    let zfs_unallocated_min = zfs.as_ref().map_or(0, |arc| {
+        arc.c_min.min(total).saturating_sub(arc.size.min(total))
+    });
     let misc_reclaimable = if virtualized_meminfo {
         0
     } else {
         bounded_kernel_misc_reclaimable(total, raw_free, meminfo.as_deref())
     };
+    let zfs_reclaimable = zfs.as_ref().map_or(0, |arc| {
+        bounded_zfs_arc_reclaimable(
+            total,
+            raw_free,
+            meminfo.as_deref(),
+            misc_reclaimable,
+            arc,
+        )
+    });
     // Reclaimable cache occupies non-free pages within `total`: capping at
     // `total - raw_free` guarantees `supply.total() <= total` by construction
     // even under per-CPU vmstat counter skew or inconsistent virtualized procfs.
     let clean_cache = file_clean
         .saturating_sub(cma_used)
         .saturating_add(misc_reclaimable)
+        .saturating_add(zfs_reclaimable)
         .min(total.saturating_sub(raw_free));
     // Protect hot mapped executables (`sshd`, `systemd`, `libcuda.so`), kernel
     // slab/PTEs, and uncharged serving/driver RSS uniformly across bare-metal
     // hosts and hard cgroups (`min(total / 12, 2 GiB)` when swap-enabled,
     // `min(total / 12, 4 GiB)` when swapless), since `clean_cache` credits 100%
-    // of `Active(file)` (#822). `applied_floor` flows into `apply_host_user_limit`
-    // and `HostSample::applied_floor`, so explicit `--ram-reserve` never
-    // double-counts it.
-    let floor = zone_floor.max(limits::oom_floor(total, swap_disabled));
-    let free_beyond_target = beyond(free, floor);
+    // of `Active(file)` (#822). When OpenZFS throttles its shrinker
+    // (`zfs_arc_shrinker_limit > 0`, default `10000` on OpenZFS 2.1/2.2), add
+    // a constant shrinker-lag cushion (`min(total / 32, 4 GiB)`) so bulk loads
+    // keep headroom while `arc_reap_zthr` drains ARC. `applied_floor` stays
+    // independent of live `arcstats.size`, while any unallocated portion of
+    // ZFS's mandatory `c_min` floor (`zfs_unallocated_min`) is withheld from
+    // `free_beyond_target` so cold-ARC -> warm-ARC transitions conserve supply
+    // and never shift `applied_floor` or over-budget into `c_min`.
+    let zfs_shrinker_floor = zfs
+        .as_ref()
+        .map_or(0, |arc| zfs_shrinker_cushion(total, arc.shrinker_limit));
+    let floor = zone_floor
+        .max(limits::oom_floor(total, swap_disabled))
+        .saturating_add(zfs_shrinker_floor);
+    let free_beyond_target = beyond(free, floor.saturating_add(zfs_unallocated_min));
     let immediate = u64::try_from(free_beyond_target.max(0))
         .unwrap_or(0)
         .saturating_add(clean_cache);
@@ -659,8 +687,9 @@ pub(super) fn clean_cache([active, inactive, dirty, writeback]: [Option<u64>; 4]
 /// Whether `/proc/meminfo` is mounted from a non-`proc` filesystem (such as
 /// `fuse.lxcfs` in LXC/Proxmox containers), where `MemTotal`/`MemFree`/LRU/slab
 /// counters are container-scoped while host-global fields (`KReclaimable`,
-/// `CmaFree`, `/proc/zoneinfo`) pass through from the physical host.
-fn is_meminfo_virtualized(mountinfo: Option<&str>) -> bool {
+/// `CmaFree`, `/proc/zoneinfo`, `/proc/spl/kstat/zfs/arcstats`) pass through
+/// from the physical host.
+pub(super) fn is_meminfo_virtualized(mountinfo: Option<&str>) -> bool {
     let Some(mountinfo) = mountinfo else {
         return false;
     };
@@ -685,7 +714,9 @@ fn is_meminfo_virtualized(mountinfo: Option<&str>) -> bool {
 ///
 /// 1. `NR_KERNEL_MISC_RECLAIMABLE` (`KReclaimable − SReclaimable`, Linux 4.20+):
 ///    shrinker-backed driver and filesystem page pools (NVIDIA
-///    `EnableSystemMemoryPools`, older DRM/TTM pools, ZFS ARC). Bounded by
+///    `EnableSystemMemoryPools`, older DRM/TTM pools). OpenZFS on Linux does
+///    not report scatter-ABD ARC pages here (nor in `MemAvailable`); ZFS ARC
+///    is accounted separately from `/proc/spl/kstat/zfs/arcstats`. Bounded by
 ///    `total − (raw_free + LRU + slab)`.
 /// 2. `NR_GPU_RECLAIM` (`GPUReclaim:`, Linux 7.x+): TTM shrinkable GPU page
 ///    pool holding freed GTT pages for fast reuse (disjoint from `MemFree`,
@@ -722,6 +753,124 @@ pub(super) fn bounded_kernel_misc_reclaimable(
         ),
     );
     kernel_misc.saturating_add(gpu_reclaim)
+}
+
+/// Live OpenZFS ARC state read from `/proc/spl/kstat/zfs/arcstats` and
+/// `/sys/module/zfs/parameters/zfs_arc_shrinker_limit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ZfsArc {
+    /// Total current ARC size in bytes (`arcstats.size`).
+    pub(super) size: u64,
+    /// Hard minimum floor in bytes (`arcstats.c_min`) ZFS refuses to shrink below.
+    pub(super) c_min: u64,
+    /// Configured maximum ARC ceiling in bytes (`arcstats.c_max`).
+    pub(super) c_max: u64,
+    /// Per-call shrinker eviction cap (`zfs_arc_shrinker_limit`: `0` = unlimited,
+    /// default `10000` on OpenZFS 2.1/2.2).
+    pub(super) shrinker_limit: Option<u64>,
+}
+
+impl ZfsArc {
+    /// Read ZFS ARC counters when OpenZFS is loaded on this host; `None` on
+    /// non-ZFS hosts or when `arcstats` lacks `size`/`c_min`.
+    pub(super) fn read(sys: &impl Sys) -> Option<Self> {
+        let text = sys.text(Path::new("/proc/spl/kstat/zfs/arcstats"))?;
+        let (size, c_min, c_max) = parse_arcstats(&text)?;
+        let shrinker_limit = sys
+            .text(Path::new("/sys/module/zfs/parameters/zfs_arc_shrinker_limit"))
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        Some(Self {
+            size,
+            c_min,
+            c_max,
+            shrinker_limit,
+        })
+    }
+}
+
+/// Parse `size`, `c_min`, and `c_max` (in bytes) from `/proc/spl/kstat/zfs/arcstats`.
+fn parse_arcstats(text: &str) -> Option<(u64, u64, u64)> {
+    let (mut size, mut c_min, mut c_max) = (None, None, None);
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else { continue };
+        let Some(_kind) = fields.next() else { continue };
+        let Some(raw) = fields.next() else { continue };
+        match name {
+            "size" => size = raw.parse::<u64>().ok(),
+            "c_min" => c_min = raw.parse::<u64>().ok(),
+            "c_max" => c_max = raw.parse::<u64>().ok(),
+            _ => {}
+        }
+        if size.is_some() && c_min.is_some() && c_max.is_some() {
+            break;
+        }
+    }
+    let size = size?;
+    let c_min = c_min?;
+    let c_max = c_max.unwrap_or_else(|| size.max(c_min));
+    Some((size, c_min, c_max))
+}
+
+/// Parse the leading `major.minor` pair from `/sys/module/zfs/version`
+/// (e.g. `"2.1.11-1+deb12u1"` -> `Some((2, 1))`, `"2.3.0-1"` -> `Some((2, 3))`).
+pub(super) fn parse_zfs_version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor_part = parts.next()?;
+    let digits_len = minor_part
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
+        return None;
+    }
+    let minor = minor_part[..digits_len].parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Extra OOM-safety floor when OpenZFS throttles kernel shrinker eviction
+/// (`zfs_arc_shrinker_limit > 0`, default `10000` in OpenZFS 2.1/2.2):
+/// `min(total / 32, 4 GiB)` (zero on tiny synthetic limits `< 64 MiB` or
+/// when `zfs_arc_shrinker_limit == 0`).
+pub(super) fn zfs_shrinker_cushion(total: u64, shrinker_limit: Option<u64>) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if total < 64 * MIB || !shrinker_limit.is_some_and(|limit| limit > 0) {
+        return 0;
+    }
+    (total / 32).min(4 * GIB)
+}
+
+/// Reclaimable ZFS ARC bytes (`size - c_min`) bounded against `/proc/meminfo`
+/// buckets that cannot overlap OpenZFS ARC (`MemFree`, file/anon LRU,
+/// `Unevictable`, `SUnreclaim`, `kernel_misc + gpu_reclaim`, `GPUActive`).
+/// `SReclaimable` is intentionally excluded because OpenZFS's slab-backed ARC
+/// caches live in `SReclaimable` (and neither `file_clean` nor `kernel_misc`
+/// credits `SReclaimable`), while scatter-ABD ARC pages are unaccounted in
+/// `/proc/meminfo`.
+fn bounded_zfs_arc_reclaimable(
+    total: u64,
+    raw_free: u64,
+    meminfo: Option<&str>,
+    misc_reclaimable: u64,
+    arc: &ZfsArc,
+) -> u64 {
+    let raw_reclaimable = arc.size.min(total).saturating_sub(arc.c_min.min(total));
+    if raw_reclaimable == 0 {
+        return 0;
+    }
+    let field = |name: &str| meminfo_field(meminfo, name).unwrap_or(0);
+    let non_arc_accounted = raw_free
+        .saturating_add(field("Active(file):"))
+        .saturating_add(field("Inactive(file):"))
+        .saturating_add(field("Active(anon):"))
+        .saturating_add(field("Inactive(anon):"))
+        .saturating_add(field("Unevictable:"))
+        .saturating_add(field("SUnreclaim:"))
+        .saturating_add(misc_reclaimable)
+        .saturating_add(field("GPUActive:"));
+    raw_reclaimable.min(total.saturating_sub(non_arc_accounted))
 }
 
 /// The field `name` of a `/proc/meminfo` text, none where the text or the

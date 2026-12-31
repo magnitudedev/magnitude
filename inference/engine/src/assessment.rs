@@ -36,7 +36,7 @@ use magnitude_chat::{
 };
 use magnitude_executor::{
     assessment::{
-        assess_execution_fit_with_priced_bank, estimate_execution, lookahead, performance_depths,
+        assess_execution_fit_with_priced_bank, estimate_execution_with_lookup, lookahead, performance_depths,
         pool, streamed_layers, stage_timer, AssessmentError, PricedBankContext,
         SizingScope, StructuralCharge, AssessmentRequest,
         ExecutionAssessment, ExecutionFit, ExecutionShortfall,
@@ -864,7 +864,11 @@ pub struct ContextRungAssessment {
 /// 2. Otherwise prefer the largest elastic `Streamed` bank rung at or above
 ///    [`RESIDENT_AUTO_CONTEXT_FLOOR`] that runs at full `RunStage::Resident`
 ///    speed at short contexts (`fit.runs_resident_at_short_context()`);
-/// 3. Otherwise fall back to the largest fitting rung at or above
+/// 3. Otherwise prefer the largest partial-offload `Streamed` rung at or above
+///    [`RESIDENT_AUTO_CONTEXT_FLOOR`] whose context state leaves >= 80% of
+///    device capacity for weights and expert-bank residency
+///    (`fit.preserves_streamed_bank_residency()`);
+/// 4. Otherwise fall back to the largest fitting rung at or above
 ///    `native_limit.min(SERVED_CONTEXT_FLOOR)`.
 pub fn select_auto_context_rung(
     native_limit: u32,
@@ -889,6 +893,15 @@ pub fn select_auto_context_rung(
                     && matches!(
                         &r.execution,
                         ModelExecution::Fits { fit, .. } if fit.runs_resident_at_short_context()
+                    )
+            })
+        })
+        .or_else(|| {
+            rungs.iter().find(|r| {
+                r.tokens >= RESIDENT_AUTO_CONTEXT_FLOOR
+                    && matches!(
+                        &r.execution,
+                        ModelExecution::Fits { fit, .. } if fit.preserves_streamed_bank_residency()
                     )
             })
         })
@@ -1102,6 +1115,7 @@ fn finish_tiers(
         tiers,
         |fit: &ExecutionFit| fit.streamed_bank().is_none(),
         |fit: &ExecutionFit| fit.runs_resident_at_short_context(),
+        |fit: &ExecutionFit| fit.preserves_streamed_bank_residency(),
         |index| {
             let tier = tiers[index];
             let fit = assess_execution_fit_with_priced_bank(
@@ -1259,6 +1273,7 @@ fn finish_tiers(
                     execution,
                     bank,
                     &request,
+                    fit.placement.lookup_disk_bytes,
                     |depth| {
                         let Some(held) = fit.performance_held_slots_at_depth(
                             execution,
@@ -1281,7 +1296,12 @@ fn finish_tiers(
                 }
             }
             None => ModelResidency::Resident {
-                performance: resident_performance(&setup.measurements, execution, &request)?,
+                performance: resident_performance(
+                    &setup.measurements,
+                    execution,
+                    &request,
+                    fit.placement.lookup_disk_bytes,
+                )?,
             },
         })
     };
@@ -1361,6 +1381,7 @@ fn price_pooled_streamed_mesh_performance(
     execution: &PreparedExecutionAssessment,
     pooled_bank: &ExpertBankPlan,
     request: &AssessmentRequest,
+    lookup_disk_bytes: u64,
     pooled_slots: u64,
     floor: u64,
     host_slots: u64,
@@ -1373,6 +1394,7 @@ fn price_pooled_streamed_mesh_performance(
         execution,
         pooled_bank,
         request,
+        lookup_disk_bytes,
         |_depth| Ok(Some([held_steady.clone(), held_floor.clone()])),
         priced_bank,
     )
@@ -2044,6 +2066,7 @@ fn upgrade_streamed_fit_to_mesh(
                 execution,
                 &pooled_bank,
                 request,
+                fit.placement.lookup_disk_bytes,
                 pooled_slots,
                 floor,
                 host_slots,
@@ -2318,7 +2341,7 @@ fn assess_mesh_pooled_fit(
             release: structure.release,
             sequences,
         };
-        let mut perf = resident_performance(measurements, execution, &request).ok()?;
+        let mut perf = resident_performance(measurements, execution, &request, 0).ok()?;
         if placement.break_even.multi_gpu_decode_seconds > 0.0
             && placement.break_even.single_gpu_decode_seconds > 0.0
         {
@@ -2483,6 +2506,7 @@ fn build_pooled_streamed_mesh_fit(
         execution,
         &pooled_bank,
         &request,
+        lookup_disk_bytes,
         pooled_slots,
         floor,
         host_slots,
@@ -2526,11 +2550,14 @@ fn build_pooled_streamed_mesh_fit(
 ///    [`RESIDENT_AUTO_CONTEXT_FLOOR`],
 /// 2. else the largest short-context-resident tier (`is_short_resident`) at or
 ///    above [`RESIDENT_AUTO_CONTEXT_FLOOR`],
-/// 3. else the largest fitting tier (streamed or below the resident floor).
+/// 3. else the largest tier at or above [`RESIDENT_AUTO_CONTEXT_FLOOR`] that
+///    preserves streamed bank residency (`preserves_bank_residency`),
+/// 4. else the largest fitting tier (streamed or below the resident floor).
 fn select_served_tier_ranked<F, S, E>(
     tiers: &[u32],
     is_wholly_resident: impl Fn(&F) -> bool,
     is_short_resident: impl Fn(&F) -> bool,
+    preserves_bank_residency: impl Fn(&F) -> bool,
     mut assess: impl FnMut(usize) -> Result<Result<F, S>, E>,
 ) -> Result<Result<(usize, F), (usize, S)>, E> {
     let served = served_tier(tiers.len(), |index| {
@@ -2572,7 +2599,20 @@ fn select_served_tier_ranked<F, S, E>(
             _ => Err(()),
         })
     })?;
-    Ok(Ok(match short_resident {
+    if let Ok(found) = short_resident {
+        return Ok(Ok(found));
+    }
+    if preserves_bank_residency(&fit) {
+        return Ok(Ok((pos, fit)));
+    }
+    let bank_preserved = served_tier(resident_cutoff - (pos + 1), |offset| {
+        let index = pos + 1 + offset;
+        Ok(match assess(index)? {
+            Ok(candidate) if preserves_bank_residency(&candidate) => Ok((index, candidate)),
+            _ => Err(()),
+        })
+    })?;
+    Ok(Ok(match bank_preserved {
         Ok(found) => found,
         Err(()) => (pos, fit),
     }))
@@ -2584,7 +2624,7 @@ fn select_served_tier<F, S, E>(
     is_resident: impl Fn(&F) -> bool,
     assess: impl FnMut(usize) -> Result<Result<F, S>, E>,
 ) -> Result<Result<(usize, F), (usize, S)>, E> {
-    select_served_tier_ranked(tiers, &is_resident, &is_resident, assess)
+    select_served_tier_ranked(tiers, &is_resident, &is_resident, &is_resident, assess)
 }
 
 /// The largest of `count` served tiers, largest first, at which `assess`
@@ -2618,19 +2658,33 @@ fn served_tier<F, S, E>(
     Ok(Ok(fit))
 }
 
-/// A resident fit's decode speed from the setup's measurements.
+/// A resident fit's decode speed from the setup's measurements, including
+/// uncached SSD lookup-table reads when `lookup_disk_bytes > 0` and the
+/// volume's `ReadLine` is stored.
 fn resident_performance(
     measurements: &Measurements,
     preparation: &PreparedExecutionAssessment,
     request: &AssessmentRequest,
+    lookup_disk_bytes: u64,
 ) -> Result<Performance, AssessmentError> {
     Ok(match measurements {
         Measurements::Pending(_) => Performance::Pending,
         Measurements::Unavailable { reason } => Performance::Unavailable {
             reason: reason.clone(),
         },
-        Measurements::Measured { costs, .. } => {
-            Performance::Estimated(estimate_execution(preparation, costs, request)?)
+        Measurements::Measured { costs, streamed, .. } => {
+            let read = if lookup_disk_bytes > 0 {
+                streamed.measured().map(|figures| figures.read)
+            } else {
+                None
+            };
+            Performance::Estimated(estimate_execution_with_lookup(
+                preparation,
+                costs,
+                request,
+                lookup_disk_bytes,
+                read,
+            )?)
         }
     })
 }
@@ -2640,12 +2694,14 @@ fn resident_performance(
 /// per-holding `StreamedPeriod`s, and the `held`-independent compute step time
 /// across all holdings, and evaluating independent depths concurrently on the
 /// assessment pool.
+#[allow(clippy::too_many_arguments)]
 fn streamed_estimates<const N: usize>(
     costs: &ExecutorCosts,
     figures: &StreamedFigures,
     preparation: &PreparedExecutionAssessment,
     bank: &ExpertBankPlan,
     request: &AssessmentRequest,
+    lookup_disk_bytes: u64,
     mut holdings_for_depth: impl FnMut(u32) -> Result<Option<[magnitude_cost_model::HeldSlots; N]>, AssessmentError>,
     priced_bank: Option<&PricedBankContext>,
 ) -> Result<[Performance; N], AssessmentError> {
@@ -2712,7 +2768,7 @@ fn streamed_estimates<const N: usize>(
                 if let Some(prev) = indices[..i].iter().position(|&idx| idx == indices[i]) {
                     tps[i] = tps[prev];
                 } else {
-                    tps[i] = magnitude_cost_model::SpeculativePrice::streamed(
+                    tps[i] = magnitude_cost_model::SpeculativePrice::streamed_with_target_io(
                         target,
                         draft,
                         &pricing,
@@ -2721,6 +2777,7 @@ fn streamed_estimates<const N: usize>(
                         &unique_holdings[indices[i]],
                         seq_u64,
                         depth,
+                        |rows| preparation.lookup_disk_step_seconds(lookup_disk_bytes, read, rows),
                     )?
                     .tokens_per_second;
                 }
@@ -2737,6 +2794,7 @@ fn streamed_estimates<const N: usize>(
             .iter()
             .map(|held| layers.prepare(None, held, seq_f64))
             .collect();
+        let lookup_io = preparation.lookup_disk_step_seconds(lookup_disk_bytes, read, seq_u64);
         pool::par_for_results(&depth_holdings, |&(depth, indices)| {
             let compute = target.each(|census| {
                 magnitude_cost_model::step_seconds(census, &pricing, seq_u64, depth)
@@ -2746,7 +2804,7 @@ fn streamed_estimates<const N: usize>(
                 if let Some(prev) = indices[..i].iter().position(|&idx| idx == indices[i]) {
                     tps[i] = tps[prev];
                 } else {
-                    tps[i] = 1. / periods[indices[i]].step_seconds(read, compute).total_seconds;
+                    tps[i] = 1. / (periods[indices[i]].step_seconds(read, compute).total_seconds + lookup_io);
                 }
             }
             Ok::<_, seismic::measure::pricing::PriceError>(std::array::from_fn::<_, N, _>(|i| {
@@ -2771,11 +2829,13 @@ fn streamed_estimates<const N: usize>(
 /// sharing `streamed_layers`, `costs.figures`, and the `held`-independent
 /// compute step time across both evaluations, and evaluating independent
 /// depths concurrently on the assessment pool.
+#[allow(clippy::too_many_arguments)]
 fn streamed_performance_pair(
     measurements: &Measurements,
     preparation: &PreparedExecutionAssessment,
     bank: &ExpertBankPlan,
     request: &AssessmentRequest,
+    lookup_disk_bytes: u64,
     holdings_for_depth: impl FnMut(u32) -> Result<Option<[magnitude_cost_model::HeldSlots; 2]>, AssessmentError>,
     priced_bank: Option<&PricedBankContext>,
 ) -> Result<(Performance, Performance), AssessmentError> {
@@ -2798,6 +2858,7 @@ fn streamed_performance_pair(
                     preparation,
                     bank,
                     request,
+                    lookup_disk_bytes,
                     holdings_for_depth,
                     priced_bank,
                 )?;
@@ -2825,7 +2886,7 @@ pub fn streamed_estimate(
     held: magnitude_cost_model::HeldSlots,
 ) -> Result<Performance, ModelAssessmentError> {
     let [performance] =
-        streamed_estimates(costs, figures, preparation, bank, request, |_| Ok(Some([held.clone()])), None)
+        streamed_estimates(costs, figures, preparation, bank, request, 0, |_| Ok(Some([held.clone()])), None)
             .map_err(ModelAssessmentError::Assessment)?;
     Ok(performance)
 }
@@ -4792,6 +4853,7 @@ mod tests {
             &tiers,
             |&(whole, _)| whole,
             |&(_, short)| short,
+            |&(_, short)| short,
             |idx| {
                 let t = tiers[idx];
                 Ok::<_, ()>(Ok::<_, ()>((t <= 131_072, true)))
@@ -4807,6 +4869,7 @@ mod tests {
         let picked = select_served_tier_ranked(
             &tiers,
             |&(whole, _)| whole,
+            |&(_, short)| short,
             |&(_, short)| short,
             |idx| {
                 let t = tiers[idx];
@@ -4880,6 +4943,177 @@ mod tests {
         ];
         let selected = select_auto_context_rung(524_288, &rungs_only_short_resident).unwrap();
         assert_eq!(selected.tokens, 524_288, "Auto must fall back to 512K short-context resident when no >=64K rung is wholly resident");
+    }
+
+    /// Partial-offload MoE `Auto` context selection (Tier 3:
+    /// `ExecutionFit::preserves_streamed_bank_residency`):
+    /// - On a 14 GiB live RTX 5080 running partial-offload Qwen4 35B-A3B EQ3
+    ///   (1M trained context, ~11 GiB KV at 1M), `768K` fits on paper by
+    ///   starving the expert bank to ~3 GiB VRAM, while `192K` keeps context
+    ///   <= 20% of device capacity (`<= 2.8 GiB`) and preserves ~9.5 GiB of
+    ///   resident GPU experts. Both `select_served_tier_ranked` and
+    ///   `select_auto_context_rung` must pick `192K` instead of `768K`.
+    /// - On a 96 GiB UMA host (`72 GiB` wired allocation domain), `1M` context
+    ///   (~11 GiB <= 14.4 GiB = 20% of 72 GiB) preserves bank residency and
+    ///   still selects `1M` (both for huge partial-offload MoEs and for
+    ///   short-context-resident models).
+    /// - When even `64K` exceeds 20% of a tiny device, Tier 4 falls back to
+    ///   the largest fitting rung cleanly.
+    #[test]
+    fn partial_moe_auto_context_preserves_streamed_bank_residency_on_14g_gpu_and_keeps_1m_on_96g_uma() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let native_1m: u32 = 1_048_576;
+        let tiers = served_contexts(native_1m);
+
+        // Qwen4 35B-A3B hybrid attention KV + fixed recurrent state (~0.4 GiB + 11 KiB/tok).
+        let qwen4_context_bytes = |tokens: u32| -> u64 {
+            (400 * MIB) + u64::from(tokens) * 11 * 1024
+        };
+        let (_, stores) = multi_rtx3090_topology(1);
+        let dev_store = stores[0];
+        let mk_partial_fit = |tokens: u32, device_capacity: u64| -> ExecutionFit {
+            let ctx = qwen4_context_bytes(tokens);
+            let weights = 20 * GIB;
+            let overhead = 512 * MIB;
+            ExecutionFit {
+                fit_context_tokens: tokens,
+                domains: vec![magnitude_executor::assessment::DomainFit {
+                    role: magnitude_executor::platform::DomainRole::Allocation,
+                    domain: dev_store,
+                    capacity_bytes: device_capacity,
+                    required_bytes: device_capacity.min(ctx + overhead + 4 * GIB),
+                    remaining_bytes: 0,
+                }],
+                breakdown: magnitude_executor::assessment::MemoryBreakdown {
+                    weights_bytes: weights,
+                    context_bytes: ctx,
+                    overhead_bytes: overhead,
+                },
+                placement: magnitude_executor::assessment::ModelPlacement {
+                    device_bytes: device_capacity.saturating_sub(ctx).saturating_sub(overhead),
+                    host_bytes: weights.saturating_sub(device_capacity.saturating_sub(ctx)),
+                    disk_bytes: 0,
+                    lookup_disk_bytes: 0,
+                },
+                bank: None,
+                short_context_resident: false,
+            }
+        };
+        let mk_rung = |tokens: u32, device_capacity: u64, fits: bool| ContextRungAssessment {
+            tokens,
+            execution: if fits {
+                ModelExecution::Fits {
+                    fit: mk_partial_fit(tokens, device_capacity),
+                    residency: ModelResidency::Streamed {
+                        performance: Performance::Pending,
+                        floor_performance: Performance::Pending,
+                        shares: ExpertShares::new(
+                            8,
+                            96,
+                            std::num::NonZeroU64::new(256).unwrap(),
+                            magnitude_executor::assessment::ColdSource::File(
+                                magnitude_executor::assessment::FileOnly::Unified,
+                            ),
+                        ),
+                    },
+                }
+            } else {
+                ModelExecution::DoesNotFit(ExecutionShortfall {
+                    fit_context_tokens: tokens,
+                    domains: Vec::new(),
+                    limiting: dev_store,
+                    deficit_bytes: std::num::NonZeroU64::new(1).unwrap(),
+                })
+            },
+            drafter: DrafterVerdict::None,
+            mesh: None,
+        };
+
+        // 1. 14 GiB RTX 5080 (20% = 2.8 GiB): 1M doesn't fit, 768K..=256K fit
+        //    with bloated KV (> 2.8 GiB), 192K has ~2.55 GiB <= 2.8 GiB!
+        let rtx5080_14g = 14 * GIB;
+        assert!(!mk_partial_fit(786_432, rtx5080_14g).preserves_streamed_bank_residency());
+        assert!(!mk_partial_fit(262_144, rtx5080_14g).preserves_streamed_bank_residency());
+        assert!(mk_partial_fit(196_608, rtx5080_14g).preserves_streamed_bank_residency());
+        assert!(mk_partial_fit(131_072, rtx5080_14g).preserves_streamed_bank_residency());
+
+        let picked_5080 = select_served_tier_ranked(
+            &tiers,
+            |_| false,
+            |fit: &ExecutionFit| fit.runs_resident_at_short_context(),
+            |fit: &ExecutionFit| fit.preserves_streamed_bank_residency(),
+            |idx| {
+                let t = tiers[idx];
+                if t > 786_432 {
+                    Ok::<_, ()>(Err(()))
+                } else {
+                    Ok(Ok(mk_partial_fit(t, rtx5080_14g)))
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            tiers[picked_5080.0], 196_608,
+            "14 GiB RTX 5080 partial-offload Qwen4 must pick 192K instead of 768K"
+        );
+
+        let rungs_5080: Vec<_> = tiers
+            .iter()
+            .map(|&t| mk_rung(t, rtx5080_14g, t <= 786_432))
+            .collect();
+        let selected_5080 = select_auto_context_rung(native_1m, &rungs_5080).unwrap();
+        assert_eq!(
+            selected_5080.tokens, 196_608,
+            "select_auto_context_rung must match select_served_tier_ranked (192K on 14 GiB RTX 5080)"
+        );
+
+        // 2. 96 GiB UMA host (72 GiB wired allocation domain; 20% = 14.4 GiB):
+        //    1M context (~11.4 GiB <= 14.4 GiB) preserves bank residency -> keeps 1M!
+        let uma_96g_wired = 72 * GIB;
+        assert!(mk_partial_fit(native_1m, uma_96g_wired).preserves_streamed_bank_residency());
+        let picked_uma = select_served_tier_ranked(
+            &tiers,
+            |_| false,
+            |fit: &ExecutionFit| fit.runs_resident_at_short_context(),
+            |fit: &ExecutionFit| fit.preserves_streamed_bank_residency(),
+            |idx| Ok::<_, ()>(Ok::<_, ()>(mk_partial_fit(tiers[idx], uma_96g_wired))),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            tiers[picked_uma.0], native_1m,
+            "96 GiB UMA host must keep full 1M context"
+        );
+        let rungs_uma: Vec<_> = tiers
+            .iter()
+            .map(|&t| mk_rung(t, uma_96g_wired, true))
+            .collect();
+        let selected_uma = select_auto_context_rung(native_1m, &rungs_uma).unwrap();
+        assert_eq!(selected_uma.tokens, native_1m);
+
+        // 3. Tiny 4 GiB GPU (20% = 819 MiB): even 64K (~1.09 GiB > 819 MiB)
+        //    exceeds 20% -> Tier 4 falls back to the largest fitting rung (128K).
+        let tiny_4g = 4 * GIB;
+        assert!(!mk_partial_fit(65_536, tiny_4g).preserves_streamed_bank_residency());
+        let picked_tiny = select_served_tier_ranked(
+            &tiers,
+            |_| false,
+            |fit: &ExecutionFit| fit.runs_resident_at_short_context(),
+            |fit: &ExecutionFit| fit.preserves_streamed_bank_residency(),
+            |idx| {
+                let t = tiers[idx];
+                if t > 131_072 {
+                    Ok::<_, ()>(Err(()))
+                } else {
+                    Ok(Ok(mk_partial_fit(t, tiny_4g)))
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tiers[picked_tiny.0], 131_072);
     }
 
     fn multi_rtx3090_topology(count: usize) -> (DeviceTopology, Vec<seismic::StoreId>) {
@@ -6605,6 +6839,7 @@ mod tests {
             &prepared,
             &pooled_bank,
             &request,
+            fit.placement.lookup_disk_bytes,
             |_depth| Ok(Some([held_steady.clone(), held_floor.clone()])),
             None,
         )
@@ -6681,6 +6916,7 @@ mod tests {
             &prepared,
             upgraded_bank,
             &request,
+            upgraded_fit.placement.lookup_disk_bytes,
             |_depth| Ok(Some([up_held_steady.clone(), up_held_floor.clone()])),
             None,
         )

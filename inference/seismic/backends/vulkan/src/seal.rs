@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Version of these passes and of the emitted contract; part of the
 /// formation identity and SPIR-V cache key, so a kept module was formed
 /// under the current contract.
-pub const SEAL_VERSION: u32 = 20;
+pub const SEAL_VERSION: u32 = 21;
 
 /// How helper function calls are lowered in shipped SPIR-V.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -156,6 +156,11 @@ const CAPABILITY_ROUNDING_MODE_RTE: u32 = 4467;
 /// explicit workgroup layout without 8-bit access; the Vulkan floor does not
 /// require 8-bit workgroup access (Issue #653).
 pub const CAPABILITY_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_8_BIT_ACCESS: u32 = 4429;
+/// `Int64Atomics`: Intel's proprietary Windows Vulkan driver (`igvk64.dll`)
+/// reports `shaderBufferInt64Atomics = false` on Gen12 / Xe-LP (Iris Xe,
+/// Issue #891), so the Vulkan floor does not require 64-bit buffer atomics
+/// and no Vulkan shader may emit `OpCapability Int64Atomics`.
+pub const CAPABILITY_INT64_ATOMICS: u32 = 12;
 const MODE_SUBGROUP_UNIFORM_CONTROL_FLOW: u32 = 4421;
 const SUBGROUP_UNIFORM_CONTROL_FLOW: &str = "SPV_KHR_subgroup_uniform_control_flow";
 /// `MaximallyReconvergesKHR` of `SPV_KHR_maximal_reconvergence`, which
@@ -828,6 +833,9 @@ fn matrix_operands(words: &[u32]) -> Vec<u32> {
 ///   Vulkan floor requires base, 16-bit, and scalar explicit workgroup layout
 ///   without 8-bit access (e.g. Qualcomm Adreno X2-90, Issue #653), so no
 ///   formed module may depend on 8-bit explicit workgroup layout;
+/// - `OpCapability Int64Atomics` (`12`): the Vulkan floor does not require
+///   `shaderBufferInt64Atomics` (Intel Windows Gen12 / Iris Xe reports it
+///   false, Issue #891), so no formed module may emit 64-bit atomics;
 /// - signed 8-bit (`OpTypeInt 8 1`) `PhysicalStorageBuffer` loads or stores:
 ///   real Seismic kernels load/store unsigned `uint8_t` and sign-extend in
 ///   32-bit; signed 8-bit BDA accesses are unexercised by model kernels and
@@ -875,6 +883,10 @@ pub fn contract(module: &[u32]) -> Result<Vec<Violation>, MalformedModule> {
                         .to_owned(),
                 )
             }
+            OP_CAPABILITY if words.len() > 1 && words[1] == CAPABILITY_INT64_ATOMICS => Some(
+                "OpCapability Int64Atomics (not in the Vulkan floor; avoid 64-bit buffer atomics; #891)"
+                    .to_owned(),
+            ),
             OP_FUNCTION => {
                 function = Some(words[2]);
                 None
@@ -1256,6 +1268,26 @@ mod tests {
         assert_eq!(violations.len(), 1);
         assert!(
             violations[0].0.contains("WorkgroupMemoryExplicitLayout8BitAccessKHR"),
+            "unexpected violation: {:?}",
+            violations
+        );
+    }
+
+    #[test]
+    fn contract_forbids_int64_atomics() {
+        let base = module();
+        assert!(
+            contract(&base).expect("contract").is_empty(),
+            "module without Int64Atomics must pass the contract"
+        );
+
+        let mut with_int64_atomics = base;
+        // Insert OpCapability Int64Atomics (12) right after OpCapability Shader (words 5..7).
+        with_int64_atomics.splice(7..7, [(2 << 16) | OP_CAPABILITY, CAPABILITY_INT64_ATOMICS]);
+        let violations = contract(&with_int64_atomics).expect("contract");
+        assert_eq!(violations.len(), 1);
+        assert!(
+            violations[0].0.contains("Int64Atomics"),
             "unexpected violation: {:?}",
             violations
         );

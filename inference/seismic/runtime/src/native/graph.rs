@@ -44,7 +44,7 @@ use seismic_lang::registry::BackendName;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 static NEXT_NATIVE_GRAPH: AtomicU64 = AtomicU64::new(1);
 static NEXT_DAG_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -5978,6 +5978,7 @@ impl NativeGraphPlan {
             family,
             arena,
             parks: Vec::new(),
+            reclaim: None,
         }
     }
 }
@@ -6936,6 +6937,25 @@ pub struct NativeGraphFamilyOutputSlot {
     arena: Option<Arc<Allocation>>,
 }
 
+/// Reclaim handle paired with an activated [`NativeGraphOutputs`]. If the
+/// outputs are dropped without being recycled via [`NativeGraphOutputs::recycle`],
+/// [`NativeGraphOutputs::drop`] deposits the underlying
+/// [`NativeGraphFamilyOutputSlot`] here (provided no exported tensor views
+/// outlived the outputs) so RAII pool guards can never leak a slot across
+/// fallible execution steps.
+pub struct NativeGraphOutputReclaim {
+    slot: Arc<Mutex<Option<Result<NativeGraphFamilyOutputSlot, WorkflowError>>>>,
+}
+
+impl NativeGraphOutputReclaim {
+    pub fn take(&self) -> Option<Result<NativeGraphFamilyOutputSlot, WorkflowError>> {
+        self.slot
+            .lock()
+            .expect("native graph output reclaim lock poisoned")
+            .take()
+    }
+}
+
 impl NativeGraphFamilyOutputSlot {
     /// Release the slot's arena: the bytes the device is no longer
     /// charged, those of an arena it alone held ([`released`]).
@@ -6947,15 +6967,31 @@ impl NativeGraphFamilyOutputSlot {
         self,
         plan: &Arc<NativeGraphPlan>,
     ) -> Result<NativeGraphOutputs, WorkflowError> {
+        self.activate_reclaimable(plan)
+            .map(|(outputs, _)| outputs)
+            .map_err(|(_, error)| error)
+    }
+
+    /// Activate `plan` while pairing the returned [`NativeGraphOutputs`] with a
+    /// [`NativeGraphOutputReclaim`] handle that recovers this slot if the
+    /// outputs are dropped on error without calling [`NativeGraphOutputs::recycle`].
+    /// On plan mismatch, returns `(self, WorkflowError)` without losing the slot.
+    pub fn activate_reclaimable(
+        self,
+        plan: &Arc<NativeGraphPlan>,
+    ) -> Result<(NativeGraphOutputs, NativeGraphOutputReclaim), (Self, WorkflowError)> {
         let valid = self
             .family
             .plan_index
             .get(&plan.identity)
             .is_some_and(|&idx| Arc::ptr_eq(&self.family.plans[idx], plan));
         if !valid {
-            return Err(WorkflowError::NativeGraphSlotMismatch);
+            return Err((self, WorkflowError::NativeGraphSlotMismatch));
         }
-        Ok(plan.outputs_from_arena(self.arena, Some(self.family)))
+        let reclaim = Arc::new(Mutex::new(None));
+        let mut outputs = plan.outputs_from_arena(self.arena, Some(self.family));
+        outputs.reclaim = Some(Arc::downgrade(&reclaim));
+        Ok((outputs, NativeGraphOutputReclaim { slot: reclaim }))
     }
 }
 
@@ -7502,6 +7538,10 @@ pub struct NativeGraphOutputs {
     /// The value each park of the queued run took, by its timeline node
     /// ([`Self::park`]).
     parks: Vec<(usize, u64)>,
+    /// Weak reference to an active [`NativeGraphOutputReclaim`] cell; armed
+    /// only while an RAII pool guard owns the activation and cleared once
+    /// recycled or handed off (`hold`/`publish`).
+    reclaim: Option<Weak<Mutex<Option<Result<NativeGraphFamilyOutputSlot, WorkflowError>>>>>,
 }
 
 impl NativeGraphOutputs {
@@ -7571,9 +7611,7 @@ impl NativeGraphOutputs {
         Ok(self)
     }
 
-    /// Return a family output slot after all exported tensor handles have
-    /// been released. A live export prevents reuse of the same physical bytes.
-    pub fn recycle(self) -> Result<NativeGraphFamilyOutputSlot, WorkflowError> {
+    fn try_take_slot(&self) -> Result<NativeGraphFamilyOutputSlot, WorkflowError> {
         let family = self
             .family
             .clone()
@@ -7591,6 +7629,13 @@ impl NativeGraphOutputs {
             family,
             arena: self.arena.clone(),
         })
+    }
+
+    /// Return a family output slot after all exported tensor handles have
+    /// been released. A live export prevents reuse of the same physical bytes.
+    pub fn recycle(mut self) -> Result<NativeGraphFamilyOutputSlot, WorkflowError> {
+        self.reclaim = None;
+        self.try_take_slot()
     }
     pub fn exported_tensor(&self, reference: WorkflowResultRef) -> Option<Arc<TensorInner>> {
         if !self.submitted
@@ -7610,6 +7655,17 @@ impl NativeGraphOutputs {
             .get(reference.node as usize)?
             .get(reference.result as usize)?
             .clone()
+    }
+}
+
+impl Drop for NativeGraphOutputs {
+    fn drop(&mut self) {
+        if let Some(cell) = self.reclaim.take().and_then(|weak| weak.upgrade()) {
+            let result = self.try_take_slot();
+            *cell
+                .lock()
+                .expect("native graph output reclaim lock poisoned") = Some(result);
+        }
     }
 }
 

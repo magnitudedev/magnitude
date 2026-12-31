@@ -2387,12 +2387,12 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
     }
 }
 
-/// Regression test for BUG-045 (discrete Vulkan / Windows WDDM stuck at 100% GPU):
-/// - A 24 GiB discrete GPU with `pressure_cache_reserve = true` loads a model
-///   at 100% GPU (`20.5 GiB` held <= `21.0 GiB` `discrete_device_safe_occupancy`).
+/// Regression test for BUG-045 (Windows WDDM stuck at 100% GPU):
+/// - A 24 GiB discrete WDDM GPU loads a model at 100% GPU (`20.0 GiB` held <=
+///   `23.0 GiB` `WddmLocal::safe_occupancy`).
 /// - Desktop apps / KV context press into the WDDM safety band, leaving
-///   `free = 1.1 GiB` (`budget = 21.6 GiB > held = 20.5 GiB`).
-/// - Because `held (20.5 GiB) > bank_budget (18.6 GiB)`, `derived::derive()`
+///   `free = 512 MiB` (`budget = 20.5 GiB > held = 20.0 GiB`).
+/// - Because `held (20.0 GiB) > bank_budget (19.5 GiB)`, `derived::derive()`
 ///   must shrink cleanly down to `bank_budget()` BEFORE WDDM evicts VRAM into
 ///   shared system memory, instead of computing `external_over = held - budget = 0`
 ///   and staying stuck at 100% GPU forever.
@@ -2405,7 +2405,7 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
     use crate::memory::ledger::{
         CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample, Value,
     };
-    use crate::memory::supply::{discrete_device_cache_reserve, discrete_device_safe_occupancy};
+    use crate::memory::supply::{wddm_local_cache_reserve, DiscreteCacheReservePolicy};
     use std::num::NonZeroU64;
     use std::time::{Duration, Instant};
 
@@ -2445,8 +2445,8 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
     let grant_with_free = |free: u64| DeviceGrant::Own {
         capacity: VRAM,
         free,
-        cache_reserve: discrete_device_cache_reserve(VRAM, VRAM.saturating_sub(free)),
-        reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill,
+        cache_reserve: wddm_local_cache_reserve(VRAM),
+        reserve_policy: DiscreteCacheReservePolicy::WddmLocal,
     };
 
     let (ledgers, _) = DeviceLedgers::discrete_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
@@ -2462,8 +2462,8 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
         .expect("committed backed");
     let bank_above = (CEILING_SLOTS - FLOOR_SLOTS) * SLOT_BYTES; // 15 GiB
     let bank_entry = ledger.cached(CacheKind::Bank, bank_above).expect("100% GPU bank fits");
-    let total_held = COMMITTED + bank_above; // 20 GiB <= 21 GiB solo safe_occupancy
-    assert!(total_held <= discrete_device_safe_occupancy(VRAM, 0, VRAM));
+    let total_held = COMMITTED + bank_above; // 20 GiB <= 23 GiB solo WddmLocal safe_occupancy
+    assert!(total_held <= DiscreteCacheReservePolicy::WddmLocal.safe_occupancy(VRAM, 0));
 
     let shape = BankShape::new(POOL_BLOCK, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS);
     let target_for = |slots: u64| {
@@ -2480,20 +2480,26 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
         derive(&ledgers, &targets)[0].1
     };
 
-    // 1. Calm at 100% GPU (`free = 4 GiB`, `others = 0`): stays at 64 slots.
+    // 1. Calm at 100% GPU with 2.8 GiB already used by desktop apps (`free = 1.2 GiB`,
+    //    `budget = 21.2 GiB`, `bank_budget = 20.2 GiB >= held = 20.0 GiB`): stays at 64 slots.
+    let baseline_external = 2 * GIB + 800 * MIB;
     let mut t = start + Duration::from_secs(1);
-    ledgers.read_granted(&Sample::scripted(scope.changes(), host_at(t)), grant_with_free(VRAM - total_held));
+    ledgers.read_granted(
+        &Sample::scripted(scope.changes(), host_at(t)),
+        grant_with_free(VRAM - total_held - baseline_external),
+    );
     assert_eq!(target_for(CEILING_SLOTS), CEILING_SLOTS);
 
-    // 2. Desktop apps / DWM claim 2.9 GiB -> `free = 1.1 GiB > 0`, `budget = 21.1 GiB > held = 20.0 GiB`,
-    //    but `bank_budget = discrete_device_safe_occupancy(24 GiB, 2.9 GiB, 21.1 GiB) = 18.1 GiB < held = 20.0 GiB`!
-    //    `derive()` MUST shrink cleanly down to `bank_budget()` instead of staying stuck at 100% GPU.
-    let external = 2 * GIB + 900 * MIB;
-    let live_free = VRAM - total_held - external; // 1.1 GiB
+    // 2. Desktop apps / DWM claim +700 MiB more (`external = 3.5 GiB`, `free = 512 MiB > 0`,
+    //    `budget = 20.5 GiB > held = 20.0 GiB`), pushing `bank_budget = 20.5 GiB - 1.0 GiB =
+    //    19.5 GiB < held = 20.0 GiB`! `derive()` MUST shrink cleanly down to `bank_budget()`
+    //    instead of staying stuck at 100% GPU.
+    let external = 3 * GIB + 512 * MIB;
+    let live_free = VRAM - total_held - external; // 512 MiB
     t += Duration::from_secs(1);
     ledgers.read_granted(&Sample::scripted(scope.changes(), host_at(t)), grant_with_free(live_free));
     let est = ledger.estimate();
-    assert!(est.free() > GIB, "budget still exceeds held by ~1.1 GiB (Free = 1.1 GB)");
+    assert!(est.free() >= 512 * MIB, "budget still exceeds held by 512 MiB");
     assert!(est.held() < est.budget(), "held < budget reproduces BUG-045 precondition");
     assert!(est.held() > est.bank_budget(), "held exceeds safe discrete bank_budget");
     let shrunk_to = target_for(CEILING_SLOTS);
@@ -2539,7 +2545,7 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
             grant_with_free(VRAM - held_after),
         );
     }
-    let gs_bytes = 3 * GIB + 512 * MIB;
+    let gs_bytes = 3 * GIB + 768 * MIB;
     let graph_slots = ledger.cached(CacheKind::GraphSlots, gs_bytes).expect("graph slots fit");
     bank_entry.value(Value::per_byte(10.0, NonZeroU64::new(1).unwrap()));
     graph_slots.value(Value::per_byte(1.0, NonZeroU64::new(1).unwrap()));

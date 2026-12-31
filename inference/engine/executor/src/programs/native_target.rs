@@ -339,6 +339,8 @@ struct StepSubmitter<'p> {
     /// non-blocking poll budget to a bounded fraction of layer duration.
     last_wait: Option<std::time::Duration>,
     retained: Vec<Box<dyn std::any::Any + Send>>,
+    #[cfg(test)]
+    fail_next_flush: Option<SubmitError>,
 }
 
 /// A scratch-served chain's release of its load's expert bank beside its
@@ -403,6 +405,8 @@ impl<'p> StepSubmitter<'p> {
             landed: Vec::new(),
             last_wait: None,
             retained: Vec::new(),
+            #[cfg(test)]
+            fail_next_flush: None,
         }
     }
 
@@ -582,30 +586,38 @@ impl<'p> StepSubmitter<'p> {
 
     /// Queue `ready`, `register` given its outputs before anything queued
     /// is submitted: a run's parks are registered before the device can
-    /// reach them (`crate::experts::Parks`).
+    /// reach them (`crate::experts::Parks`). Flushes immediately when the
+    /// submission schedule limit is reached; callers holding an
+    /// [`crate::ActiveGraphOutput`] should prefer [`Self::enqueue`] /
+    /// [`Self::enqueue_as_with_unified`] followed by [`Self::flush_if_due`]
+    /// after parking or publishing the output slot.
     fn queue(
         &mut self,
         ready: seismic::ReadyNativeGraphRun<'_>,
         register: impl FnOnce(&NativeGraphOutputs),
     ) -> Result<NativeGraphOutputs, SubmitError> {
-        self.queue_as(ready, false, register).map(|(outputs, _)| outputs)
+        let outputs = self.enqueue(ready, register)?;
+        self.flush_if_due()?;
+        Ok(outputs)
     }
 
-    /// [`Self::queue`], the run `sampled` for its span marks' device time
-    /// where so (`seismic::ReadyNativeGraphRun::queue_sampled`): its spans.
-    fn queue_as(
+    /// Append `ready` to the pending sequence and invoke `register` without
+    /// flushing to the device. Callers must follow up with
+    /// [`Self::flush_if_due`] once any [`crate::ActiveGraphOutput`] has been
+    /// parked or published.
+    fn enqueue(
         &mut self,
         ready: seismic::ReadyNativeGraphRun<'_>,
-        sampled: bool,
         register: impl FnOnce(&NativeGraphOutputs),
-    ) -> Result<(NativeGraphOutputs, Option<seismic::NativeSpans>), SubmitError> {
-        self.queue_as_with_unified(ready, sampled, None, |outputs| {
+    ) -> Result<NativeGraphOutputs, SubmitError> {
+        self.enqueue_as_with_unified(ready, false, None, |outputs| {
             register(outputs);
             Ok(())
         })
+        .map(|(outputs, _)| outputs)
     }
 
-    fn queue_as_with_unified(
+    fn enqueue_as_with_unified(
         &mut self,
         ready: seismic::ReadyNativeGraphRun<'_>,
         sampled: bool,
@@ -635,6 +647,12 @@ impl<'p> StepSubmitter<'p> {
         }
         (self.queued_reads, self.queued_landed) = (self.pending_reads.len(), self.pending_landed.len());
         self.queued += 1;
+        Ok((outputs, spans))
+    }
+
+    /// Submit the buffered sequence when a host-gated unified flight is
+    /// pending or the submission schedule's chunk limit has been reached.
+    fn flush_if_due(&mut self) -> Result<(), SubmitError> {
         if self.pending_unified.is_some() {
             // Host-gated unified decode flights park the GPU compute stream on
             // `WAIT_VALUE_32(land_gate >= gen)` until `finish_flush()` commits
@@ -643,11 +661,11 @@ impl<'p> StepSubmitter<'p> {
             // sequence and block `cuGraphExec*SetParams` before `finish_flush()`
             // wakes the reactor.
             self.flush()?;
-        } else if self.queued == self.schedule.limit() {
+        } else if self.queued >= self.schedule.limit() {
             self.flush()?;
             self.schedule.advance();
         }
-        Ok((outputs, spans))
+        Ok(())
     }
 
     /// Queue `ready`, a fill, `register` given its outputs before anything
@@ -928,6 +946,11 @@ impl<'p> StepSubmitter<'p> {
     fn flush(&mut self) -> Result<(), SubmitError> {
         let sequence = std::mem::replace(&mut self.sequence, self.device.native_sequence(NativeQueue::Compute));
         self.queued = 0;
+        #[cfg(test)]
+        if let Some(error) = self.fail_next_flush.take() {
+            drop(sequence);
+            return Err(error);
+        }
         match self.submit_sequence_with_unified(sequence, "GPU compute sequence issue failed partway")? {
             Some(completion) if completion.has_issue_failure() => {
                 self.wait_completion(Some(completion))?;
@@ -1962,9 +1985,10 @@ impl NativeTargetProgram {
             .map_err(SubmitError::Invariant)?;
         let active_output = active_output.run_outputs(|outputs| {
             let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
-            submitter.queue(ready, |_| {})
+            submitter.enqueue(ready, |_| {})
         })?;
         let owner = active_output.publish();
+        submitter.flush_if_due()?;
         let features = owner
             .tensor(&graph.features)
             .ok_or_else(|| invalid("readout features were not exported"))?;
@@ -2498,7 +2522,7 @@ impl NativeTargetProgram {
             !crate::operators::routed::fused_graph::decodes(launch.batch().upload().class.rows() as u64)
         });
         let (submitter, queued) = steps.scoped(
-            StepSubmitter::new(&self.device, release, prefill),
+            Box::new(StepSubmitter::new(&self.device, release, prefill)),
             |steps, submitter| self.queue_runs(steps, spare, &sets, serving.as_ref(), submitter),
         );
         // Each outcome is taken in a frame of its own, beside the queuing's.
@@ -2896,9 +2920,10 @@ impl NativeTargetProgram {
                     .map_err(SubmitError::Invariant)?
                     .run_outputs(|outputs| {
                         let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
-                        submitter.queue(ready, |_| {})
+                        submitter.enqueue(ready, |_| {})
                     })?;
                 graph_output.hold(active_out);
+                submitter.flush_if_due()?;
                 graph_output
                     .active_outputs()
                     .and_then(|o| o.exported(&entry.hidden))
@@ -3176,12 +3201,14 @@ impl NativeTargetProgram {
                             flight,
                             ready,
                             register,
-                        } => submitter
-                            .queue_as_with_unified(ready, false, Some(flight), |outputs| {
-                                register(outputs).map_err(invalid)
-                            })
-                            .map(|_| ())
-                            .map_err(|e| e.to_string()),
+                        } => {
+                            submitter
+                                .enqueue_as_with_unified(ready, false, Some(flight), |outputs| {
+                                    register(outputs).map_err(invalid)
+                                })
+                                .map_err(|e| e.to_string())?;
+                            submitter.flush_if_due().map_err(|e| e.to_string())
+                        }
                         BarComputeAction::FlushFront {
                             bank,
                             layer,
@@ -3430,10 +3457,12 @@ impl NativeTargetProgram {
                     .map_err(invalid)?;
                 submitter.lands(read);
             }
-            rotation.entry(region.place, &entry.plan, |outputs| {
+            let entry_at = rotation.entry(region.place, &entry.plan, |outputs| {
                 let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
-                submitter.queue(ready, |_| {})
-            })?
+                submitter.enqueue(ready, |_| {})
+            })?;
+            submitter.flush_if_due()?;
+            entry_at
         };
         // The device embeds while the host prepares the remaining runs.
         let first_commit = Instant::now();
@@ -4417,10 +4446,11 @@ impl NativeTargetProgram {
             let mut reserved_unified = reserved_unified;
             let (next, spans) = rotation.run_free(&graph.plan, |outputs| {
                 let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
-                submitter.queue_as_with_unified(ready, sampled, reserved_unified.take(), |outputs| {
+                submitter.enqueue_as_with_unified(ready, sampled, reserved_unified.take(), |outputs| {
                     bank.map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs).map_err(invalid))
                 })
             })?;
+            submitter.flush_if_due()?;
             if let (Some(bank), Some(spans)) = (bank, spans) {
                 bank.block_sampled(graph, index, spans).map_err(invalid)?;
             }
@@ -5295,5 +5325,171 @@ mod stored_table_refusal_drain_tests {
             drop(table);
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// Reproduces a mid-submit `SubmitError::Capacity` during
+    /// `StepSubmitter::flush_if_due()` while rotating a 2-slot floor
+    /// `TargetGraphPool` (`OutputRotation`). Verifies that neither slot leaks
+    /// (`pool.available_output() == 2`) and a subsequent target-only retry
+    /// acquires both floor slots and completes cleanly.
+    #[test]
+    fn mid_submit_flush_capacity_refusal_preserves_floor_output_slots_for_retry() {
+        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+        let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+            .expect("CPU backend opens");
+        let implementation = magnitude_kernels::selection_notice::native_implementation(&device)
+            .expect("selection_notice implementation")
+            .expect("CPU supports selection_notice");
+        let copy = magnitude_kernels::selection_notice::native_for_device(
+            &device,
+            &implementation
+                .default_specialization(&seismic::NativeSpecialization::new())
+                .expect("default specialization"),
+        )
+        .expect("selection_notice compiles");
+        let mut graph = device.native_graph();
+        let src_port = graph.port(seismic::Element::i32(), &[2, 2]).expect("src port");
+        let mut dst = graph
+            .local_for(&copy, "notice", &[("M", 2)])
+            .expect("dst local");
+        graph
+            .enqueue(
+                &copy,
+                magnitude_kernels::selection_notice::WorkflowArgs {
+                    selection: src_port.tensor().into(),
+                    notice: dst.tensor_mut().into(),
+                },
+            )
+            .expect("enqueue");
+        graph.export(dst.tensor()).expect("export");
+        let plan = graph.seal().expect("seal");
+        let family = seismic::NativeGraphFamily::new(&[plan.clone()], 0).expect("family");
+        let charges = seismic::Charges::tally(&device);
+        let arena = seismic::NativeExecutionArena::new(&charges, family.workspace_bytes().max(1))
+            .expect("arena");
+        let charge = crate::NativeGraphCharge {
+            activations: 1,
+            output_slots: 2,
+            workspace_bytes: family.workspace_bytes(),
+            sync_bytes: family.sync_bytes(),
+            output_bytes: family.output_bytes(),
+            upload_regions: crate::planning::serial_upload_regions(family.upload_bytes()),
+            mirrors_upload: family.mirrors_upload(),
+            committed_bytes: 0,
+            graphs: family.graphs(),
+        };
+        let pool = crate::TargetGraphPool::new(
+            crate::ResourceDomainId::new("test-target").expect("domain"),
+            &family,
+            &charge,
+            &arena,
+            &charges,
+            crate::resources::Outputs::Host,
+            2,
+        )
+        .expect("floor pool");
+        assert_eq!(pool.available_output(), 2);
+
+        let src_tensor = seismic::Tensor::zeros(
+            &charges,
+            seismic::Element::i32(),
+            &[2, 2],
+        )
+        .expect("src tensor");
+
+        // Attempt 1: acquire both floor slots (slot 0 + spare), rotate entry ->
+        // block, and inject `SubmitError::Capacity` on the flush triggered by
+        // `flush_if_due()`.
+        {
+            let mut workspace = pool.acquire_workspace().expect("workspace");
+            let mut slot0 = pool.acquire_output().expect("slot 0");
+            let mut spare = pool.acquire_output().expect("spare");
+            assert_eq!(pool.available_output(), 0);
+
+            let mut submitter = StepSubmitter::new(&device, None, true);
+            let mut rotation = super::OutputRotation::new(vec![&mut slot0], &mut spare);
+
+            // Entry queues into slot 0 (schedule limit starts at 1, so flush
+            // triggers on flush_if_due after entry; let entry succeed first).
+            let mut active = workspace.slot_mut().activate(&plan).expect("activate ws");
+            let mut bindings = plan.bindings();
+            bindings.set(&charges, &src_port, &src_tensor).expect("bind");
+            let entry_at = rotation
+                .entry(0, &plan, |outputs| {
+                    let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
+                    submitter.enqueue(ready, |_| {})
+                })
+                .expect("entry enqueues");
+            submitter.flush_if_due().expect("entry flushes");
+
+            // Now inject a mid-submit `SubmitError::Capacity` on the next flush
+            // while rotating into the free slot (spare) — the exact path that
+            // previously leaked a floor slot forever!
+            submitter.fail_next_flush = Some(SubmitError::from_execution(
+                ExecutionError::DeviceRefused {
+                    required: 0,
+                    reading: RefusalReading::Host,
+                },
+            ));
+            let err = (|| -> Result<(), SubmitError> {
+                for _ in 0..submitter.schedule.limit() {
+                    let mut active = workspace.slot_mut().activate(&plan).map_err(SubmitError::from)?;
+                    let mut bindings = plan.bindings();
+                    bindings
+                        .set(&charges, &src_port, &src_tensor)
+                        .map_err(SubmitError::from)?;
+                    let (next, _) = rotation.run_free(&plan, |outputs| {
+                        let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
+                        submitter.enqueue_as_with_unified(ready, false, None, |_| Ok(()))
+                    })?;
+                    submitter.flush_if_due()?;
+                    rotation.recycle(next)?;
+                }
+                Ok(())
+            })()
+            .expect_err("injected capacity refusal must propagate");
+            assert!(
+                matches!(err, SubmitError::Capacity(_)),
+                "expected SubmitError::Capacity, got {err:?}"
+            );
+            let _ = entry_at;
+        }
+        assert_eq!(
+            pool.available_output(),
+            2,
+            "mid-submit SubmitError::Capacity must leave all floor output slots available"
+        );
+
+        // Attempt 2: immediate target-only retry acquiring both floor slots must
+        // succeed and return both slots cleanly.
+        {
+            let mut workspace = pool.acquire_workspace().expect("workspace retry");
+            let mut slot0 = pool.acquire_output().expect("slot 0 retry");
+            let mut spare = pool.acquire_output().expect("spare retry");
+            assert_eq!(pool.available_output(), 0);
+
+            let mut submitter = StepSubmitter::new(&device, None, true);
+            let mut rotation = super::OutputRotation::new(vec![&mut slot0], &mut spare);
+
+            let mut active = workspace.slot_mut().activate(&plan).expect("activate ws retry");
+            let mut bindings = plan.bindings();
+            bindings.set(&charges, &src_port, &src_tensor).expect("bind retry");
+            let at = rotation
+                .entry(0, &plan, |outputs| {
+                    let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
+                    submitter.enqueue(ready, |_| {})
+                })
+                .expect("retry entry enqueues");
+            submitter.flush_if_due().expect("retry entry flushes");
+            assert!(rotation.outputs(at).exported(&dst.tensor()).is_some());
+            for (_, completion) in submitter.completions.drain(..) {
+                completion.wait().expect("retry completion succeeds");
+            }
+        }
+        assert_eq!(
+            pool.available_output(),
+            2,
+            "retry must return all floor output slots cleanly"
+        );
     }
 }

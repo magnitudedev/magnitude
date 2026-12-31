@@ -61,6 +61,25 @@ pub fn unified_device_uuids() -> &'static [[u8; 16]] {
     })
 }
 
+/// WDDM adapter LUID for the CUDA device matching `uuid`, enumerated once
+/// without creating a CUDA context; `None` when the device exposes no LUID
+/// (non-WDDM / Linux / TCC) or is not a CUDA device.
+pub fn device_luid(uuid: [u8; 16]) -> Option<[u8; 8]> {
+    static LUIDS: std::sync::OnceLock<Vec<([u8; 16], [u8; 8])>> = std::sync::OnceLock::new();
+    LUIDS
+        .get_or_init(|| {
+            let Ok(count) = device_count() else {
+                return Vec::new();
+            };
+            (0..count)
+                .filter_map(|ordinal| describe(ordinal).ok())
+                .filter_map(|descriptor| descriptor.luid.map(|luid| (descriptor.uuid, luid)))
+                .collect()
+        })
+        .iter()
+        .find_map(|&(device_uuid, luid)| (device_uuid == uuid).then_some(luid))
+}
+
 /// The ledger a test's device and allocations charge: one tally of host
 /// RAM that bounds nothing, which every store and entry of a test is, so a
 /// range carved for a test's entry lies in its block's store.

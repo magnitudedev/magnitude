@@ -36,7 +36,7 @@ use magnitude_service_contracts::models::{
     ModelDownloadsResponse, ModelId, ModelInstance, ModelInstanceId, ModelInstancesInvalidation,
     ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ModelMeshPlacement, ParsedModelId,
     SamplingAttachment, SamplingParameters, StartModelDownloadRequest, StartModelDownloadResponse,
-    TightFitContext,
+    TightFitContext, VisionAttachment, VisionChoice,
 };
 use magnitude_service_contracts::{
     DeviceSelectionMode, ExecutionBackend, HardwareDeviceController, HardwareDeviceSelection,
@@ -2013,6 +2013,8 @@ mod document {
             DrafterCandidatesResponse,
             ContextChoice,
             ContextAttachment,
+            VisionChoice,
+            VisionAttachment,
             SamplingParameters,
             SamplingAttachment,
             TightFitContext,
@@ -3258,6 +3260,7 @@ mod tests {
             drafter: None,
             drafter_pending: false,
             drafter_withheld: false,
+            vision_choice: magnitude_service_contracts::models::VisionChoice::Auto,
             drafter_withheld_reason: None,
             recommended_drafter: None,
             license: None,
@@ -3568,6 +3571,7 @@ mod tests {
                     intrinsic_quality_id: None,
                 },
             },
+            vision: magnitude_service_contracts::models::VisionChoice::Auto,
         }
     }
 
@@ -4067,6 +4071,7 @@ mod tests {
             projector: magnitude_service_contracts::models::ProjectorVerdict::None,
             drafter: DrafterVerdict::None,
             tight_fit_context: None,
+            fits_without_vision: false,
         }
     }
 

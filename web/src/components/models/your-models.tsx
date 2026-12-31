@@ -29,6 +29,9 @@ export interface OwnedModel {
   readonly drafterWithheldNote?: string | null
   readonly drafterBlocksFit?: boolean
   readonly drafterChoosable: boolean
+  readonly vision?: OwnedModelVision | null
+  readonly visionPending?: boolean
+  readonly visionBlocksFit?: boolean
   readonly searchText: string
   readonly unsupported: string | null
   readonly assessmentFailure: string | null
@@ -39,6 +42,13 @@ export interface OwnedModel {
   /** Optional multi-GPU execution summary shown in expanded Details (e.g. "2 GPUs · 50% / 50% · PCIe"). */
   readonly activeDevices?: string | null
 }
+
+export type OwnedModelVision =
+  | { readonly state: "on"; readonly sizeBytes: number }
+  | { readonly state: "off"; readonly onDisk: boolean; readonly sizeBytes: number | null }
+  | { readonly state: "downloading"; readonly text: string }
+  | { readonly state: "missing"; readonly sizeBytes: number }
+  | { readonly state: "unsupported" }
 
 export interface UnrunnableFile {
   readonly name: string
@@ -185,12 +195,15 @@ function QuantLine({ model }: { model: OwnedModel }) {
 }
 
 /** What opening a model shows: how it runs here, then where it came from and what goes with it. */
-function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext }: {
+function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext, onVision, onDisableVision, onDownloadProjector }: {
   model: OwnedModel
   onDrafter: () => void
   onDisableDrafter?: () => void
   onContext?: () => void
   onQuickContext?: (tokens: number) => void
+  onVision?: () => void
+  onDisableVision?: () => void
+  onDownloadProjector?: () => void
 }) {
   const tightFit = !model.quant.fits ? model.quant.tightFitContext : null
   const pinnedDrafterDoesNotFit = !model.quant.fits
@@ -198,9 +211,15 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
     && model.quant.assessmentStatus === "DoesNotFit"
     && tightFit == null
     && model.drafterBlocksFit === true
+  const visionDoesNotFit = !model.quant.fits
+    && !model.quant.measuring
+    && model.quant.assessmentStatus === "DoesNotFit"
+    && tightFit == null
+    && !pinnedDrafterDoesNotFit
+    && model.visionBlocksFit === true
   const contextLabel = model.quant.customContext != null
     ? <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
-        <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium tabular-nums text-slate-600 dark:border-slate-600 dark:text-slate-300">
+        <span className="tabular-nums">
           {formatContext(model.quant.customContext)}
         </span>
         {model.contextLimit !== null && model.quant.customContext < model.contextLimit && (
@@ -246,7 +265,13 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
     ["Drafter", <span className="flex flex-wrap items-center gap-2">
       {model.drafter !== null
         ? model.drafter.attached
-          ? <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium text-slate-600 dark:border-slate-600 dark:text-slate-300">{model.drafter.method}{model.drafter.sizeBytes !== null && model.drafter.sizeBytes > 0 && ` · ${formatStorageSize(model.drafter.sizeBytes)}`}</span>
+          ? <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+              <span>{model.drafter.method}</span>
+              {model.drafter.sizeBytes !== null && model.drafter.sizeBytes > 0 && <>
+                <span className="text-slate-400">·</span>
+                <span className="tabular-nums text-slate-600 dark:text-slate-300">{formatStorageSize(model.drafter.sizeBytes)}</span>
+              </>}
+            </span>
           : model.drafterChoosable && <Button size="xs" variant="outline" onClick={event => { event.stopPropagation(); onDrafter() }}><PlusIcon />Add {model.drafter.method} drafter{model.drafter.sizeBytes !== null && model.drafter.sizeBytes > 0 && ` · ${formatStorageSize(model.drafter.sizeBytes)}`}</Button>
         : model.drafterPending
           ? <span className="text-slate-500">{PENDING_DRAFTER_LABEL}</span>
@@ -255,6 +280,40 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
             : <span className="text-slate-500">None</span>}
       {model.drafterChoosable && (model.drafter === null || model.drafter.attached) && !model.drafterPending && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onDrafter() }}>{model.drafter === null ? "Choose…" : "Change…"}</Button>}
     </span>],
+    ...(model.vision ? [["Vision", <span className="flex flex-wrap items-center gap-2">
+      {model.vision.state === "on" ? <>
+        <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+          <span>On</span>
+          {model.vision.sizeBytes > 0 && <>
+            <span className="text-slate-400">·</span>
+            <span className="tabular-nums text-slate-600 dark:text-slate-300">{formatStorageSize(model.vision.sizeBytes)}</span>
+          </>}
+        </span>
+        {onVision && (
+          <Button size="xs" variant="ghost" disabled={model.visionPending} onClick={event => { event.stopPropagation(); onVision() }}>
+            Change…
+          </Button>
+        )}
+      </> : model.vision.state === "off" ? <>
+        <span className="text-slate-500">Off</span>
+        {onVision && (
+          <Button size="xs" variant="ghost" disabled={model.visionPending} onClick={event => { event.stopPropagation(); onVision() }}>
+            Change…
+          </Button>
+        )}
+      </> : model.vision.state === "downloading" ? (
+        <span className="text-slate-500">{model.vision.text}</span>
+      ) : model.vision.state === "missing" ? <>
+        <span className="text-slate-500">Not downloaded</span>
+        {onDownloadProjector && (
+          <Button size="xs" variant="outline" disabled={model.visionPending} onClick={event => { event.stopPropagation(); onDownloadProjector() }}>
+            <PlusIcon />Download vision{model.vision.sizeBytes > 0 && ` · ${formatStorageSize(model.vision.sizeBytes)}`}
+          </Button>
+        )}
+      </> : (
+        <span className="text-slate-500">Unsupported projector</span>
+      )}
+    </span>] as const] : []),
     ...(model.failure ? [["Last failure", <span className="block min-w-0 flex-1"><span className={model.failure.severity === "info" ? "text-slate-600 dark:text-slate-400" : "text-red-600 dark:text-red-400"}>{model.failure.summary}</span>{model.failure.detail && <FailureDetails text={model.failure.detail} />}</span>] as const] : []),
     ...(model.developer ? [["Developer", <span className="text-slate-700 dark:text-slate-300">{model.developer}{model.license && <span className="text-slate-500"> · {model.license}</span>}</span>] as const] : []),
   ]
@@ -269,6 +328,17 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
           <Button size="xs" variant="outline" onClick={event => { event.stopPropagation(); (onDisableDrafter ?? onDrafter)() }}>
             Turn off drafter
           </Button>
+        </div>
+      )
+      : visionDoesNotFit ? (
+        <div className="inline-flex flex-wrap items-center gap-2 rounded-md border border-orange-200 bg-orange-200/10 px-2.5 py-1.5 text-xs dark:border-orange-700/50 dark:bg-orange-700/10">
+          <WarningCircleIcon aria-hidden="true" className="size-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+          <span className="text-slate-800 dark:text-slate-200">Doesn’t fit with vision.</span>
+          {(onDisableVision || onVision) && (
+            <Button size="xs" variant="outline" disabled={model.visionPending} onClick={event => { event.stopPropagation(); (onDisableVision ?? onVision)?.() }}>
+              Turn off vision
+            </Button>
+          )}
         </div>
       )
       : <p className="text-xs text-slate-500">{model.quant.measuring
@@ -390,7 +460,7 @@ export function ExploreKickoutCard({ onExplore }: { onExplore: () => void }) {
  * The user's visible models: one row each, opened in place, with search and filters for this list only. It is shown
  * only while some model is visible, so "No models match." means the search or filters left none.
  */
-export function YourModels({ models, action, onChatSettings, hasChatSettings, onExploreQuants, onHide, onRemove, onDrafter, onDisableDrafter, onContext, onQuickContext, onOpenFolders, defaultOpen = null }: {
+export function YourModels({ models, action, onChatSettings, hasChatSettings, onExploreQuants, onHide, onRemove, onDrafter, onDisableDrafter, onContext, onQuickContext, onVision, onDisableVision, onDownloadProjector, onOpenFolders, defaultOpen = null }: {
   models: readonly OwnedModel[]; action: (model: OwnedModel) => ReactNode; onExploreQuants: (model: OwnedModel) => void
   /** Opens a model's chat settings; offered only where hasChatSettings says chat can use the model. */
   onChatSettings?: (model: OwnedModel) => void
@@ -400,6 +470,9 @@ export function YourModels({ models, action, onChatSettings, hasChatSettings, on
   onDisableDrafter?: (model: OwnedModel) => void
   onContext?: (model: OwnedModel) => void
   onQuickContext?: (model: OwnedModel, tokens: number) => void
+  onVision?: (model: OwnedModel) => void
+  onDisableVision?: (model: OwnedModel) => void
+  onDownloadProjector?: (model: OwnedModel) => void
   onOpenFolders?: () => void
   defaultOpen?: string | null
 }) {
@@ -457,7 +530,7 @@ export function YourModels({ models, action, onChatSettings, hasChatSettings, on
               onRemove={() => onRemove(model)}
             />
           </div>
-          {isOpen && <div className="px-4 pb-5 pl-[60px] pr-16"><Details model={model} onDrafter={() => onDrafter(model)} onDisableDrafter={onDisableDrafter ? () => onDisableDrafter(model) : undefined} onContext={onContext ? () => onContext(model) : undefined} onQuickContext={onQuickContext ? (tokens) => onQuickContext(model, tokens) : undefined} /></div>}
+          {isOpen && <div className="px-4 pb-5 pl-[60px] pr-16"><Details model={model} onDrafter={() => onDrafter(model)} onDisableDrafter={onDisableDrafter ? () => onDisableDrafter(model) : undefined} onContext={onContext ? () => onContext(model) : undefined} onQuickContext={onQuickContext ? (tokens) => onQuickContext(model, tokens) : undefined} onVision={onVision ? () => onVision(model) : undefined} onDisableVision={onDisableVision ? () => onDisableVision(model) : undefined} onDownloadProjector={onDownloadProjector ? () => onDownloadProjector(model) : undefined} /></div>}
         </div>
       })}
     </div>

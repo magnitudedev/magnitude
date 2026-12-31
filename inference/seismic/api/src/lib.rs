@@ -5100,6 +5100,18 @@ impl NativeGraphPlan {
     }
 }
 
+pub struct NativeGraphOutputReclaim {
+    inner: seismic_runtime::native::graph::NativeGraphOutputReclaim,
+}
+
+impl NativeGraphOutputReclaim {
+    pub fn take(&self) -> Option<Result<NativeGraphFamilyOutputSlot, WorkflowError>> {
+        self.inner
+            .take()
+            .map(|result| result.map(|inner| NativeGraphFamilyOutputSlot { inner }))
+    }
+}
+
 pub struct NativeGraphFamilyOutputSlot {
     inner: seismic_runtime::native::graph::NativeGraphFamilyOutputSlot,
 }
@@ -5116,6 +5128,21 @@ impl NativeGraphFamilyOutputSlot {
         self.inner
             .activate(&plan.inner)
             .map(|inner| NativeGraphOutputs { inner })
+    }
+
+    pub fn activate_reclaimable(
+        self,
+        plan: &NativeGraphPlan,
+    ) -> Result<(NativeGraphOutputs, NativeGraphOutputReclaim), (Self, WorkflowError)> {
+        self.inner
+            .activate_reclaimable(&plan.inner)
+            .map(|(outputs, reclaim)| {
+                (
+                    NativeGraphOutputs { inner: outputs },
+                    NativeGraphOutputReclaim { inner: reclaim },
+                )
+            })
+            .map_err(|(slot, error)| (Self { inner: slot }, error))
     }
 }
 

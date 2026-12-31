@@ -62,16 +62,18 @@ template <int STAGING, class Shape, u64 K, class WA, class WB> __host__ __device
 }
 
 // Total CTA shared memory bytes (static `GemvShared` + alignment reserve +
-// weight decode tables + dynamic `shared_row` when `dense_shared_row_fits`)
-// for a single/paired 1..8-row GEMV CTA. Shared by `gemv_warps` (`SINGLE_TRELLIS_4`),
-// `gemv_blocks` (`__launch_bounds__`), and `gemv` (`GroupBarrier`) so launch
-// bounds and occupancy guards never disagree.
-template <int WARPS, int KSPLIT, u64 K, class Pro, class WA, class WB>
+// deduplicated weight decode tables + dynamic `shared_row` when
+// `WITH_SHARED_ROW && dense_shared_row_fits`) for a single/paired 1..8-row
+// GEMV CTA. Shared by `gemv_warps` (`SINGLE_TRELLIS_4`), `gemv_blocks`
+// (`__launch_bounds__`), and `gemv` (`GroupBarrier`) so launch bounds and
+// occupancy guards never disagree.
+template <int WARPS, int KSPLIT, u64 K, class Pro, class WA, class WB, bool WITH_SHARED_ROW = true>
 __host__ __device__ constexpr u64 gemv_cta_smem() {
     constexpr u64 reduce_bytes = (KSPLIT > 1) ? (u64)WARPS * 1024ull : 32ull;
-    constexpr u64 table_bytes = shared_row_table_reserve<WA, WB>();
-    constexpr u64 row_bytes =
-        dense_shared_row_fits<K, Pro, WA, WB>() ? (K * shared_row_pair_bytes<WA, WB>() / 2ull) : 0ull;
+    constexpr u64 table_bytes = dense_shared_row_table_reserve<WA, WB, (u32)(WARPS / KSPLIT)>();
+    constexpr u64 row_bytes = (WITH_SHARED_ROW && dense_shared_row_fits<K, Pro, WA, WB>())
+                                  ? (K * shared_row_pair_bytes<WA, WB>() / 2ull)
+                                  : 0ull;
     return reduce_bytes + 1024ull + table_bytes + row_bytes;
 }
 
@@ -458,6 +460,54 @@ __device__ __forceinline__ bool gemv_segmented_dispatch(Shared &shared, const Re
     return false;
 }
 
+// Active-segment grid-point readers of a segmented GEMV: skips empty segments
+// and skips segments whose `GemvRecords` weights run `gemv_records_group`
+// (which read `records_block_tables`, never `block_points`).
+template <class A, class B> struct TypesConcat;
+template <class... As, class... Bs> struct TypesConcat<Types<As...>, Types<Bs...>> {
+    using type = Types<As..., Bs...>;
+};
+
+template <bool S8, class Segments, int I = 0, bool DONE = (I >= Segments::COUNT)>
+struct SegmentsPointReaders {
+    using type = Types<>;
+};
+template <bool S8, class Segments, int I>
+struct SegmentsPointReaders<S8, Segments, I, false> {
+    static constexpr int A = first_weight<Segments, I>();
+    using WA = typename TypeAt<A, typename Segments::Weights>::type;
+    using WB = typename element::Select<
+        Segments::served(I) == 2,
+        typename TypeAt<(Segments::served(I) == 2 ? A + 1 : A), typename Segments::Weights>::type,
+        NoWeight>::type;
+    using cur = typename element::Select<Segments::empty(I), Types<>,
+                                         typename GemvPointReaders<S8, WA, WB>::type>::type;
+    using rest = typename SegmentsPointReaders<S8, Segments, I + 1>::type;
+    using type = typename TypesConcat<cur, rest>::type;
+};
+
+template <class Segments, int I = Segments::COUNT - 1>
+__host__ __device__ constexpr int last_active_segment() {
+    if constexpr (I <= 0)
+        return 0;
+    else if constexpr (!Segments::empty(I))
+        return I;
+    else
+        return last_active_segment<Segments, I - 1>();
+}
+
+template <int I, class Shape, u64 GRID, int RESIDENCY, int FORCED_RES, class Ready, class Segments, class Shared>
+__device__ __forceinline__ void gemv_segment_zero(Shared &shared, const Ready &x, u32 M, u64 kblocks,
+                                                  const Segments &s) {
+    constexpr int A = first_weight<Segments, I>();
+    if constexpr (Segments::served(I) == 2)
+        gemv_segment_ready<Shape, GRID, RESIDENCY, FORCED_RES>(shared, x, M, kblocks, 0, 0, weight_of<A>(s),
+                                                               weight_of<A + 1>(s), out_of<I>(s));
+    else
+        gemv_segment_ready<Shape, GRID, RESIDENCY, FORCED_RES>(shared, x, M, kblocks, 0, 0, weight_of<A>(s),
+                                                               NoWeight{}, out_of<I>(s));
+}
+
 // The segmented GEMV's warp over its source `x` (block-collective at M = 1),
 // a group past the last segment included, which has no rows.
 template <class Shape, u64 GRID, int RESIDENCY, u64 CTA_SMEM, class Ready, class Segments, class Shared>
@@ -465,8 +515,7 @@ __device__ __forceinline__ void gemv_segmented_from(Shared &shared, const Ready 
                                                     int segment, const Segments &s, unsigned zero) {
     constexpr bool S8 = IsS8Rows<decltype(x())>::value;
     constexpr int FORCED_RES = gemv_segmented_residency_of<Shape, Segments, GRID, RESIDENCY, S8, CTA_SMEM>();
-    constexpr int LAST = Segments::COUNT - 1;
-    constexpr int LAST_WEIGHT = first_weight<Segments, LAST>() + Segments::served(LAST) - 1;
+    constexpr int LAST = last_active_segment<Segments>();
     if constexpr (Segments::ZEROES) if (zero != 0 && segment < 2) {
         const auto zeroed = [&] {
             const auto source = x();
@@ -474,13 +523,11 @@ __device__ __forceinline__ void gemv_segmented_from(Shared &shared, const Ready 
                          threadIdx.x % (32 * Shape::KSPLIT), 32 * Shape::KSPLIT);
             return source;
         };
-        gemv_segment_ready<Shape, GRID, RESIDENCY, FORCED_RES>(shared, zeroed, M, kblocks, 0, 0,
-                                                               weight_of<LAST_WEIGHT>(s), NoWeight{}, out_of<LAST>(s));
+        gemv_segment_zero<LAST, Shape, GRID, RESIDENCY, FORCED_RES>(shared, zeroed, M, kblocks, s);
         return;
     }
     if (!gemv_segmented_dispatch<0, Shape, GRID, RESIDENCY, FORCED_RES>(shared, x, M, kblocks, group, segment, s)) {
-        gemv_segment_ready<Shape, GRID, RESIDENCY, FORCED_RES>(shared, x, M, kblocks, 0, 0, weight_of<LAST_WEIGHT>(s),
-                                                               NoWeight{}, out_of<LAST>(s));
+        gemv_segment_zero<LAST, Shape, GRID, RESIDENCY, FORCED_RES>(shared, x, M, kblocks, s);
     }
 }
 
@@ -504,66 +551,30 @@ template <class Segments> __host__ __device__ constexpr u64 segments_shared_row_
     return segments_has_bias<Segments>() ? (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES : 4ull;
 }
 
-template <class Segments, int I = 0> __host__ __device__ constexpr bool segments_has_trellis_op() {
-    if constexpr (I >= Segments::COUNT) {
-        return false;
-    } else if constexpr (Segments::empty(I)) {
-        return segments_has_trellis_op<Segments, I + 1>();
+template <class Segments, int I> __host__ __device__ constexpr u32 segment_table_mask() {
+    constexpr int A = first_weight<Segments, I>();
+    using WA = typename TypeAt<A, typename Segments::Weights>::type;
+    if constexpr (Segments::served(I) == 2) {
+        using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
+        return weight_table_mask<WA, 2>() | weight_table_mask<WB, 2>();
     } else {
-        constexpr int A = first_weight<Segments, I>();
-        using WA = typename TypeAt<A, typename Segments::Weights>::type;
-        if constexpr (Segments::served(I) == 2) {
-            using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
-            return is_trellis_op_weight<WA>() || is_trellis_op_weight<WB>() ||
-                   segments_has_trellis_op<Segments, I + 1>();
-        } else {
-            return is_trellis_op_weight<WA>() || segments_has_trellis_op<Segments, I + 1>();
-        }
-    }
-}
-template <class Segments, int I = 0> __host__ __device__ constexpr bool segments_has_trellis_raw() {
-    if constexpr (I >= Segments::COUNT) {
-        return false;
-    } else if constexpr (Segments::empty(I)) {
-        return segments_has_trellis_raw<Segments, I + 1>();
-    } else {
-        constexpr int A = first_weight<Segments, I>();
-        using WA = typename TypeAt<A, typename Segments::Weights>::type;
-        if constexpr (Segments::served(I) == 2) {
-            using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
-            return is_trellis_raw_weight<WA>() || is_trellis_raw_weight<WB>() ||
-                   segments_has_trellis_raw<Segments, I + 1>();
-        } else {
-            return is_trellis_raw_weight<WA>() || segments_has_trellis_raw<Segments, I + 1>();
-        }
+        return weight_table_mask<WA, 0>();
     }
 }
 
-template <class Segments, int I = 0>
-__host__ __device__ constexpr u64 segments_shared_row_non_trellis_table_reserve() {
+template <class Segments, int I = 0> __host__ __device__ constexpr u32 segments_table_mask() {
     if constexpr (I >= Segments::COUNT) {
-        return 0ull;
+        return 0u;
     } else {
-        constexpr u64 rest = segments_shared_row_non_trellis_table_reserve<Segments, I + 1>();
-        if constexpr (Segments::empty(I)) {
+        constexpr u32 rest = segments_table_mask<Segments, I + 1>();
+        if constexpr (Segments::empty(I))
             return rest;
-        } else {
-            constexpr int A = first_weight<Segments, I>();
-            using WA = typename TypeAt<A, typename Segments::Weights>::type;
-            constexpr u64 wa_res = shared_row_non_trellis_table_reserve<WA>();
-            if constexpr (Segments::served(I) == 2) {
-                using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
-                return wa_res + shared_row_non_trellis_table_reserve<WB>() + rest;
-            } else {
-                return wa_res + rest;
-            }
-        }
+        else
+            return segment_table_mask<Segments, I>() | rest;
     }
 }
 template <class Segments> __host__ __device__ constexpr u64 segments_shared_row_table_reserve() {
-    return (segments_has_trellis_op<Segments>() ? 8192ull : 0ull) +
-           (segments_has_trellis_raw<Segments>() ? 4096ull : 0ull) +
-           segments_shared_row_non_trellis_table_reserve<Segments>();
+    return table_mask_bytes(segments_table_mask<Segments>());
 }
 
 template <u64 K, class Pro, class Segments> __host__ __device__ constexpr bool segments_dense_shared_row_fits() {
@@ -573,11 +584,11 @@ template <u64 K, class Pro, class Segments> __host__ __device__ constexpr bool s
                                  dense_shared_row_limit<Pro, HAS_BIAS>()>();
 }
 
-template <int KSPLIT, u64 K, class Pro, class Segments, int WARPS = 8>
+template <int KSPLIT, u64 K, class Pro, class Segments, int WARPS = 8, bool WITH_SHARED_ROW = true>
 __host__ __device__ constexpr u64 segments_cta_smem() {
     constexpr u64 reduce_bytes = (KSPLIT > 1) ? (u64)WARPS * 1024ull : 32ull;
-    constexpr u64 table_bytes = segments_shared_row_table_reserve<Segments>();
-    constexpr u64 row_bytes = segments_dense_shared_row_fits<K, Pro, Segments>()
+    constexpr u64 table_bytes = table_mask_bytes(segments_table_mask<Segments>(), (u32)(WARPS / KSPLIT));
+    constexpr u64 row_bytes = (WITH_SHARED_ROW && segments_dense_shared_row_fits<K, Pro, Segments>())
                                   ? (K * segments_shared_row_pair_bytes<Segments>() / 2ull)
                                   : 0ull;
     return reduce_bytes + 1024ull + table_bytes + row_bytes;
@@ -625,20 +636,21 @@ template <int NB, int KSPLIT, int STAGING, u64 GRID, int RESIDENCY, u64 K, bool 
 __device__ __forceinline__ void gemv_segmented(const Pro &pro, const u8 *staged, const void *rows, u32 M,
                                                const Segments &s, unsigned zero, const u8 *unrotated = nullptr) {
     using Shape = GemvShape<8, 1, KSPLIT, NB>;
+    using Readers = typename SegmentsPointReaders<S8, Segments>::type;
     constexpr bool OP_POINTS = segments_use_op_points<S8, Segments>();
-    constexpr bool TRELLIS_OP = !S8 && !OP_POINTS && TrellisWeightsOf<Weights>::any;
+    constexpr bool TRELLIS_OP = !S8 && !OP_POINTS && TrellisWeightsOf<Readers>::any;
     using Points = typename element::Select<
-        OP_POINTS, typename OpPointsOf<Op, Weights>::type,
-        typename element::Select<TRELLIS_OP, typename TrellisOpPointsOf<Op, Weights>::type,
-                                 typename PointsOf<Weights>::type>::type>::type;
+        OP_POINTS, typename OpPointsOf<Op, Readers>::type,
+        typename element::Select<TRELLIS_OP, typename TrellisOpPointsOf<Op, Readers>::type,
+                                 typename PointsOf<Readers>::type>::type>::type;
     __shared__ GemvShared<Shape, typename GemvSource<Pro>::type, StagingOf<STAGING, Shape, K, Weights>::bytes(), Points>
         shared;
     if constexpr (OP_POINTS)
-        stage_op_points<Op>(Weights{});
+        stage_op_points<Op>(Readers{});
     else if constexpr (TRELLIS_OP)
-        stage_trellis_op_points<Op>(Weights{});
+        stage_trellis_op_points<Op>(Readers{});
     else
-        stage_points(Weights{});
+        stage_points(Readers{});
     const u64 kblocks = K / 64;
     u64 group = Shape::tile_group();
     u64 groups[Segments::COUNT];
@@ -1991,68 +2003,19 @@ template <int I> __host__ __device__ constexpr bool segment_is_ordered() {
                     : (SEISMIC_SEGMENT_ORDERED_7 != 0);
 }
 
-template <class Segments, int I = 0>
-__host__ __device__ constexpr bool segments_unordered_has_trellis_op() {
+template <class Segments, int I = 0> __host__ __device__ constexpr u32 segments_unordered_table_mask() {
     if constexpr (I >= Segments::COUNT) {
-        return false;
-    } else if constexpr (Segments::empty(I) || segment_is_ordered<I>()) {
-        return segments_unordered_has_trellis_op<Segments, I + 1>();
+        return 0u;
     } else {
-        constexpr int A = first_weight<Segments, I>();
-        using WA = typename TypeAt<A, typename Segments::Weights>::type;
-        if constexpr (Segments::served(I) == 2) {
-            using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
-            return is_trellis_op_weight<WA>() || is_trellis_op_weight<WB>() ||
-                   segments_unordered_has_trellis_op<Segments, I + 1>();
-        } else {
-            return is_trellis_op_weight<WA>() || segments_unordered_has_trellis_op<Segments, I + 1>();
-        }
-    }
-}
-template <class Segments, int I = 0>
-__host__ __device__ constexpr bool segments_unordered_has_trellis_raw() {
-    if constexpr (I >= Segments::COUNT) {
-        return false;
-    } else if constexpr (Segments::empty(I) || segment_is_ordered<I>()) {
-        return segments_unordered_has_trellis_raw<Segments, I + 1>();
-    } else {
-        constexpr int A = first_weight<Segments, I>();
-        using WA = typename TypeAt<A, typename Segments::Weights>::type;
-        if constexpr (Segments::served(I) == 2) {
-            using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
-            return is_trellis_raw_weight<WA>() || is_trellis_raw_weight<WB>() ||
-                   segments_unordered_has_trellis_raw<Segments, I + 1>();
-        } else {
-            return is_trellis_raw_weight<WA>() || segments_unordered_has_trellis_raw<Segments, I + 1>();
-        }
-    }
-}
-
-template <class Segments, int I = 0>
-__host__ __device__ constexpr u64 segments_unordered_shared_row_non_trellis_table_reserve() {
-    if constexpr (I >= Segments::COUNT) {
-        return 0ull;
-    } else {
-        constexpr u64 rest = segments_unordered_shared_row_non_trellis_table_reserve<Segments, I + 1>();
-        if constexpr (Segments::empty(I) || segment_is_ordered<I>()) {
+        constexpr u32 rest = segments_unordered_table_mask<Segments, I + 1>();
+        if constexpr (Segments::empty(I) || segment_is_ordered<I>())
             return rest;
-        } else {
-            constexpr int A = first_weight<Segments, I>();
-            using WA = typename TypeAt<A, typename Segments::Weights>::type;
-            constexpr u64 wa_res = shared_row_non_trellis_table_reserve<WA>();
-            if constexpr (Segments::served(I) == 2) {
-                using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
-                return wa_res + shared_row_non_trellis_table_reserve<WB>() + rest;
-            } else {
-                return wa_res + rest;
-            }
-        }
+        else
+            return segment_table_mask<Segments, I>() | rest;
     }
 }
 template <class Segments> __host__ __device__ constexpr u64 segments_unordered_shared_row_table_reserve() {
-    return (segments_unordered_has_trellis_op<Segments>() ? 8192ull : 0ull) +
-           (segments_unordered_has_trellis_raw<Segments>() ? 4096ull : 0ull) +
-           segments_unordered_shared_row_non_trellis_table_reserve<Segments>();
+    return table_mask_bytes(segments_unordered_table_mask<Segments>());
 }
 
 template <class Segments, int I = 0> __host__ __device__ constexpr bool segments_unordered_has_bias() {
