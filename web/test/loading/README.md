@@ -5,6 +5,8 @@ From the repository root, run in two terminals:
 ```sh
 node web/test/loading/server.mjs
 node web/test/loading/verify.mjs
+# remote-viewer fixture mode (`?remote=1`):
+FIXTURE_QUERY='?remote=1' node web/test/loading/verify.mjs
 ```
 
 Uses the actual renderer, shared components, fonts, and Tailwind build. The test-only Vite plugin replaces the client observation boundary and renders App with a controlled registry instead of running production boot. It neither starts an inference service nor touches user configurations. None of this fixture is included in the desktop build.
