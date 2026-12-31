@@ -98,8 +98,13 @@ export const service: any = {
 const session = Atom.make(Result.success(service))
 const usage = Atom.keepAlive(Atom.make({result:Result.initial()}))
 // Each query reads a writable source, so a refresh recomputes the current fixture value as a refetch would.
-const querySource = () => Atom.keepAlive(Atom.make<any>({result:Result.initial()}))
-const sources = { modelStorage: querySource(), networkAccess: querySource(), machine: querySource(), connections: querySource(), owner: querySource(), health: querySource(), folders: querySource(), servableModels: querySource(), chatDefaults: querySource(), huggingFace: querySource(), sessions: querySource() }
+const phaseAtom = Atom.keepAlive(Atom.make(phase))
+const sourceAt = () => Atom.keepAlive(Atom.make<any>({result:Result.initial()}))
+const querySource = () => Atom.keepAlive(Atom.make(get => {
+ const current = get(phaseAtom)
+ return { result: current === 'error' ? Result.fail('PRIVATE host diagnostics') : Result.initial() }
+}))
+const sources = { modelStorage: sourceAt(), networkAccess: sourceAt(), machine: sourceAt(), connections: sourceAt(), owner: sourceAt(), health: sourceAt(), folders: sourceAt(), servableModels: sourceAt(), chatDefaults: sourceAt(), huggingFace: sourceAt(), sessions: sourceAt() }
 const derived = (source: Atom.Writable<any>) => Atom.keepAlive(Atom.make(get => get(source)))
 const queries = Object.fromEntries(Object.entries(sources).map(([key, source]) => [key, derived(source)])) as Record<keyof typeof sources, Atom.Atom<any>>
 const client = {runtime:{atom:()=>session,fn:(f:any)=>Atom.fn((input:any)=>f(input))},
@@ -126,6 +131,7 @@ export function setUpdateScenario(scenario: { version?: string; updates?: any } 
 }
 export function setPhase(value:string) {
  phase=value
+ registry.set(phaseAtom, value)
  const result=(data:any)=>value==='loading'?Result.initial():value==='error'?Result.fail('offline'):Result.success(data,{waiting:value==="refreshing"})
  const settingsResult=(data:any)=>phase === 'error' ? Result.fail('PRIVATE host diagnostics') : Result.success(data)
  for (const [key, atom] of Object.entries(configurationSettings)) {
