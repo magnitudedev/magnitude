@@ -2028,14 +2028,8 @@ impl Directory {
         }
         let (bank, host) = (&self.bank, &self.host[group]);
         let serving_out = bank.serving_out(group).collect::<BTreeSet<_>>();
-        self.homes[group].iter().all(|&(_, layer)| {
-            (0..bank.experts(layer)).all(|expert| {
-                let staged = (layer, expert);
-                bank.held(layer, expert).is_some_and(|record| !bank.lends(group, record))
-                    || host.keeps_unlent(staged)
-                    || serving_out.contains(&staged)
-                    || !host.owns(staged)
-            })
+        host.unkept().all(|staged @ (layer, expert)| {
+            bank.held(layer, expert).is_some_and(|record| !bank.lends(group, record)) || serving_out.contains(&staged)
         })
     }
 

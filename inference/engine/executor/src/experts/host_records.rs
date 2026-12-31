@@ -1027,9 +1027,16 @@ impl HostRecords {
         self.kept.get(&staged).copied()
     }
 
-    /// Whether a record no prompt group borrows keeps `staged` whole.
-    pub fn keeps_unlent(&self, staged: Staged) -> bool {
-        self.kept_record(staged).is_some_and(|record| record >= self.lent)
+    /// The owned experts no record a prompt group cannot borrow keeps whole.
+    pub fn unkept(&self) -> impl Iterator<Item = Staged> + '_ {
+        let lent = self.records[..self.lent as usize].iter().filter_map(|record| record.present());
+        self.lacking
+            .iter()
+            .chain(self.landing.keys())
+            .chain(self.graced_by_staged.keys())
+            .copied()
+            .chain(lent)
+            .filter(|&staged| self.owns(staged))
     }
 
     /// Whether a record keeps `staged` whole, alone or banked.
@@ -4722,6 +4729,18 @@ mod tests {
             Located::Kept(base_lent + 1),
             "committed extension seed remains Host::Kept"
         );
+    }
+
+    #[test]
+    fn unkept_names_every_owned_expert_outside_the_unlent_records() {
+        let mut host = HostRecords::new(8, 2, vec![(0, 4, None), (1, 4, None)], Resolution::BeforeStamp, (2, 0), inbound(2));
+        for (record, staged) in [(0, (0, 0)), (2, (0, 1)), (3, (1, 2))] {
+            host.keep(record, staged);
+        }
+        let unkept = |host: &HostRecords| host.unkept().collect::<Vec<_>>();
+        assert_eq!(unkept(&host), [(0, 2), (0, 3), (1, 0), (1, 1), (1, 3), (0, 0)], "a lent record keeps its expert only until a lease");
+        host.restrict_owned_experts(|layer, _expert| layer == 0);
+        assert_eq!(unkept(&host), [(0, 2), (0, 3), (0, 0)]);
     }
 
     #[test]
