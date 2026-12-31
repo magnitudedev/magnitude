@@ -60,17 +60,26 @@ const registry = Registry.make()
 const idle = () => Atom.keepAlive(Atom.make(Result.initial()))
 const action = () => Atom.fn(() => Effect.void)
 const errorPhase = params.get('phase')
-const fixtureSettings = <A,>(value: A) => Atom.keepAlive(Atom.make(errorPhase === 'error' ? Result.fail('PRIVATE host diagnostics') : Result.success(value)))
 const setting = <A,>(value: A) => Atom.keepAlive(Atom.make({ result: errorPhase === 'error' ? Result.fail('PRIVATE host diagnostics') : Result.success(value) }))
+const configurationValues = {
+ modelIdleTimeout: { minutes: 60 },
+ gpuDevices: { mode: 'automatic', deviceIds: [] },
+ memoryLimits: {},
+ defaultChatMode: 'full',
+ maxToolCallsPerTurn: { maxToolCallsPerTurn: 100 },
+ chatInstructions: { instructions: Option.none(), hasSystemPromptOverride: false },
+ chatFontSize: { chatFontSize: 'default' },
+ onboarding: { onboarding: 'Completed' },
+}
 const configurationSettings = {
- modelIdleTimeout: setting({ minutes: 60 }),
- gpuDevices: setting({ mode: 'automatic', deviceIds: [] }),
- memoryLimits: setting({}),
- defaultChatMode: setting('full'),
- maxToolCallsPerTurn: setting({ maxToolCallsPerTurn: 100 }),
- chatInstructions: setting({ instructions: Option.none(), hasSystemPromptOverride: false }),
- chatFontSize: setting({ chatFontSize: 'default' }),
- onboarding: setting({ onboarding: 'Completed' }),
+ modelIdleTimeout: setting(configurationValues.modelIdleTimeout),
+ gpuDevices: setting(configurationValues.gpuDevices),
+ memoryLimits: setting(configurationValues.memoryLimits),
+ defaultChatMode: setting(configurationValues.defaultChatMode),
+ maxToolCallsPerTurn: setting(configurationValues.maxToolCallsPerTurn),
+ chatInstructions: setting(configurationValues.chatInstructions),
+ chatFontSize: setting(configurationValues.chatFontSize),
+ onboarding: setting(configurationValues.onboarding),
 }
 const mainPageOf = (value: string) => value === 'chat' || value === 'models' || value === 'connections' ? value : 'models'
 export const service: any = {
@@ -118,7 +127,10 @@ export function setUpdateScenario(scenario: { version?: string; updates?: any } 
 export function setPhase(value:string) {
  phase=value
  const result=(data:any)=>value==='loading'?Result.initial():value==='error'?Result.fail('offline'):Result.success(data,{waiting:value==="refreshing"})
- const settingsResult=(data:any)=>errorPhase === 'error' ? Result.fail('PRIVATE host diagnostics') : Result.success(data)
+ const settingsResult=(data:any)=>phase === 'error' ? Result.fail('PRIVATE host diagnostics') : Result.success(data)
+ for (const [key, atom] of Object.entries(configurationSettings)) {
+  registry.set(atom as any, { result: settingsResult((configurationValues as Record<string, unknown>)[key]) })
+ }
  const activeVersion = customVersion ?? '0.0.14'
  registry.set(service.application, Result.success({version:1,pid:1,endpoint:'http://127.0.0.1:1',service:{_tag:'Ready',health:{service:'magnitude-acn',version:activeVersion,revision:1,id:'fixture',pid:1,state:{_tag:'Ready'},rpcVersion:1}},owner:{_tag:'Desktop',tray:{_tag:'Registered'}}}))
  registry.set(sources.health,{result:result({service:'magnitude-acn',version:activeVersion,revision:1,id:'fixture',pid:1,state:{_tag:'Ready'},rpcVersion:1})})
