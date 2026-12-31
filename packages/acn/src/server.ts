@@ -71,7 +71,7 @@ import { defaultDataDir } from "./data-dir"
 import { ServingUsage, ServingUsageLive } from "./serving-usage"
 import { InferenceActivity, InferenceActivityLive, finishWithBody, type InferenceActivityApi } from "./inference-activity"
 import { makeUsageFetch, makeUsageWebSocket } from "./serving-usage-observer"
-import { makeInferenceDebug, readInferenceLogTail, type InferenceDebug } from "./inference-debug"
+import { prepareDebugTelemetry, stripDebugTelemetry, makeInferenceDebug, readInferenceLogTail, type InferenceDebug } from "./inference-debug"
 import type { InferenceFetch } from "./inference-gateway"
 import { makeAcnIcn } from "./icn"
 import { LocalModelSourcesLive } from "./local-model-sources"
@@ -618,7 +618,11 @@ const makeInferenceProxy = (
         ? makeHermesGateway(icn, fetchTarget).route(source).pipe(Effect.either)
         : Effect.tryPromise({
           try: (signal) => protocol === "openai"
-            ? proxyInferenceWebRequest(source, icn, fetchTarget, signal)
+            ? (async () => {
+                  const telemetry = observed ? await prepareDebugTelemetry(source) : null
+                  const result = await proxyInferenceWebRequest(telemetry?.request ?? source, icn, fetchTarget, signal)
+                  return telemetry ? stripDebugTelemetry(observed!.observe(result), telemetry) : result
+                })()
             : proxyLocalAnthropicInferenceRequest(source, icn, fetchTarget, signal),
           catch: (cause) => new InferenceProxyFailed({ cause }),
         }).pipe(Effect.either)
@@ -627,7 +631,7 @@ const makeInferenceProxy = (
     finish()
   })))
   if (response._tag === "Right") {
-    return HttpServerResponse.fromWeb(finishWithBody(observed?.observe(response.right) ?? response.right, finish))
+    return HttpServerResponse.fromWeb(finishWithBody(protocol === "openai" ? response.right : observed?.observe(response.right) ?? response.right, finish))
   }
   observed?.finish("error")
   finish()

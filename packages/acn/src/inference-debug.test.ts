@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { makeInferenceDebug } from "./inference-debug"
+import { makeInferenceDebug, prepareDebugTelemetry, stripDebugTelemetry } from "./inference-debug"
 
 const prompt = JSON.stringify({ model: "qwen", messages: [{ role: "user", content: "test prompt" }] })
 const request = () => new Request("http://localhost/inference/v1/chat/completions?private=hidden", {
@@ -110,5 +110,55 @@ describe("local inference debug", () => {
       expect(debug.snapshot().enabled).toBe(false)
       expect(debug.body(id)).toBeNull()
     } finally { debug.stop() }
+  })
+})
+
+describe("native diagnostic extension", () => {
+  const streamRequest = (body: string, headers: HeadersInit = {}) => new Request("http://localhost/inference/v1/chat/completions", { method: "POST", body, headers })
+  it("requests native extensions without numeric rounding or editing prompt content", async () => {
+    const body = '{"model":"qwen","stream":true,"seed":9223372036854775807,"messages":[{"role":"user","content":"exact 👋"}]}'
+    const result = await prepareDebugTelemetry(streamRequest(body))
+    expect(result.stripProgress).toBe(true)
+    expect(result.stripTimings).toBe(true)
+    expect(result.request.headers.get("Magnitude-Include-Progress")).toBe("true")
+    const forwarded = await result.request.text()
+    expect(forwarded).toContain('9223372036854775807')
+    expect(JSON.parse(forwarded).messages).toEqual(JSON.parse(body).messages)
+    expect(JSON.parse(forwarded).timings_per_token).toBe(true)
+  })
+  it("leaves nonstreaming and explicitly opted-in requests unchanged", async () => {
+    for (const req of [streamRequest('{"stream":false}'), streamRequest('{"stream":true,"timings_per_token":true}', {"Magnitude-Include-Progress":"true"})]) {
+      expect((await prepareDebugTelemetry(req)).request).toBe(req)
+    }
+  })
+  it("observes real prefill and output counts while hiding injected extensions from the client", async () => {
+    const debug = makeInferenceDebug()
+    debug.start()
+    try {
+      const req = streamRequest('{"model":"qwen","stream":true}')
+      const obs = debug.begin(req)!
+      const telemetry = await prepareDebugTelemetry(req)
+      const timing = {cache_n:10,prompt_n:40,predicted_n:14,predicted_ms:1000,predicted_per_second:13,prompt_per_second:20,time_to_first_token_ms:2000}
+      const progress = {model:"qwen", choices:[],progress:{phase:"prefill",completed_tokens:25,total_tokens:50,cached_tokens:10}}
+      const delta = {choices:[{delta:{content:"hello 👋"}}],timings:timing}
+      const terminal = {choices:[{delta:{},finish_reason:"stop"}],timings:timing}
+      const data = (v: unknown) => "data: "+JSON.stringify(v)+"\n\n"
+      const encoder = new TextEncoder()
+      const bytes = encoder.encode(data(progress)+data(delta)+data(terminal)+"data: [DONE]\n\n")
+      let offset=0
+      const response = new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (offset >= bytes.length) controller.close()
+          else { controller.enqueue(bytes.slice(offset, offset+7)); offset+=7 }
+        }
+      }), {headers:{"content-type":"text/event-stream"}})
+      const client = stripDebugTelemetry(obs.observe(response), telemetry)
+      const frames=(await client.text()).trim().split("\n\n")
+      expect(frames).toHaveLength(3)
+      expect(JSON.parse(frames[0]!.slice(6))).toEqual({choices:delta.choices})
+      expect(JSON.parse(frames[1]!.slice(6))).toEqual(terminal)
+      expect(frames[2]).toBe("data: [DONE]")
+      expect(debug.snapshot().requests[0]).toMatchObject({phase:"complete",inputTokens:50,cachedTokens:10,outputTokens:14,generationTokensPerSecond:13,promptTokensPerSecond:20})
+    } finally {debug.stop()}
   })
 })

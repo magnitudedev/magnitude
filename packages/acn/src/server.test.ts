@@ -164,7 +164,17 @@ describe("ACN public HTTP listener", () => {
       const body = JSON.stringify({model: "test-model", messages: [{role: "user", content: "local prompt"}]})
       yield* icn.add("POST", "/v1/chat/completions", Effect.gen(function* () {
         const source = yield* HttpServerRequest.HttpServerRequest
-        expect(yield* source.text.pipe(Effect.orDie)).toBe(body)
+        const incoming = yield* source.text.pipe(Effect.orDie)
+        if (JSON.parse(incoming).stream === true) {
+          expect(source.headers["magnitude-include-progress"]).toBe("true")
+          expect(JSON.parse(incoming).timings_per_token).toBe(true)
+          const timing = {cache_n:5,prompt_n:15,predicted_n:11,predicted_ms:1000,predicted_per_second:10,prompt_per_second:15,time_to_first_token_ms:2000}
+          const frame = (v: unknown) => "data: "+JSON.stringify(v)+"\n\n"
+          return HttpServerResponse.text(frame({model:"test-model",choices:[],progress:{phase:"prefill",completed_tokens:10,total_tokens:20,cached_tokens:5}})
+            +frame({choices:[{delta:{content:"hello"}}],timings:timing})
+            +frame({choices:[{delta:{},finish_reason:"stop"}],timings:timing})+"data: [DONE]\n\n", {contentType:"text/event-stream"})
+        }
+        expect(incoming).toBe(body)
         return HttpServerResponse.unsafeJson({model: "test-model", choices: []})
       }))
       const icnOrigin = loopbackOrigin(yield* listen(icn, 0))
@@ -194,6 +204,14 @@ describe("ACN public HTTP listener", () => {
       expect(request).toMatchObject({phase: "complete", status: 200})
       const detail = yield* http.get(`${origin}/api/inference-debug/body?id=${request.id}`, {headers})
       expect(JSON.parse(yield* detail.text).body).toBe(body)
+      const streamed = yield* http.execute(HttpClientRequest.post(origin+"/inference/v1/chat/completions", {body: HttpBody.text(JSON.stringify({model:"test-model",stream:true}),"application/json")}))
+      const output = yield* streamed.text
+      expect(output).not.toContain('"progress"')
+      expect(output).toContain("hello")
+      expect(output.match(/"timings"/g)).toHaveLength(1)
+      const snapshot2 = yield* http.get(origin+"/api/inference-debug", {headers})
+      const row = JSON.parse(yield* snapshot2.text).requests[0]
+      expect(row).toMatchObject({phase:"complete",inputTokens:20,outputTokens:11,cachedTokens:5,generationTokensPerSecond:10,promptTokensPerSecond:15})
       expect((yield* http.execute(HttpClientRequest.post(`${origin}/api/inference-debug/stop`, {headers}))).status).toBe(200)
       const cleared = yield* http.get(`${origin}/api/inference-debug/body?id=${request.id}`, {headers})
       expect(JSON.parse(yield* cleared.text).body).toBe(null)

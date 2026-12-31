@@ -16,7 +16,47 @@ const progressText = (row: InferenceDebugRow) => {
   return typeof p.phase === "string" ? p.phase.replaceAll("_", " ") : null
 }
 
-export function InferenceDebugPanel() {
+export type DebugModelStatus = { name: string; state: string; fraction?: number }
+const rate = (value: number | null | undefined) => value != null ? value.toFixed(1) + " tok/s" : "Not reported"
+const activeRow = (row: InferenceDebugRow) => !["complete", "error", "cancelled"].includes(row.phase)
+
+export function LiveInferenceStatus({ model, requests, clock }: {
+  model?: DebugModelStatus | null; requests: readonly InferenceDebugRow[]; clock: number
+}) {
+  const active = requests.filter(activeRow)
+  const shown = active.length ? active : requests.slice(0, 1)
+  return <section aria-label="Live model status" className="rounded-md border border-slate-200 p-3 space-y-3 dark:border-slate-750">
+    <div className="flex justify-between gap-3">
+      <h3 className="font-medium text-sm">Live model status</h3>
+      <span className="text-xs text-slate-500">{active.length ? active.length + " active captured request(s)" : "No active captured request"}</span>
+    </div>
+    <div className="break-words text-sm">{model?.name ?? (model === null ? "No active local model" : "Model state unavailable")}</div>
+    {model && <div className="text-xs text-slate-600 dark:text-slate-300">{model.state}{model.fraction !== undefined ? " · " + Math.round(model.fraction * 100) + "%" : ""}</div>}
+    {model?.fraction !== undefined && <progress aria-label="Model loading progress" value={model.fraction} max={1} className="w-full" />}
+    {shown.map(row => {
+      const p = row.progress && typeof row.progress === "object" ? row.progress as Record<string, unknown> : null
+      const prefilling = p?.phase === "prefill" && activeRow(row) && row.phase !== "generating"
+      const total = typeof p?.total_tokens === "number" ? p.total_tokens : 0
+      const done = typeof p?.completed_tokens === "number" ? p.completed_tokens : 0
+      return <div key={row.id} className="space-y-2 border-t border-slate-200 pt-2 dark:border-slate-750">
+        <div className="flex justify-between gap-2 text-sm"><span className="break-all">{row.model ?? row.path}</span><span>{activeRow(row) ? (row.phase === "generating" ? "Generating" : progressText(row) ?? row.phase) : row.phase}</span></div>
+        {prefilling && total > 0 && <progress aria-label="Prompt processing progress" value={Math.min(done, total)} max={total} className="w-full" />}
+        <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+          <div><dt className="text-slate-500">Prompt tokens</dt><dd>{label(row.inputTokens)}</dd></div>
+          <div><dt className="text-slate-500">Cached tokens</dt><dd>{label(row.cachedTokens ?? null)}</dd></div>
+          <div><dt className="text-slate-500">Generated tokens</dt><dd>{label(row.outputTokens)}</dd></div>
+          <div><dt className="text-slate-500">Prompt rate</dt><dd>{rate(row.promptTokensPerSecond)}</dd></div>
+          <div><dt className="text-slate-500">Generation rate</dt><dd>{rate(row.generationTokensPerSecond)}</dd></div>
+          <div><dt className="text-slate-500">Elapsed</dt><dd>{duration(row.elapsedMs ?? Math.max(0, clock - row.startedAt))}</dd></div>
+          <div><dt className="text-slate-500">First token</dt><dd>{duration(row.firstTokenMs)}</dd></div>
+        </dl>
+      </div>
+    })}
+    <p className="text-xs text-slate-500">Model residency is live even with request capture off. Prompt progress and token rates use native engine telemetry when reported; streamed text fragments are not tokens.</p>
+  </section>
+}
+
+export function InferenceDebugPanel({ model }: { model?: DebugModelStatus | null } = {}) {
   const { origin, remote } = useRemoteAccess()
   const [snapshot, setSnapshot] = useState<InferenceDebugSnapshot | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -93,6 +133,7 @@ export function InferenceDebugPanel() {
       <h2 className="text-base font-semibold">Live inference debug</h2>
       <p className="mt-1 text-xs text-slate-500">Watch local HTTP inference requests and the engine log. Capture can contain private prompts and tool data. It is kept in memory only, expires after 15 minutes, and is cleared when stopped.</p>
     </div>
+    <LiveInferenceStatus model={model} requests={snapshot?.requests ?? []} clock={clock} />
     <div className="flex flex-wrap items-center gap-2">
       <Button size="sm" disabled={busy || snapshot === null} onClick={() => void action(snapshot?.enabled ? "stop" : "start")}>{snapshot?.enabled ? "Stop & clear capture" : "Start capture"}</Button>
       <Button size="sm" variant="outline" disabled={busy} onClick={() => setPaused(value => !value)}>{paused ? "Resume display" : "Pause display"}</Button>

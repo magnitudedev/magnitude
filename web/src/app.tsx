@@ -111,6 +111,16 @@ const moveModelsCommand = (platform: string, from: string, to: string) => platfo
   : `mv "${from}/"* "${to}/"`
 
 /** The computer Magnitude runs on: its photo, name, memory and free disk. */
+function LiveDebugWithModel() {
+  const models = useLocalModels()
+  const active = Result.isSuccess(models) ? Option.getOrUndefined(activeLocalModel(models.value)) : undefined
+  const model = active ? {
+    name: formatLocalModelDisplayName(active.model),
+    state: active.residency._tag === "Ready" ? "Loaded and ready" : active.residency._tag === "Loading" ? "Loading: " + active.residency.stage : active.residency._tag,
+    ...(active.residency._tag === "Loading" ? { fraction: active.residency.fraction } : {}),
+  } : Result.isSuccess(models) ? null : undefined
+  return <InferenceDebugPanel model={model} />
+}
 function ThisMachineLocal({ hardware }: { readonly hardware: LocalInferenceHardware }) {
   const models = useLocalModels()
   const active = Result.isSuccess(models) ? Option.getOrUndefined(activeLocalModel(models.value)) : undefined
@@ -757,7 +767,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
             {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
             {tab === "usage" && <ServingUsage />}
-            {tab === "debug" && <InferenceDebugPanel />}
+            {tab === "debug" && <LiveDebugWithModel />}
             {tab === "about" && <><SettingsGroup><AboutRow /><VersionRow /></SettingsGroup>{remote && <SettingsGroup label="This browser"><SignOutRow /></SettingsGroup>}</>}
           </ErrorBoundary>
         </ModalBody>}

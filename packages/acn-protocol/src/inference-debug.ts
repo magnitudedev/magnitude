@@ -14,6 +14,9 @@ export interface InferenceDebugRow {
   inputTokens: number | null
   outputTokens: number | null
   generationMs: number | null
+  cachedTokens?: number | null
+  promptTokensPerSecond?: number | null
+  generationTokensPerSecond?: number | null
   progress: unknown
   bodyState: "pending" | "available" | "truncated" | "unavailable"
 }
