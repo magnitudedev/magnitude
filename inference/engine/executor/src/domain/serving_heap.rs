@@ -1605,6 +1605,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         slot_wake: crate::CompletionWake,
     ) -> Result<Followed, DomainError> {
         let Some(bank) = self.family.expert_bank() else {
+            // On Windows WDDM discrete GPUs, DXGI `Budget` is a soft VidMm
+            // ceiling with zero hard enforcement — dense resident models must
+            // also reclaim `Spare`, yieldable optional `Drafter`, `GraphSlots`,
+            // and `Prefix` when DWM/apps squeeze live DXGI headroom below
+            // `wddm_local_cache_reserve`.
+            if self.resources.ledgers().device().estimate().is_wddm_local() {
+                self.wants_idle_class_gap.set(false);
+                let _ = self.reclaim_over_bank_ceiling(bindings)?;
+            }
             return Ok(Followed::Holds);
         };
         // When no bank resize or async records-pool block release is in flight,
@@ -1732,6 +1741,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// `BankMove::Shrink`. Returns the total bytes reclaimed.
     fn reclaim_over_bank_ceiling(&mut self, bindings: &mut StateBindings) -> Result<u64, DomainError> {
         let mut reclaimed = 0u64;
+        let has_bank = self.family.expert_bank().is_some();
         let compute_dev_pressure = |domain: &Self, reclaimed_so_far: u64| {
             let device = domain.resources.ledgers().device();
             let dev_est = device.estimate();
@@ -1751,13 +1761,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .saturating_sub(dev_limit)
                 .max(dev_est.bank_reserve_excess())
                 .max(wddm_live_excess);
+            let (spare_yields, gs_yields, prefix_yields) = if has_bank {
+                (
+                    dev_est.releasable_spare() > 0,
+                    dev_est.graph_slots_yield_to_bank(),
+                    dev_est.prefix_yields_to_bank(),
+                )
+            } else {
+                (
+                    dev_est.releasable_spare() > 0 || dev_est.cache_of(CacheKind::Spare) > 0,
+                    dev_est.cache_of(CacheKind::GraphSlots) > 0,
+                    dev_est.releasable_prefix() > 0,
+                )
+            };
             (
                 dev_over,
                 wddm_live_excess,
-                dev_est.releasable_spare() > 0,
-                dev_est.graph_slots_yield_to_bank(),
+                spare_yields,
+                gs_yields,
                 dev_est.cache_of(CacheKind::Table) > 0,
-                dev_est.prefix_yields_to_bank(),
+                prefix_yields,
             )
         };
         let (dev_over, wddm_live_excess, spare_yields, _, table_yields, prefix_yields) =
@@ -1780,48 +1803,33 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     },
                 ));
             }
-            // 2. When a runtime-yieldable optional drafter is resident and
-            //    over-ceiling relief would otherwise detach warm `IdleClass`
-            //    (`GraphSlots`) or evict retained KV `Prefix`, shrink elastic
-            //    `CacheKind::Bank` slots above `floor` FIRST so transient
-            //    over-ceiling dips never kill a 2-3x drafter while shrinkable
-            //    MoE bank slots sit untouched. Only yield the drafter if
-            //    pressure still persists after shrinking elastic `Bank` to
-            //    `floor`.
+            // 2. When a runtime-yieldable optional drafter is resident:
+            //    - On banked loads, if over-ceiling relief would otherwise
+            //      detach warm `IdleClass` (`GraphSlots`) or evict retained KV
+            //      `Prefix`, shrink elastic `CacheKind::Bank` slots above
+            //      `floor` FIRST so transient over-ceiling dips never kill a
+            //      2-3x drafter while shrinkable MoE bank slots sit untouched.
+            //      Only yield the drafter if pressure still persists after
+            //      shrinking elastic `Bank` to `floor`.
+            //    - On dense (non-banked) WDDM resident loads, yield the
+            //      optional drafter directly under over-ceiling pressure before
+            //      detaching `GraphSlots` or evicting `Prefix` (and even when
+            //      no `GraphSlots`/`Prefix` sit in VRAM).
             let (mut remaining_over, mut gs_yields, mut prefix_yields) = {
                 let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
                 (over, gs, pfx)
             };
-            if remaining_over > 0
-                && (gs_yields || prefix_yields)
-                && self.drafter_is_runtime_yieldable()
-                && self
-                    .resources
-                    .ledgers()
-                    .device()
-                    .reclaim_would_evict_graph_slots_or_prefix(
-                        remaining_over,
-                        crate::memory::ledger::ReliefBoundary::BankIdle,
-                        |ck| {
-                            (gs_yields && ck == CacheKind::GraphSlots)
-                                || (prefix_yields && ck == CacheKind::Prefix)
-                        },
-                        false,
-                    )
-            {
-                let bank_freed = self.reclaim_elastic_bank_before_drafter_yield(
-                    BankReclaimNeed::Exact(remaining_over),
-                    crate::memory::ledger::ReliefBoundary::BankIdle,
-                )?;
-                if bank_freed > 0 {
-                    reclaimed = reclaimed.saturating_add(bank_freed);
-                    let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
-                    remaining_over = over;
-                    gs_yields = gs;
-                    prefix_yields = pfx;
-                }
-                if remaining_over > 0
-                    && (gs_yields || prefix_yields)
+            if remaining_over > 0 && self.drafter_is_runtime_yieldable() {
+                if !has_bank {
+                    let freed = self.yield_drafter_under_pressure(bindings, "wddm ceiling")?;
+                    if freed > 0 {
+                        reclaimed = reclaimed.saturating_add(freed);
+                        let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
+                        remaining_over = over;
+                        gs_yields = gs;
+                        prefix_yields = pfx;
+                    }
+                } else if (gs_yields || prefix_yields)
                     && self
                         .resources
                         .ledgers()
@@ -1836,13 +1844,41 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             false,
                         )
                 {
-                    let freed = self.yield_drafter_under_pressure(bindings, "bank hold ceiling")?;
-                    if freed > 0 {
-                        reclaimed = reclaimed.saturating_add(freed);
+                    let bank_freed = self.reclaim_elastic_bank_before_drafter_yield(
+                        BankReclaimNeed::Exact(remaining_over),
+                        crate::memory::ledger::ReliefBoundary::BankIdle,
+                    )?;
+                    if bank_freed > 0 {
+                        reclaimed = reclaimed.saturating_add(bank_freed);
                         let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
                         remaining_over = over;
                         gs_yields = gs;
                         prefix_yields = pfx;
+                    }
+                    if remaining_over > 0
+                        && (gs_yields || prefix_yields)
+                        && self
+                            .resources
+                            .ledgers()
+                            .device()
+                            .reclaim_would_evict_graph_slots_or_prefix(
+                                remaining_over,
+                                crate::memory::ledger::ReliefBoundary::BankIdle,
+                                |ck| {
+                                    (gs_yields && ck == CacheKind::GraphSlots)
+                                        || (prefix_yields && ck == CacheKind::Prefix)
+                                },
+                                false,
+                            )
+                    {
+                        let freed = self.yield_drafter_under_pressure(bindings, "bank hold ceiling")?;
+                        if freed > 0 {
+                            reclaimed = reclaimed.saturating_add(freed);
+                            let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
+                            remaining_over = over;
+                            gs_yields = gs;
+                            prefix_yields = pfx;
+                        }
                     }
                 }
             }
@@ -1850,9 +1886,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             //    optional drafter, reclaim yielding `GraphSlots` / `Prefix`.
             let device = self.resources.ledgers().device();
             if remaining_over > 0 && (gs_yields || prefix_yields) {
+                let boundary = if has_bank {
+                    crate::memory::ledger::ReliefBoundary::BankIdle
+                } else {
+                    crate::memory::ledger::ReliefBoundary::Idle
+                };
                 reclaimed = reclaimed.saturating_add(device.reclaim_kinds(
                     remaining_over,
-                    crate::memory::ledger::ReliefBoundary::BankIdle,
+                    boundary,
                     |ck| {
                         (gs_yields && ck == CacheKind::GraphSlots)
                             || (prefix_yields && ck == CacheKind::Prefix)
@@ -1983,12 +2024,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     true
                 })
                 .collect();
+            let mut idle_class_bytes = [0u64; crate::planning::BankTier::COUNT];
+            for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
+                let store = self.resources.ledgers().of(tier).store();
+                idle_class_bytes[tier.index()] = self.idle_class.bytes_in(&store);
+            }
             select_bank_move(
                 &filtered,
                 |tier| self.resources.ledgers().of(tier),
                 &self.growth_refused,
                 &grow_pauses,
-                self.idle_class.bytes(),
+                &idle_class_bytes,
                 serving,
                 now,
             )
@@ -2073,25 +2119,66 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if let Some(tier) = bank_tier {
                 let targets = bank.targets()?;
                 if let Some(t) = targets.iter().find(|t| t.holding == holding) {
-                    let est = self.resources.ledgers().of(tier).estimate();
+                    let ledger = self.resources.ledgers().of(tier);
+                    let est = ledger.estimate();
                     let budget = match tier {
                         crate::planning::BankTier::Host => est.pinned_budget(),
                         crate::planning::BankTier::Bank => est.bank_budget(),
                     };
                     let limit = est.cap().map_or(budget, |cap| budget.min(cap));
+                    let occupied = est.held_now().max(est.physical_resident());
                     let immediate_headroom = limit
-                        .saturating_sub(est.held_now())
-                        .saturating_sub(est.guarantee())
-                        .saturating_add(est.bank_spare());
-                    let clamped = crate::experts::derived::slots_within(
-                        immediate_headroom,
-                        (t.at, to),
-                        &|s| Ok::<_, std::convert::Infallible>((t.charge)(s)),
-                    )
-                    .unwrap_or_else(|never| match never {});
-                    let clamped_bytes = (t.charge)(clamped).saturating_sub((t.charge)(t.at));
-                    if clamped > t.at && clamped < to && clamped_bytes >= t.shape.block_bytes() {
-                        step = bank.grow(self.resources.ledgers(), holding, clamped, mode, make_wake())?;
+                        .saturating_sub(occupied)
+                        .saturating_sub(est.guarantee());
+                    let idle_bytes_in_store = self.idle_class.bytes_in(&ledger.store());
+                    let mut tried_to = to;
+                    if idle_bytes_in_store > 0 && est.graph_slots_yield_to_bank() {
+                        let with_idle = immediate_headroom.saturating_add(idle_bytes_in_store);
+                        let clamped_with_idle = crate::experts::derived::slots_within(
+                            with_idle,
+                            (t.at, to),
+                            &|s| Ok::<_, std::convert::Infallible>((t.charge)(s)),
+                        )
+                        .unwrap_or_else(|never| match never {});
+                        let clamped_bytes =
+                            (t.charge)(clamped_with_idle).saturating_sub((t.charge)(t.at));
+                        if clamped_with_idle > t.at
+                            && clamped_with_idle < to
+                            && clamped_bytes >= t.shape.block_bytes()
+                        {
+                            tried_to = clamped_with_idle;
+                            step = bank.grow(
+                                self.resources.ledgers(),
+                                holding,
+                                clamped_with_idle,
+                                mode,
+                                make_wake(),
+                            )?;
+                        }
+                    }
+                    if matches!(step, BankStep::Deferred)
+                        && !self.wants_idle_class_gap.get()
+                        && !self.resources.releasing_slots()
+                    {
+                        let clamped = crate::experts::derived::slots_within(
+                            immediate_headroom,
+                            (t.at, tried_to),
+                            &|s| Ok::<_, std::convert::Infallible>((t.charge)(s)),
+                        )
+                        .unwrap_or_else(|never| match never {});
+                        let clamped_bytes = (t.charge)(clamped).saturating_sub((t.charge)(t.at));
+                        if clamped > t.at
+                            && clamped < tried_to
+                            && clamped_bytes >= t.shape.block_bytes()
+                        {
+                            step = bank.grow(
+                                self.resources.ledgers(),
+                                holding,
+                                clamped,
+                                mode,
+                                make_wake(),
+                            )?;
+                        }
                     }
                 }
             }
@@ -4331,7 +4418,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if est.bank_reserve_excess() > 0 {
             return false;
         }
-        let base_ceiling = if self.family.expert_bank().is_some() {
+        let base_ceiling = if self.family.expert_bank().is_some() || est.is_wddm_local() {
             est.bank_hold_ceiling()
         } else {
             est.budget()
@@ -4572,7 +4659,7 @@ fn select_bank_move<'a>(
     ledger_of: impl Fn(crate::planning::BankTier) -> &'a crate::memory::ledger::Ledger,
     growth_refused: &[Option<super::GrowthRefusal>; crate::planning::BankTier::COUNT],
     last_grow_seconds: &[f64; crate::planning::BankTier::COUNT],
-    idle_class_bytes: u64,
+    idle_class_bytes: &[u64; crate::planning::BankTier::COUNT],
     serving: bool,
     now: Instant,
 ) -> Option<(BankHolding, BankMove)> {
@@ -4589,7 +4676,7 @@ fn select_bank_move<'a>(
                         ledger_of(target.tier),
                         growth_refused[target.tier.index()].as_ref(),
                         last_grow_seconds[target.tier.index()],
-                        idle_class_bytes,
+                        idle_class_bytes[target.tier.index()],
                         serving,
                         now,
                     )
@@ -4660,8 +4747,8 @@ fn allow_bank_grow(
         };
         let released = refusal.non_bank_held.saturating_sub(super::non_bank_held(&est)) >= unit;
         let budget_grew = budget_now.saturating_sub(refusal.budget) >= unit;
-        let will_release_idle_class =
-            growth_releases_idle_class(target.holding, target.tier, gained, &est, idle_class_bytes);
+        let will_release_idle_class = !refusal.idle_class_yielded
+            && growth_releases_idle_class(target.holding, target.tier, gained, &est, idle_class_bytes);
         let probe_due = now.saturating_duration_since(refusal.at) >= refusal.backoff;
         if !released && !budget_grew && !will_release_idle_class && !probe_due {
             return false;

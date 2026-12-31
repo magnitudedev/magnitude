@@ -53,8 +53,16 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
     }
 
     const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
+    const auto think_pos = data.generation_prompt.rfind(THINK_START);
+    const bool reasoning_closed_in_prefix =
+        reasoning_disabled && !inputs.has_continuation() &&
+        think_pos != std::string::npos &&
+        data.generation_prompt.find(THINK_END, think_pos + THINK_START.size()) != std::string::npos;
+    const bool parse_reasoning = extract_reasoning && !reasoning_closed_in_prefix;
+    const std::string parser_prefix = reasoning_closed_in_prefix ? data.generation_prompt : GEN_PROMPT;
+    const std::string parser_key    = reasoning_closed_in_prefix ? data.generation_prompt : "";
 
-    common_chat_apply_cached_parser(tmpl, inputs, "", data, [&](common_chat_params & data) {
+    common_chat_apply_cached_parser(tmpl, inputs, parser_key, data, [&](common_chat_params & data) {
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         // Kimi K2 Thinking format:
         // - Reasoning: <think>{reasoning}</think>
@@ -71,11 +79,11 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
 
         // Note: this model is CRAZY. It can diverge from its supposed tool calling pattern in so many ways it's not funny.
         // For example, it can call tools at the end of reasoning without closing reasoning...
-        auto reasoning = extract_reasoning ? p.optional(THINK_START + p.reasoning(
+        auto reasoning = parse_reasoning ? p.optional(THINK_START + p.reasoning(
             p.until_one_of({ THINK_END, "<|tool_calls_section_begin|>", "<|tool_call_begin|>" })) +
             p.optional(p.literal(THINK_END))) : p.eps();
-        auto generation_prompt = p.literal(GEN_PROMPT);
-        if (reasoning_disabled && !inputs.has_continuation() && extract_reasoning) {
+        auto generation_prompt = p.literal(parser_prefix);
+        if (reasoning_closed_in_prefix && extract_reasoning) {
             generation_prompt = generation_prompt + p.stray_reasoning_close(THINK_END);
         }
 
@@ -89,7 +97,7 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
         // Content / response-format only parser (no callable tools)
         if (!has_tool_calls) {
             if (has_response_format) {
-                auto closed_reasoning = extract_reasoning
+                auto closed_reasoning = parse_reasoning
                     ? p.optional(p.rule("reasoning-block", THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END))
                     : p.eps();
                 return generation_prompt + closed_reasoning + p.space() + response_format + end;
@@ -127,7 +135,7 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
                 p.repeat(CALL_BEGIN + tool_choice, 1, max_calls) + section_end,
             }));
             auto body = p.space() + (required_calls | response_format);
-            if (!extract_reasoning) {
+            if (!parse_reasoning) {
                 return generation_prompt + body + end;
             }
             auto after_thought = (THINK_END + body) | required_calls;
@@ -144,7 +152,7 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
 
         auto content_before_tools =
             p.text_before_calls(p.content(p.until_one_of({ SECTION_BEGIN, CALL_BEGIN })), inputs.tool_choice);
-        if (!extract_reasoning) {
+        if (!parse_reasoning) {
             return generation_prompt + content_before_tools + tool_calls + end;
         }
 

@@ -388,33 +388,47 @@ fn the_executor_measures_its_answers() {
     assert!(samples.iter().all(|sample| sample.seconds > 0.0 && sample.resolution >= 0.0), "{samples:?}");
 }
 
+fn records(charges: &seismic::Charges, name: &str, source: &str, rows: usize, columns: usize, count: usize, seed: u32) -> SiteRecords {
+    let tier = seismic::cpu::Tier::detected().unwrap();
+    let resident = seismic::Element::named(name).unwrap_or_else(|| panic!("{name}"));
+    let source = seismic::Element::named(source).unwrap_or_else(|| panic!("{source}"));
+    assert!(resident.cpu_operand(tier).is_some(), "the CPU reads {name}");
+    let record = [1, rows as u64, columns as u64];
+    let stored_bytes = source.canonical_byte_len(&record).unwrap() as usize;
+    let tensor = Tensor::shared(charges, resident, &[count as u64, rows as u64, columns as u64]).unwrap();
+    let records = Records::rows(&tensor, tensor.byte_len() / count as u64, count as u64).unwrap();
+    for index in 0..count as u32 {
+        let bytes = (0..stored_bytes)
+            .map(|at| {
+                let mix = (at as u32).wrapping_add(seed.wrapping_mul(17).wrapping_add(index.wrapping_mul(131)));
+                (mix.wrapping_mul(2_654_435_761) >> 24) as u8
+            })
+            .collect();
+        let stored = resident.finite_source(source, &record, bytes).unwrap();
+        let converted = resident.repack_host(source, &record, &stored).unwrap();
+        // SAFETY: no work uses the records.
+        unsafe { records.tensor(u64::from(index)).write_shared(0, &converted).unwrap() };
+    }
+    SiteRecords::new(records, rows, columns, resident).unwrap()
+}
+
 /// `count` tier records of a layer of `h` channels and `f` features in the
 /// device's packed `mma16` form (gate and up `q4k`, down `q5k`), each the
 /// conversion of finite pseudo-random stored bytes.
 fn packed(device: &seismic::Device, h: usize, f: usize, count: usize) -> SiteTensors {
     let charges = seismic::Charges::tally(device);
-    let tier = seismic::cpu::Tier::detected().unwrap();
-    let element = |name: &str| seismic::Element::named(name).unwrap_or_else(|| panic!("{name}"));
-    let tensor = |name: &str, source: &str, rows: usize, columns: usize, seed: u32| {
-        let (resident, source) = (element(name), element(source));
-        assert!(resident.cpu_operand(tier).is_some(), "the CPU reads {name}");
-        let record = [1, rows as u64, columns as u64];
-        let stored_bytes = source.canonical_byte_len(&record).unwrap() as usize;
-        let tensor = Tensor::shared(&charges, resident, &[count as u64, rows as u64, columns as u64]).unwrap();
-        let records = Records::rows(&tensor, tensor.byte_len() / count as u64, count as u64).unwrap();
-        for index in 0..count as u32 {
-            let bytes = (0..stored_bytes).map(|at| ((at as u32).wrapping_mul(2_654_435_761).wrapping_add(seed + index) >> 24) as u8).collect();
-            let stored = resident.finite_source(source, &record, bytes).unwrap();
-            let converted = resident.repack_host(source, &record, &stored).unwrap();
-            // SAFETY: no work uses the records.
-            unsafe { records.tensor(u64::from(index)).write_shared(0, &converted).unwrap() };
-        }
-        SiteRecords::new(records, rows, columns, resident).unwrap()
-    };
     SiteTensors {
-        gate: Some(tensor("q4k@mma16", "gguf_q4_k", f, h, 1)),
-        up: tensor("q4k@mma16", "gguf_q4_k", f, h, 2),
-        down: tensor("q5k@mma16", "gguf_q5_k", h, f, 3),
+        gate: Some(records(&charges, "q4k@mma16", "gguf_q4_k", f, h, count, 1)),
+        up: records(&charges, "q4k@mma16", "gguf_q4_k", f, h, count, 2),
+        down: records(&charges, "q5k@mma16", "gguf_q5_k", h, f, count, 3),
+    }
+}
+
+fn uniform(charges: &seismic::Charges, name: &str, source: &str, h: usize, f: usize, count: usize) -> SiteTensors {
+    SiteTensors {
+        gate: Some(records(charges, name, source, f, h, count, 11)),
+        up: records(charges, name, source, f, h, count, 22),
+        down: records(charges, name, source, h, f, count, 33),
     }
 }
 
@@ -592,7 +606,6 @@ fn host_reads_of_a_site_slot_canonicalize_nans() {
 fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
     let device = cpu();
     let charges = seismic::Charges::tally(&device);
-    let tier = seismic::cpu::Tier::detected().unwrap();
     let (h, f, max_rows) = (512usize, 256usize, 12usize);
     let x = (0..max_rows * h).map(|index| ((index * 53 % 211) as f32 / 211.0 - 0.5) * 2.0).collect::<Vec<_>>();
     let formats = [
@@ -602,35 +615,9 @@ fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
         ("iq1m@mma16", "gguf_iq1_m"),
         ("q4g32s@mma16", "gguf_q4_0"),
     ];
-    let build = |name: &str, source: &str, rows: usize, columns: usize, seed: u32| {
-        let resident = seismic::Element::named(name).unwrap_or_else(|| panic!("{name}"));
-        let source = seismic::Element::named(source).unwrap_or_else(|| panic!("{source}"));
-        assert!(resident.cpu_operand(tier).is_some(), "the CPU reads {name}");
-        let record = [1, rows as u64, columns as u64];
-        let stored_bytes = source.canonical_byte_len(&record).unwrap() as usize;
-        let tensor = Tensor::shared(&charges, resident, &[2, rows as u64, columns as u64]).unwrap();
-        let records = Records::rows(&tensor, tensor.byte_len() / 2, 2).unwrap();
-        for index in 0..2u32 {
-            let bytes = (0..stored_bytes)
-                .map(|at| {
-                    let mix = (at as u32).wrapping_add(seed.wrapping_mul(17).wrapping_add(index.wrapping_mul(131)));
-                    (mix.wrapping_mul(2_654_435_761) >> 24) as u8
-                })
-                .collect();
-            let stored = resident.finite_source(source, &record, bytes).unwrap();
-            let converted = resident.repack_host(source, &record, &stored).unwrap();
-            // SAFETY: no work uses the records.
-            unsafe { records.tensor(u64::from(index)).write_shared(0, &converted).unwrap() };
-        }
-        SiteRecords::new(records, rows, columns, resident).unwrap()
-    };
     for (name, source) in formats {
         // Reference single-row outputs (`M = 1`, `workers = 1`) for each row `0..max_rows`.
-        let ref_tensors = SiteTensors {
-            gate: Some(build(name, source, f, h, 11)),
-            up: build(name, source, f, h, 22),
-            down: build(name, source, h, f, 33),
-        };
+        let ref_tensors = uniform(&charges, name, source, h, f, 2);
         let ref_layer = SiteLayer::owned(&charges, ref_tensors, SiteScales { gate: None, up: None, down: None, output_norm: None }, packed_shape(max_rows, 2, 2, h, f)).unwrap();
         let ref_compute = HostCompute::start(vec![ref_layer], &threads(1)).unwrap();
         let ref_handle = ref_compute.handle();
@@ -649,14 +636,10 @@ fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
         drop(ref_flight);
         drop(ref_compute);
 
-        // Compare against `M = 1, 2, 4, 8, 12` across `workers = 2` (`no_k_split`: 8 groups >= 4)
-        // and `workers = 5` (K-split: 8 groups < 10).
-        for workers in [2usize, 5] {
-            let tensors = SiteTensors {
-                gate: Some(build(name, source, f, h, 11)),
-                up: build(name, source, f, h, 22),
-                down: build(name, source, h, f, 33),
-            };
+        // Compare against `M = 1, 2, 4, 8, 12` across `workers = 2` (`no_k_split`: 16 groups >= 4)
+        // and `workers = 9` (K-split: 16 groups < 18).
+        for workers in [2usize, 9] {
+            let tensors = uniform(&charges, name, source, h, f, 2);
             let layer = SiteLayer::owned(&charges, tensors, SiteScales { gate: None, up: None, down: None, output_norm: None }, packed_shape(max_rows, 2, 2, h, f)).unwrap();
             let compute = HostCompute::start(vec![layer], &threads(workers)).unwrap();
             let handle = compute.handle();
@@ -675,6 +658,41 @@ fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
                 }
             }
             drop(flight);
+        }
+    }
+}
+
+#[test]
+fn each_verify_row_answers_as_alone() {
+    let device = cpu();
+    let charges = seismic::Charges::tally(&device);
+    let (h, f, rows, choices, count) = (2816usize, 704usize, 8usize, 8usize, 16usize);
+    let x = (0..rows * h).map(|index| ((index * 53 % 211) as f32 / 211.0 - 0.5) * 2.0).collect::<Vec<_>>();
+    let entries = |row: usize| {
+        (0..1 + row % choices).map(move |choice| {
+            let expert = (row * 3 + choice * 5) % count;
+            (row, expert, 1.0 / (1 + choice) as f32 + 0.01 * row as f32, expert)
+        })
+    };
+    for workers in [1usize, 3, 16] {
+        let tensors = uniform(&charges, "q4g32s@mma16", "gguf_q4_0", h, f, count);
+        let layer = SiteLayer::owned(&charges, tensors, SiteScales { gate: None, up: None, down: None, output_norm: None }, packed_shape(rows, choices, count, h, f)).unwrap();
+        let compute = HostCompute::start(vec![layer], &threads(workers)).unwrap();
+        let handle = compute.handle();
+        let _flight = handle.flight().unwrap();
+        let layer = &handle.layers()[0];
+        let together = (0..rows).flat_map(entries).collect::<Vec<_>>();
+        layer.request(1, &together, &x);
+        assert_eq!(answer(layer, 1, 1), 1);
+        let output = layer.output(1);
+        for row in 0..rows {
+            let step = 2 + row as u64;
+            let slot = step as usize % 2;
+            layer.request(step, &entries(row).collect::<Vec<_>>(), &x);
+            assert_eq!(answer(layer, slot, step), step);
+            let alone = layer.output(slot);
+            let bits = |values: &[f32]| values[row * h..(row + 1) * h].iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&output), bits(&alone), "{workers} workers, row {row}");
         }
     }
 }

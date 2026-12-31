@@ -553,6 +553,7 @@ fn absorb_query(
             )?,
             weight_scale: &unit_scale(charges, kernel, "WS", "project_rows", label)?,
             weight_bound: &any_row_bound(charges, kernel, "WB", "project_rows", label)?,
+            rht: &rht_mode_tag(charges, kernel, "RHT", "project_rows", label)?,
         })
         .map_err(|e| qualification_dynamic("project_rows", label, e))?
         .value)
@@ -915,6 +916,7 @@ fn qualify_attention_output(
                     weight,
                     weight_scale: &unit_scale(charges, kernel.first(), "WS", "project_rows", label)?,
                     weight_bound: &any_row_bound(charges, kernel.first(), "WB", "project_rows", label)?,
+                    rht: &rht_mode_tag(charges, kernel.first(), "RHT", "project_rows", label)?,
                 })
                 .map_err(|e| qualification_dynamic("project_rows", label, e))?
                 .value
@@ -999,26 +1001,26 @@ pub(super) fn qualify_post_norm(
 ) -> Result<Tensor, CatalogFailure> {
     let rows = residual.extents()[0];
     let hidden = residual.extents()[1];
-    let projected = kernels
-        .project
-        .for_rows(&seismic::Dim::from(rows))
+    let project = kernels.project.for_rows(&seismic::Dim::from(rows));
+    let projected = project
         .call(charges, project_rows::Args {
             source,
             weight,
             weight_scale: &unit_scale(
                 charges,
-                kernels.project.for_rows(&seismic::Dim::from(rows)),
+                project,
                 "WS",
                 "project_rows",
                 label,
             )?,
             weight_bound: &any_row_bound(
                 charges,
-                kernels.project.for_rows(&seismic::Dim::from(rows)),
+                project,
                 "WB",
                 "project_rows",
                 label,
             )?,
+            rht: &rht_mode_tag(charges, project, "RHT", "project_rows", label)?,
         })
         .map_err(|e| qualification_dynamic("project_rows", label, e))?
         .value;
@@ -1067,6 +1069,7 @@ pub(super) fn qualify_gated_post_norm(
             weight,
             weight_scale: &unit_scale(charges, project, "WS", "project_rows", label)?,
             weight_bound: &any_row_bound(charges, project, "WB", "project_rows", label)?,
+            rht: &rht_mode_tag(charges, project, "RHT", "project_rows", label)?,
         })
         .map_err(|e| qualification_dynamic("project_rows", label, e))?
         .value;
@@ -1509,7 +1512,8 @@ fn pattern_source(representation: &str) -> Option<(Element, Vec<u8>)> {
         "iq3s" => unit_packet(size, &[(0, &[0x00, 0x3c])]),
         // UE4M3 block scale 0x38 (1.0), zero initial state and words (fixed
         // point s = 0 -> [1, 8, -1, 4] * (2^planes - 1)), zero residual scale.
-        "el4p1" | "el4p2" | "el4p3" | "el4p4" | "el6" | "el8" => {
+        "el4p1" | "el4p2" | "el4p3" | "el4p4" | "el5" | "el6" | "el7" | "el8"
+        | "el6_legacy" | "el8_legacy" => {
             unit_packet(size, &[(0, &[0x38])])
         }
         _ => return None,

@@ -2220,7 +2220,7 @@ fn cuda_shared_row_respects_device_smem_limit() {
 
     // 1. Ergo-DSpark-BF16 exact fc.weight shape: K=40960, N=8192, M=1 on RTX 5090 (101376 B)
     //    and on 48 KiB / 64 KiB GPUs: dynamic shared_bytes MUST be 0, and BF16 plain skips stage.
-    let ergo_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 0), ("WB", 0)];
+    let ergo_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 0), ("WB", 0), ("RHT", 0)];
     let bf16_elems = [("A", bf16), ("W", bf16), ("Y", bf16)];
     for (label, dev) in [("48k", &cuda_48k), ("64k", &cuda_64k), ("5090", &cuda_5090)] {
         let (launches, count) =
@@ -2233,12 +2233,19 @@ fn cuda_shared_row_respects_device_smem_limit() {
         );
     }
 
-    // 2. Wide K=40960 with NVFP4 W4A4 weight (OPERANDS=1): zero SMEM GEMV + emits stage launch at M=1.
-    let nvfp4_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 1), ("WB", 0)];
+    // 2. Wide NVFP4 W4A4 weight (OPERANDS=1, unbiased -> 4 B/pair):
+    //    K=40960 fits in shared_row (81920 + 9216 = 91136 <= 101376), while K=49152
+    //    (98304 + 9216 = 107520 > 101376) emits stage + zero-SMEM gemv at M=1.
+    let nvfp4_40k_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 1), ("WB", 0), ("RHT", 0)];
+    let nvfp4_48k_dims = [("M", 1), ("G", 1), ("K", 49152), ("N", 8192), ("WS", 1), ("WB", 0), ("RHT", 0)];
     let nvfp4_elems = [("A", bf16), ("W", nvfp4a4), ("Y", bf16)];
+    let (launches_40k, count_40k) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &nvfp4_elems, &nvfp4_40k_dims);
+    assert_eq!(count_40k, 1, "project_rows NVFP4 W4A4 K=40960 M=1: unbiased 4 B/pair fits in shared_row");
+    assert_eq!(launches_40k, vec![("project_rows_gemv".to_owned(), 81920)]);
     let (launches, count) =
-        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &nvfp4_elems, &nvfp4_dims);
-    assert_eq!(count, 2, "project_rows NVFP4 W4A4 K=40960 M=1: emits stage + gemv");
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &nvfp4_elems, &nvfp4_48k_dims);
+    assert_eq!(count, 2, "project_rows NVFP4 W4A4 K=49152 M=1: emits stage + gemv");
     assert_eq!(
         launches,
         vec![
@@ -2247,44 +2254,81 @@ fn cuda_shared_row_respects_device_smem_limit() {
         ]
     );
 
-    // 3. Moderate K=16384 BF16: fits on RTX 5090 (shared_row = 40960 B), falls back to 0 on 48 KiB GPU
-    //    (40960 + 8192 + 1024 = 50176 > 49152).
-    let k16k_dims = [("M", 1), ("G", 1), ("K", 16384), ("N", 8192), ("WS", 0), ("WB", 0)];
+    // 3. Moderate K=16384 BF16 (unbiased plain -> 4 B/pair, capped by HALF_SM_SHARED=51200):
+    //    fits on RTX 5090 (shared_row = 32768 B, total 41984 <= 51200), falls back to 0 on 48 KiB GPU
+    //    (41984 > 24576). Biased q4g32 (5 B/pair) keeps 40960 B on RTX 5090.
+    let k16k_dims = [("M", 1), ("G", 1), ("K", 16384), ("N", 8192), ("WS", 0), ("WB", 0), ("RHT", 0)];
     let (l_5090, _) =
         inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &bf16_elems, &k16k_dims);
-    assert_eq!(l_5090, vec![("project_rows_gemv".to_owned(), 40960)]);
+    assert_eq!(l_5090, vec![("project_rows_gemv".to_owned(), 32768)]);
     let (l_48k, _) =
         inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_48k, &bf16_elems, &k16k_dims);
     assert_eq!(l_48k, vec![("project_rows_gemv".to_owned(), 0)]);
+    let q4g32 = Element::stored("q4g32", seismic::Layout::Mma16).unwrap();
+    let q4g32_elems = [("A", bf16), ("W", q4g32), ("Y", bf16)];
+    let (l_q4g32, _) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &q4g32_elems, &k16k_dims);
+    assert_eq!(l_q4g32, vec![("project_rows_gemv".to_owned(), 40960)]);
 
     // 4. Grid weight (iq1s, 16 KiB static table) at K=32768 on RTX 5090:
-    //    81920 + 8192 + 1024 + 16384 = 107520 > 101376 -> must fall back to 0 dynamic SMEM!
-    let k32k_dims = [("M", 1), ("G", 1), ("K", 32768), ("N", 8192), ("WS", 0), ("WB", 0)];
+    //    65536 + 9216 + 16384 = 91136 > 51200 -> must fall back to 0 dynamic SMEM!
+    let k32k_dims = [("M", 1), ("G", 1), ("K", 32768), ("N", 8192), ("WS", 0), ("WB", 0), ("RHT", 0)];
     let iq1s_elems = [("A", bf16), ("W", iq1s), ("Y", bf16)];
     let (l_iq1s, _) =
         inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &iq1s_elems, &k32k_dims);
     assert_eq!(l_iq1s, vec![("project_rows_gemv".to_owned(), 0)]);
 
-    // 5. RMS prologue (dense_up) at K=40960, M=1: emits stage + zero-SMEM gemv.
-    let up_dims = [
+    // 5. RMS prologue (dense_up, unbiased -> 4 B/pair): K=40960 fits in shared_row (91136 <= 101376),
+    //    while K=49152 (107520 > 101376) emits stage + zero-SMEM gemv.
+    let up_dims_48k = [
         ("M", 1),
         ("O", 1),
-        ("H", 40960),
+        ("H", 49152),
         ("PT", 1),
-        ("NM", 40960),
+        ("NM", 49152),
         ("F", 8192),
         ("US", 0),
     ];
     let up_elems = [("NW", f32_el), ("UW", bf16), ("A", bf16)];
     let (l_up, up_count) =
-        inspect_launches::<magnitude_kernels::dense_up::Entry>(&cuda_5090, &up_elems, &up_dims);
-    assert_eq!(up_count, 2, "dense_up K=40960 M=1: emits stage + gemv");
+        inspect_launches::<magnitude_kernels::dense_up::Entry>(&cuda_5090, &up_elems, &up_dims_48k);
+    assert_eq!(up_count, 2, "dense_up K=49152 M=1: emits stage + gemv");
     assert_eq!(
         l_up,
         vec![("dense_up_stage".to_owned(), 0), ("dense_up_gemv".to_owned(), 0)]
     );
 
-    // 6. Routed gather_choice (readout_project_rows I=1) at D=40960 on RTX 5090 and D=16384 on 48k:
+    // 6. Muse-Glimmer ffn_down shape (K=19968, N=6656, M=1, unbiased plain Trellis el4p4):
+    //    39936 + 9216 + 8192 = 57344 > 51200 (HALF_SM_SHARED) -> skips shared_row (0 dynamic SMEM)
+    //    so multi-CTA SM occupancy is preserved instead of collapsing to 1 CTA/SM.
+    let el4p4 = Element::stored("el4p4", seismic::Layout::Mma16).unwrap();
+    let glimmer_dims = [("M", 1), ("G", 1), ("K", 19968), ("N", 6656), ("WS", 0), ("WB", 0), ("RHT", 0)];
+    let glimmer_elems = [("A", bf16), ("W", el4p4), ("Y", bf16)];
+    let (l_glimmer, glimmer_count) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &glimmer_elems, &glimmer_dims);
+    assert_eq!(glimmer_count, 1, "project_rows el4p4 K=19968 M=1: plain skips stage");
+    assert_eq!(
+        l_glimmer,
+        vec![("project_rows_gemv".to_owned(), 0)],
+        "project_rows el4p4 K=19968 M=1: skips shared_row to keep >=2 CTAs/SM"
+    );
+    let glimmer_rht_dims = [("M", 1), ("G", 1), ("K", 19968), ("N", 6656), ("WS", 0), ("WB", 0), ("RHT", 1)];
+    let (l_glimmer_rht, glimmer_rht_count) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &glimmer_elems, &glimmer_rht_dims);
+    assert_eq!(
+        glimmer_rht_count, 2,
+        "project_rows el4p4 K=19968 M=1 RHT=1: emits rht_stage when shared_row is skipped for HALF_SM_SHARED"
+    );
+    assert_eq!(
+        l_glimmer_rht,
+        vec![
+            ("project_rows_rht_stage".to_owned(), 0),
+            ("project_rows_gemv".to_owned(), 0),
+        ],
+        "project_rows el4p4 K=19968 M=1 RHT=1: rht_stage must precede zero-SMEM gemv"
+    );
+
+    // 7. Routed gather_choice (readout_project_rows I=1) at D=40960 on RTX 5090:
     let gather_dims_40k = [
         ("O", 1),
         ("V", 8192),
@@ -2302,6 +2346,136 @@ fn cuda_shared_row_respects_device_smem_limit() {
         &gather_dims_40k,
     );
     assert_eq!(l_gather, vec![("readout_project_rows_gather_choice".to_owned(), 0)]);
+
+    // 8. Exact deduplicated IQ2/IQ3/IQ1 table reserves on SM 12.0 (102,400 B/SM, HALF_SM_SHARED=51,200 B):
+    //    - Muse-Glimmer ffn_down shape (K=19968, N=6656, unbiased plain):
+    //      * iq3xxs (2 KiB) and iq2xs (2 KiB): 39936 + 9216 + 2048 = 51200 <= 51200 -> fits shared_row!
+    //      * iq3s (4 KiB) and iq2s (8 KiB): 53248 / 57344 > 51200 -> skips shared_row (0 B) for >=2 CTAs/SM.
+    let iq3xxs = Element::stored("iq3xxs", seismic::Layout::Mma16).unwrap();
+    let iq3s = Element::stored("iq3s", seismic::Layout::Mma16).unwrap();
+    let iq2xs = Element::stored("iq2xs", seismic::Layout::Mma16).unwrap();
+    let iq2s = Element::stored("iq2s", seismic::Layout::Mma16).unwrap();
+    let iq1m = Element::stored("iq1m", seismic::Layout::Mma16).unwrap();
+    let q3k = Element::stored("q3k", seismic::Layout::Mma16).unwrap();
+
+    for (label, w, expected_smem) in [
+        ("iq3xxs", iq3xxs, 39936u64),
+        ("iq2xs", iq2xs, 39936u64),
+        ("iq3s", iq3s, 0u64),
+        ("iq2s", iq2s, 0u64),
+    ] {
+        let elems = [("A", bf16), ("W", w), ("Y", bf16)];
+        let (launches, count) =
+            inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &elems, &glimmer_dims);
+        assert_eq!(count, 1, "project_rows {label} K=19968 M=1: plain skips stage");
+        assert_eq!(
+            launches,
+            vec![("project_rows_gemv".to_owned(), expected_smem)],
+            "project_rows {label} K=19968 M=1: exact table reserve"
+        );
+    }
+
+    //    - Deduplicated paired `dense_expand` (rms, H=40960, limit=101376):
+    //      * homogeneous (iq3xxs, iq3xxs): 81920 + 9216 + 2048 = 93184 <= 101376 -> fits shared_row
+    //      * homogeneous (iq2xs, iq2xs):   81920 + 9216 + 2048 = 93184 <= 101376 -> fits shared_row
+    //      * homogeneous (iq1m, iq1m):     81920 + 9216 + 4096 = 95232 <= 101376 -> fits shared_row
+    //      * mixed (iq1m, q3k): raw 16 KiB block_points<IQ1S>: 81920 + 9216 + 16384 = 107520 > 101376 -> stage + 0 B
+    let expand_40k = [
+        ("M", 1),
+        ("O", 1),
+        ("H", 40960),
+        ("PT", 1),
+        ("NM", 40960),
+        ("F", 6656),
+        ("GS", 0),
+        ("US", 0),
+        ("GB", 0),
+        ("UB", 0),
+        ("LB", 0),
+        ("RHT", 0),
+    ];
+    for (label, gw, uw) in [("iq3xxs", iq3xxs, iq3xxs), ("iq2xs", iq2xs, iq2xs), ("iq1m", iq1m, iq1m)] {
+        let elems = [("NW", f32_el), ("GW", gw), ("UW", uw), ("A", bf16)];
+        let (launches, count) =
+            inspect_launches::<magnitude_kernels::dense_expand::Entry>(&cuda_5090, &elems, &expand_40k);
+        assert_eq!(count, 1, "dense_expand ({label}, {label}) H=40960 M=1: deduplicated table fits shared_row");
+        assert_eq!(launches, vec![("dense_expand_gemv".to_owned(), 81920)]);
+    }
+    let mixed_iq1m_elems = [("NW", f32_el), ("GW", iq1m), ("UW", q3k), ("A", bf16)];
+    let (l_mixed_iq1m, c_mixed_iq1m) =
+        inspect_launches::<magnitude_kernels::dense_expand::Entry>(&cuda_5090, &mixed_iq1m_elems, &expand_40k);
+    assert_eq!(c_mixed_iq1m, 2, "dense_expand (iq1m, q3k) H=40960 M=1: mixed pair uses 16 KiB raw IQ1S table -> stage + gemv");
+    assert_eq!(
+        l_mixed_iq1m,
+        vec![("dense_expand_stage".to_owned(), 0), ("dense_expand_gemv".to_owned(), 0)]
+    );
+
+    //    - Deduplicated segmented `attention_project` (rms, D=40960, 3 active Q/K/V segments, limit=101376):
+    //      * (iq3xxs, iq3xxs, iq3xxs): 81920 + 9216 + 2048 = 93184 <= 101376 -> 1 launch (shared_row)
+    //      * (iq2s, iq2s, iq2s):       81920 + 9216 + 8192 = 99328 <= 101376 -> 1 launch (shared_row)
+    let attn_40k = [
+        ("M", 1),
+        ("D", 40960),
+        ("PT", 1),
+        ("NM", 40960),
+        ("Q", 4096),
+        ("GR", 0),
+        ("K", 1024),
+        ("V", 1024),
+        ("IQ", 0),
+        ("IK", 0),
+        ("QS", 0),
+        ("GS", 0),
+        ("KS", 0),
+        ("VS", 0),
+        ("QB", 0),
+        ("GB", 0),
+        ("KB", 0),
+        ("VB", 0),
+        ("IQB", 0),
+        ("IKB", 0),
+        ("RHT", 0),
+    ];
+    for (label, w) in [("iq3xxs", iq3xxs), ("iq2s", iq2s)] {
+        let elems = [
+            ("A", bf16),
+            ("Y", bf16),
+            ("IY", bf16),
+            ("NW", f32_el),
+            ("QW", w),
+            ("GW", bf16),
+            ("KW", w),
+            ("VW", w),
+            ("IQW", bf16),
+            ("IKW", bf16),
+        ];
+        let (launches, count) =
+            inspect_launches::<magnitude_kernels::attention_project::Entry>(&cuda_5090, &elems, &attn_40k);
+        assert_eq!(count, 1, "attention_project ({label}) D=40960 M=1: deduplicated table fits shared_row");
+        assert_eq!(launches, vec![("attention_project_gemv".to_owned(), 81920)]);
+    }
+
+    //    - Muse-Glimmer `dense_expand` (H=6656): M=1 uses 13,312 B shared_row, M=4 (DFlash2 verify) uses 0 B.
+    let glimmer_expand_m1 = [
+        ("M", 1), ("O", 1), ("H", 6656), ("PT", 1), ("NM", 6656), ("F", 19968),
+        ("GS", 0), ("US", 0), ("GB", 0), ("UB", 0), ("LB", 0), ("RHT", 0),
+    ];
+    let glimmer_expand_m4 = [
+        ("M", 4), ("O", 4), ("H", 6656), ("PT", 1), ("NM", 6656), ("F", 19968),
+        ("GS", 0), ("US", 0), ("GB", 0), ("UB", 0), ("LB", 0), ("RHT", 0),
+    ];
+    let glimmer_iq3_elems = [("NW", f32_el), ("GW", iq3xxs), ("UW", iq3xxs), ("A", bf16)];
+    let (l_m1, c_m1) =
+        inspect_launches::<magnitude_kernels::dense_expand::Entry>(&cuda_5090, &glimmer_iq3_elems, &glimmer_expand_m1);
+    assert_eq!(c_m1, 1);
+    assert_eq!(l_m1, vec![("dense_expand_gemv".to_owned(), 13312)]);
+    let (l_m4, c_m4) =
+        inspect_launches::<magnitude_kernels::dense_expand::Entry>(&cuda_5090, &glimmer_iq3_elems, &glimmer_expand_m4);
+    assert_eq!(c_m4, 2);
+    assert_eq!(
+        l_m4,
+        vec![("dense_expand_stage".to_owned(), 0), ("dense_expand_gemv".to_owned(), 0)]
+    );
 }
 
 #[test]

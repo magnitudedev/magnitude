@@ -219,19 +219,38 @@ impl<'a> QualificationView<'a> {
         Ok(admitted)
     }
 
-    /// The embedding's rows of a one-row table.
+    /// The embedding's rows of a small table (1 row without per-row scale,
+    /// 2 rows with per-row scale so `WS == V > 1` is exercised without
+    /// allocating a full vocabulary table).
     fn qualify_embedding(&self, charges: &seismic::Charges) -> Result<(), CatalogFailure> {
         let binding = self.plan.target().embedding();
         let label = format!("{binding:?}");
+        let scale_extent = u64::from(binding.table_scale);
+        let table_rows = scale_extent.max(1);
         let table = semantic_pattern(
             charges,
             binding.table,
-            &[1, self.geometry.hidden],
+            &[table_rows, self.geometry.hidden],
             "embedding_rows",
             &label,
         )?;
         let tokens = semantic_i32(charges, &[1, 2], &[0, 0], "embedding_rows", &label)?;
         let direct = semantic_i32(charges, &[0, 1], &[], "embedding_rows", &label)?;
+        let scale_values = vec![1.0f32; scale_extent as usize];
+        let table_scale = semantic_f32(
+            charges,
+            &[scale_extent],
+            &scale_values,
+            "embedding_rows",
+            &label,
+        )?;
+        let rht = semantic_zeros(
+            charges,
+            Element::i32(),
+            &[0, binding.rht_mode()],
+            "embedding_rows",
+            &label,
+        )?;
         let result = self
             .programs
             .target
@@ -240,6 +259,8 @@ impl<'a> QualificationView<'a> {
                 table: &table,
                 tokens: &tokens,
                 directory: &direct,
+                table_scale: &table_scale,
+                rht: &rht,
                 scale: 1.0,
                 normalize: 0,
                 epsilon: 0.0,
@@ -676,6 +697,7 @@ fn qualify_dense(
                     gate_bound: &any_row_bound(charges, expand, "GB", "dense_expand", &label)?,
                     up_bound: &any_row_bound(charges, expand, "UB", "dense_expand", &label)?,
                     glu_limit: &glu_limit(charges, binding.limit, "dense_expand", &label)?,
+                    rht: &rht_mode_tag(charges, expand, "RHT", "dense_expand", &label)?,
                 })
                 .map_err(|error| qualification_dynamic("dense_expand", &label, error))?
                 .value
@@ -1283,6 +1305,7 @@ fn recurrent_kimi(
                 weight: &zeros(element, &[value_heads * w, rank])?,
                 weight_scale: &unit_scale(charges, kernel, "WS", "project_rows", label)?,
                 weight_bound: &any_row_bound(charges, kernel, "WB", "project_rows", label)?,
+                rht: &rht_mode_tag(charges, kernel, "RHT", "project_rows", label)?,
             })
             .map(|expanded| expanded.value)
             .map_err(|error| qualification_dynamic("project_rows", label, error))
@@ -1812,6 +1835,7 @@ fn qualify_parallel(
             gate_bound: &any_row_bound(charges, kernels.expand.first(), "GB", "dense_expand", &label)?,
             up_bound: &any_row_bound(charges, kernels.expand.first(), "UB", "dense_expand", &label)?,
             glu_limit: &glu_limit(charges, dense.limit, "dense_expand", &label)?,
+            rht: &rht_mode_tag(charges, kernels.expand.first(), "RHT", "dense_expand", &label)?,
         })
         .map_err(|error| qualification_dynamic("dense_expand", &label, error))?
         .value;
@@ -1823,6 +1847,7 @@ fn qualify_parallel(
             weight: &zeros(dense.down, &[hidden, features], "project_rows")?,
             weight_scale: &unit_scale(charges, kernels.down.first(), "WS", "project_rows", &label)?,
             weight_bound: &any_row_bound(charges, kernels.down.first(), "WB", "project_rows", &label)?,
+            rht: &rht_mode_tag(charges, kernels.down.first(), "RHT", "project_rows", &label)?,
         })
         .map_err(|error| qualification_dynamic("project_rows", &label, error))?
         .value;
@@ -1948,6 +1973,7 @@ pub(super) fn qualify_general_routed(
                                 gate_bound: &any_row_bound(charges, kernel, "GB", "dense_expand", &label)?,
                                 up_bound: &any_row_bound(charges, kernel, "UB", "dense_expand", &label)?,
                                 glu_limit: &glu_limit(charges, expansion_shape.limit, "dense_expand", &label)?,
+                                rht: &rht_mode_tag(charges, kernel, "RHT", "dense_expand", &label)?,
                             })
                             .map_err(failed!("dense_expand"))?
                             .value
@@ -2069,6 +2095,7 @@ pub(super) fn qualify_general_routed(
                         weight: &zeros(down, &[x, h])?,
                         weight_scale: &scale(scales.latent.0)?,
                         weight_bound: &any_row_bound(charges, project.for_rows(&at), "WB", "project_rows", &label)?,
+                        rht: &rht_mode_tag(charges, project.for_rows(&at), "RHT", "project_rows", &label)?,
                     })
                     .map_err(failed!("project_rows"))?
                     .value,
@@ -2725,6 +2752,7 @@ impl QualificationView<'_> {
                     weight: &projection,
                     weight_scale: &unit_scale(charges, kernels.project.first(), "WS", "project_rows", &label)?,
                     weight_bound: &any_row_bound(charges, kernels.project.first(), "WB", "project_rows", &label)?,
+                    rht: &rht_mode_tag(charges, kernels.project.first(), "RHT", "project_rows", &label)?,
                 })
                 .map_err(|error| qualification_dynamic("project_rows", &label, error))?
                 .value;

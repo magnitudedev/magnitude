@@ -1475,6 +1475,7 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
                 packed_weight(graph, weights, scope, WeightKind::RecurrentGateUp, ports, constants)?;
             let alpha_up_weight =
                 packed_weight(graph, weights, scope, WeightKind::RecurrentAlphaUp, ports, constants)?;
+            let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0u64], constants)?;
             let expand = |graph: &mut G,
                               entry: G::Ranged<'a, project_rows::Entry>,
                               source: &WorkflowTensor,
@@ -1490,12 +1491,14 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
                             ("N", &block.value_heads * &block.width),
                             ("WS", up.operands.scale.extent.clone()),
                             ("WB", up.operands.bound.extent.clone()),
+                            ("RHT", Dim::from(0u64)),
                         ],
                         project_rows::WorkflowArgs {
                             source: source.into(),
                             weight: (&up.weight).into(),
                             weight_scale: (&up.operands.scale.tensor).into(),
                             weight_bound: (&up.operands.bound.tensor).into(),
+                            rht: (&no_rht).into(),
                         },
                     )
                     .map(|expanded| expanded.value)

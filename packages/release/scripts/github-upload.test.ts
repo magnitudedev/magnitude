@@ -174,6 +174,7 @@ describe("curl upload transport", () => {
     let received = 0
     let contentLength = ""
     let authorization = ""
+    let expectHeader: string | undefined = "not-checked"
     const server = createServer((request, response) => {
       if (request.url === "/error") {
         response.writeHead(500, { "x-github-request-id": "probe-500" }).end("Error saving asset")
@@ -181,6 +182,7 @@ describe("curl upload transport", () => {
       }
       contentLength = request.headers["content-length"] ?? ""
       authorization = request.headers.authorization ?? ""
+      expectHeader = request.headers.expect
       request.on("data", chunk => { received += chunk.length })
       request.on("end", () => response.writeHead(201).end("{}"))
     })
@@ -191,7 +193,7 @@ describe("curl upload transport", () => {
     ).pipe(Effect.provide(CurlReleaseUploadTransport)))
     try {
       await upload("success")
-      expect({ received, contentLength, authorization }).toEqual({ received: bytes, contentLength: String(bytes), authorization: "Bearer test-token" })
+      expect({ received, contentLength, authorization, expectHeader }).toEqual({ received: bytes, contentLength: String(bytes), authorization: "Bearer test-token", expectHeader: undefined })
       await expect(upload("error")).rejects.toThrow("probe-500; Error saving asset")
     } finally {
       server.closeAllConnections()

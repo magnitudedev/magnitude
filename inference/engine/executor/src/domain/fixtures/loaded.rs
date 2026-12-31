@@ -384,7 +384,7 @@ pub(crate) fn write_gguf_tensors(
         for extent in tensor.shape.iter().rev() {
             header.extend_from_slice(&extent.to_le_bytes());
         }
-        header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+        header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
         header.extend_from_slice(&(offset as u64).to_le_bytes());
         let values = tensor.shape.iter().product::<u64>() as usize;
         offset += tensor_bytes(tensor.encoding, values);

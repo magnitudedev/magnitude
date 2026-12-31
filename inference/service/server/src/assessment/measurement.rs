@@ -496,6 +496,7 @@ async fn run<M: MeasuredMachine>(
     // job, and requests it left run jobs again.
     let mut changes = device.changes();
     let mut requests = device.requests();
+    let mut demands = device.measurement_demands();
     let mut backoff = FIRST_RETRY;
     // What is stored, as the jobs read it: what is published may be unavailable instead
     // (`published`), and intermediate `Refining` updates are coalesced until `Settled`.
@@ -510,11 +511,16 @@ async fn run<M: MeasuredMachine>(
             if *shutdown.borrow() {
                 return;
             }
-            // A pool that is gone has no work left on the device.
+            // Defer background measurement on the host CPU until the assessment pool settles,
+            // unless a foreground waiter is actively blocked on pending figures (`demands`): a
+            // foreground load pauses background assessments before settling prices, so waiting for
+            // `settled` here would deadlock, and `DeviceLock` excludes any in-flight host shares
+            // while the measurement job holds the device.
             tokio::select! {
                 biased;
                 () = wait_shutdown(&mut shutdown) => return,
                 _ = settled.wait_for(|settled| *settled) => {}
+                () = demands.wait_active() => {}
             }
             let mut held = tokio::select! {
                 biased;
@@ -1803,6 +1809,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(machine.started.load(Ordering::SeqCst), 1);
+    }
+
+    /// A foreground load waiting on pending standing figures (`demand_measurement`) must not
+    /// deadlock behind an unsettled background assessment pool (which the foreground load itself
+    /// pauses): the measurement job starts immediately and finishes while `settled` stays false.
+    #[tokio::test(start_paused = true)]
+    async fn foreground_demand_bypasses_unsettled_pool_and_measures_immediately() {
+        let (reported, _, _open) = job(vec![JobFrame::Finished(Ok(Vec::new()))]);
+        let machine = ScriptedMachine::new(vec![reported], vec![COMPLETE]);
+        let device = DeviceLock::default();
+        let (_settling, settled) = watch::channel(false);
+        let mut status = start(machine.clone(), PENDING, device.clone(), settled, unstopped()).0;
+
+        // Without foreground demand, background measurement still defers while unsettled.
+        tokio::time::sleep(FIRST_RETRY * 3).await;
+        settle().await;
+        assert_eq!(machine.started.load(Ordering::SeqCst), 0);
+
+        // Once a foreground load registers demand, measurement runs immediately even though
+        // `settled` never becomes true.
+        let _demand = device.demand_measurement();
+        status
+            .wait_for(|status| status.state == MeasurementState::Measured)
+            .await
+            .unwrap();
+        assert_eq!(machine.started.load(Ordering::SeqCst), 1);
+    }
+
+    /// When a job fails while the assessment pool is unsettled, a subsequent foreground
+    /// `demand_measurement()` must wake both `retry()` backoff and the unsettled-pool gate on the
+    /// next loop iteration without losing the wakeup.
+    #[tokio::test(start_paused = true)]
+    async fn foreground_demand_survives_failed_job_retry_while_pool_unsettled() {
+        let (failed, _, _open1) = job(vec![JobFrame::Finished(Ok(vec![MeasureFailure::Busy {
+            reason: "transient busy".into(),
+        }]))]);
+        let (succeeded, _, _open2) = job(vec![JobFrame::Finished(Ok(Vec::new()))]);
+        let machine = ScriptedMachine::new(vec![failed, succeeded], vec![PENDING, COMPLETE]);
+        let device = DeviceLock::default();
+        let (_settling, settled) = watch::channel(false);
+        let mut status = start(machine.clone(), PENDING, device.clone(), settled, unstopped()).0;
+
+        let demand1 = device.demand_measurement();
+        status
+            .wait_for(|status| matches!(status.state, MeasurementState::Failed { .. }))
+            .await
+            .unwrap();
+        assert_eq!(machine.started.load(Ordering::SeqCst), 1);
+        drop(demand1);
+
+        // Retry wakes immediately on a fresh foreground demand and bypasses the unsettled gate.
+        let _demand2 = device.demand_measurement();
+        status
+            .wait_for(|status| status.state == MeasurementState::Measured)
+            .await
+            .unwrap();
+        assert_eq!(machine.started.load(Ordering::SeqCst), 2);
     }
 
     /// A point key of the scripted jobs.

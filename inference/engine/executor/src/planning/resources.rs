@@ -3506,6 +3506,7 @@ mod slab_plan_tests {
                 least: 0,
                 granularity: 2 << 20,
                 max_allocation: u64::MAX,
+                target_pool_objects: 0,
             },
         };
         for (label, recurrent) in [

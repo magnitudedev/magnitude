@@ -123,6 +123,7 @@ describe("quantView assessmentStatus", () => {
       limitingResource: "device",
       deficitBytes: 8 * GB,
       tightFitContext: Option.none(),
+      fitsWithoutVision: false,
     }, "Device")
     expect(doesNotFit.assessmentStatus).toBe("DoesNotFit")
     expect(doesNotFit.fits).toBe(false)

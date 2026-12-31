@@ -447,3 +447,31 @@ fn dflash2_rht256_legality_rejects_missing_basis_unaligned_k_and_non_matrix_trel
         "expected selector_predecessor error, got: {err}"
     );
 }
+
+#[test]
+fn dflash_logit_scale_accepts_unit_and_rejects_non_unit_explicitly() {
+    let target = synthetic_target_48(2304, 201_024);
+    let with_logit_scale = |scale: f32| {
+        let mut dir = inkling2_mini_dflash2_directory(Some("after_correction"));
+        dir.metadata.push(kv_f32("dflash.logit_scale", scale));
+        inspect(&dir, &target, &|layer| LlamaFamily.layer_entry(&target, layer))
+    };
+
+    with_logit_scale(1.0).expect("dflash.logit_scale = 1.0 must inspect cleanly (#1006)");
+
+    for non_unit in [0.5, 2.0] {
+        let err = with_logit_scale(non_unit).expect_err("non-unit logit_scale must be refused");
+        assert!(
+            matches!(err, magnitude_family_dflash::Error::Geometry(_)),
+            "dflash.logit_scale = {non_unit} must fail with Error::Geometry, got {err:?}"
+        );
+    }
+
+    for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let err = with_logit_scale(invalid).expect_err("non-positive/non-finite logit_scale must fail");
+        assert!(
+            matches!(err, magnitude_family_dflash::Error::Metadata { .. }),
+            "dflash.logit_scale = {invalid} must fail with Error::Metadata, got {err:?}"
+        );
+    }
+}

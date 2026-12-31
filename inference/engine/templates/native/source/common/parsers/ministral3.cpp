@@ -93,7 +93,10 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
     }
 
     const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
-    const bool reasoning_closed_in_prefix = reasoning_disabled && !inputs.has_continuation();
+    // Mistral v15 (Tekken v15 / NemoChonk) declares explicit `reasoning_effort` levels in
+    // `[MODEL_SETTINGS]` (`low`, `high`, `max`) and does not support disabling reasoning;
+    // only older Ministral 3 templates (`!is_v15`) synthesize a closed `[THINK][/THINK]` prefix.
+    const bool reasoning_closed_in_prefix = !is_v15 && reasoning_disabled && !inputs.has_continuation();
     if (reasoning_closed_in_prefix) {
         data.generation_prompt += "[THINK][/THINK]";
         data.prompt            += "[THINK][/THINK]";

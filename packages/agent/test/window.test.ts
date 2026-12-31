@@ -53,6 +53,7 @@ const windowState = (entries: ReadonlyArray<WindowEntry>): WindowState => ({
   note: Option.none(),
   forcedCompaction: false,
   summarizing: Option.none(),
+  activeTurn: Option.none(),
 })
 
 const size = (state: WindowState) => state.entries.reduce((sum, entry) => sum + entryTokens(entry), 0)
@@ -82,6 +83,40 @@ describe("fitting the conversation for its summary", () => {
         && /^\[This result \(\d+ KB\) was left out/.test(entry.outcome.content[0].text),
       ),
     ).toEqual([false, false, true, true, false])
+  })
+
+  it("abbreviates oversized user messages (oldest first) when tool abbreviation is not enough, preserving IDs and positions", () => {
+    const bigMention: WindowEntry = {
+      _tag: "user",
+      messageId: MessageId.make("m2"),
+      parts: [{
+        _tag: "file_mention",
+        path: "/tmp/huge.txt",
+        range: Option.none(),
+        snapshot: Option.some({
+          content: [{ _tag: "text", text: "y".repeat(30 * 1024), saved: Option.none(), truncated: Option.none() }],
+        }),
+      }],
+    }
+    const state = windowState([
+      user("m1", "x".repeat(30 * 1024)),
+      assistant("s1"),
+      bigMention,
+      assistant("s2"),
+      user("m3", "short tail"),
+    ])
+    const fitted = fitForSummary(state, 500)
+    expect(fitted.entries).toHaveLength(5)
+    expect(size(fitted)).toBeLessThanOrEqual(500)
+    expect(resolveCompactionIndex(fitted.entries, { _tag: "message", messageId: MessageId.make("m1") })).toBe(1)
+    expect(resolveCompactionIndex(fitted.entries, { _tag: "message", messageId: MessageId.make("m2") })).toBe(3)
+    expect(resolveCompactionIndex(fitted.entries, { _tag: "message", messageId: MessageId.make("m3") })).toBe(5)
+    const u1 = fitted.entries[0]!
+    const u2 = fitted.entries[2]!
+    const u3 = fitted.entries[4]!
+    expect(u1._tag === "user" && u1.parts[0]?._tag === "text" && /\[This message \(\d+ KB\) was abbreviated so the conversation fits for its summary\.\]$/.test(u1.parts[0].text)).toBe(true)
+    expect(u2._tag === "user" && u2.parts[0]?._tag === "text" && /^\[This message \(\d+ KB\) was abbreviated so the conversation fits for its summary\.\]$/.test(u2.parts[0].text)).toBe(true)
+    expect(u3._tag === "user" && u3.parts[0]?._tag === "text" && u3.parts[0].text).toBe("short tail")
   })
 })
 

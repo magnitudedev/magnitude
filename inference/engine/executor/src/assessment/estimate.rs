@@ -127,12 +127,37 @@ pub fn estimate_decode_speculative(
     sequences: u64,
     depths: &[u32],
 ) -> Result<Vec<PerformanceEstimate>, AssessmentError> {
+    estimate_decode_speculative_with_target_io(census, draft, pricing, sequences, depths, |_| 0.0)
+}
+
+/// [`estimate_decode_speculative`], adding `target_io_seconds(rows)` of
+/// uncached SSD lookup-table reads to both plain decode (`rows = sequences`)
+/// and speculative verification (`rows = sequences * (v + 1)`).
+pub fn estimate_decode_speculative_with_target_io(
+    census: &Census,
+    draft: Option<&DraftCensus>,
+    pricing: &Pricing<'_>,
+    sequences: u64,
+    depths: &[u32],
+    target_io_seconds: impl Fn(u64) -> f64,
+) -> Result<Vec<PerformanceEstimate>, AssessmentError> {
     depths
         .iter()
         .map(|&depth| {
             let tokens_per_second = match draft {
-                Some(draft) => SpeculativePrice::resident(census, draft, pricing, sequences, depth)?.tokens_per_second,
-                None => 1.0 / magnitude_cost_model::step_seconds(census, pricing, sequences, depth)?.total(),
+                Some(draft) => SpeculativePrice::resident_with_target_io(
+                    census,
+                    draft,
+                    pricing,
+                    sequences,
+                    depth,
+                    &target_io_seconds,
+                )?
+                .tokens_per_second,
+                None => {
+                    1.0 / (magnitude_cost_model::step_seconds(census, pricing, sequences, depth)?.total()
+                        + target_io_seconds(sequences))
+                }
             };
             Ok(PerformanceEstimate {
                 context_tokens: depth,

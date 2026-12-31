@@ -988,7 +988,7 @@ pub(super) unsafe fn tile<C: Codes, K: Coefficients, const STORAGE: usize, V: Ve
                     let s_ptr = At::group(&rows[r], b * (Q8_BLOCK / STORAGE))
                         .field(RowPlaneRole::Supers, 1, 8)
                         .0;
-                    rel[r] = unsafe { scales::Ue4m3::read(s_ptr) * 0.0625f32 };
+                    rel[r] = unsafe { scales::Ue4m3::read(s_ptr) * C::TRELLIS_REL_SCALE_FACTOR };
                 }
                 let mut res_panel = Panel([[0; 32]; STEPS]);
                 unsafe { convert_trellis_residual::<C, STORAGE>(&rows, b, packets, least, &mut res_panel) };

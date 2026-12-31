@@ -94,6 +94,14 @@ fn backoff_rest(empty_polls: u32) -> Duration {
     let micros = (MAX_IDLE_POLL.as_micros() as u64).saturating_mul(1u64 << shift);
     Duration::from_micros(micros).min(MAX_STALL_POLL)
 }
+/// On Windows, `SleepConditionVariableSRW` rounds sub-millisecond
+/// `Condvar::wait_timeout_while` sleeps up to 1 ms (~1.5–2 ms actual sleep).
+/// During active decode (`Poll::Decode`), yield for up to this window after
+/// progress or an event so inter-layer `FILE_REQUEST`s keep the [`IDLE`]
+/// (20 µs) cadence, then park via `events.wait_at_most` on longer quiet spans.
+#[cfg(target_os = "windows")]
+const WINDOWS_DECODE_YIELD_WINDOW: Duration = Duration::from_micros(500);
+
 /// Polling cadence for [`Requests::serve`]: during active decode we stay at
 /// [`IDLE`] (20 µs) so inter-layer compute gaps (~1–2 ms) never trigger the
 /// 200 µs backoff; during long prefill/clearing spans we allow backoff.
@@ -195,6 +203,10 @@ impl Requests {
         let rested = self.service.lock().expect("the request service is never left by a panic").rested();
         let mut ended = Instant::now();
         let mut empty_polls: u32 = 0;
+        #[cfg(target_os = "windows")]
+        let mut decode_active_since = Instant::now();
+        #[cfg(target_os = "windows")]
+        let mut prev_poll = Poll::Off;
         loop {
             let seen = events.seen();
             if self.shared.life.stopping() {
@@ -260,6 +272,11 @@ impl Requests {
             ended = Instant::now();
             if progressed {
                 empty_polls = 0;
+                #[cfg(target_os = "windows")]
+                {
+                    decode_active_since = ended;
+                    prev_poll = polls;
+                }
                 rested.set(IDLE);
                 events.notify();
                 continue;
@@ -268,6 +285,21 @@ impl Requests {
                 Poll::Decode => {
                     empty_polls = 0;
                     rested.set(IDLE);
+                    #[cfg(target_os = "windows")]
+                    {
+                        if prev_poll != Poll::Decode || events.seen() != seen {
+                            decode_active_since = ended;
+                        }
+                        if ended.saturating_duration_since(decode_active_since) < WINDOWS_DECODE_YIELD_WINDOW {
+                            events.wait_at_most_yielding(seen, IDLE);
+                        } else {
+                            events.wait_at_most(seen, IDLE);
+                            if events.seen() != seen {
+                                decode_active_since = Instant::now();
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "windows"))]
                     events.wait_at_most(seen, IDLE);
                 }
                 Poll::Backoff => {
@@ -284,7 +316,15 @@ impl Requests {
                     empty_polls = 0;
                     rested.set(IDLE);
                     events.wait(seen);
+                    #[cfg(target_os = "windows")]
+                    {
+                        decode_active_since = Instant::now();
+                    }
                 }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                prev_poll = polls;
             }
         }
     }

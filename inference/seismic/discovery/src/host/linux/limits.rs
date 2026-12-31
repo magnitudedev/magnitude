@@ -7,7 +7,10 @@
 //! none.
 
 use super::super::{resolve, Limit, ProcessLimitKind};
-use super::memory::{clean_cache, kib_field, parse_bytes, stat_field};
+use super::memory::{
+    clean_cache, is_meminfo_virtualized, kib_field, parse_bytes, parse_zfs_version, stat_field,
+    ZfsArc,
+};
 use super::topology::parse_range_list;
 use super::{unescape, Sys};
 use seismic_topology::{Diagnostic, DiagnosticSource};
@@ -129,6 +132,43 @@ pub(crate) fn diagnostics(sys: &impl Sys) -> Vec<Diagnostic> {
                 gib(host_total),
             ),
         });
+    }
+    let mountinfo = sys.text(Path::new("/proc/self/mountinfo"));
+    if !is_meminfo_virtualized(mountinfo.as_deref()) {
+        if let Some(arc) = ZfsArc::read(sys) {
+            let zfs_version = sys.text(Path::new("/sys/module/zfs/version"));
+            let version_label = zfs_version.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let ignores_direct_io = version_label
+                .and_then(parse_zfs_version)
+                .is_some_and(|version| version < (2, 3));
+            let throttled_shrinker = arc.shrinker_limit.is_some_and(|limit| limit > 0);
+            if ignores_direct_io || throttled_shrinker {
+                let mut reasons = Vec::new();
+                if ignores_direct_io {
+                    reasons.push(format!(
+                        "OpenZFS {} ignores O_DIRECT (model reads populate ARC in RAM alongside model allocations)",
+                        version_label.unwrap_or("unknown"),
+                    ));
+                }
+                if let Some(limit) = arc.shrinker_limit.filter(|&limit| limit > 0) {
+                    reasons.push(format!(
+                        "zfs_arc_shrinker_limit={limit} throttles ARC eviction under memory pressure"
+                    ));
+                }
+                reported.push(Diagnostic {
+                    source: DiagnosticSource::Host,
+                    message: format!(
+                        "ZFS ARC active (size {:.2} GiB, c_min {:.2} GiB, c_max {:.2} GiB): {}; \
+                         for large models on ZFS consider `zfs set primarycache=metadata <dataset>`, \
+                         setting `zfs_arc_shrinker_limit=0`, capping `zfs_arc_max`, or upgrading to OpenZFS >= 2.3",
+                        gib(arc.size),
+                        gib(arc.c_min),
+                        gib(arc.c_max),
+                        reasons.join("; "),
+                    ),
+                });
+            }
+        }
     }
     reported
 }

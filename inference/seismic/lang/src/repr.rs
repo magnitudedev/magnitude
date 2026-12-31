@@ -12,6 +12,7 @@ use magnitude_ggml::tables;
 pub enum PlaneField {
     Words,
     TrellisInit,
+    TrellisBank1Init,
     TrellisResidual,
     TrellisResidualScale,
     Scale,
@@ -27,6 +28,7 @@ impl PlaneField {
         match self {
             PlaneField::Words => "words",
             PlaneField::TrellisInit => "trellis_init",
+            PlaneField::TrellisBank1Init => "trellis_bank1_init",
             PlaneField::TrellisResidual => "trellis_residual",
             PlaneField::TrellisResidualScale => "trellis_residual_scale",
             PlaneField::Scale => "scale",
@@ -633,6 +635,19 @@ pub const TRELLIS_PACKET_VALUES: u32 = 32;
 /// init states) codes.
 pub const TRELLIS_SUPER_VALUES: u32 = 256;
 
+/// Bank-1 / refinement mode of an Elastic Matryoshka SignSwap trellis representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrellisBank1 {
+    /// Single-bank `EQ1..EQ4` (`el4p1..el4p4`).
+    None,
+    /// Canonical strictly-nested Dual-Bank `EQ5..EQ8`: second `TrellisBank(q)`
+    /// (`q = bank1.planes in 1..=4`) scaled by `UE4M3(s_lo_rel) / (64 * 2^q)`.
+    Trellis(&'static TrellisCodes),
+    /// Temporary read-only legacy V3 `EQ6`/`EQ8`: zero-LUT `bits`-bit odd residual
+    /// (`2*c - (2^bits - 1)`) scaled by `UE4M3(s_lo_rel) / 16`.
+    LegacyResidual { bits: u32 },
+}
+
 /// Elastic Matryoshka SignSwap trellis codes (`L=10, K=4, V=4`, `G=256`,
 /// binary `8:4:2:1` planes, `p in 1..=4`, `max_u_i8 = 8`).
 ///
@@ -641,19 +656,61 @@ pub const TRELLIS_SUPER_VALUES: u32 = 256;
 /// bytes of packed 10-bit initial states (`trellis_init`), and 1 `UE4M3` block scale.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct TrellisCodes {
-    /// Number of binary-weighted trellis planes (`1..=4`).
+    /// Number of binary-weighted Bank-0 trellis planes (`1..=4`).
     pub planes: u32,
-    /// Zero-LUT symmetric mid-riser residual bits per weight (`0` for Elastic1..4,
-    /// `2` for Elastic6 `2*c - 3`, `4` for Elastic8 `2*c - 15`).
-    pub residual_bits: u32,
+    /// Optional Bank-1 refinement (`None`, Dual-Bank `Trellis`, or legacy `LegacyResidual`).
+    pub bank1: TrellisBank1,
     /// Pre-hashed 1024-entry offset-8 LUT (`tables::ELASTIC_OFF8`).
     pub grid: &'static tables::Grid,
 }
 
 impl TrellisCodes {
-    /// Packed bytes holding `planes` 10-bit initial states (`2, 3, 4, 5`).
+    /// Packed bytes holding Bank-0's `planes` 10-bit initial states (`2, 3, 4, 5`).
     pub const fn init_bytes(&self) -> u32 {
         (10 * self.planes).div_ceil(8)
+    }
+
+    /// Whether this representation carries a Bank-1 refinement (Dual-Bank `EQ5..EQ8`
+    /// or legacy `EQ6`/`EQ8`).
+    pub const fn has_refinement(&self) -> bool {
+        !matches!(self.bank1, TrellisBank1::None)
+    }
+
+    /// Encoded `SEISMIC_AXIS_CODE_HIGH_BITS` value:
+    /// - `0`: single-bank `EQ1..EQ4`
+    /// - `4`: legacy 4-bit odd residual (`el6_legacy`, `el8_legacy`)
+    /// - `5..=8`: Dual-Bank `EQ5..EQ8` (`4 + bank1.planes`)
+    pub const fn high_axis(&self) -> u32 {
+        match self.bank1 {
+            TrellisBank1::None => 0,
+            TrellisBank1::LegacyResidual { bits } => bits,
+            TrellisBank1::Trellis(b1) => 4 + b1.planes,
+        }
+    }
+
+    /// Bits per column stored in `RowPlaneRole::High` (`codes_hi`), if any.
+    pub const fn bank1_row_bits(&self) -> Option<u32> {
+        match self.bank1 {
+            TrellisBank1::None => None,
+            TrellisBank1::LegacyResidual { bits } => Some(bits),
+            TrellisBank1::Trellis(b1) => Some(b1.planes),
+        }
+    }
+
+    /// Constant power-of-two divisor factor applied to `UE4M3(s_lo_rel)`:
+    /// `1/16` for legacy 4-bit odd residual, `1 / (64 * 2^q)` for Dual-Bank `EQ(4+q)`.
+    pub const fn rel_scale_factor(&self) -> f32 {
+        match self.bank1 {
+            TrellisBank1::None => 0.0,
+            TrellisBank1::LegacyResidual { .. } => 0.0625,
+            TrellisBank1::Trellis(b1) => match b1.planes {
+                1 => 1.0 / 128.0,
+                2 => 1.0 / 256.0,
+                3 => 1.0 / 512.0,
+                4 => 1.0 / 1024.0,
+                _ => panic!("invalid Dual-Bank plane count"),
+            },
+        }
     }
 
     /// Unsigned SWAR offset `8 * ((1 << planes) - 1)` (`8, 24, 56, 120`).
@@ -1725,9 +1782,14 @@ impl RecipeBuilder<'_> {
         into
     }
 
-    fn trellis_code(&mut self, trellis: &'static TrellisCodes) -> DecodeTemp {
-        let words_plane = self.ordinal(PlaneField::Words);
-        let init_plane = self.ordinal(PlaneField::TrellisInit);
+    fn trellis_code(
+        &mut self,
+        words_field: PlaneField,
+        init_field: PlaneField,
+        trellis: &'static TrellisCodes,
+    ) -> DecodeTemp {
+        let words_plane = self.ordinal(words_field);
+        let init_plane = self.ordinal(init_field);
         let into = self.temp(DType::I32);
         self.steps.push(DecodeStep::InterpretTrellisCode {
             into,
@@ -2461,17 +2523,42 @@ pub(crate) const REPRS: &[Repr] = &[
         },
         operands: &[OperandRecipe::Rounded],
     },
-    // Unified Elastic V3 zero-LUT Chunk 1:
-    // - `el6` (`197 B`, 6.156 bpw): `el4p2` Chunk 0 (2 LUTs) + 1 B relative UE4M3 scale
-    //   `S_lo = (S_hi / 16) * UE4M3(s_lo_rel)` + 128 B 4-bit odd residual `2*c - 15`.
-    // - `el8` (`263 B`, 8.219 bpw): `el4p4` Chunk 0 (4 LUTs) + 1 B relative UE4M3 scale
-    //   `S_lo = (S_hi / 16) * UE4M3(s_lo_rel)` + 128 B 4-bit odd residual `2*c - 15`.
+    // Strictly-nested Dual-Bank SignSwap (`EQ5..EQ8`):
+    // Bank 0 (`TrellisBank(4)`, 134 B) + Bank 1 (`TrellisBank(q)`, q = 1..4, 35/68/101/134 B),
+    // total `169 / 202 / 235 / 268 B` per 256 weights:
+    //   `W_block = S_hi * (I_hi + (S_lo_rel / (64 * 2^q)) * I_lo)`
+    Repr {
+        name: "el5",
+        packing_axis: PackingAxisRule::Last,
+        group: 256,
+        coding: Coding::Direct {
+            codes: CodeStorage::Trellis(&EL5_CODES),
+            scales: Scales::BlockFloat {
+                format: FloatCodeFormat::UE4M3,
+                packet_group: 256,
+            },
+        },
+        operands: &[OperandRecipe::Rounded],
+    },
     Repr {
         name: "el6",
         packing_axis: PackingAxisRule::Last,
         group: 256,
         coding: Coding::Direct {
             codes: CodeStorage::Trellis(&EL6_CODES),
+            scales: Scales::BlockFloat {
+                format: FloatCodeFormat::UE4M3,
+                packet_group: 256,
+            },
+        },
+        operands: &[OperandRecipe::Rounded],
+    },
+    Repr {
+        name: "el7",
+        packing_axis: PackingAxisRule::Last,
+        group: 256,
+        coding: Coding::Direct {
+            codes: CodeStorage::Trellis(&EL7_CODES),
             scales: Scales::BlockFloat {
                 format: FloatCodeFormat::UE4M3,
                 packet_group: 256,
@@ -2492,36 +2579,85 @@ pub(crate) const REPRS: &[Repr] = &[
         },
         operands: &[OperandRecipe::Rounded],
     },
+    // Temporary read-only legacy V3 zero-LUT Chunk 1 (`197 B` / `263 B` per 256w):
+    // - `el6_legacy` (`197 B`): `el4p2` Chunk 0 + `S_lo = (S_hi / 16) * UE4M3(s_lo_rel)` + 4-bit `2*c - 15`.
+    // - `el8_legacy` (`263 B`): `el4p4` Chunk 0 + `S_lo = (S_hi / 16) * UE4M3(s_lo_rel)` + 4-bit `2*c - 15`.
+    Repr {
+        name: "el6_legacy",
+        packing_axis: PackingAxisRule::Last,
+        group: 256,
+        coding: Coding::Direct {
+            codes: CodeStorage::Trellis(&EL6_LEGACY_CODES),
+            scales: Scales::BlockFloat {
+                format: FloatCodeFormat::UE4M3,
+                packet_group: 256,
+            },
+        },
+        operands: &[OperandRecipe::Rounded],
+    },
+    Repr {
+        name: "el8_legacy",
+        packing_axis: PackingAxisRule::Last,
+        group: 256,
+        coding: Coding::Direct {
+            codes: CodeStorage::Trellis(&EL8_LEGACY_CODES),
+            scales: Scales::BlockFloat {
+                format: FloatCodeFormat::UE4M3,
+                packet_group: 256,
+            },
+        },
+        operands: &[OperandRecipe::Rounded],
+    },
 ];
 
 pub(crate) static EL4P1_CODES: TrellisCodes = TrellisCodes {
     planes: 1,
-    residual_bits: 0,
+    bank1: TrellisBank1::None,
     grid: &tables::ELASTIC_OFF8,
 };
 pub(crate) static EL4P2_CODES: TrellisCodes = TrellisCodes {
     planes: 2,
-    residual_bits: 0,
+    bank1: TrellisBank1::None,
     grid: &tables::ELASTIC_OFF8,
 };
 pub(crate) static EL4P3_CODES: TrellisCodes = TrellisCodes {
     planes: 3,
-    residual_bits: 0,
+    bank1: TrellisBank1::None,
     grid: &tables::ELASTIC_OFF8,
 };
 pub(crate) static EL4P4_CODES: TrellisCodes = TrellisCodes {
     planes: 4,
-    residual_bits: 0,
+    bank1: TrellisBank1::None,
+    grid: &tables::ELASTIC_OFF8,
+};
+pub(crate) static EL5_CODES: TrellisCodes = TrellisCodes {
+    planes: 4,
+    bank1: TrellisBank1::Trellis(&EL4P1_CODES),
     grid: &tables::ELASTIC_OFF8,
 };
 pub(crate) static EL6_CODES: TrellisCodes = TrellisCodes {
-    planes: 2,
-    residual_bits: 4,
+    planes: 4,
+    bank1: TrellisBank1::Trellis(&EL4P2_CODES),
+    grid: &tables::ELASTIC_OFF8,
+};
+pub(crate) static EL7_CODES: TrellisCodes = TrellisCodes {
+    planes: 4,
+    bank1: TrellisBank1::Trellis(&EL4P3_CODES),
     grid: &tables::ELASTIC_OFF8,
 };
 pub(crate) static EL8_CODES: TrellisCodes = TrellisCodes {
     planes: 4,
-    residual_bits: 4,
+    bank1: TrellisBank1::Trellis(&EL4P4_CODES),
+    grid: &tables::ELASTIC_OFF8,
+};
+pub(crate) static EL6_LEGACY_CODES: TrellisCodes = TrellisCodes {
+    planes: 2,
+    bank1: TrellisBank1::LegacyResidual { bits: 4 },
+    grid: &tables::ELASTIC_OFF8,
+};
+pub(crate) static EL8_LEGACY_CODES: TrellisCodes = TrellisCodes {
+    planes: 4,
+    bank1: TrellisBank1::LegacyResidual { bits: 4 },
     grid: &tables::ELASTIC_OFF8,
 };
 
@@ -3122,7 +3258,7 @@ impl Repr {
                 (ValueCodes::Grid(grid), 0, (bits / 8 * 8, bits % 8))
             }
             CodeStorage::Trellis(trellis) => {
-                (ValueCodes::Trellis(trellis), 0, (trellis.planes, trellis.residual_bits))
+                (ValueCodes::Trellis(trellis), 0, (trellis.planes, trellis.high_axis()))
             }
         };
         let (values, code_exponent, (low, high)) = codes(&self.coding.codes());
@@ -3268,21 +3404,45 @@ impl Repr {
                     },
                 },
             ));
-            if trellis.residual_bits > 0 {
-                result.push((
-                    PlaneField::TrellisResidual,
-                    Plane {
-                        name: "trellis_residual",
-                        group: 1,
-                        fields: 1,
-                        encoding: PlaneEncoding::Packed {
-                            bits: trellis.residual_bits,
-                            interpretation: CodeInterpretation::Odd(
-                                1i32 << (trellis.residual_bits - 1),
-                            ),
+            match trellis.bank1 {
+                TrellisBank1::None => {}
+                TrellisBank1::Trellis(b1) => {
+                    result.push((
+                        PlaneField::TrellisBank1Init,
+                        Plane {
+                            name: "trellis_bank1_init",
+                            group: TRELLIS_SUPER_VALUES,
+                            fields: b1.init_bytes(),
+                            encoding: PlaneEncoding::Packed {
+                                bits: 8,
+                                interpretation: CodeInterpretation::Unsigned,
+                            },
                         },
-                    },
-                ));
+                    ));
+                    result.push((
+                        PlaneField::TrellisResidual,
+                        Plane {
+                            name: "trellis_residual",
+                            group: TRELLIS_PACKET_VALUES,
+                            fields: b1.planes,
+                            encoding: PlaneEncoding::Trellis(b1),
+                        },
+                    ));
+                }
+                TrellisBank1::LegacyResidual { bits } => {
+                    result.push((
+                        PlaneField::TrellisResidual,
+                        Plane {
+                            name: "trellis_residual",
+                            group: 1,
+                            fields: 1,
+                            encoding: PlaneEncoding::Packed {
+                                bits,
+                                interpretation: CodeInterpretation::Odd(1i32 << (bits - 1)),
+                            },
+                        },
+                    ));
+                }
             }
         }
         match &self.coding {
@@ -3324,20 +3484,18 @@ impl Repr {
                         encoding: PlaneEncoding::FloatCode { format: *format },
                     },
                 ));
-                if let Some(trellis) = trellis {
-                    if trellis.residual_bits > 0 {
-                        result.push((
-                            PlaneField::TrellisResidualScale,
-                            Plane {
-                                name: "trellis_residual_scale",
-                                group: self.group,
-                                fields: 1,
-                                encoding: PlaneEncoding::FloatCode {
-                                    format: FloatCodeFormat::UE4M3,
-                                },
+                if trellis.is_some_and(TrellisCodes::has_refinement) {
+                    result.push((
+                        PlaneField::TrellisResidualScale,
+                        Plane {
+                            name: "trellis_residual_scale",
+                            group: self.group,
+                            fields: 1,
+                            encoding: PlaneEncoding::FloatCode {
+                                format: FloatCodeFormat::UE4M3,
                             },
-                        ));
-                    }
+                        },
+                    ));
                 }
             }
             Coding::Hierarchical {
@@ -3461,26 +3619,45 @@ impl Repr {
                 (recipe.to_f32(code), Some(code))
             }
             CodeStorage::Trellis(trellis) => {
-                let code = recipe.trellis_code(trellis);
+                let code = recipe.trellis_code(PlaneField::Words, PlaneField::TrellisInit, trellis);
                 let hi = recipe.to_f32(code);
-                if trellis.residual_bits > 0 {
-                    coarse_trellis_code = Some(hi);
-                    let rel_raw = recipe.read(PlaneField::TrellisResidualScale, 0);
-                    let rel = recipe.float_code(rel_raw, FloatCodeFormat::UE4M3);
-                    let sixteenth = recipe.constant(
-                        crate::reference_math::ReferenceScalar::F32(0.0625f32.to_bits()),
-                    );
-                    let rel_step = recipe.multiply(rel, sixteenth);
-                    let q_raw = recipe.read(PlaneField::TrellisResidual, 0);
-                    let q_i32 = recipe.interpret(
-                        q_raw,
-                        trellis.residual_bits,
-                        CodeInterpretation::Odd(1i32 << (trellis.residual_bits - 1)),
-                    );
-                    let q_f32 = recipe.to_f32(q_i32);
-                    (recipe.multiply_add(rel_step, q_f32, hi), None)
-                } else {
-                    (hi, Some(code))
+                match trellis.bank1 {
+                    TrellisBank1::None => (hi, Some(code)),
+                    TrellisBank1::Trellis(b1) => {
+                        coarse_trellis_code = Some(hi);
+                        let rel_raw = recipe.read(PlaneField::TrellisResidualScale, 0);
+                        let rel = recipe.float_code(rel_raw, FloatCodeFormat::UE4M3);
+                        let factor = recipe.constant(
+                            crate::reference_math::ReferenceScalar::F32(
+                                trellis.rel_scale_factor().to_bits(),
+                            ),
+                        );
+                        let rel_step = recipe.multiply(rel, factor);
+                        let lo_i32 = recipe.trellis_code(
+                            PlaneField::TrellisResidual,
+                            PlaneField::TrellisBank1Init,
+                            b1,
+                        );
+                        let lo_f32 = recipe.to_f32(lo_i32);
+                        (recipe.multiply_add(rel_step, lo_f32, hi), None)
+                    }
+                    TrellisBank1::LegacyResidual { bits } => {
+                        coarse_trellis_code = Some(hi);
+                        let rel_raw = recipe.read(PlaneField::TrellisResidualScale, 0);
+                        let rel = recipe.float_code(rel_raw, FloatCodeFormat::UE4M3);
+                        let sixteenth = recipe.constant(
+                            crate::reference_math::ReferenceScalar::F32(0.0625f32.to_bits()),
+                        );
+                        let rel_step = recipe.multiply(rel, sixteenth);
+                        let q_raw = recipe.read(PlaneField::TrellisResidual, 0);
+                        let q_i32 = recipe.interpret(
+                            q_raw,
+                            bits,
+                            CodeInterpretation::Odd(1i32 << (bits - 1)),
+                        );
+                        let q_f32 = recipe.to_f32(q_i32);
+                        (recipe.multiply_add(rel_step, q_f32, hi), None)
+                    }
                 }
             }
         };
@@ -4047,17 +4224,43 @@ mod tests {
                                 plane_entry(init_ord, entry) as u8
                             },
                         ) as f32;
-                        if trellis.residual_bits > 0 {
-                            let res_ord = repr.plane_index("trellis_residual").unwrap() as u32;
-                            let rel_ord = repr.plane_index("trellis_residual_scale").unwrap() as u32;
-                            let q_raw = plane_entry(res_ord, flat as u64) as u32;
-                            let q = CodeInterpretation::Odd(1i32 << (trellis.residual_bits - 1))
-                                .decode(q_raw, trellis.residual_bits) as f32;
-                            let rel = FloatCodeFormat::UE4M3
-                                .decode(plane_entry(rel_ord, superblock) as u32);
-                            (rel * 0.0625f32).mul_add(q, hi)
-                        } else {
-                            hi
+                        match trellis.bank1 {
+                            TrellisBank1::None => hi,
+                            TrellisBank1::Trellis(b1) => {
+                                let res_ord = repr.plane_index("trellis_residual").unwrap() as u32;
+                                let b1_init_ord =
+                                    repr.plane_index("trellis_bank1_init").unwrap() as u32;
+                                let rel_ord =
+                                    repr.plane_index("trellis_residual_scale").unwrap() as u32;
+                                let lo = b1.decode_element(
+                                    local,
+                                    |g, k| {
+                                        let entry = (superblock * 8 + u64::from(g))
+                                            * u64::from(b1.planes)
+                                            + u64::from(k);
+                                        plane_entry(res_ord, entry) as u32
+                                    },
+                                    |b| {
+                                        let entry = superblock * u64::from(b1.init_bytes())
+                                            + u64::from(b);
+                                        plane_entry(b1_init_ord, entry) as u8
+                                    },
+                                ) as f32;
+                                let rel = FloatCodeFormat::UE4M3
+                                    .decode(plane_entry(rel_ord, superblock) as u32);
+                                (rel * trellis.rel_scale_factor()).mul_add(lo, hi)
+                            }
+                            TrellisBank1::LegacyResidual { bits } => {
+                                let res_ord = repr.plane_index("trellis_residual").unwrap() as u32;
+                                let rel_ord =
+                                    repr.plane_index("trellis_residual_scale").unwrap() as u32;
+                                let q_raw = plane_entry(res_ord, flat as u64) as u32;
+                                let q = CodeInterpretation::Odd(1i32 << (bits - 1))
+                                    .decode(q_raw, bits) as f32;
+                                let rel = FloatCodeFormat::UE4M3
+                                    .decode(plane_entry(rel_ord, superblock) as u32);
+                                (rel * 0.0625f32).mul_add(q, hi)
+                            }
                         }
                     }
                 };
@@ -4243,7 +4446,7 @@ mod tests {
                 .any(|step| matches!(step, DecodeStep::MultiplyAdd { .. }));
             let has_trellis_residual = matches!(
                 repr.coding.codes(),
-                CodeStorage::Trellis(trellis) if trellis.residual_bits > 0
+                CodeStorage::Trellis(trellis) if trellis.has_refinement()
             );
             assert_eq!(
                 has_add,

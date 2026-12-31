@@ -60,7 +60,24 @@ pub fn describe(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<(VulkanReport, DeviceHandle, Option<PciLocation>)> {
     tracing::debug!("describing Vulkan topology");
-    match crate::discover_reported() {
+    describe_result(crate::discover_reported(), diagnostics)
+}
+
+/// Like [`describe`], forcing a freshly created `VkInstance` so explicit
+/// inventory refreshes bypass any cached instance poisoned by a live GPU
+/// driver hot-swap or TDR.
+pub fn describe_fresh(
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<(VulkanReport, DeviceHandle, Option<PciLocation>)> {
+    tracing::debug!("describing Vulkan topology on fresh VkInstance");
+    describe_result(crate::discover_reported_fresh(), diagnostics)
+}
+
+fn describe_result(
+    discovered: Result<(Vec<crate::Description>, Vec<String>), crate::LoaderError>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<(VulkanReport, DeviceHandle, Option<PciLocation>)> {
+    match discovered {
         Err(error) => {
             tracing::debug!(%error, "Vulkan discovery unavailable");
             diagnostics.push(Diagnostic {

@@ -4343,13 +4343,15 @@ struct Staff {
 enum Mandatory<'a> {
     Canonical(Option<seismic::Grounding>),
     Untuned(UntunedFormation<'a>),
+    Import(super::import::ImportFormation<'a>),
 }
 
 /// What one compile of the mandatory phase formed: a unit's canonical
-/// program, or what forming an untuned entry took.
+/// program, what forming an untuned entry took, or a formed import kernel.
 enum MandatoryFormed {
     Canonical(Option<seismic::Grounded>),
     Untuned(Result<Duration, CatalogFailure>),
+    Import(Result<(super::import::FormedImport, Duration), CatalogFailure>),
 }
 
 impl Staff {
@@ -4782,6 +4784,14 @@ impl<'a> Tuner<'a> {
     }
 
     pub fn enter_census(&mut self, untuned: UntunedEntries<'a>) -> Result<(), CatalogFailure> {
+        self.enter_census_with_imports(untuned, super::import::DeferredImports::default())
+    }
+
+    pub(in crate::native) fn enter_census_with_imports(
+        &mut self,
+        untuned: UntunedEntries<'a>,
+        imports: super::import::DeferredImports<'a>,
+    ) -> Result<(), CatalogFailure> {
         let census_started = Instant::now();
         let Phase::Count {
             launches,
@@ -4801,17 +4811,20 @@ impl<'a> Tuner<'a> {
         if let Some(room) = self.room_now() {
             self.memory.read_room(&self.charges.device(), room);
         }
-        // The units' canonical programs and the untuned entries compile
-        // together on the load's worker threads: a compile needs nothing of
-        // another or of the device's queue. Units that share one canonical
-        // program (e.g. ranged row bands of one entry) compile it once on the
-        // worker pool; duplicates then reuse the live compiled program without
-        // blocking worker threads on the store claim or inflating compile time.
+        // The units' canonical programs, the untuned entries, and deferred
+        // import kernels compile together on the load's worker threads: a
+        // compile needs nothing of another or of the device's queue. Units
+        // that share one canonical program (e.g. ranged row bands of one
+        // entry) compile it once on the worker pool; duplicates then reuse
+        // the live compiled program without blocking worker threads on the
+        // store claim or inflating compile time.
         let began = self.started.elapsed();
         let untuned_programs = untuned.len();
+        let import_programs = imports.len();
         let mut seen_canonical = std::collections::HashSet::<seismic::GroundingKey>::new();
         let mut primary_indices = Vec::with_capacity(searching.len());
-        let mut primary_groundings = Vec::with_capacity(searching.len() + untuned_programs);
+        let mut primary_groundings =
+            Vec::with_capacity(searching.len() + untuned_programs + import_programs);
         let mut duplicate_groundings = Vec::<(usize, seismic::Grounding)>::new();
         for (index, key) in searching.iter().enumerate() {
             let grounding = self
@@ -4838,6 +4851,13 @@ impl<'a> Tuner<'a> {
                 .into_iter()
                 .map(|formation| std::sync::Mutex::new(Some(Mandatory::Untuned(formation)))),
         );
+        let after_untuned_len = primary_groundings.len();
+        primary_groundings.extend(
+            imports
+                .into_formations()
+                .into_iter()
+                .map(|formation| std::sync::Mutex::new(Some(Mandatory::Import(formation)))),
+        );
         let groundings = primary_groundings;
         let workers = self.workers();
         let ground = |compile: &std::sync::Mutex<Option<Mandatory<'a>>>| match compile
@@ -4853,6 +4873,11 @@ impl<'a> Tuner<'a> {
                 let began = Instant::now();
                 let formed = formation();
                 MandatoryFormed::Untuned(formed.map(|()| began.elapsed()))
+            }
+            Mandatory::Import(formation) => {
+                let began = Instant::now();
+                let formed = formation();
+                MandatoryFormed::Import(formed.map(|kernel| (kernel, began.elapsed())))
             }
         };
         // Without a host ceiling the canonical compiles all run at once.
@@ -4923,6 +4948,7 @@ impl<'a> Tuner<'a> {
         if self.room.is_some() {
             self.memory.host_mandatory_bytes = self.memory.host_grown();
         }
+        let formed_imports = grounded.split_off(after_untuned_len);
         let untuned = grounded.split_off(primary_canonical_len);
         // Reassemble canonical results in `searching` order; duplicate units
         // hit the live compiled program held by their primary `Grounded`.
@@ -4944,9 +4970,22 @@ impl<'a> Tuner<'a> {
             };
             untuned_forming += formed?;
         }
-        if untuned_programs > 0 {
+        if import_programs > 0 || !self.weights.has_imports() {
+            let mut import_kernels = super::ImportKernels::default();
+            for formed in formed_imports {
+                let MandatoryFormed::Import(formed) = formed else {
+                    unreachable!("the import compiles follow the untuned ones");
+                };
+                let (kernel, elapsed) = formed?;
+                import_kernels.insert_formed(kernel);
+                untuned_forming += elapsed;
+            }
+            self.weights.install_imports(import_kernels);
+        }
+        let total_untuned_programs = untuned_programs + import_programs;
+        if total_untuned_programs > 0 {
             self.context.observer.event(&TuningEvent::Untuned {
-                programs: untuned_programs,
+                programs: total_untuned_programs,
                 forming_seconds: untuned_forming.as_secs_f64(),
             });
         }
@@ -5308,6 +5347,41 @@ impl<'a> Tuner<'a> {
         let entry = <T::Entry as seismic::Entry>::NAME;
         let bindings = case.bindings();
         let key = unit_key(entry, bindings.clone(), statics);
+        // Fast-path already-decided or already-counted units before repeating
+        // declaration admission, default/reference walks, and shape sorting
+        // across repeated model layers.
+        match &mut self.phase {
+            Phase::Serve(_) | Phase::Searched => {
+                if let Some(chosen) = self.chosen.get(&key) {
+                    return Ok(chosen.clone());
+                }
+            }
+            Phase::Count {
+                launches,
+                canonical,
+                ..
+            } => {
+                if let Some(count) = launches.get_mut(&key) {
+                    *count += case.launches();
+                    if let Some(cached) = canonical.get(&key).or_else(|| self.chosen.get(&key)) {
+                        return Ok(cached.clone());
+                    }
+                }
+            }
+            Phase::Census {
+                launches,
+                units,
+                canonical,
+            } => {
+                if !launches.contains_key(&key)
+                    || units.iter().any(|unit| *unit.key() == key)
+                {
+                    if let Some(cached) = self.chosen.get(&key).or_else(|| canonical.get(&key)) {
+                        return Ok(cached.clone());
+                    }
+                }
+            }
+        }
         let failure = |outcome: String| CatalogFailure::Tuning {
             entry,
             bindings: bindings.clone(),
@@ -5315,18 +5389,22 @@ impl<'a> Tuner<'a> {
         };
         // The implementation as the device offers it, bound once for the
         // unit, and its canonical default, as a stored fallback holds it.
+        // `default_specialization` checks admissibility directly (returning
+        // `Inadmissible` when no configuration is admitted at `statics`), and
+        // `reference_specialization` only differs when a parameter declares a
+        // distinct `reference`.
         let offered = self.offered_for(case).map_err(failure)?;
-        // The statics lie inside the declaration's domain on this device.
-        offered
-            .admits(statics)
-            .map_err(|error| failure(error.to_string()))?;
         let _ = implementation;
         let defaults = offered
             .default_specialization(statics)
             .map_err(|error| failure(format!("the device offers no default at these statics: {error}")))?;
-        let reference = offered
-            .reference_specialization(statics)
-            .map_err(|error| failure(format!("the device offers no reference at these statics: {error}")))?;
+        let reference = if offered.has_distinct_reference() {
+            offered
+                .reference_specialization(statics)
+                .map_err(|error| failure(format!("the device offers no reference at these statics: {error}")))?
+        } else {
+            defaults.clone()
+        };
         let shapes = self.shapes(case, &key, statics)?;
         if shapes.is_empty() {
             return Err(failure("the engine's bounds admit no tuning point".into()));
@@ -6511,6 +6589,7 @@ mod estimated_times_tests {
             scopes: Vec::new(),
             epsilon: 1e-6,
             pre_normed: false,
+            rht: 0,
         };
         let dense_up = cases::DenseUpTuning {
             hidden: 2304,
@@ -6684,6 +6763,7 @@ mod estimated_times_tests {
             scopes: Vec::new(),
             epsilon: 1e-6,
             pre_normed: false,
+            rht: 0,
         };
         // Simulate CPU specialization statics (`GS`, `US` only — no `H` or `F`).
         let cpu_statics = BTreeMap::from([("GS".into(), 0), ("US".into(), 0)]);

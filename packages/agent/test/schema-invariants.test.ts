@@ -70,6 +70,7 @@ const baseWindow = (entries: ReadonlyArray<WindowEntry>): WindowState => ({
   note: Option.none(),
   forcedCompaction: false,
   summarizing: Option.none(),
+  activeTurn: Option.none(),
 })
 
 describe("request.ts deterministic rendering invariants", () => {
@@ -146,6 +147,7 @@ describe("request.ts deterministic rendering invariants", () => {
           signal: Option.none(),
           durationMs: 120,
           timedOut: false,
+          timeoutMs: Option.some(120_000),
         }),
       },
     }
@@ -166,6 +168,55 @@ describe("request.ts deterministic rendering invariants", () => {
     expect(rendered.toLowerCase()).toContain("partial output saved at")
     expect(rendered).toContain(join(root, "blobs", "blob1"))
     expect(rendered.toLowerCase()).not.toContain("full output saved")
+  })
+
+  it("includes the applied timeout limit in timed-out shell status lines and falls back when timeoutMs is absent", async () => {
+    const renderTimedOut = (durationMs: number, timeoutMs: Option.Option<number>) =>
+      Effect.runPromise(
+        buildRequest({
+          host: { workingDirectory: "/home", os: "macOS", shell: "zsh", date: "2026-12-28" },
+          toolsJson: "[]",
+          model: ServingModelId.make("m"),
+          capabilities: { vision: false, tools: true, reasoning: false, contextLength: Option.some(32768) },
+          params: emptyParams,
+          window: baseWindow([{
+            _tag: "tool",
+            stepId: StepId.make("s1"),
+            callId: ToolCallId.make("c1"),
+            name: "shell",
+            input: JSON.stringify({ command: "sleep 300" }),
+            started: true,
+            outcome: {
+              _tag: "completed",
+              content: [],
+              details: Option.some({
+                _tag: "command",
+                workdir: Option.some("/home"),
+                exitCode: Option.none(),
+                signal: Option.none(),
+                durationMs,
+                timedOut: true,
+                timeoutMs,
+              }),
+            },
+          }]),
+          sessionDirectory: "/home",
+          extra: [],
+          tools: true,
+        }).pipe(Effect.provide(BunContext.layer)),
+      )
+
+    const secondsReq = await renderTimedOut(120_100, Option.some(120_000))
+    expect(secondsReq.messages.at(-1)?.content).toEqual(Option.some("[Stopped: timed out after 120 s limit. Took 120.1 s.]"))
+
+    const fractionalReq = await renderTimedOut(1_550, Option.some(1_500))
+    expect(fractionalReq.messages.at(-1)?.content).toEqual(Option.some("[Stopped: timed out after 1.5 s limit. Took 1.6 s.]"))
+
+    const subSecondLegacyReq = await renderTimedOut(185, Option.some(180))
+    expect(subSecondLegacyReq.messages.at(-1)?.content).toEqual(Option.some("[Stopped: timed out after 180 ms limit. Took 0.2 s.]"))
+
+    const legacyNoneReq = await renderTimedOut(120_100, Option.none())
+    expect(legacyNoneReq.messages.at(-1)?.content).toEqual(Option.some("[Stopped: the command timed out. Took 120.1 s.]"))
   })
 
   it("NEVER silently re-reads a host path when a file_mention has snapshot: None", async () => {
@@ -284,7 +335,7 @@ describe("Finding 2 & 3 encoded-row and compaction-boundary invariants", () => {
     const skillRes = await Effect.runPromise(
       skillTool.execute({ name: "long-skill" }, toolCtx(root, [{ name: "long-skill", description: "Long", path: skillDir }])).pipe(Effect.provide(BunContext.layer)),
     )
-    const boundedSkill = await Effect.runPromise(
+    const { content: boundedSkill } = await Effect.runPromise(
       boundToolOutput(skillRes.content, { sessionDirectory: root, limitBytes: 512, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
     )
     const skillEncoded = JSON.stringify(encodeEvent({

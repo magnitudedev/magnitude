@@ -296,17 +296,39 @@ impl PeerContext {
         Ok(free)
     }
 
+    /// Enrich a non-zero allocation status with exact requested bytes, CUDA
+    /// device ordinal, and (when `query_vram == true`) live `cuMemGetInfo_v2`
+    /// free/total VRAM so upstream reclaim and error classification always see
+    /// the exact allocation demand and remaining device headroom.
+    fn check_alloc(
+        &self,
+        status: c_int,
+        operation: &'static str,
+        alloc_bytes: usize,
+        query_vram: bool,
+    ) -> Result<(), DriverError> {
+        let Err(mut err) = self.context.driver.check(status, operation) else {
+            return Ok(());
+        };
+        let vram = if query_vram {
+            let (mut free, mut total) = (0usize, 0usize);
+            let ok = unsafe { (self.context.driver.memory_info)(&mut free, &mut total) } == 0;
+            ok.then_some((free, total))
+        } else {
+            None
+        };
+        err.description = format_alloc_refusal(alloc_bytes, self.ordinal(), vram, &err.description);
+        Err(err)
+    }
+
     /// Allocate `bytes` of device memory (`cuMemAlloc_v2`) on this context.
     pub fn alloc_device(&self, bytes: usize) -> Result<PeerDeviceBuffer, DriverError> {
         let _current = self.context.enter()?;
         let _changing = self.context.changing_memory();
+        let alloc_bytes = bytes.max(1);
         let mut ptr = 0u64;
-        unsafe {
-            self.context.driver.check(
-                (self.context.driver.allocate)(&mut ptr, bytes.max(1)),
-                "peer device allocation",
-            )?;
-        }
+        let status = unsafe { (self.context.driver.allocate)(&mut ptr, alloc_bytes) };
+        self.check_alloc(status, "peer device allocation", alloc_bytes, true)?;
         Ok(PeerDeviceBuffer {
             ptr,
             bytes,
@@ -375,16 +397,19 @@ impl PeerContext {
             {
                 let ptr = mapping.as_ptr();
                 let map_len = mapping.mapped_len();
-                let reg = unsafe {
-                    self.context.driver.check(
-                        (self.context.driver.host_register)(
-                            ptr.cast(),
-                            map_len,
-                            CU_MEMHOSTREGISTER_PORTABLE_DEVICEMAP,
-                        ),
-                        "portable mapped host register",
+                let reg_status = unsafe {
+                    (self.context.driver.host_register)(
+                        ptr.cast(),
+                        map_len,
+                        CU_MEMHOSTREGISTER_PORTABLE_DEVICEMAP,
                     )
                 };
+                let reg = self.check_alloc(
+                    reg_status,
+                    "portable mapped host register",
+                    map_len,
+                    false,
+                );
                 match reg {
                     Ok(()) => {
                         return Ok(PortableMapped {
@@ -406,11 +431,9 @@ impl PeerContext {
             }
         }
         let mut host = std::ptr::null_mut();
+        let status = unsafe { (self.context.driver.host_alloc)(&mut host, alloc_bytes, flags) };
+        self.check_alloc(status, "portable mapped host allocation", alloc_bytes, false)?;
         unsafe {
-            self.context.driver.check(
-                (self.context.driver.host_alloc)(&mut host, alloc_bytes, flags),
-                "portable mapped host allocation",
-            )?;
             std::ptr::write_bytes(host.cast::<u8>(), 0, alloc_bytes);
         }
         Ok(PortableMapped {
@@ -1450,9 +1473,45 @@ impl Drop for PeerGraphExec {
     }
 }
 
+fn format_alloc_refusal(
+    alloc_bytes: usize,
+    ord: u32,
+    vram: Option<(usize, usize)>,
+    desc: &str,
+) -> String {
+    match vram {
+        Some((free, total)) => format!(
+            "the driver refused an allocation of {alloc_bytes} bytes on cuda:{ord}: the device has {free} of its {total} bytes free ({desc})"
+        ),
+        None => format!(
+            "the driver refused an allocation of {alloc_bytes} bytes on cuda:{ord} ({desc})"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::teardown_mmap_registered;
+    use super::{format_alloc_refusal, teardown_mmap_registered};
+
+    #[test]
+    fn format_alloc_refusal_includes_requested_ordinal_and_vram_info() {
+        let with_vram = format_alloc_refusal(
+            41_943_040,
+            1,
+            Some((12_582_912, 25_769_803_776)),
+            "out of memory",
+        );
+        assert_eq!(
+            with_vram,
+            "the driver refused an allocation of 41943040 bytes on cuda:1: the device has 12582912 of its 25769803776 bytes free (out of memory)"
+        );
+
+        let host_only = format_alloc_refusal(41_943_040, 0, None, "out of memory");
+        assert_eq!(
+            host_only,
+            "the driver refused an allocation of 41943040 bytes on cuda:0 (out of memory)"
+        );
+    }
 
     #[test]
     fn mmap_registered_teardown_quarantines_mapping_on_unregister_failure() {

@@ -41,6 +41,13 @@ pub(crate) struct Evicted {
     pub slots: usize,
     pub records: Vec<Vec<u32>>,
     pub decided: Option<usize>,
+    /// First step not yet begun after every evicted expert was unmapped
+    /// (`Steps::next_unbegun()`). No step `>= release_at` can resolve any
+    /// evicted record; once `Steps::frontier() >= release_at`, every step
+    /// (including its CPU site requests and boundary-parked GPU batches) that
+    /// may have resolved an evicted record has completely ended, so their
+    /// backing slabs can be freed without leaving holes under active readers.
+    pub release_at: Step,
     pub trip: Trip,
 }
 
@@ -408,6 +415,12 @@ impl Shared {
     /// already-submitted steps.
     pub(in crate::experts) fn next_unbegun(&self) -> Step {
         self.steps.next_unbegun()
+    }
+
+    /// The least step not yet ended (`Steps::frontier`): every step below it
+    /// (including its GPU batches and CPU site requests) has completely ended.
+    pub(in crate::experts) fn frontier(&self) -> Step {
+        self.steps.frontier()
     }
 
     /// The bank holds `words` for the places a group holds from now,
@@ -799,7 +812,7 @@ impl Residency {
         // from the chain's first step.
         let scratch = &self.scratch;
         let leaves_first = |(layer, expert): (usize, usize)| chain.filter(|chain| !scratch.routed(chain.first(), layer, expert)).map(UnmapStep::from);
-        match evicting {
+        let landed_views = match evicting {
             Evicting::Bank => {
                 let (directory, steps) = (&mut self.core.directory, &self.core.steps);
                 let records = evicted.iter().map(|records| records.iter().map(|&record| record as usize).collect::<Vec<_>>()).collect::<Vec<_>>();
@@ -808,6 +821,7 @@ impl Residency {
                 if !steps.unbegun(|at| directory.evict(&records, last_read, |staged| leaves_first(staged).map_or(at.into(), |first| first.min(at.into())), at)) {
                     return Ok(ShrinkOutcome::WritingBack);
                 }
+                None
             }
             Evicting::Landed => {
                 // The views without the evicted records are formed first, so a
@@ -820,13 +834,25 @@ impl Residency {
                         self.shared.transport.bump_source_generation(group, record as usize);
                     }
                 }
-                if let Some(views) = views {
-                    self.address_tier(views);
-                }
+                views
+            }
+        };
+        // Drain host store buffers before sampling `next_unbegun` so every step
+        // begun after this point is guaranteed to observe the unmap stores, and
+        // once `frontier() >= release_at` every step (including its CPU site
+        // requests and boundary-parked GPU batches) that could have resolved an
+        // evicted record has ended.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let release_at = self.shared.steps.next_unbegun();
+        if let Some(views) = landed_views {
+            if self.shared.steps.frontier() >= release_at {
+                self.address_tier(views);
+            } else {
+                self.deferred_tier_views.push((release_at, evicted.clone()));
             }
         }
         let decided = chain.and_then(|chain| self.scratch.decided(chain.first()));
-        Ok(ShrinkOutcome::Evicted(Evicted { slots, records: evicted, decided, trip: trip() }))
+        Ok(ShrinkOutcome::Evicted(Evicted { slots, records: evicted, decided, release_at, trip: trip() }))
     }
 }
 

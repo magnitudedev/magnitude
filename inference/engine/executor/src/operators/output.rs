@@ -226,7 +226,9 @@ pub(crate) fn gated_post_norm_tail<'a, G: GraphDraft + 'a, D: Into<Dim>>(
 
 /// Project `source` (`[out, inputs]` activation rows) through the
 /// `[outputs, inputs]` output projection `weight` into F32 `[out, outputs]`
-/// rows for a post-norm tail.
+/// rows for a post-norm tail, optionally fusing static `RHT256`/`WHT256`
+/// (`rht_mode`: `0` = none, `1` = fixed `RHT256`, `2` = pure `WHT256`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn project_output_rows<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     entry: G::Ranged<'a, project_rows::Entry>,
@@ -235,6 +237,8 @@ pub(crate) fn project_output_rows<'a, G: GraphDraft + 'a>(
     out: &Dim,
     inputs: &Dim,
     outputs: &Dim,
+    rht_mode: u64,
+    rht: WorkflowTensorRef<'_>,
 ) -> Result<WorkflowTensor, GraphError> {
     let PackedWeight {
         weight,
@@ -254,12 +258,14 @@ pub(crate) fn project_output_rows<'a, G: GraphDraft + 'a>(
                 ("N", outputs),
                 ("WS", &weight_scale.extent),
                 ("WB", &weight_bound.extent),
+                ("RHT", &Dim::from(rht_mode)),
             ],
             project_rows::WorkflowArgs {
                 source,
                 weight: weight.into(),
                 weight_scale: (&weight_scale.tensor).into(),
                 weight_bound: (&weight_bound.tensor).into(),
+                rht,
             },
         )?
         .value)
@@ -283,6 +289,7 @@ pub(crate) fn post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
     shape: PostNormShape<D>,
     epsilon: Argument<f32>,
     scale: Argument<f32>,
+    rht_mode: u64,
 ) -> Result<WorkflowTensor, GraphError> {
     let PostNormShape {
         rows,
@@ -291,6 +298,7 @@ pub(crate) fn post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
         outputs,
     } = shape;
     let [rows, out, inputs, outputs] = [rows, out, inputs, outputs].map(Into::<Dim>::into);
+    let rht_tag = crate::operators::rht_mode(out_rows, rht_mode);
     let projected = project_output_rows(
         graph,
         entries.project,
@@ -299,6 +307,8 @@ pub(crate) fn post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
         &out,
         &inputs,
         &outputs,
+        rht_mode,
+        (&rht_tag).into(),
     )?;
     post_norm_tail(
         graph,
@@ -330,6 +340,7 @@ pub(crate) fn gated_post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
     out_rows: &WorkflowTensor,
     shape: PostNormShape<D>,
     epsilon: Argument<f32>,
+    rht_mode: u64,
 ) -> Result<WorkflowTensor, GraphError> {
     let PostNormShape {
         rows,
@@ -338,6 +349,7 @@ pub(crate) fn gated_post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
         outputs,
     } = shape;
     let [rows, out, inputs, outputs] = [rows, out, inputs, outputs].map(Into::<Dim>::into);
+    let rht_tag = crate::operators::rht_mode(out_rows, rht_mode);
     let projected = project_output_rows(
         graph,
         entries.project,
@@ -346,6 +358,8 @@ pub(crate) fn gated_post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
         &out,
         &inputs,
         &outputs,
+        rht_mode,
+        (&rht_tag).into(),
     )?;
     gated_post_norm_tail(
         graph,

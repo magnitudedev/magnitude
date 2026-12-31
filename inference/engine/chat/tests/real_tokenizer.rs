@@ -867,3 +867,187 @@ fn glm53_hermes_deferred_tools_bind_without_character_lexemes() {
     assert_eq!(parsed_unclosed.content, "");
     assert!(parsed_unclosed.calls.is_empty());
 }
+
+/// Regression test for #996: unconstrained nested JSON value schemas (all four
+/// equivalent spellings of "any JSON value") and overlapping regular-vs-recursive
+/// `anyOf` branches (`anyOf([closed_obj, open_obj])`) in a single tool must
+/// certify without blasting root preambles into single-character rules and bind
+/// cleanly against a 154k-token real BPE vocabulary (`glm53.gguf.gz`) on both
+/// `mistralai-NemoChonk.jinja` and `Qwen-Qwen3-0.6B.jinja`.
+#[test]
+fn unconstrained_and_overlapping_anyof_tool_binds_on_real_bpe_vocab() {
+    const NEMOCHONK_TEMPLATE: &str =
+        include_str!("../../templates/tests/assets/mistralai-NemoChonk.jinja");
+    const QWEN3_TEMPLATE: &str =
+        include_str!("../../templates/tests/assets/Qwen-Qwen3-0.6B.jinja");
+
+    let directory = gunzipped_header(GLM53_VOCABULARY);
+    let tokenizer_payload = TokenizerPayload::from_directory(&directory);
+    let tokenizer = Arc::new(
+        ByteBpeTokenizer::new(gguf_byte_bpe(&tokenizer_payload, "glm53".into()).unwrap()).unwrap(),
+    );
+    let make_bundle = |name: &str, source: &str| {
+        gguf_templates(
+            &TemplatePayload {
+                sources: vec![TemplateSource {
+                    name: "default".into(),
+                    source: source.into(),
+                    provenance: name.into(),
+                }],
+            },
+            &tokenizer_payload,
+        )
+        .unwrap()
+    };
+    let nemochonk = make_bundle("mistralai-NemoChonk.jinja", NEMOCHONK_TEMPLATE);
+    let qwen3 = make_bundle("Qwen-Qwen3-0.6B.jinja", QWEN3_TEMPLATE);
+
+    let subschemas: [(&str, Value, bool); 5] = [
+        (
+            "anyof_empty_null",
+            serde_json::json!({"anyOf": [{}, {"type": "null"}]}),
+            true,
+        ),
+        ("empty_schema", serde_json::json!({}), true),
+        (
+            "type_all_six",
+            serde_json::json!({
+                "type": ["null", "boolean", "number", "string", "array", "object"]
+            }),
+            true,
+        ),
+        (
+            "anyof_six_branches",
+            serde_json::json!({
+                "anyOf": [
+                    {"type": "null"},
+                    {"type": "boolean"},
+                    {"type": "number"},
+                    {"type": "string"},
+                    {"type": "array"},
+                    {"type": "object"}
+                ]
+            }),
+            true,
+        ),
+        (
+            "anyof_closed_and_open_obj",
+            serde_json::json!({
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}},
+                        "required": ["a"],
+                        "additionalProperties": false
+                    },
+                    {"type": "object"}
+                ]
+            }),
+            false,
+        ),
+    ];
+
+    let mut vocabulary = Vocabulary::new(
+        tokenizer.clone(),
+        tokenizer.vocabulary(),
+        CacheLimits {
+            entries: 0,
+            bytes: 0,
+        },
+    )
+    .unwrap();
+
+    for (template_name, bundle, is_nemochonk) in [
+        ("NemoChonk", &nemochonk, true),
+        ("Qwen3", &qwen3, false),
+    ] {
+        for (label, value_schema, accepts_scalars) in &subschemas {
+            let mut request = ChatRequest::new(
+                vec![serde_json::json!({"role": "user", "content": "Invoke probe_0."})],
+                946684800,
+            );
+            request.tools = vec![serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "probe_0",
+                    "description": "Issue #996 probe tool",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"x": value_schema},
+                        "required": ["x"],
+                        "additionalProperties": false
+                    }
+                }
+            })];
+            request.parallel_tool_calls = true;
+
+            let prepared = PreparedChat::prepare(
+                bundle,
+                &tokenizer,
+                &request,
+                &TemplateSelection::default(),
+            )
+            .unwrap_or_else(|e| panic!("{template_name}/{label}: prepare failed: {e}"));
+            let plan = prepared
+                .input()
+                .constraint
+                .clone()
+                .unwrap_or_else(|| panic!("{template_name}/{label}: missing constraint"));
+            let report = &prepared.constraint().unwrap().report;
+            if *accepts_scalars {
+                assert_eq!(
+                    report.character_lexemes,
+                    0,
+                    "{template_name}/{label}: degraded to character lexemes: {report:?}"
+                );
+            } else {
+                assert!(
+                    report.earley_rules < 32,
+                    "{template_name}/{label}: exploded earley rules: {report:?}"
+                );
+            }
+
+            // Binding over the full 154,880-token vocabulary computes the row-0 mask;
+            // previously this failed with `Too many items (limit 50000; mask)`.
+            let initial = vocabulary
+                .bind(&plan.grammar, &plan.prefix)
+                .unwrap_or_else(|e| panic!("{template_name}/{label}: bind failed: {e}"));
+
+            let check_admits = |text: &str, expected: bool| {
+                let mut toks = tokenizer
+                    .encode(text, SpecialTokens::Recognize)
+                    .unwrap();
+                let eos = tokenizer
+                    .encode("<|endoftext|>", SpecialTokens::Recognize)
+                    .unwrap();
+                toks.extend(eos);
+                let ok = initial.fork().advance(&toks).is_ok();
+                assert_eq!(
+                    ok, expected,
+                    "{template_name}/{label}: expected admitted={expected} for {text:?}"
+                );
+            };
+
+            let (valid_nested, valid_scalar, invalid_missing_x, invalid_scalar) = if is_nemochonk {
+                (
+                    r#"[THINK]plan[/THINK][TOOL_CALLS]probe_0[ARGS]{"x": {"a": "ok", "nested": [1, {"k": true}]}}"#,
+                    r#"[TOOL_CALLS]probe_0[ARGS]{"x": null}"#,
+                    r#"[TOOL_CALLS]probe_0[ARGS]{}"#,
+                    r#"[TOOL_CALLS]probe_0[ARGS]{"x": 42}"#,
+                )
+            } else {
+                (
+                    "<think>\nplan\n</think>\n<tool_call>\n{\"name\": \"probe_0\", \"arguments\": {\"x\": {\"a\": \"ok\", \"nested\": [1, {\"k\": true}]}}}\n</tool_call>",
+                    "<tool_call>\n{\"name\": \"probe_0\", \"arguments\": {\"x\": null}}\n</tool_call>",
+                    "<tool_call>\n{\"name\": \"probe_0\", \"arguments\": {}}\n</tool_call>",
+                    "<tool_call>\n{\"name\": \"probe_0\", \"arguments\": {\"x\": 42}}\n</tool_call>",
+                )
+            };
+
+            check_admits(valid_nested, true);
+            check_admits(valid_scalar, *accepts_scalars);
+            check_admits(invalid_missing_x, false);
+            check_admits(invalid_scalar, *accepts_scalars);
+        }
+    }
+}

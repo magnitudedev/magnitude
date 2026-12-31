@@ -43,11 +43,13 @@ pub use schema::{
     ModelReleaseReason, ModelResidency, ModelRoot, ModelRootKind, ModelServingConfiguration,
     ModelStoppingAllocation, ModelStreamingStatus, PackageValidation, PerformanceEvidence,
     ProjectorVerdict, PromptGroupPlaces, ReadyModel, ResolvedModelInstallation,
-    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeDraftSourceInput,
+    SamplingAttachment, SamplingParameters, ServableModelBundle, ServingProfile,
+    SpeculativeDraftSource, SpeculativeDraftSourceInput,
     SpeculativeMethod, StartModelDownloadRequest, StartModelDownloadResponse, StreamedBank,
     StreamingHostStatus, StreamingResize, StreamingTableStatus, StreamingTierStatus,
     TightFitContext,
-    UnrecognizedUnsupportedReason, UnsupportedLocalModel, WeightTypeCount,
+    UnrecognizedUnsupportedReason, UnsupportedLocalModel, VisionAttachment, VisionChoice,
+    WeightTypeCount,
 };
 
 /// The model contract types, in a module of their own for the lint their
@@ -254,6 +256,18 @@ mod schema {
             by: NonZeroU64,
             at_unix_ms: u64,
         },
+    }
+
+    impl StreamingResize {
+        /// Whether both endpoints of this resize lie within `0..=bound`
+        /// (overflow-safe).
+        pub(super) fn within(self, bound: u64) -> bool {
+            let peak = match self {
+                Self::Shrank { to, by, .. } => to.checked_add(by.get()),
+                Self::Grew { from, by, .. } => from.checked_add(by.get()),
+            };
+            peak.is_some_and(|peak| peak <= bound)
+        }
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -556,6 +570,14 @@ mod schema {
         pub fn primary_weights(&self) -> Option<&ModelFile> {
             self.ordered_weights().into_iter().next()
         }
+
+        /// Whether the package carries a vision projector file.
+        #[must_use]
+        pub fn has_projector(&self) -> bool {
+            self.files
+                .iter()
+                .any(|file| file.role == ModelFileRole::Projector)
+        }
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -615,12 +637,16 @@ mod schema {
     pub enum ServableModelBundle {
         Standalone {
             package: ModelPackage,
+            #[serde(default, skip_serializing_if = "VisionChoice::is_auto")]
+            vision: VisionChoice,
         },
         #[serde(rename_all = "camelCase")]
         SpeculativeDecoding {
             target: ModelPackage,
             draft_source: SpeculativeDraftSource,
             method: SpeculativeMethod,
+            #[serde(default, skip_serializing_if = "VisionChoice::is_auto")]
+            vision: VisionChoice,
         },
     }
 
@@ -1195,6 +1221,120 @@ mod schema {
         pub context: ContextChoice,
     }
 
+    /// Whether a model's vision projector is served: automatic (use paired projector if present)
+    /// or disabled (never load or assess the projector).
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum VisionChoice {
+        #[default]
+        Auto,
+        Disabled,
+    }
+
+    impl VisionChoice {
+        pub fn is_auto(&self) -> bool {
+            matches!(self, Self::Auto)
+        }
+
+        pub fn is_disabled(&self) -> bool {
+            matches!(self, Self::Disabled)
+        }
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct VisionAttachment {
+        pub model_id: ModelId,
+        pub vision: VisionChoice,
+    }
+
+    /// Per-model default sampling parameters applied by local inference APIs when a request omits them.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct SamplingParameters {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub temperature: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub top_p: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub top_k: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub min_p: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub repetition_penalty: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub presence_penalty: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub frequency_penalty: Option<f32>,
+    }
+
+    impl SamplingParameters {
+        /// Validate every present field against the engine's sampling bounds.
+        pub fn validate(&self) -> Result<(), &'static str> {
+            let finite_in = |value: f32, range: std::ops::RangeInclusive<f32>| {
+                value.is_finite() && range.contains(&value)
+            };
+            if let Some(temperature) = self.temperature
+                && !finite_in(temperature, 0.0..=2.0)
+            {
+                return Err("temperature must be finite and between 0 and 2");
+            }
+            if let Some(top_p) = self.top_p
+                && (!finite_in(top_p, 0.0..=1.0) || top_p == 0.0)
+            {
+                return Err("top_p must be finite, greater than 0 and at most 1");
+            }
+            if let Some(top_k) = self.top_k
+                && top_k > 1 << 24
+            {
+                return Err("top_k exceeds the supported range");
+            }
+            if let Some(min_p) = self.min_p
+                && !finite_in(min_p, 0.0..=1.0)
+            {
+                return Err("min_p must be finite and between 0 and 1");
+            }
+            if let Some(repetition_penalty) = self.repetition_penalty
+                && (!repetition_penalty.is_finite() || repetition_penalty <= 0.0)
+            {
+                return Err("repetition_penalty must be finite and positive");
+            }
+            if let Some(presence_penalty) = self.presence_penalty
+                && !finite_in(presence_penalty, -2.0..=2.0)
+            {
+                return Err(
+                    "presence_penalty and frequency_penalty must be finite and between -2 and 2",
+                );
+            }
+            if let Some(frequency_penalty) = self.frequency_penalty
+                && !finite_in(frequency_penalty, -2.0..=2.0)
+            {
+                return Err(
+                    "presence_penalty and frequency_penalty must be finite and between -2 and 2",
+                );
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct SamplingAttachment {
+        pub model_id: ModelId,
+        pub sampling: SamplingParameters,
+    }
+
     /// A model on this computer (added via Magnitude or found in an external location).
     /// `drafter_pending`: its drafter choice is automatic and its automatic drafter isn't worked out
     /// yet, so it has no drafter for now rather than none. `drafter_withheld`: its drafter choice is
@@ -1242,6 +1382,8 @@ mod schema {
         pub profile: ServingProfile,
         #[serde(default)]
         pub context_choice: ContextChoice,
+        #[serde(default)]
+        pub vision_choice: VisionChoice,
         pub state: LocalModelState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
@@ -1340,7 +1482,7 @@ mod schema {
     /// The whole local-models configuration ACN owns and hands to ICN, at spawn and after every
     /// change. Applying it is idempotent.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct LocalModelsConfiguration {
         pub roots: Vec<ModelRoot>,
@@ -1349,6 +1491,10 @@ mod schema {
         pub drafters: Vec<DrafterAttachment>,
         #[serde(default)]
         pub contexts: Vec<ContextAttachment>,
+        #[serde(default)]
+        pub sampling: Vec<SamplingAttachment>,
+        #[serde(default)]
+        pub vision: Vec<VisionAttachment>,
     }
 
     /// Files not yet added: a Hugging Face repository at a commit, or a local directory.
@@ -1522,6 +1668,9 @@ mod schema {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             #[cfg_attr(feature = "openapi", schema(nullable = false))]
             other: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            vision: Option<VisionChoice>,
         },
     }
 
@@ -1549,6 +1698,9 @@ mod schema {
         #[serde(rename_all = "camelCase")]
         Model {
             model_id: ModelId,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            vision: Option<VisionChoice>,
         },
     }
 
@@ -1637,12 +1789,18 @@ mod schema {
     #[serde(tag = "_tag", rename_all = "PascalCase")]
     pub enum ModelBundleInput {
         #[serde(rename_all = "camelCase")]
-        Standalone { package: ModelPackageOperand },
+        Standalone {
+            package: ModelPackageOperand,
+            #[serde(default, skip_serializing_if = "VisionChoice::is_auto")]
+            vision: VisionChoice,
+        },
         #[serde(rename_all = "camelCase")]
         SpeculativeDecoding {
             target: ModelPackageOperand,
             draft_source: SpeculativeDraftSourceInput,
             method: SpeculativeMethod,
+            #[serde(default, skip_serializing_if = "VisionChoice::is_auto")]
+            vision: VisionChoice,
         },
     }
 
@@ -1901,6 +2059,8 @@ mod schema {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             #[cfg_attr(feature = "openapi", schema(nullable = false))]
             tight_fit_context: Option<TightFitContext>,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            fits_without_vision: bool,
         },
         /// The engine cannot execute a custom model, with every reason it found. A catalog model is
         /// never unsupported: the pool drops a catalog target the engine cannot execute as a release
@@ -2737,6 +2897,10 @@ impl TryFrom<ModelStreamingStatusParts> for ModelStreamingStatus {
             host.as_ref().is_none_or(|h| h.ceiling_slots <= experts.get()),
             "a host tier holds at most every expert",
         )?;
+        OutOfBounds::check(
+            last_resize.is_none_or(|r| r.within(experts.get())),
+            "an expert bank resize stays within its experts",
+        )?;
         Ok(Self { experts, slots, floor_slots, ceiling_slots, tiers, host, disk_bytes, tables, last_resize })
     }
 }
@@ -2762,6 +2926,10 @@ impl TryFrom<StreamingTableStatusParts> for StreamingTableStatus {
             floor_records <= records && records <= ceiling_records.get(),
             "a table holds between its floor and its ceiling",
         )?;
+        OutOfBounds::check(
+            last_resize.is_none_or(|r| r.within(ceiling_records.get())),
+            "a table resize stays within its ceiling",
+        )?;
         Ok(Self { records, floor_records, ceiling_records, bytes, last_resize })
     }
 }
@@ -2784,6 +2952,10 @@ impl TryFrom<StreamingHostStatusParts> for StreamingHostStatus {
     fn try_from(parts: StreamingHostStatusParts) -> Result<Self, OutOfBounds> {
         let StreamingHostStatusParts { memory_domain_id, slots, ceiling_slots, bytes, last_resize } = parts;
         OutOfBounds::check(slots <= ceiling_slots, "a host tier holds at most its ceiling")?;
+        OutOfBounds::check(
+            last_resize.is_none_or(|r| r.within(ceiling_slots)),
+            "a host tier resize stays within its ceiling",
+        )?;
         Ok(Self { memory_domain_id, slots, ceiling_slots, bytes, last_resize })
     }
 }
@@ -2894,6 +3066,32 @@ mod model_streaming_status_tests {
         ] {
             assert!(serde_json::from_value::<StreamingResize>(resize).is_err());
         }
+        // Issue #1006: `last_resize` must stay within `experts` (no >100% raw 1D coordinates).
+        let status_with_resize = |resize: serde_json::Value| {
+            serde_json::json!({
+                "experts": 256, "slots": 200, "floorSlots": 26, "ceilingSlots": 256,
+                "tiers": [], "diskBytes": 0, "tables": [], "lastResize": resize
+            })
+        };
+        assert!(serde_json::from_value::<ModelStreamingStatus>(status_with_resize(
+            serde_json::json!({ "_tag": "Shrank", "to": 254, "by": 2, "atUnixMs": 1 })
+        ))
+        .is_ok());
+        assert!(serde_json::from_value::<ModelStreamingStatus>(status_with_resize(
+            serde_json::json!({ "_tag": "Grew", "from": 250, "by": 6, "atUnixMs": 1 })
+        ))
+        .is_ok());
+        for out_of_bounds in [
+            serde_json::json!({ "_tag": "Shrank", "to": 443, "by": 2, "atUnixMs": 1 }),
+            serde_json::json!({ "_tag": "Shrank", "to": 255, "by": 2, "atUnixMs": 1 }),
+            serde_json::json!({ "_tag": "Grew", "from": 250, "by": 7, "atUnixMs": 1 }),
+            serde_json::json!({ "_tag": "Grew", "from": u64::MAX, "by": 1, "atUnixMs": 1 }),
+        ] {
+            assert!(
+                serde_json::from_value::<ModelStreamingStatus>(status_with_resize(out_of_bounds)).is_err(),
+                "lastResize exceeding experts must be rejected"
+            );
+        }
     }
 }
 
@@ -2934,10 +3132,55 @@ impl ServableModelBundle {
     /// The installed packages the bundle reads: its target, and a separate draft.
     pub fn package_ids(&self) -> Vec<ModelPackageId> {
         match self {
-            Self::Standalone { package } => vec![package.id.clone()],
+            Self::Standalone { package, .. } => vec![package.id.clone()],
             Self::SpeculativeDecoding { target, draft_source, .. } => match draft_source {
                 SpeculativeDraftSource::Embedded => vec![target.id.clone()],
                 SpeculativeDraftSource::Separate { draft } => vec![target.id.clone(), draft.id.clone()],
+            },
+        }
+    }
+
+    /// The bundle's target package.
+    pub fn target_package(&self) -> &ModelPackage {
+        match self {
+            Self::Standalone { package, .. } | Self::SpeculativeDecoding { target: package, .. } => {
+                package
+            }
+        }
+    }
+
+    /// Whether vision projector loading is allowed for this bundle.
+    pub fn vision(&self) -> VisionChoice {
+        match self {
+            Self::Standalone { vision, .. } | Self::SpeculativeDecoding { vision, .. } => *vision,
+        }
+    }
+
+    /// Whether this bundle serves its projector when the target carries one.
+    pub fn vision_enabled(&self) -> bool {
+        !self.vision().is_disabled()
+    }
+
+    /// This bundle with its vision choice replaced (normalized to `Auto` when the target has no
+    /// projector so text-only models never produce distinct bundle keys).
+    pub fn with_vision(self, choice: VisionChoice) -> Self {
+        let vision = if choice.is_disabled() && self.target_package().has_projector() {
+            VisionChoice::Disabled
+        } else {
+            VisionChoice::Auto
+        };
+        match self {
+            Self::Standalone { package, .. } => Self::Standalone { package, vision },
+            Self::SpeculativeDecoding {
+                target,
+                draft_source,
+                method,
+                ..
+            } => Self::SpeculativeDecoding {
+                target,
+                draft_source,
+                method,
+                vision,
             },
         }
     }
@@ -3537,6 +3780,12 @@ mod custom_model_wire_tests {
                         }
                     }
                 }
+            ],
+            "sampling": [
+                {
+                    "modelId": "hf:owner/repo/model-Q4_K_M.gguf",
+                    "sampling": { "temperature": 0.7, "repetitionPenalty": 1.15 }
+                }
             ]
         }))
         .expect("deserialize configuration");
@@ -3545,6 +3794,13 @@ mod custom_model_wire_tests {
             configuration.added[0].model_id().as_str(),
             "hf:owner/repo/model-Q4_K_M.gguf"
         );
+        assert_eq!(configuration.sampling.len(), 1);
+        assert_eq!(configuration.sampling[0].sampling.temperature, Some(0.7));
+        assert_eq!(
+            configuration.sampling[0].sampling.repetition_penalty,
+            Some(1.15)
+        );
+        assert!(configuration.sampling[0].sampling.validate().is_ok());
         let encoded = serde_json::to_value(&configuration).expect("serialize");
         assert_eq!(
             serde_json::from_value::<LocalModelsConfiguration>(encoded).expect("round trip"),

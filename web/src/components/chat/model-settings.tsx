@@ -24,6 +24,7 @@ import { ModelSettingsPicker } from "./model-settings-picker"
 import { chatModelsPending, useChatModels } from "./served-models"
 import { ChatModelSettingsSkeleton } from "./skeletons"
 import { errorText } from "./shared"
+import { CustomInstructionsRow } from "./custom-instructions"
 import { ToolCallLimitRow } from "./tool-call-limit"
 
 const SAVE_DELAY_MS = 400
@@ -61,6 +62,7 @@ function ChatGeneralSettings() {
         </Select>
       )} />
     <ToolCallLimitRow />
+    <CustomInstructionsRow />
   </SettingsGroup>
 }
 
@@ -147,7 +149,15 @@ function ModelSettings({ model, saved, picker }: { model: InferenceModel; saved:
   const status = invalid.size > 0 || error ? "Not saved" : pendingSave ? "Saving…" :
     customized || action !== "idle" ? "Saved" : "Saves automatically"
   const patch = (change: Partial<SessionRequestSettings>) => {
-    const next = { ...edits, ...change }
+    const defaults = standardNumbers(model.top_provider.max_completion_tokens || undefined)
+    const normalized: Partial<SessionRequestSettings> = { ...change }
+    for (const key of Object.keys(defaults) as Array<keyof typeof defaults>) {
+      const candidate = normalized[key]
+      if (candidate !== undefined && Option.isSome(candidate) && candidate.value === defaults[key]) {
+        ;(normalized as Record<string, unknown>)[key] = Option.none()
+      }
+    }
+    const next = { ...edits, ...normalized }
     setEdits(next)
     clearTimeout(pending.current)
     const settings = { ...chatStartingSettings(model, saved), ...next }
@@ -182,7 +192,7 @@ function ModelSettings({ model, saved, picker }: { model: InferenceModel; saved:
           {status}
         </span>
       </span>}
-      hint="Only for the selected model in Magnitude Chat."
+      hint="Sampling defaults apply to Chat, the local API, and connected agents when a client doesn’t specify a value."
       control={<div className="flex min-w-0 items-center gap-2 md:max-lg:max-w-56">
         <ActionTooltip label={customized ? "Reset this model to its defaults" : "These settings are already at their defaults."} trigger={
           <span className={customized ? "inline-flex shrink-0" : "inline-flex shrink-0 cursor-not-allowed"}>
@@ -197,7 +207,7 @@ function ModelSettings({ model, saved, picker }: { model: InferenceModel; saved:
     />
     {levels.length > 1 && <SettingsRow
       label={<span className="inline-flex items-center gap-1.5">Thinking{overrides.has("reasoningEffort") && <CustomLabel />}</span>}
-      hint="You can override this in each chat."
+      hint="Chat only. You can override this in each chat."
       control={<div role="radiogroup" aria-label="Default thinking level" className="model-picker-levels">
         {levels.map(level => <button key={level.value} type="button" role="radio" aria-checked={level.value === effort} onClick={() => patch({ reasoningEffort: Option.some(level.value) })}>{level.label}</button>)}
       </div>} />}

@@ -1162,10 +1162,10 @@ pub struct NativePrepared {
     /// The entry's call schema and parameter shapes: all a formed
     /// implementation reads of its logical entry once formed, so the
     /// entry's lowered semantics (its arena and program) are not kept.
-    parameters: seismic_lang::entry::ParameterShapes,
+    parameters: Arc<seismic_lang::entry::ParameterShapes>,
     handoff: NativeHandoffKey,
-    invocation: InvocationContract,
-    implementation: NativeImplementation,
+    invocation: Arc<InvocationContract>,
+    implementation: Arc<OnDevice>,
     specialization: NativeSpecialization,
     /// Static dimensions: name, invocation symbol and fixed value.
     statics: Vec<(String, SymbolId, u64)>,
@@ -1194,7 +1194,7 @@ pub struct NativePrepared {
     /// conjunction. The call or graph that binds the buffers resolves each
     /// to its host-written word ([`condition_holds`]).
     conditions: Vec<Vec<(usize, u64, seismic_lang::checked::Encoded)>>,
-    results: Vec<NativeResult>,
+    results: Arc<[NativeResult]>,
     /// Scalar-result slots, of an entry with scalar results. Graph nodes
     /// publish no scalars, so only standalone calls write them.
     scalars: Option<ScalarSlots>,
@@ -1246,11 +1246,117 @@ pub(crate) struct NativeHandoff {
 /// Exact formation request within one device. Stable entry labels identify
 /// the unbound declaration, so they cannot distinguish element bindings.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NativeAssetKey {
+    /// Static embedded bundle slice (`Cow::Borrowed`): immutable for process lifetime.
+    Static(usize, usize),
+    /// Dynamically constructed asset (`Cow::Owned`, e.g. unit tests).
+    Owned(String),
+}
+
+impl NativeAssetKey {
+    pub(crate) fn of(module: &CheckedModule, entry: EntryId, backend: BackendName) -> Option<Self> {
+        module.native_asset_cow(entry, backend).map(|cow| match cow {
+            std::borrow::Cow::Borrowed(text) => Self::Static(text.as_ptr() as usize, text.len()),
+            std::borrow::Cow::Owned(text) => Self::Owned(text.clone()),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LogicalEntryKey {
+    pub(crate) stable: seismic_lang::ids::StableEntryId,
+    pub(crate) bindings: ElementBindings,
+}
+
+/// Lowered entry and its compiled invocation/shape/result metadata, cached once
+/// per `(StableEntryId, ElementBindings)` on `DeviceInner` for the duration of
+/// model preparation and released by `DeviceInner::release_formation_cache`.
+pub(crate) struct CachedLogicalEntry {
+    pub(crate) logical: Arc<LogicalEntry>,
+    pub(crate) invocation: Arc<InvocationContract>,
+    pub(crate) parameters: Arc<seismic_lang::entry::ParameterShapes>,
+    pub(crate) results: Arc<[NativeResult]>,
+}
+
+impl CachedLogicalEntry {
+    fn from_logical(logical: Arc<LogicalEntry>) -> Self {
+        let invocation = Arc::new(InvocationContract::compile_entry(&logical));
+        let parameters = Arc::new(logical.parameter_shapes());
+        let results: Arc<[NativeResult]> = logical
+            .schema()
+            .results()
+            .iter()
+            .map(|result| match &result.kind {
+                ResultKind::Tensor {
+                    representation,
+                    axes,
+                } => NativeResult::Tensor {
+                    representation: *representation,
+                    axes: axes
+                        .iter()
+                        .map(|axis| logical.arena().compile_nat(*axis))
+                        .collect(),
+                },
+                ResultKind::Scalar(dtype) => NativeResult::Scalar(*dtype),
+                ResultKind::Index { .. } => NativeResult::Index,
+                ResultKind::Range { .. } => NativeResult::Range,
+            })
+            .collect::<Vec<_>>()
+            .into();
+        Self {
+            logical,
+            invocation,
+            parameters,
+            results,
+        }
+    }
+}
+
+/// Lower (or fetch cached) entry semantics and compiled invocation metadata for
+/// `(module, entry, bindings)` on `device`. Never holds the cache lock across
+/// lowering so parallel formation threads never serialize on one entry.
+pub(crate) fn cached_logical_entry(
+    device: &DeviceInner,
+    module: &CheckedModule,
+    entry: EntryId,
+    bindings: &ElementBindings,
+) -> Result<Arc<CachedLogicalEntry>, seismic_lang::checked::SourceError> {
+    let key = LogicalEntryKey {
+        stable: entry_info(module, entry).stable,
+        bindings: bindings.clone(),
+    };
+    if let Some(cached) = device
+        .logical_entries
+        .lock()
+        .expect("logical-entry cache lock is never poisoned")
+        .get(&key)
+    {
+        return Ok(Arc::clone(cached));
+    }
+    let logical = Arc::new(module.entry(entry, bindings)?);
+    let built = Arc::new(CachedLogicalEntry::from_logical(logical));
+    let mut cache = device
+        .logical_entries
+        .lock()
+        .expect("logical-entry cache lock is never poisoned");
+    Ok(Arc::clone(cache.entry(key).or_insert(built)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ImplementationDigestKey {
+    pub(crate) stable: seismic_lang::ids::StableEntryId,
+    pub(crate) bindings: ElementBindings,
+    pub(crate) statics: NativeSpecialization,
+    pub(crate) asset: Option<NativeAssetKey>,
+    pub(crate) cpu_digest: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct NativeHandoffKey {
     subject: Arc<CheckedProgramSubject>,
     entry: usize,
     specialization: NativeSpecialization,
-    asset: Option<Arc<str>>,
+    asset: Option<NativeAssetKey>,
     cpu_digest: Option<&'static str>,
 }
 
@@ -1271,7 +1377,7 @@ impl NativeHandoffKey {
                 .position(|candidate| candidate.id == entry)
                 .expect("entry belongs to its module"),
             specialization: specialization.clone(),
-            asset: module.native_asset(entry, backend).map(|asset| Arc::from(asset.text)),
+            asset: NativeAssetKey::of(module, entry, backend),
             cpu_digest: if backend == BackendName::Cpu {
                 cpu.map(|kernels| kernels.digest)
             } else {
@@ -1544,12 +1650,13 @@ pub fn admission(
         });
     match formed {
         Ok(_) => NativeAdmission::Admitted,
-        Err(Refusal::Specialization(NativeSpecializationError::Evaluation(NativeEvalError::Unbound(read)))) => {
-            NativeAdmission::Unchecked(format!(
-                "`{name}`: its `{}` declaration reads `{read}`, which only a device binds",
-                backend.as_str()
-            ))
-        }
+        Err(Refusal::Specialization(
+            NativeSpecializationError::Unbound(read)
+            | NativeSpecializationError::Evaluation(NativeEvalError::Unbound(read)),
+        )) => NativeAdmission::Unchecked(format!(
+            "`{name}`: its `{}` declaration reads `{read}`, which only a device binds",
+            backend.as_str()
+        )),
         Err(refusal) => NativeAdmission::Refused(refusal.message(&name, backend)),
     }
 }
@@ -1645,6 +1752,42 @@ pub(crate) fn device_defaults(
     implementation
 }
 
+/// Cached device-offered implementation of `entry` at `bindings`
+/// ([`offered`]), cleared by `DeviceInner::release_formation_cache`.
+pub(crate) fn offered_cached(
+    device: &DeviceInner,
+    module: &CheckedModule,
+    entry: EntryId,
+    bindings: &ElementBindings,
+) -> Option<Arc<OnDevice>> {
+    let key = LogicalEntryKey {
+        stable: entry_info(module, entry).stable,
+        bindings: bindings.clone(),
+    };
+    if let Some(cached) = device
+        .offered_implementations
+        .lock()
+        .expect("offered-implementation cache lock is never poisoned")
+        .get(&key)
+    {
+        return cached.clone();
+    }
+    let built = module
+        .native_implementation_at(entry, backend_name(&device.kind), bindings)
+        .cloned()
+        .map(|implementation| {
+            Arc::new(on_device(
+                device,
+                device_defaults(device, implementation, bindings),
+            ))
+        });
+    let mut cache = device
+        .offered_implementations
+        .lock()
+        .expect("offered-implementation cache lock is never poisoned");
+    cache.entry(key).or_insert(built).clone()
+}
+
 /// `entry`'s implementation at `bindings` ([`CheckedModule::native_implementation_at`])
 /// as `device` offers it ([`device_defaults`], [`on_device`]): the
 /// declaration whose configurations preparation forms at these bindings,
@@ -1655,10 +1798,7 @@ pub fn offered(
     entry: EntryId,
     bindings: &ElementBindings,
 ) -> Option<OnDevice> {
-    module
-        .native_implementation_at(entry, backend_name(&device.kind), bindings)
-        .cloned()
-        .map(|implementation| on_device(device, device_defaults(device, implementation, bindings)))
+    offered_cached(device, module, entry, bindings).map(|implementation| (*implementation).clone())
 }
 
 /// Check a choice against the implementation as it exists on this device
@@ -1673,7 +1813,7 @@ pub fn specialization_valid(
     bindings: &ElementBindings,
     specialization: &NativeSpecialization,
 ) -> bool {
-    offered(device, module, entry, bindings)
+    offered_cached(device, module, entry, bindings)
         .is_some_and(|implementation| implementation.prepared(specialization.clone()).is_ok())
 }
 
@@ -1689,7 +1829,7 @@ pub fn default_specialization(
     bindings: &ElementBindings,
     statics: &NativeSpecialization,
 ) -> Option<NativeSpecialization> {
-    offered(device, module, entry, bindings)
+    offered_cached(device, module, entry, bindings)
         .and_then(|implementation| implementation.default_specialization(statics).ok())
 }
 
@@ -1704,7 +1844,7 @@ pub fn reference_specialization(
     bindings: &ElementBindings,
     statics: &NativeSpecialization,
 ) -> Option<NativeSpecialization> {
-    offered(device, module, entry, bindings)
+    offered_cached(device, module, entry, bindings)
         .and_then(|implementation| implementation.reference_specialization(statics).ok())
 }
 
@@ -2059,33 +2199,29 @@ fn rendered_programs(
             ))
         })
     };
-    let variants = (0..implementation.launches.len())
-        .map(|ordinal| {
-            vec![plan::LaunchVariant {
-                code: plan::code_values(implementation, specialization, ordinal),
-                group_size: implementation.static_group_size(specialization, ordinal),
-            }]
-        })
-        .collect::<Vec<_>>();
     let programs = |dialect: abi::Dialect, asset: seismic_lang::checked::NativeAsset<'_>| {
-        let sources = implementation_programs(
-            dialect,
-            logical,
-            bindings,
-            implementation,
-            specialization,
-            asset,
-            &variants,
-        );
         if implementation.launch_scoped() {
-            // One source per launch: the reachable launches' sources, each
-            // launch at its own.
+            // One source per reachable launch: never render unreachable
+            // launches' sources only to discard them.
             let mut kept = Vec::new();
-            let requests = sources
-                .into_iter()
+            let requests = (0..implementation.launches.len())
                 .zip(&reachable)
-                .map(|(source, &reachable)| {
+                .map(|(ordinal, &reachable)| {
                     reachable.then(|| {
+                        let variant = [plan::LaunchVariant {
+                            code: plan::code_values(implementation, specialization, ordinal),
+                            group_size: implementation.static_group_size(specialization, ordinal),
+                        }];
+                        let source = launch_program(
+                            dialect,
+                            logical,
+                            bindings,
+                            implementation,
+                            specialization,
+                            asset,
+                            ordinal,
+                            &variant,
+                        );
                         let request = (kept.len(), source.entries[0].clone());
                         kept.push(source);
                         request
@@ -2094,6 +2230,23 @@ fn rendered_programs(
                 .collect();
             (kept, requests)
         } else {
+            let variants = (0..implementation.launches.len())
+                .map(|ordinal| {
+                    vec![plan::LaunchVariant {
+                        code: plan::code_values(implementation, specialization, ordinal),
+                        group_size: implementation.static_group_size(specialization, ordinal),
+                    }]
+                })
+                .collect::<Vec<_>>();
+            let sources = implementation_programs(
+                dialect,
+                logical,
+                bindings,
+                implementation,
+                specialization,
+                asset,
+                &variants,
+            );
             whole(sources.into_iter().next().expect(
                 "`implementation_programs` renders a whole-entry implementation as one source",
             ))
@@ -2185,9 +2338,9 @@ fn launch_programs(
         OpenedKind::Cuda(opened) => cuda_dialect(opened),
         _ => return Ok(None),
     };
-    let logical = module
-        .entry(entry, bindings)
+    let cached = cached_logical_entry(device, module, entry, bindings)
         .map_err(PrepareError::Source)?;
+    let logical = &cached.logical;
     let asset = module.native_asset(entry, backend).ok_or_else(|| {
         preparation(format!(
             "native asset of `{}` is absent from the module",
@@ -2418,20 +2571,34 @@ impl NativePrepared {
         cpu: Option<&'static CpuNativeKernels>,
     ) -> Result<Arc<Self>, PrepareError> {
         let backend = backend_name(&device.kind);
-        let implementation = module
-            .native_implementation(entry, backend)
-            .cloned()
-            .ok_or_else(|| preparation(no_implementation(&entry_name(module, entry), backend)))?;
-        let logical = Arc::new(
-            module
-                .entry(entry, &bindings)
-                .map_err(PrepareError::Source)?,
-        );
-        Self::prepare_implementation(
+        let name = entry_name(module, entry);
+        let implementation = if matches!(device.kind, OpenedKind::Cpu(_)) {
+            if module.native_implementation(entry, backend).is_none() {
+                return Err(preparation(no_implementation(&name, backend)));
+            }
+            let bound = module
+                .native_implementation_at(entry, backend, &bindings)
+                .ok_or_else(|| preparation(Refusal::Elements.message(&name, backend)))?;
+            Arc::new(on_device(device, bound.clone()))
+        } else {
+            match offered_cached(device, module, entry, &bindings) {
+                Some(implementation) => implementation,
+                None => {
+                    return Err(if module.native_implementation(entry, backend).is_none() {
+                        preparation(no_implementation(&name, backend))
+                    } else {
+                        preparation(Refusal::Elements.message(&name, backend))
+                    });
+                }
+            }
+        };
+        let cached =
+            cached_logical_entry(device, module, entry, &bindings).map_err(PrepareError::Source)?;
+        Self::prepare_bound(
             device,
             module,
             entry,
-            &logical,
+            &cached,
             bindings,
             specialization,
             cpu,
@@ -2458,9 +2625,40 @@ impl NativePrepared {
         let backend = backend_name(&device.kind);
         let name = entry_name(module, entry);
         let refused = |refusal: Refusal| preparation(refusal.message(&name, backend));
-        let implementation = on_device(device, implementation)
-            .at_elements(&bindings)
-            .ok_or_else(|| refused(Refusal::Elements))?;
+        let implementation = Arc::new(
+            on_device(device, implementation)
+                .at_elements(&bindings)
+                .ok_or_else(|| refused(Refusal::Elements))?,
+        );
+        let cached = cached_logical_entry(device, module, entry, &bindings)
+            .unwrap_or_else(|_| Arc::new(CachedLogicalEntry::from_logical(Arc::clone(logical))));
+        Self::prepare_bound(
+            device,
+            module,
+            entry,
+            &cached,
+            bindings,
+            specialization,
+            cpu,
+            implementation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_bound(
+        device: &Arc<DeviceInner>,
+        module: &CheckedModule,
+        entry: EntryId,
+        cached: &Arc<CachedLogicalEntry>,
+        bindings: ElementBindings,
+        specialization: NativeSpecialization,
+        cpu: Option<&'static CpuNativeKernels>,
+        implementation: Arc<OnDevice>,
+    ) -> Result<Arc<Self>, PrepareError> {
+        let backend = backend_name(&device.kind);
+        let name = entry_name(module, entry);
+        let refused = |refusal: Refusal| preparation(refusal.message(&name, backend));
+        let logical = &cached.logical;
         let specialization = specialized(
             &implementation,
             backend,
@@ -2494,26 +2692,8 @@ impl NativePrepared {
                 (dimension.clone(), symbol, value)
             })
             .collect::<Vec<_>>();
-        let invocation = InvocationContract::compile_entry(&logical);
-        let results = schema
-            .results()
-            .iter()
-            .map(|result| match &result.kind {
-                ResultKind::Tensor {
-                    representation,
-                    axes,
-                } => NativeResult::Tensor {
-                    representation: *representation,
-                    axes: axes
-                        .iter()
-                        .map(|axis| logical.arena().compile_nat(*axis))
-                        .collect(),
-                },
-                ResultKind::Scalar(dtype) => NativeResult::Scalar(*dtype),
-                ResultKind::Index { .. } => NativeResult::Index,
-                ResultKind::Range { .. } => NativeResult::Range,
-            })
-            .collect::<Vec<_>>();
+        let invocation = Arc::clone(&cached.invocation);
+        let results = Arc::clone(&cached.results);
         let words = abi::native_word_count(schema, &implementation);
         let scalar_words = abi::scalar_word_count(schema);
         let rendered = || {
@@ -2680,10 +2860,10 @@ impl NativePrepared {
             name,
             device: device.kind.identity(),
             public_device: device.clone(),
-            parameters: logical.parameter_shapes(),
+            parameters: Arc::clone(&cached.parameters),
             handoff,
             invocation,
-            implementation: implementation.into_implementation(),
+            implementation,
             specialization,
             statics,
             canonical_parameters,
@@ -3350,6 +3530,7 @@ impl NativePrepared {
                 self.public_device.device_id(),
                 wait_fences,
                 &access,
+                self.clone(),
                 |queue, value, wait_events, record_event| {
                     cuda::launch_on_transfer(queue, value, wait_events, record_event, &list)
                 },
@@ -3672,7 +3853,7 @@ impl NativePrepared {
         let mut offset = 0usize;
         let mut tensors = call.results.iter().cloned();
         let mut decoded = Vec::with_capacity(self.results.len());
-        for result in &self.results {
+        for result in self.results.iter() {
             match result {
                 NativeResult::Tensor { .. } => decoded.push(DecodedValue::Tensor(
                     tensors.next().expect("native result tensor count changed"),
@@ -4168,9 +4349,13 @@ impl NativeSubmission {
         matches!(&*self.route, RouteSubmission::Failed(_))
     }
 
-    /// Wait for completion and report the work's outcome.
-    pub(crate) fn wait(&self) -> Result<(), CallError> {
-        self.route.finish()?;
+    /// Wait for completion and report both the outcome and whether all
+    /// committed device work is proven drained (quiesced).
+    pub(crate) fn wait_outcome(&self) -> crate::api::CompletionOutcome {
+        match self.route.finish_outcome() {
+            crate::api::CompletionOutcome::Completed => {}
+            other => return other,
+        }
         // Work behind a gate its timeline's release opened read what the
         // host never put in place (`timeline`).
         if let Some(error) = self
@@ -4178,17 +4363,24 @@ impl NativeSubmission {
             .iter()
             .find_map(|(timeline, value)| timeline.released_unsignalled(*value))
         {
-            return Err(CallError::Execution(error));
+            return crate::api::CompletionOutcome::Undrained(CallError::Execution(error));
         }
         // A give-up is terminal: its word stays set, so every later launch
         // over the barrier gives up at once, and the device is lost to the
         // load, not a call to retry.
         if self.barriers.iter().any(ResidentBarrier::gave_up) {
-            return Err(CallError::Execution(ExecutionError::DeviceLost(
-                "a resident launch's threadgroups were not all on the device at once: its grid barrier gave up".into(),
-            )));
+            return crate::api::CompletionOutcome::Undrained(CallError::Execution(
+                ExecutionError::DeviceLost(
+                    "a resident launch's threadgroups were not all on the device at once: its grid barrier gave up".into(),
+                ),
+            ));
         }
-        Ok(())
+        crate::api::CompletionOutcome::Completed
+    }
+
+    /// Wait for completion and report the work's outcome.
+    pub(crate) fn wait(&self) -> Result<(), CallError> {
+        self.wait_outcome().into_result()
     }
 
     /// Device execution time of the completed submission.
@@ -6173,5 +6365,69 @@ mod graph_segments_tests {
         assert_eq!(hold.debited_census(), full);
         drop(second);
         assert_eq!(hold.debited_census(), GraphCensus::default());
+    }
+
+    #[test]
+    fn formation_caches_reuse_logical_and_offered_entries_and_clear_on_release() {
+        use seismic_lang::checked::{check_source, SourceFile, SourceSet};
+        use seismic_lang::registry::BackendName;
+
+        let device = crate::devices::Devices::discover(&[])
+            .expect("discover devices")
+            .open_backend(BackendName::Cpu)
+            .expect("open CPU device");
+        let module = check_source(SourceSet::new(vec![SourceFile {
+            path: "cache_check.seismic".into(),
+            text: "\
+fn copy(x: &mut tensor[1] f32):
+    return
+
+native copy for cpu from \"copy.rs\":
+    launch copy_kernel:
+        threadgroups (1, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+"
+            .into(),
+        }]))
+        .expect("check module");
+        let entry = module.entry_named("copy").expect("copy entry");
+        let bindings = super::ElementBindings::default();
+
+        let first_logical =
+            super::cached_logical_entry(&device, &module, entry, &bindings).expect("lower entry");
+        let second_logical =
+            super::cached_logical_entry(&device, &module, entry, &bindings).expect("cached entry");
+        assert!(
+            Arc::ptr_eq(&first_logical, &second_logical),
+            "second cached_logical_entry call must reuse the same Arc"
+        );
+
+        let first_offered =
+            super::offered_cached(&device, &module, entry, &bindings).expect("offered impl");
+        let second_offered =
+            super::offered_cached(&device, &module, entry, &bindings).expect("cached offered impl");
+        assert!(
+            Arc::ptr_eq(&first_offered, &second_offered),
+            "second offered_cached call must reuse the same Arc"
+        );
+
+        let weak_logical = Arc::downgrade(&first_logical);
+        let weak_offered = Arc::downgrade(&first_offered);
+        drop(first_logical);
+        drop(second_logical);
+        drop(first_offered);
+        drop(second_offered);
+        assert!(weak_logical.upgrade().is_some(), "cache retains entry until release");
+        assert!(weak_offered.upgrade().is_some(), "cache retains offered impl until release");
+
+        device.release_formation_cache();
+        assert!(
+            weak_logical.upgrade().is_none(),
+            "release_formation_cache must drop cached logical entries"
+        );
+        assert!(
+            weak_offered.upgrade().is_none(),
+            "release_formation_cache must drop cached offered implementations"
+        );
     }
 }

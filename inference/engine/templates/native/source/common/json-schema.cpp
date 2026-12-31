@@ -1307,6 +1307,9 @@ class common_chat_schema_builder {
                 std::vector<common_chat_schema_ptr> nevers;
                 for (auto & child : children) {
                     auto settled = settle(std::move(child));
+                    if (settled->kind() == K::KIND_ANY) {
+                        return settled;
+                    }
                     (settled->kind() == K::KIND_NEVER ? nevers : kept).push_back(std::move(settled));
                 }
                 if (kept.empty()) {

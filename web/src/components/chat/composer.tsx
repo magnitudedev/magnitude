@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { Option } from "effect"
 import { Atom, type Registry, Result, useAtomValue } from "@effect-atom/atom-react"
-import type { ContextUsage, MentionCandidate, PendingMessage, RawMentionOccurrence, RawMessageUpload, SessionId, Skill } from "@magnitudedev/sdk"
+import { isViewableImageMediaType, VIEWABLE_IMAGE_MEDIA_TYPES, type ContextUsage, type MentionCandidate, type PendingMessage, type RawMentionOccurrence, type RawMessageUpload, type SessionId, type Skill } from "@magnitudedev/sdk"
 import { draftSendable, type PendingUpload, type PreparingUpload, preparingUploads, type SessionDraft, sessionDraft, uploadProblem, useAgentClient } from "@magnitudedev/client-common"
 import { ArrowLeftIcon, ArrowsInSimpleIcon, ArrowsOutSimpleIcon, ArrowUpIcon, CircleNotchIcon, FileIcon, FolderIcon, LightningIcon, MagnifyingGlassIcon, PaperPlaneRightIcon, PencilSimpleIcon, PlusIcon, SquareIcon } from "@phosphor-icons/react"
 import { Popover } from "@base-ui/react/popover"
@@ -19,7 +19,6 @@ import { MESSAGE_CHARS, clipboardImageFiles, shouldInterceptDrop } from "./paste
 
 const TEXT_TYPES = /^(text\/|application\/(json|xml|javascript|x-yaml|toml|x-sh))/
 const TEXT_EXTENSIONS = /\.(txt|md|markdown|csv|tsv|json|ya?ml|toml|xml|html?|css|js|jsx|ts|tsx|py|rb|go|rs|java|c|h|cpp|hpp|sh|zsh|ini|cfg|log|sql)$/i
-const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"] as const
 
 const unsearched: Atom.Atom<{ readonly result: Result.Result<{ readonly candidates: ReadonlyArray<MentionCandidate> }, unknown> }> = Atom.make({
   result: Result.initial<{ readonly candidates: ReadonlyArray<MentionCandidate> }, unknown>(),
@@ -43,7 +42,7 @@ const imageSize = (url: string) => new Promise<{ width: number; height: number }
 export const fileToUpload = async (file: File, pasted = false): Promise<PendingUpload> => {
   const data = toBase64(await file.arrayBuffer())
   const key = `${file.name}:${file.size}:${Date.now()}:${Math.random()}`
-  const imageType = IMAGE_TYPES.find((type) => type === file.type)
+  const imageType = VIEWABLE_IMAGE_MEDIA_TYPES.find((type) => type === file.type)
   if (imageType !== undefined) {
     const previewUrl = URL.createObjectURL(file)
     const { width, height } = await imageSize(previewUrl)
@@ -70,7 +69,7 @@ export const attachFiles = async (registry: Registry.Registry, id: SessionId | n
   const draft = sessionDraft(id)
   const preparing = preparingUploads(id)
   const reading = [...files].flatMap((file) => {
-    const problem = uploadProblem([...registry.get(draft).uploads, ...registry.get(preparing)], { name: pasted ? "The pasted image" : file.name, size: file.size, image: IMAGE_TYPES.some((type) => type === file.type) })
+    const problem = uploadProblem([...registry.get(draft).uploads, ...registry.get(preparing)], { name: pasted ? "The pasted image" : file.name, size: file.size, image: isViewableImageMediaType(file.type) })
     if (Option.isSome(problem)) {
       notify(problem.value)
       return []

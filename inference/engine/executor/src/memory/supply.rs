@@ -157,16 +157,15 @@ mod m5_supply_derivation_tests {
         }
 
         // Issue #413 regression: WddmLocal must NOT double-count `others` already
-        // deducted from DXGI.Budget (unlike TtmSpill).
+        // deducted from DXGI.Budget.
         let total_16g = 16 * GIB;
         let others_wddm = 2_104_365_056u64;
         let dxgi_budget = total_16g - others_wddm;
-        let wddm_safe = DiscreteCacheReservePolicy::WddmLocal.safe_occupancy(total_16g, others_wddm, dxgi_budget, 0);
-        let ttm_safe = DiscreteCacheReservePolicy::TtmSpill.safe_occupancy(total_16g, others_wddm, dxgi_budget, 0);
+        let wddm_safe = DiscreteCacheReservePolicy::WddmLocal.safe_occupancy(dxgi_budget, 0);
         assert_eq!(wddm_safe, dxgi_budget - wddm_local_cache_reserve(dxgi_budget));
         assert!(
-            wddm_safe >= ttm_safe + 1_900_000_000,
-            "WddmLocal ({wddm_safe}) must reclaim >= 1.9 GB vs double-counted TtmSpill ({ttm_safe}) on 16 GB WDDM GPU"
+            wddm_safe >= 13_900_000_000,
+            "WddmLocal ({wddm_safe}) must keep ~1 GiB reserve below DXGI.Budget without double-counting others"
         );
     }
 }
@@ -187,10 +186,10 @@ pub use super::headroom::DiscreteCacheReservePolicy;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use super::headroom::windows_uma_bank_reserve;
 #[cfg(test)]
-pub(crate) use super::headroom::{discrete_device_safe_occupancy, parse_linux_uma_reserve};
+pub(crate) use super::headroom::{discrete_fixed_elastic_headroom, parse_linux_uma_reserve};
 pub(crate) use super::headroom::{
-    discrete_cuda_elastic_headroom, discrete_device_cache_reserve, remaining_pinned_os_reserve,
-    scarcity_threshold, static_os_ram_usable, unified_gpu_bank_reserve, wddm_local_cache_reserve,
+    remaining_pinned_os_reserve, scarcity_threshold, static_os_ram_usable,
+    unified_gpu_bank_reserve, wddm_local_cache_reserve,
 };
 
 /// One store's figures at one sample: the ledger's one OS input
@@ -235,7 +234,7 @@ pub struct Reading {
     /// admission `room()`.
     cache_reserve: u64,
     /// Elastic VRAM cache reserve policy for discrete device stores
-    /// (`Fixed`, `WddmLocal`, or `TtmSpill`).
+    /// (`Fixed` or `WddmLocal`).
     reserve_policy: DiscreteCacheReservePolicy,
     /// Whether this reading represents an unwired unified GPU host store
     /// (`Reading::host_limit` / `Reading::host_budget`), keeping
@@ -576,7 +575,7 @@ impl Reading {
     }
 
     /// Attach an elastic VRAM cache reserve policy to a discrete device reading
-    /// (`DiscreteCacheReservePolicy::WddmLocal` or `TtmSpill`).
+    /// (`DiscreteCacheReservePolicy::Fixed` or `WddmLocal`).
     pub fn with_reserve_policy(mut self, policy: DiscreteCacheReservePolicy) -> Self {
         self.reserve_policy = policy;
         self
@@ -728,6 +727,7 @@ impl Reading {
             u64::try_from(self.immediate_supply().max(0)).expect("a store's bytes fit u64");
         self.reserve_policy_spec(u64::MAX)
             .compute(super::headroom::StoreHeadroomInput {
+                mode: crate::platform::FitMode::Live,
                 total: self.total,
                 capacity: self.capacity(),
                 budget: immediate_budget,
@@ -2140,12 +2140,12 @@ Node 0, zone   Normal
         assert_eq!(parse_linux_uma_reserve("", Some(65536), 4096), None);
 
         // 2. CUDA: pure capacity-derived elastic headroom on 8/12/16/24/32 GB & tiny stores.
-        assert_eq!(discrete_cuda_elastic_headroom(8 * GIB), 256 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom(12 * GIB), 384 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom(16 * GIB), 512 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom(24 * GIB), 512 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom(32 * GIB), 512 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom(512 * MIB), 128 * MIB);
+        assert_eq!(discrete_fixed_elastic_headroom(8 * GIB), 256 * MIB);
+        assert_eq!(discrete_fixed_elastic_headroom(12 * GIB), 384 * MIB);
+        assert_eq!(discrete_fixed_elastic_headroom(16 * GIB), 512 * MIB);
+        assert_eq!(discrete_fixed_elastic_headroom(24 * GIB), 512 * MIB);
+        assert_eq!(discrete_fixed_elastic_headroom(32 * GIB), 512 * MIB);
+        assert_eq!(discrete_fixed_elastic_headroom(512 * MIB), 128 * MIB);
 
         // 3. Metal: `Ceiling::execution_reserve()` derives from OS `reclaim_band`, bounded by `limit`.
         let m4_sample = seismic::host_samples::m4_pro();

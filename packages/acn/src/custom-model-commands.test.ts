@@ -178,7 +178,7 @@ const harness = (options: {
   readonly drafters?: readonly NativeDrafterCandidate[]
   readonly draftersFor?: (request: { readonly other: Option.Option<string> }) => Effect.Effect<DrafterList, unknown>
   readonly contexts?: NativeContextCandidatesResponse
-  readonly contextsFor?: () => Effect.Effect<NativeContextCandidatesResponse>
+  readonly contextsFor?: (request: Parameters<IcnCandidatesService["contexts"]>[0]) => Effect.Effect<NativeContextCandidatesResponse>
   readonly assessments?: SubscriptionRef.SubscriptionRef<{ readonly revision: number; readonly state: unknown }>
   readonly assessmentWait?: Duration.DurationInput
   readonly downloads?: readonly ModelDownload[]
@@ -278,7 +278,7 @@ const harness = (options: {
     }) as never,
     contexts: (request) => Effect.suspend(() => {
       recorded.contextRequests.push(request)
-      return options.contextsFor?.() ?? Effect.succeed(options.contexts ?? Schema.decodeUnknownSync(NativeContextCandidatesResponse)({
+      return options.contextsFor?.(request) ?? Effect.succeed(options.contexts ?? Schema.decodeUnknownSync(NativeContextCandidatesResponse)({
         nativeLimit: 131_072,
         autoRung: 131_072,
         rungs: [{
@@ -2394,11 +2394,52 @@ describe("candidate projector, drafter, and context threading (O9-S2)", () => {
     }))
     expect(recorded.contextRequests.at(-1)).toMatchObject({
       _tag: "Candidate",
-      candidate: { projector: Option.some(projectorFile) },
+      candidate: { projector: Option.some(projectorFile), drafter: Option.some(candidateDrafter) },
     })
     expect(recorded.drafterRequests.at(-1)).toMatchObject({
       _tag: "Candidate",
       candidate: { projector: Option.some(projectorFile), context: Option.some(fixed16k) },
+    })
+  })
+
+  it.each([false, true])("checks the fixed context against the pinned drafter before downloading (force=%s)", async (force) => {
+    const { run, recorded } = harness({
+      config: customModelsConfig({ added: {}, drafters: {} }),
+      drafters: [nativeCandidate({ automatic: false })],
+      contextsFor: (request) => {
+        const drafted = request._tag === "Candidate" && Option.isSome(request.candidate.drafter)
+        return Effect.succeed(Schema.decodeUnknownSync(NativeContextCandidatesResponse)({
+          nativeLimit: 131_072,
+          rungs: [{
+            tokens: fixed16k.tokens,
+            isNative: false,
+            fits: !drafted,
+            memoryBytes: drafted ? 9_000 : 8_000,
+            ...(drafted ? { shortfallBytes: 500 } : {}),
+          }],
+        }))
+      },
+    })
+    const { result, config } = await run((commands, models) => Effect.gen(function* () {
+      const result = yield* commands.addHuggingFaceModel({
+        repository, revision: Option.none(), version: Option.some("Q4_K_M"),
+        drafter: { _tag: "Reference", reference: drafterReference }, context: Option.some(fixed16k), force,
+      }).pipe(Effect.either)
+      return { result, config: yield* models.get }
+    }))
+    if (force) {
+      expect(result).toMatchObject({ _tag: "Right", right: { outcome: "Started" } })
+      expect(recorded.started).toEqual([startedTarget(addedId)])
+    } else {
+      expect(result).toMatchObject({ _tag: "Left", left: {
+        _tag: "ModelVersionNotRunnable", verdict: { _tag: "DoesNotFit", deficitBytes: 500 },
+      } })
+      expect(config.added).toEqual({})
+      expect(config.drafters).toEqual({})
+      expect(recorded.started).toEqual([])
+    }
+    expect(recorded.contextRequests.at(-1)).toMatchObject({
+      _tag: "Candidate", candidate: { drafter: Option.some(candidateDrafter) },
     })
   })
 
@@ -2409,6 +2450,31 @@ describe("candidate projector, drafter, and context threading (O9-S2)", () => {
     const result = await run((commands) => commands.setModelDrafter(foundId, { _tag: "Auto" }))
     expect(result.drafter).toEqual(Option.none())
     expect(result.withheldReason).toBe("DoesNotFit")
+  })
+
+  it("reads and updates per-model shared sampling defaults via getModelSampling and setModelSampling", async () => {
+    const { run, recorded } = harness()
+    const initial = await run((commands) => commands.getModelSampling(foundId))
+    expect(Option.isNone(initial.sampling.temperature)).toBe(true)
+
+    const updated = {
+      temperature: Option.some(0.65),
+      topP: Option.none(),
+      topK: Option.some(32),
+      minP: Option.none(),
+      repetitionPenalty: Option.some(1.12),
+      presencePenalty: Option.none(),
+      frequencyPenalty: Option.none(),
+    }
+    const after = await run((commands, models) => Effect.gen(function* () {
+      const saved = yield* commands.setModelSampling(foundId, updated)
+      const readBack = yield* commands.getModelSampling(foundId)
+      return { saved, readBack, config: yield* models.get }
+    }))
+    expect(after.saved.sampling).toEqual(updated)
+    expect(after.readBack.sampling).toEqual(updated)
+    expect(after.config.sampling[foundId]).toEqual(updated)
+    expect(recorded.pushes).toBeGreaterThanOrEqual(1)
   })
 })
 

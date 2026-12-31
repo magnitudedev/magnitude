@@ -92,6 +92,7 @@ pub(super) struct Meet {
     ended: u64,
     wanted: usize,
     owner: usize,
+    owner_active: bool,
 }
 
 /// A scope's clock.
@@ -143,13 +144,22 @@ impl Changes {
         if let Some(number) = self.open_here() {
             return Changing { changes: self.clone(), number, owner, joined: true };
         }
-        if owner {
+        let number = if owner {
             let here = std::thread::current().id();
             let owned = self.owners.lock().expect("the changes' owners are never left by a panic").contains(&here);
             assert!(owned || self.alone(), "invariant violated: an owner's change begun off its owner's thread");
-            self.meet().owner += 1;
-        }
-        let number = self.count.fetch_add(ONE_CHANGE + 1, Ordering::SeqCst) >> IN_FLIGHT_BITS;
+            let mut meet = self
+                .moved
+                .wait_while(self.meet(), |meet| meet.owner_active || meet.wanted > 0)
+                .expect("the changes' meet is never left by a panic");
+            meet.owner_active = true;
+            meet.owner += 1;
+            let number = self.count.fetch_add(ONE_CHANGE + 1, Ordering::SeqCst) >> IN_FLIGHT_BITS;
+            drop(meet);
+            number
+        } else {
+            self.count.fetch_add(ONE_CHANGE + 1, Ordering::SeqCst) >> IN_FLIGHT_BITS
+        };
         OPEN.with_borrow_mut(|open| open.push(Open { key: self.key(), number, owner, claims: false }));
         Changing { changes: self.clone(), number, owner, joined: false }
     }
@@ -308,8 +318,11 @@ impl Drop for Changing {
         });
         self.changes.count.fetch_sub(1, Ordering::SeqCst);
         let mut meet = self.changes.meet();
+        if self.owner {
+            meet.owner -= 1;
+            meet.owner_active = false;
+        }
         meet.ended += 1;
-        meet.owner -= usize::from(self.owner);
         drop(meet);
         self.changes.moved.notify_all();
     }
@@ -586,5 +599,83 @@ impl Ledger {
     /// no change beside it. Every other sample is [`Sample::try_now`]'s.
     pub(crate) fn sampled(&self, at: Instant) -> Sampled {
         Sampled { at, after: self.store.changes.count.load(Ordering::SeqCst) >> IN_FLIGHT_BITS }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    fn test_host_sample() -> seismic::HostSample {
+        let at = Instant::now();
+        seismic::HostSample {
+            at,
+            page_bytes: 4096,
+            total: 16 << 30,
+            supply: seismic::Supply { free_beyond_target: 8 << 30, clean_cache: 0, cold_reclaimable: 0 },
+            reclaim_band: 0,
+            counted: seismic::Counted { at, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: Some(seismic::OwnReclaimed::NONE),
+            wired: None,
+            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 0,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        }
+    }
+
+    /// Regression test for the AB-BA deadlock where two concurrent `OpenChange` threads each
+    /// called `Sampled::settled` (and a bystander thread also called `Sampled::settled`),
+    /// leaving both owners waiting forever for the other's open change to end.
+    #[test]
+    fn concurrent_open_change_and_settled_sample_never_deadlock() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for iter in 0..20 {
+            let changes = Arc::new(Changes::default());
+            let barrier = Arc::new(Barrier::new(3));
+            let (done_tx, done_rx) = mpsc::channel();
+
+            for role in 0..3 {
+                let changes = Arc::clone(&changes);
+                let barrier = Arc::clone(&barrier);
+                let done_tx = done_tx.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if role < 2 {
+                        // Two distinct owner threads racing to open an `OpenChange` and take a
+                        // settled sample inside it, plus nested same-thread change & back step.
+                        let _open = OpenChange::begin(&changes);
+                        let _sample = Sample::scripted(&changes, test_host_sample());
+                        changes.change(|_| {});
+                        changes.back(|_| {});
+                    } else {
+                        // Bystander thread taking a settled sample with no open change.
+                        let _sample = Sample::scripted(&changes, test_host_sample());
+                    }
+                    let _ = done_tx.send(role);
+                });
+            }
+            drop(done_tx);
+
+            let mut finished = 0usize;
+            while finished < 3 {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("concurrent OpenChange x Sampled::settled deadlocked");
+                done_rx
+                    .recv_timeout(remaining)
+                    .unwrap_or_else(|_| panic!("deadlock on iteration {iter} ({finished}/3 threads finished)"));
+                finished += 1;
+            }
+        }
     }
 }

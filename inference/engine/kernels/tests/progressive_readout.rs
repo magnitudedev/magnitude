@@ -1654,8 +1654,12 @@ fn el6_coarse_readout_matches_chunk0_and_ignores_residual_plane() {
     const BLOCKS_PER_ROW: usize = D / 256;
 
     let pairs = [
-        (Encoding::Elastic6, Encoding::Elastic2, 197usize, 68usize),
-        (Encoding::Elastic8, Encoding::Elastic4, 263usize, 134usize),
+        (Encoding::Elastic5, Encoding::Elastic4, 169usize, 134usize),
+        (Encoding::Elastic6, Encoding::Elastic4, 202usize, 134usize),
+        (Encoding::Elastic7, Encoding::Elastic4, 235usize, 134usize),
+        (Encoding::Elastic8, Encoding::Elastic4, 268usize, 134usize),
+        (Encoding::Elastic6Legacy, Encoding::Elastic2, 197usize, 68usize),
+        (Encoding::Elastic8Legacy, Encoding::Elastic4, 263usize, 134usize),
     ];
 
     for (res_enc, base_enc, res_blk_bytes, base_blk_bytes) in pairs {

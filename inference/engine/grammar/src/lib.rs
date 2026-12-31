@@ -17,6 +17,7 @@ mod gbnf;
 mod language;
 mod lark;
 mod lexeme;
+mod markers;
 mod network;
 mod terminal;
 mod vocabulary;
@@ -108,9 +109,8 @@ pub fn compile(gbnf: &str) -> Result<Compiled, GrammarError> {
     let mut allowance = terminal::Allowance::new(network.symbols);
     let (classes, scanners) = terminal::classify(&network, &mut terms, &mut allowance);
     let mut regexes = language::Regexes::new();
-    let mut plan =
-        lexeme::Plan::build(&network, &classes, &mut terms, &mut allowance, &mut regexes);
-    let characters = certify::certify(&mut plan, &mut terms, &mut regexes);
+    let (plan, characters) =
+        certify::plan_and_certify(&network, &classes, &mut terms, &mut allowance, &mut regexes);
     let rendered = lark::render(&plan, &terms);
     Ok(Compiled {
         report: CompileReport {

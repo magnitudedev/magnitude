@@ -165,8 +165,10 @@ try {
   application = await launchOwner({ chromiumSandbox: true, executablePath, args: ['--background'], env, timeout: 60000 });
   const app = application;
   const visibility = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map(window => ({ visible: window.isVisible(), minimized: window.isMinimized() })));
+  const dockVisible = () => app.evaluate(({ app }) => app.dock.isVisible());
   const health = () => request('http://127.0.0.1:11109/health').then(body => JSON.parse(body)).catch(() => null);
   await eventually(visibility, [{ visible: false, minimized: false }]);
+  assert.equal(await dockVisible(), false);
   await eventually(() => readFile(probePids, 'utf8').then(text => text.trim().split('\n').map(Number).some(alive)).catch(() => false), true);
   console.log('Slow shell probe: owner and hidden window available while shell is still running');
   assert.equal(await invoke([]), 0);
@@ -202,6 +204,7 @@ try {
 
   assert.equal(await invoke([]), 0);
   await eventually(visibility, [{ visible: true, minimized: false }]);
+  assert.equal(await dockVisible(), true);
   const window = await app.firstWindow();
   window.setDefaultTimeout(10000);
   // The packaged CLI connects a harness for the person running it and reports the same failure the app shows.
@@ -213,6 +216,7 @@ try {
   console.log('Rejected connection preserves actionable host failure and does not create a managed connection');
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
   await eventually(visibility, [{ visible: false, minimized: false }]);
+  await eventually(dockVisible, false);
   assert.equal((await health()).pid, service.pid);
   assert.equal(await invoke(['--background']), 0);
   assert.deepEqual(await visibility(), [{ visible: false, minimized: false }]);
@@ -221,6 +225,25 @@ try {
   // Native event simulation; physical Dock and tray interactions are additional CUA acceptance.
   await app.evaluate(({ app }) => app.emit('activate'));
   await eventually(visibility, [{ visible: true, minimized: false }]);
+  assert.equal(await dockVisible(), true);
+  // About is an AppKit panel, absent from Electron's BrowserWindow list.
+  await app.evaluate(({ app, BrowserWindow }) => {
+    app.showAboutPanel();
+    BrowserWindow.getAllWindows()[0].close();
+  });
+  await eventually(visibility, [{ visible: false, minimized: false }]);
+  assert.equal(await dockVisible(), true);
+  await app.evaluate(({ Menu }) => Menu.sendActionToFirstResponder('performClose:'));
+  await eventually(dockVisible, false);
+  // A close immediately after Open must win even while macOS updates the Dock.
+  await app.evaluate(({ app }) => app.emit('activate'));
+  await eventually(visibility, [{ visible: true, minimized: false }]);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+  await eventually(visibility, [{ visible: false, minimized: false }]);
+  await app.evaluate(({ app }) => app.emit('activate'));
+  await eventually(visibility, [{ visible: true, minimized: false }]);
+  await delay(1100);
+  assert.equal(await dockVisible(), true, 'Reopening cancels the pending Dock hide');
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].minimize());
   await eventually(async () => (await visibility())[0]?.minimized, true);
   assert.equal(await invoke([]), 0);

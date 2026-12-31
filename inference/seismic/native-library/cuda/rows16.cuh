@@ -154,8 +154,36 @@ struct Decoder<SEISMIC_CODES_GRID, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, L
         type;
 };
 template <int PLANES, int RES_BITS, u32 GRID, class K> struct Trellis : Planes {
-    static constexpr int INIT_BYTES = (10 * PLANES + 7) / 8;
-    static constexpr int OFFSET = 8 * ((1 << PLANES) - 1);
+    static constexpr bool IS_DUAL_BANK = (RES_BITS > 4);
+    static constexpr int BANK1_PLANES = IS_DUAL_BANK ? (RES_BITS - 4) : 0;
+    static constexpr int INIT0_BYTES = (10 * PLANES + 7) / 8;
+    static constexpr int INIT1_BYTES = BANK1_PLANES > 0 ? ((10 * BANK1_PLANES + 7) / 8) : 0;
+    static constexpr int INIT_STRIDE_BYTES = INIT0_BYTES + INIT1_BYTES;
+    template <int P>
+    __device__ static __forceinline__ int decode_bank(const u8 *pkt, const u8 *init_at, u64 p, int q, u32 lane) {
+        constexpr int INIT_B = (10 * P + 7) / 8;
+        constexpr int OFF = 8 * ((1 << P) - 1);
+        u64 init_bits = 0ull;
+        if ((p & 7ull) == 0ull) {
+#pragma unroll
+            for (int b = 0; b < INIT_B; ++b)
+                init_bits |= (u64)u8_at(init_at + b) << (8 * b);
+        }
+        u32 acc = 0u;
+#pragma unroll
+        for (int k = 0; k < P; ++k) {
+            const u32 w = *reinterpret_cast<const u32 *>(pkt + 4 * k);
+            const u32 carry = (p & 7ull) == 0ull
+                ? (u32)((init_bits >> (10 * k)) & 0x3FFull)
+                : (*reinterpret_cast<const u32 *>(pkt - 4 * P + 4 * k) & 0x3FFu);
+            const u32 raw = __funnelshift_r(w, carry, 28 - 4 * q) & 0x3FFFu;
+            const u32 b = packets::detail::GlobalPoints::word<GRID>(raw & 0x3FFu);
+            const u32 neg_b = 0x10101010u - b;
+            const u32 byte = (((raw >> (10u + lane)) & 1u) != 0u ? neg_b : b) >> (8u * lane);
+            acc = (acc << 1) + (byte & 0xFFu);
+        }
+        return (int)acc - OFF;
+    }
     __device__ __forceinline__ float value(u64 index, u64 i) const {
         const u8 *row = base + index * stride;
         const u64 p = i >> 5;
@@ -163,30 +191,17 @@ template <int PLANES, int RES_BITS, u32 GRID, class K> struct Trellis : Planes {
         const u32 within = (u32)(i & 31u);
         const int q = (int)(within >> 2);
         const u32 lane = within & 3u;
-        const u8 *pkt = row + codes + p * (u64)(4 * PLANES);
-        u64 init_bits = 0ull;
-        if ((p & 7ull) == 0ull) {
-            const u8 *init_at = row + scales + sb * (u64)INIT_BYTES;
-#pragma unroll
-            for (int b = 0; b < INIT_BYTES; ++b)
-                init_bits |= (u64)u8_at(init_at + b) << (8 * b);
-        }
-        u32 acc = 0u;
-#pragma unroll
-        for (int k = 0; k < PLANES; ++k) {
-            const u32 w = *reinterpret_cast<const u32 *>(pkt + 4 * k);
-            const u32 carry = (p & 7ull) == 0ull
-                ? (u32)((init_bits >> (10 * k)) & 0x3FFull)
-                : (*reinterpret_cast<const u32 *>(pkt - 4 * PLANES + 4 * k) & 0x3FFu);
-            const u32 raw = __funnelshift_r(w, carry, 28 - 4 * q) & 0x3FFFu;
-            const u32 b = packets::detail::GlobalPoints::word<GRID>(raw & 0x3FFu);
-            const u32 neg_b = 0x10101010u - b;
-            const u32 byte = (((raw >> (10u + lane)) & 1u) != 0u ? neg_b : b) >> (8u * lane);
-            acc = (acc << 1) + (byte & 0xFFu);
-        }
+        const u8 *init_base = row + scales + sb * (u64)INIT_STRIDE_BYTES;
+        const int v_hi = decode_bank<PLANES>(row + codes + p * (u64)(4 * PLANES), init_base, p, q, lane);
         float scale, bias;
         K::at(row + scales, row + supers, sb, scale, bias);
-        float out = scale * (float)((int)acc - OFFSET);
+        if constexpr (IS_DUAL_BANK) {
+            const int v_lo = decode_bank<BANK1_PLANES>(
+                row + high + p * (u64)(4 * BANK1_PLANES), init_base + INIT0_BYTES, p, q, lane);
+            const float rel_mult = K::rel_mult_at(row + supers, sb);
+            return scale * fmaf(rel_mult, (float)v_lo, (float)v_hi);
+        }
+        float out = scale * (float)v_hi;
         if constexpr (RES_BITS == 2) {
             const u32 byte = u8_at(row + high + p * 8ull + (within >> 2));
             const int c = (int)((byte >> (2u * (within & 3u))) & 3u);

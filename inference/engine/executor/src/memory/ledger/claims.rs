@@ -334,8 +334,29 @@ impl Ledger {
                 within_boundary: false,
                 allow_guarantee: true,
             })?,
-            PoolClass::Records(_) => self.admit_records_backing(class, bytes, AdmitBudget::Bank)?,
+            PoolClass::Records(_) => self.admit_records_backing(class, bytes, None, AdmitBudget::Bank)?,
         };
+        Ok(Claim::held(self.clone(), id, kind))
+    }
+
+    /// Like [`Self::backing`] for `PoolClass::Records(_)`, supplying the exact
+    /// physical bytes of brand-new pool blocks (`exact_alloc`, from
+    /// `Stores::new_block_bytes`) so non-fungible spare granules in another
+    /// heterogeneous expert pool cannot bypass physical admission checks.
+    pub fn backing_exact(
+        &self,
+        claiming: &Claiming,
+        class: PoolClass,
+        bytes: u64,
+        exact_alloc: u64,
+    ) -> Result<Claim, Short> {
+        claiming.of_scope(&self.store.changes);
+        assert!(
+            matches!(class, PoolClass::Records(_)),
+            "invariant violated: backing_exact is only valid for PoolClass::Records(_)"
+        );
+        let kind = CommittedKind::Backing(class);
+        let id = self.admit_records_backing(class, bytes, Some(exact_alloc), AdmitBudget::Bank)?;
         Ok(Claim::held(self.clone(), id, kind))
     }
 
@@ -347,11 +368,33 @@ impl Ledger {
         claiming.of_scope(&self.store.changes);
         let class = self.records_class();
         let kind = CommittedKind::Backing(class);
-        let id = self.admit_records_backing(class, bytes, AdmitBudget::Pinned)?;
+        let id = self.admit_records_backing(class, bytes, None, AdmitBudget::Pinned)?;
         Ok(Claim::held(self.clone(), id, kind))
     }
 
-    fn admit_records_backing(&self, class: PoolClass, bytes: u64, budget: AdmitBudget) -> Result<EntryId, Short> {
+    /// Like [`Self::backing_pinned`], supplying exact new physical block bytes
+    /// (`exact_alloc`, from `Stores::new_block_bytes`) across heterogeneous
+    /// host-tier pools.
+    pub fn backing_pinned_exact(
+        &self,
+        claiming: &Claiming,
+        bytes: u64,
+        exact_alloc: u64,
+    ) -> Result<Claim, Short> {
+        claiming.of_scope(&self.store.changes);
+        let class = self.records_class();
+        let kind = CommittedKind::Backing(class);
+        let id = self.admit_records_backing(class, bytes, Some(exact_alloc), AdmitBudget::Pinned)?;
+        Ok(Claim::held(self.clone(), id, kind))
+    }
+
+    fn admit_records_backing(
+        &self,
+        class: PoolClass,
+        bytes: u64,
+        exact_alloc: Option<u64>,
+        budget: AdmitBudget,
+    ) -> Result<EntryId, Short> {
         let (reclaim_graph, reclaim_prefix) = {
             let state = self.state();
             (state.graph_slots_yield_to_bank(), state.prefix_yields_to_bank())
@@ -368,7 +411,7 @@ impl Ledger {
                 kind: CommittedKind::Backing(class),
                 bytes,
                 recurrent_bytes: 0,
-                exact_alloc: None,
+                exact_alloc,
                 prefix_transfer: (0, 0),
                 of: |ck: CacheKind| {
                     ck == CacheKind::Spare

@@ -183,11 +183,12 @@ fn bundle_parts(
     bundle: &ServableModelBundle,
 ) -> (&ModelPackage, Option<&ModelPackage>, Option<&SpeculativeMethod>) {
     match bundle {
-        ServableModelBundle::Standalone { package } => (package, None, None),
+        ServableModelBundle::Standalone { package, .. } => (package, None, None),
         ServableModelBundle::SpeculativeDecoding {
             target,
             draft_source,
             method,
+            ..
         } => match draft_source {
             SpeculativeDraftSource::Embedded => (target, None, Some(method)),
             SpeculativeDraftSource::Separate { draft } => (target, Some(draft), Some(method)),

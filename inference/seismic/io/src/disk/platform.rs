@@ -408,6 +408,65 @@ pub(crate) fn cached(file: &File) -> Result<Through, Error> {
     Ok(Through::Cache(IoFile(file.try_clone()?)))
 }
 
+#[cfg(target_os = "linux")]
+const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
+
+/// True when `/sys/module/zfs/version` names OpenZFS `< 2.3`, which accepts
+/// `open(..., O_DIRECT)` without `EINVAL` while still routing reads through
+/// ZFS ARC.
+#[cfg(any(target_os = "linux", test))]
+fn openzfs_ignores_direct_io(version: &str) -> bool {
+    let mut parts = version.trim().split('.');
+    let Some(major) = parts.next().and_then(|part| part.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor_part) = parts.next() else {
+        return false;
+    };
+    let digits_len = minor_part
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let Some(minor) = (digits_len > 0)
+        .then(|| minor_part[..digits_len].parse::<u32>().ok())
+        .flatten()
+    else {
+        return false;
+    };
+    (major, minor) < (2, 3)
+}
+
+#[cfg(target_os = "linux")]
+fn warn_if_openzfs_ignores_direct_io(file: &File, path: &Path) {
+    use std::os::fd::AsRawFd;
+    use std::sync::Once;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is an open descriptor and `stat` is a valid out-pointer.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
+        return;
+    }
+    if stat.f_type as u64 != ZFS_SUPER_MAGIC {
+        return;
+    }
+    let Ok(version) = std::fs::read_to_string("/sys/module/zfs/version") else {
+        return;
+    };
+    let version = version.trim();
+    if !openzfs_ignores_direct_io(version) {
+        return;
+    }
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            path = %path.display(),
+            zfs_version = version,
+            "model file resides on ZFS with OpenZFS {version}, which ignores O_DIRECT and caches reads in ZFS ARC; \
+             consider `zfs set primarycache=metadata` on the models dataset, capping `zfs_arc_max`, \
+             or upgrading to OpenZFS >= 2.3"
+        );
+    });
+}
+
 /// How an uncached reader reads `file`, a source's open file: that file
 /// opened again for reads without the cache, or, where its filesystem
 /// refuses direct I/O (tmpfs, some overlays), through the cache with page
@@ -415,7 +474,10 @@ pub(crate) fn cached(file: &File) -> Result<Through, Error> {
 #[cfg(target_os = "linux")]
 pub(crate) fn uncached(file: &File, path: &Path) -> Result<Through, Error> {
     match reopen(file, true) {
-        Ok(direct) => Ok(Through::direct(direct)),
+        Ok(direct) => {
+            warn_if_openzfs_ignores_direct_io(file, path);
+            Ok(Through::direct(direct))
+        }
         Err(error) if refuses_direct(&error) => {
             tracing::warn!(
                 path = %path.display(),
@@ -1122,5 +1184,22 @@ mod windows_tests {
 
         drop(base);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod zfs_version_tests {
+    use super::openzfs_ignores_direct_io;
+
+    #[test]
+    fn openzfs_version_direct_io_support_classification() {
+        assert!(openzfs_ignores_direct_io("2.1.11-1+deb12u1\n"));
+        assert!(openzfs_ignores_direct_io("2.2.7-1"));
+        assert!(openzfs_ignores_direct_io("0.8.6-1"));
+        assert!(!openzfs_ignores_direct_io("2.3.0-1"));
+        assert!(!openzfs_ignores_direct_io("2.4.2"));
+        assert!(!openzfs_ignores_direct_io("3.0.0"));
+        assert!(!openzfs_ignores_direct_io("unknown"));
+        assert!(!openzfs_ignores_direct_io(""));
     }
 }

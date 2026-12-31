@@ -645,6 +645,7 @@ where
                 weights,
                 constants,
             )?;
+            let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0u64], constants)?;
             let down_src = if down_rht { &rotated } else { &normalized };
             let low_sum = graph
                 .enqueue(
@@ -656,12 +657,14 @@ where
                         ("N", r.clone()),
                         ("WS", down.operands.scale.extent.clone()),
                         ("WB", down.operands.bound.extent.clone()),
+                        ("RHT", Dim::from(0u64)),
                     ],
                     project_rows::WorkflowArgs {
                         source: down_src.into(),
                         weight: (&down.weight).into(),
                         weight_scale: (&down.operands.scale.tensor).into(),
                         weight_bound: (&down.operands.bound.tensor).into(),
+                        rht: (&no_rht).into(),
                     },
                 )?
                 .value;
@@ -688,12 +691,14 @@ where
                             ("N", s.clone()),
                             ("WS", inj.operands.scale.extent.clone()),
                             ("WB", inj.operands.bound.extent.clone()),
+                            ("RHT", Dim::from(0u64)),
                         ],
                         project_rows::WorkflowArgs {
                             source: inj_src.into(),
                             weight: (&inj_weight).into(),
                             weight_scale: (&inj.operands.scale.tensor).into(),
                             weight_bound: (&inj.operands.bound.tensor).into(),
+                            rht: (&no_rht).into(),
                         },
                     )?
                     .value;
@@ -770,6 +775,7 @@ where
                 weights,
                 constants,
             )?;
+            let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0u64], constants)?;
             let gate_sum = graph
                 .enqueue(
                     G::pick(up_entry, &rows),
@@ -780,12 +786,14 @@ where
                         ("N", width),
                         ("WS", up.operands.scale.extent.clone()),
                         ("WB", up.operands.bound.extent.clone()),
+                        ("RHT", Dim::from(0u64)),
                     ],
                     project_rows::WorkflowArgs {
                         source: (&rotated_low).into(),
                         weight: (&up.weight).into(),
                         weight_scale: (&up.operands.scale.tensor).into(),
                         weight_bound: (&up.operands.bound.tensor).into(),
+                        rht: (&no_rht).into(),
                     },
                 )?
                 .value;

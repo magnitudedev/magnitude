@@ -19,7 +19,6 @@ pub const RHT256_NEG_MASK: [u32; 8] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[repr(u32)]
 pub enum Encoding {
     // Numeric IDs, block element counts, and serialized block sizes below are
     // pinned to ggml/llama.cpp commit
@@ -31,66 +30,70 @@ pub enum Encoding {
     // import support: accepting a directory entry does not imply that an
     // execution backend can decode it. Retired ids (4, 5, 31-33, 36-38) are
     // not valid in GGUF files.
-    F32 = 0,
-    F16 = 1,
-    Q4_0 = 2,
-    Q4_1 = 3,
-    Q5_0 = 6,
-    Q5_1 = 7,
-    Q8_0 = 8,
-    Q8_1 = 9,
-    Q2K = 10,
-    Q3K = 11,
-    Q4K = 12,
-    Q5K = 13,
-    Q6K = 14,
-    Q8K = 15,
-    Iq2Xxs = 16,
-    Iq2Xs = 17,
-    Iq3Xxs = 18,
-    Iq1S = 19,
-    Iq4Nl = 20,
-    Iq3S = 21,
-    Iq2S = 22,
-    Iq4Xs = 23,
-    I8 = 24,
-    I16 = 25,
-    I32 = 26,
-    I64 = 27,
-    F64 = 28,
-    Iq1M = 29,
-    BF16 = 30,
-    Tq1_0 = 34,
-    Tq2_0 = 35,
-    Mxfp4 = 39,
-    Nvfp4 = 40,
-    Q1_0 = 41,
-    Q2_0 = 42,
+    F32,
+    F16,
+    Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    Q8_0,
+    Q8_1,
+    Q2K,
+    Q3K,
+    Q4K,
+    Q5K,
+    Q6K,
+    Q8K,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq1S,
+    Iq4Nl,
+    Iq3S,
+    Iq2S,
+    Iq4Xs,
+    I8,
+    I16,
+    I32,
+    I64,
+    F64,
+    Iq1M,
+    BF16,
+    Tq1_0,
+    Tq2_0,
+    Mxfp4,
+    Nvfp4,
+    Q1_0,
+    Q2_0,
     /// OCP E4M3, one byte a value with no block scale; a weight's scales, when it has them,
     /// are a tensor of their own.
-    F8E4M3 = 43,
+    F8E4M3,
     /// Elastic Matryoshka SignSwap trellis (`L=10, K=4, V=4`, `8:4:2:1` binary planes,
-    /// 1 UE4M3 scale + packed 10-bit init states + `p * 32` B MSB-first nibble planes per 256w).
-    /// Tensor type IDs live in the private `10100 + bits` namespace (`10105`/`10107` reserved
-    /// for `EQ5`/`EQ7`).
-    Elastic1 = 10101,
-    Elastic2 = 10102,
-    Elastic3 = 10103,
-    Elastic4 = 10104,
-    /// Residual Elastic zero-LUT Chunk 1 per 256w:
-    /// - `Elastic6` (`197 B`, 6.156 bpw): `Elastic2` Chunk 0 (`68 B`, 2 LUTs) + 1 B relative
-    ///   UE4M3 scale `S_lo = (S_hi / 16) * UE4M3(bytes[68])` + 128 B packed 4-bit symmetric
-    ///   mid-riser residual `q_lo = 2*c - 15` (`bytes[69..197]`).
-    /// - `Elastic8` (`263 B`, 8.219 bpw): `Elastic4` Chunk 0 (`134 B`, 4 LUTs) + 1 B relative
-    ///   UE4M3 scale `S_lo = (S_hi / 16) * UE4M3(bytes[134])` + 128 B packed 4-bit symmetric
-    ///   mid-riser residual `q_lo = 2*c - 15` (`bytes[135..263]`).
-    Elastic6 = 10106,
-    Elastic8 = 10108,
+    /// `G=256`, `RHT256`). Tensor type IDs live in the private `10100 + bits` namespace:
+    /// - `EQ1..EQ4` (`10101..10104`): `[ TrellisBank(p) ]` (`35 / 68 / 101 / 134 B/256w`)
+    /// - `EQ5..EQ8` (`10105..10108`): `[ TrellisBank(4) | TrellisBank(p - 4) ]`
+    ///   (`169 / 202 / 235 / 268 B/256w`, strictly nested Dual-Bank with zero extra LUTs)
+    Elastic1,
+    Elastic2,
+    Elastic3,
+    Elastic4,
+    Elastic5,
+    Elastic6,
+    Elastic7,
+    Elastic8,
+    /// Temporary read-only compatibility for legacy V3 zero-LUT residual Elastic blocks
+    /// stored on wire tag `10106` (`197 B/256w`, public `Qwen4-35B-A3B-Magnitude`) and
+    /// `10108` (`263 B/256w`). `from_id` always returns canonical Dual-Bank
+    /// `Elastic6`/`Elastic8`; the GGUF reader selects these only when a tensor's span
+    /// unambiguously matches `197 B` / `263 B` per 256w block.
+    Elastic6Legacy,
+    Elastic8Legacy,
 }
 
 impl Encoding {
-    /// Every encoding, in ggml id order.
-    pub const ALL: [Self; 42] = [
+    /// Every encoding, in ggml id order (canonical Dual-Bank `EQ1..EQ8`, followed by
+    /// read-only legacy compatibility variants `Elastic6Legacy`/`Elastic8Legacy`).
+    pub const ALL: [Self; 46] = [
         Self::F32,
         Self::F16,
         Self::Q4_0,
@@ -131,11 +134,75 @@ impl Encoding {
         Self::Elastic2,
         Self::Elastic3,
         Self::Elastic4,
+        Self::Elastic5,
         Self::Elastic6,
+        Self::Elastic7,
         Self::Elastic8,
+        Self::Elastic6Legacy,
+        Self::Elastic8Legacy,
     ];
 
-    /// Whether `self` is an Elastic trellis weight encoding (`EQ1..EQ8`).
+    /// The GGUF/ggml wire type ID for `self`. Legacy compatibility variants share the
+    /// canonical wire IDs `10106` (`EQ6`) and `10108` (`EQ8`) without burning extra IDs.
+    pub const fn ggml_id(self) -> u32 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+            Self::Q4_0 => 2,
+            Self::Q4_1 => 3,
+            Self::Q5_0 => 6,
+            Self::Q5_1 => 7,
+            Self::Q8_0 => 8,
+            Self::Q8_1 => 9,
+            Self::Q2K => 10,
+            Self::Q3K => 11,
+            Self::Q4K => 12,
+            Self::Q5K => 13,
+            Self::Q6K => 14,
+            Self::Q8K => 15,
+            Self::Iq2Xxs => 16,
+            Self::Iq2Xs => 17,
+            Self::Iq3Xxs => 18,
+            Self::Iq1S => 19,
+            Self::Iq4Nl => 20,
+            Self::Iq3S => 21,
+            Self::Iq2S => 22,
+            Self::Iq4Xs => 23,
+            Self::I8 => 24,
+            Self::I16 => 25,
+            Self::I32 => 26,
+            Self::I64 => 27,
+            Self::F64 => 28,
+            Self::Iq1M => 29,
+            Self::BF16 => 30,
+            Self::Tq1_0 => 34,
+            Self::Tq2_0 => 35,
+            Self::Mxfp4 => 39,
+            Self::Nvfp4 => 40,
+            Self::Q1_0 => 41,
+            Self::Q2_0 => 42,
+            Self::F8E4M3 => 43,
+            Self::Elastic1 => 10101,
+            Self::Elastic2 => 10102,
+            Self::Elastic3 => 10103,
+            Self::Elastic4 => 10104,
+            Self::Elastic5 => 10105,
+            Self::Elastic6 | Self::Elastic6Legacy => 10106,
+            Self::Elastic7 => 10107,
+            Self::Elastic8 | Self::Elastic8Legacy => 10108,
+        }
+    }
+
+    /// Temporary legacy read-only encoding sharing the same GGUF wire ID as `self`, if any.
+    pub const fn legacy_compat(self) -> Option<Self> {
+        match self {
+            Self::Elastic6 => Some(Self::Elastic6Legacy),
+            Self::Elastic8 => Some(Self::Elastic8Legacy),
+            _ => None,
+        }
+    }
+
+    /// Whether `self` is an Elastic trellis weight encoding (`EQ1..EQ8` or legacy `EQ6`/`EQ8`).
     pub const fn is_elastic(self) -> bool {
         matches!(
             self,
@@ -143,15 +210,65 @@ impl Encoding {
                 | Self::Elastic2
                 | Self::Elastic3
                 | Self::Elastic4
+                | Self::Elastic5
                 | Self::Elastic6
+                | Self::Elastic7
                 | Self::Elastic8
+                | Self::Elastic6Legacy
+                | Self::Elastic8Legacy
         )
     }
 
-    /// The encoding of ggml type id `id`; `None` for an id no GGUF file may
-    /// store.
-    pub fn from_id(id: u32) -> Option<Self> {
-        Self::ALL.into_iter().find(|encoding| *encoding as u32 == id)
+    /// The canonical encoding of ggml type id `id`; `None` for an id no GGUF file may
+    /// store. For `10106` and `10108`, returns canonical Dual-Bank `Elastic6` / `Elastic8`.
+    pub const fn from_id(id: u32) -> Option<Self> {
+        match id {
+            0 => Some(Self::F32),
+            1 => Some(Self::F16),
+            2 => Some(Self::Q4_0),
+            3 => Some(Self::Q4_1),
+            6 => Some(Self::Q5_0),
+            7 => Some(Self::Q5_1),
+            8 => Some(Self::Q8_0),
+            9 => Some(Self::Q8_1),
+            10 => Some(Self::Q2K),
+            11 => Some(Self::Q3K),
+            12 => Some(Self::Q4K),
+            13 => Some(Self::Q5K),
+            14 => Some(Self::Q6K),
+            15 => Some(Self::Q8K),
+            16 => Some(Self::Iq2Xxs),
+            17 => Some(Self::Iq2Xs),
+            18 => Some(Self::Iq3Xxs),
+            19 => Some(Self::Iq1S),
+            20 => Some(Self::Iq4Nl),
+            21 => Some(Self::Iq3S),
+            22 => Some(Self::Iq2S),
+            23 => Some(Self::Iq4Xs),
+            24 => Some(Self::I8),
+            25 => Some(Self::I16),
+            26 => Some(Self::I32),
+            27 => Some(Self::I64),
+            28 => Some(Self::F64),
+            29 => Some(Self::Iq1M),
+            30 => Some(Self::BF16),
+            34 => Some(Self::Tq1_0),
+            35 => Some(Self::Tq2_0),
+            39 => Some(Self::Mxfp4),
+            40 => Some(Self::Nvfp4),
+            41 => Some(Self::Q1_0),
+            42 => Some(Self::Q2_0),
+            43 => Some(Self::F8E4M3),
+            10101 => Some(Self::Elastic1),
+            10102 => Some(Self::Elastic2),
+            10103 => Some(Self::Elastic3),
+            10104 => Some(Self::Elastic4),
+            10105 => Some(Self::Elastic5),
+            10106 => Some(Self::Elastic6),
+            10107 => Some(Self::Elastic7),
+            10108 => Some(Self::Elastic8),
+            _ => None,
+        }
     }
 
     /// The ggml type name (`ggml_type_name`), as GGUF tooling prints it.
@@ -197,8 +314,12 @@ impl Encoding {
             Self::Elastic2 => "EQ2",
             Self::Elastic3 => "EQ3",
             Self::Elastic4 => "EQ4",
+            Self::Elastic5 => "EQ5",
             Self::Elastic6 => "EQ6",
+            Self::Elastic7 => "EQ7",
             Self::Elastic8 => "EQ8",
+            Self::Elastic6Legacy => "EQ6_LEGACY",
+            Self::Elastic8Legacy => "EQ8_LEGACY",
         }
     }
 
@@ -243,8 +364,12 @@ impl Encoding {
             | Self::Elastic2
             | Self::Elastic3
             | Self::Elastic4
+            | Self::Elastic5
             | Self::Elastic6
-            | Self::Elastic8 => 256,
+            | Self::Elastic7
+            | Self::Elastic8
+            | Self::Elastic6Legacy
+            | Self::Elastic8Legacy => 256,
         }
     }
 
@@ -277,10 +402,14 @@ impl Encoding {
             Self::Elastic4 => 134,
             Self::Iq4Xs => 136,
             Self::Q4K => 144,
+            Self::Elastic5 => 169,
             Self::Q5K => 176,
-            Self::Elastic6 => 197,
+            Self::Elastic6Legacy => 197,
+            Self::Elastic6 => 202,
             Self::Q6K => 210,
-            Self::Elastic8 => 263,
+            Self::Elastic7 => 235,
+            Self::Elastic8Legacy => 263,
+            Self::Elastic8 => 268,
             Self::Q8K => 292,
         }
     }

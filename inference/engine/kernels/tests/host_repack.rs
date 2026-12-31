@@ -165,3 +165,65 @@ fn fp4_mma16_device_repack_equals_host_across_backends() {
         }
     }
 }
+
+#[test]
+fn elastic_all_device_repack_equals_host_across_backends() {
+    let cases = [
+        ("gguf_elastic_1", "el4p1"),
+        ("gguf_elastic_2", "el4p2"),
+        ("gguf_elastic_3", "el4p3"),
+        ("gguf_elastic_4", "el4p4"),
+        ("gguf_elastic_5", "el5"),
+        ("gguf_elastic_6", "el6"),
+        ("gguf_elastic_7", "el7"),
+        ("gguf_elastic_8", "el8"),
+        ("gguf_elastic_6_legacy", "el6_legacy"),
+        ("gguf_elastic_8_legacy", "el8_legacy"),
+    ];
+    for device in seismic_native_tests::devices(&[
+        seismic::BackendName::Metal,
+        seismic::BackendName::Cuda,
+        seismic::BackendName::Vulkan,
+    ]) {
+        let charges = seismic::Charges::tally(&device);
+        let layout = device.backend().resident_layout();
+        for (src_name, dst_base) in cases {
+            let source = Element::named(src_name).unwrap();
+            let target = Element::stored(dst_base, layout).unwrap();
+            let shape = [1u64, 17, 512];
+            let length = source.canonical_byte_len(&shape).unwrap();
+            let bytes = target
+                .repack_source(
+                    source,
+                    &shape,
+                    (0..length)
+                        .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+                        .collect(),
+                )
+                .unwrap();
+            let expected = target.repack_host(source, &shape, &bytes).unwrap();
+            let entry = repack_weight::native_entry_with(repack_weight::Elements { E: source, U: target });
+            let spec = declared::declared(&device, &entry, |name| panic!("unexpected static {name}"), &[]).unwrap();
+            let kernel = entry.prepare(&device, &spec).unwrap();
+            let tensor = seismic::Tensor::from_host(&charges, source, &shape, &bytes).unwrap();
+            let got = kernel
+                .call(&charges, repack_weight::Args { source: &tensor })
+                .unwrap()
+                .value
+                .read_to_host()
+                .unwrap();
+            if got != expected {
+                let first = got.iter().zip(&expected).position(|(a, b)| a != b).unwrap();
+                let count = got.iter().zip(&expected).filter(|(a, b)| a != b).count();
+                panic!(
+                    "{:?} {src_name} -> {}: {count}/{} bytes differ, first at byte {first} (got={:#04x}, want={:#04x})",
+                    device.backend(),
+                    target.name(),
+                    expected.len(),
+                    got[first],
+                    expected[first],
+                );
+            }
+        }
+    }
+}

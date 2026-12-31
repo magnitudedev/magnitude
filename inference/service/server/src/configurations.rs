@@ -247,13 +247,15 @@ fn installed_bundle(bundle: &ServableModelBundle) -> ModelBundleInput {
         package_id: package_id.clone(),
     };
     match bundle {
-        ServableModelBundle::Standalone { package } => ModelBundleInput::Standalone {
+        ServableModelBundle::Standalone { package, vision } => ModelBundleInput::Standalone {
             package: installed(&package.id),
+            vision: *vision,
         },
         ServableModelBundle::SpeculativeDecoding {
             target,
             draft_source,
             method,
+            vision,
         } => ModelBundleInput::SpeculativeDecoding {
             target: installed(&target.id),
             draft_source: match draft_source {
@@ -263,6 +265,7 @@ fn installed_bundle(bundle: &ServableModelBundle) -> ModelBundleInput {
                 },
             },
             method: method.clone(),
+            vision: *vision,
         },
     }
 }

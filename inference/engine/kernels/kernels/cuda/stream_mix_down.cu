@@ -225,8 +225,9 @@ __device__ __forceinline__ void mix_gemv(const Stream streams, const projection:
         return [=] {
             seismic_dependency_start();
             const element::Out<element::F32> part_inverse = inverse.offset(stream * inverse_col_stride);
-            return projection::shared_row(projection::with_rht<SEISMIC_STATIC_RHT>(pro), SEISMIC_DIM_H,
-                                          first ? &part_inverse : nullptr, store_lo, store_lo + sk);
+            return projection::shared_row<projection::op::segments_shared_row_pair_bytes<Segments>()>(
+                projection::with_rht<SEISMIC_STATIC_RHT>(pro), SEISMIC_DIM_H, first ? &part_inverse : nullptr,
+                store_lo, store_lo + sk);
         };
     };
     const auto rows_smem = [=](unsigned, unsigned, unsigned, bool) {
@@ -248,7 +249,8 @@ __device__ __forceinline__ void mix_gemv(const Stream streams, const projection:
          (((projection::u64)SEISMIC_DIM_H / mix_down_gemv_part_sub<KSPLIT>()) & 7ull) == 0ull);
     if constexpr (SINGLE_ROW) {
         if constexpr (projection::shared_row_fits_bytes<
-                          SEISMIC_DIM_H, projection::op::segments_shared_row_table_reserve<Segments>()>()) {
+                          SEISMIC_DIM_H, projection::op::segments_shared_row_table_reserve<Segments>(),
+                          projection::op::segments_shared_row_pair_bytes<Segments>()>()) {
             projection::op::gemv_parts<NB, KSPLIT, SEISMIC_DIM_S, SEISMIC_DIM_H, Stream, GRID, RESIDENCY, WARPS, true>(
                 row, rows_ext, partials, arrivals, M, segments);
         } else {

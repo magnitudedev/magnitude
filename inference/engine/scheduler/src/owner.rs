@@ -1488,8 +1488,9 @@ struct Service<F: ProgramFamily> {
     pinned_prefixes: std::rc::Rc<std::cell::RefCell<PinnedPrefixes>>,
     /// What the owner holds of memory between flights ([`between_flights`]).
     memory: BetweenFlights,
-    /// The model unloaded for memory since the run last asked
-    /// ([`MemoryHost::unload`]).
+    /// Latched true once the model has unloaded for memory pressure
+    /// ([`MemoryHost::unload`]). Never cleared so an in-flight drain never
+    /// forgets the unload, re-runs memory probes, or launches another flight.
     unloaded: bool,
     /// The timed reading the run's last step that read memory left
     /// ([`Self::ran`]).
@@ -2566,7 +2567,6 @@ impl<F: ProgramFamily> Service<F> {
 
     fn drive(&mut self, mut pipeline: Pipeline<F>, now: u64) -> Result<(Pipeline<F>, Ran), Fatal> {
         self.time(now).map_err(|error| (None, error))?;
-        let mut unload = false;
         // A flight submitted by this run is reconciled by a later one, even
         // when the device completed it during submission (CPU): its
         // completion event returns the worker here only after it has applied
@@ -2575,7 +2575,7 @@ impl<F: ProgramFamily> Service<F> {
         let mut deferred_boundary = false;
         loop {
             pipeline = match pipeline {
-                Pipeline::InFlight(round, mut active) => {
+                Pipeline::InFlight(mut round, mut active) => {
                     if submitted || !active.flight.completion().is_complete() {
                         // A routine flight-boundary memory probe runs here in
                         // the shadow of the submitted GPU flight rather than
@@ -2583,14 +2583,28 @@ impl<F: ProgramFamily> Service<F> {
                         let boundary = std::mem::take(&mut deferred_boundary);
                         // The round's members end with a fatal error, not
                         // dropped with the round.
-                        if let Err(error) = self.step(None, boundary) {
-                            return Err((Some(round.members), error));
+                        if !self.unloaded {
+                            if let Err(error) = self.step(None, boundary) {
+                                return Err((Some(round.members), error));
+                            }
                         }
-                        unload |= std::mem::take(&mut self.unloaded);
+                        if self.unloaded {
+                            // `MemoryHost::unload` terminalizes `self.requests`
+                            // with `members = None`; terminalize the in-flight
+                            // round's members right away so their
+                            // `PublicationSender`s fail immediately rather than
+                            // hanging during `Draining` or on `DRAIN_TIMEOUT`,
+                            // and so `reconcile` aborts their flight outcomes
+                            // instead of launching another flight (#982).
+                            let error = RequestError::ModelUnloaded {
+                                cause: ModelUnloadCause::MemoryPressure,
+                            };
+                            self.terminalize_all(error, Some(&mut round.members));
+                        }
                         if let Some(trace) = &mut self.pre_submit {
                             trace.drive_exits += 1;
                         }
-                        let ran = match self.ran(true, unload) {
+                        let ran = match self.ran(true, self.unloaded) {
                             Ok(ran) => ran,
                             Err(error) => return Err((Some(round.members), error)),
                         };
@@ -2603,15 +2617,16 @@ impl<F: ProgramFamily> Service<F> {
                     self.reconcile(round, active, &mut deferred_boundary)?
                 }
                 Pipeline::Idle(mut bindings) => {
-                    let t_step = self.pre_submit.is_some().then(Instant::now);
-                    self.step(Some(&mut bindings), false).map_err(|error| (None, error))?;
-                    if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
-                        trace.step_idle += t.elapsed();
+                    if !self.unloaded {
+                        let t_step = self.pre_submit.is_some().then(Instant::now);
+                        self.step(Some(&mut bindings), false).map_err(|error| (None, error))?;
+                        if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
+                            trace.step_idle += t.elapsed();
+                        }
                     }
-                    unload |= std::mem::take(&mut self.unloaded);
                     // Unloading terminated every request: nothing is left to
                     // select, and observing again would decide it again.
-                    if unload {
+                    if self.unloaded {
                         self.publish_ready().map_err(|error| (None, error))?;
                         return Ok((
                             Pipeline::Idle(bindings),
@@ -2648,8 +2663,7 @@ impl<F: ProgramFamily> Service<F> {
                             if boundary || idle_drafter_check {
                                 self.step(Some(&mut bindings), boundary)
                                     .map_err(|error| (None, error))?;
-                                unload |= std::mem::take(&mut self.unloaded);
-                                if unload {
+                                if self.unloaded {
                                     self.publish_ready().map_err(|error| (None, error))?;
                                     return Ok((
                                         Pipeline::Idle(bindings),
@@ -2671,7 +2685,7 @@ impl<F: ProgramFamily> Service<F> {
                             // Waiting for work is no launch's service.
                             self.domain.host_idle();
                             self.pre_submit = None;
-                            let ran = self.ran(false, unload).map_err(|error| (None, error))?;
+                            let ran = self.ran(false, self.unloaded).map_err(|error| (None, error))?;
                             if ran.reread == Reread::Settled {
                                 self.memory.reading.mark_settled(self.domain.readings_generation());
                             }
@@ -4939,21 +4953,23 @@ impl<F: ProgramFamily> Service<F> {
         // before launching the next flight, and defer routine OS/driver probes
         // (`boundary_read_due`) until the next flight is in flight on the GPU
         // (or the scheduler parks idle).
-        let holdings = self.domain().byte_holdings_generation();
-        let boundary = self.memory().boundary_read_due(holdings, !is_head);
-        let t_step = self.pre_submit.is_some().then(Instant::now);
-        if let Err(error) = self.step(Some(&mut bindings), false) {
-            return Err((Some(round.members), error));
-        }
-        self.sync_drafter_yielded_round(&round);
-        if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
-            trace.step_boundary += t.elapsed();
-        }
-        if boundary && self.memory().boundary_read_due(holdings, !is_head) {
-            *deferred_boundary = true;
+        if !self.unloaded {
+            let holdings = self.domain().byte_holdings_generation();
+            let boundary = self.memory().boundary_read_due(holdings, !is_head);
+            let t_step = self.pre_submit.is_some().then(Instant::now);
+            if let Err(error) = self.step(Some(&mut bindings), false) {
+                return Err((Some(round.members), error));
+            }
+            self.sync_drafter_yielded_round(&round);
+            if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
+                trace.step_boundary += t.elapsed();
+            }
+            if boundary && self.memory().boundary_read_due(holdings, !is_head) {
+                *deferred_boundary = true;
+            }
         }
         if self.unloaded {
-            // The unload terminated every request outside the round; the
+            // The unload terminated every request outside the round; ensure the
             // round's members end with them, and the round with its flight.
             let error = RequestError::ModelUnloaded { cause: ModelUnloadCause::MemoryPressure };
             self.terminalize_all(error, Some(&mut round.members));
@@ -10852,6 +10868,100 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             ),
             "persistent solo memory wait timeout must fail with retryable RequestState capacity error, got {pub_msg:?}"
         );
+    }
+
+    /// Regression for GitHub Issue #982 (Bug B):
+    /// When `MemoryHost::unload()` fires while a flight is `Pipeline::InFlight`:
+    /// 1. `Service::drive` must immediately terminalize `round.members` with
+    ///    `RequestError::ModelUnloaded { cause: ModelUnloadCause::MemoryPressure }`
+    ///    so their `PublicationSender`s fail immediately (never hanging
+    ///    `Session::progress()` during `Draining` or on `DRAIN_TIMEOUT`).
+    /// 2. `Service::unloaded` must stay latched `true` (never cleared back to
+    ///    `false`), so when the in-flight GPU work later finishes during
+    ///    `Draining`, `reconcile` aborts the outcomes, finishes the round,
+    ///    retires the request, and returns `in_flight: false` without ever
+    ///    launching another flight.
+    #[inline(never)]
+    fn issue_982_spawn_in_flight(
+        control: fixtures::PendingControl,
+    ) -> (
+        Box<Owner<fixtures::TestFamily>>,
+        RequestId,
+        crate::publication::PublicationReceiver,
+    ) {
+        let (domain, bindings) = fixtures::fixture(Some(control));
+        let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
+        let mut owner = Box::new(Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap());
+
+        let (req, rx) = owner
+            .admit(
+                fresh(vocabulary),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Transient,
+                4,
+                0,
+            )
+            .unwrap();
+        let (owner, ran0) = (*owner).run(1).expect("initial submit succeeds");
+        assert!(ran0.in_flight && !ran0.unload);
+        assert!(matches!(owner.pipeline, Pipeline::InFlight(..)));
+        (Box::new(owner), req, rx)
+    }
+
+    #[inline(never)]
+    fn issue_982_step_owner(
+        owner: Box<Owner<fixtures::TestFamily>>,
+        now: u64,
+    ) -> (Box<Owner<fixtures::TestFamily>>, Ran) {
+        let (owner, ran) = (*owner).run(now).expect("owner.run succeeds");
+        (Box::new(owner), ran)
+    }
+
+    #[test]
+    fn issue_982_in_flight_memory_pressure_unload_terminalizes_round_members_immediately() {
+        let control = fixtures::PendingControl::default();
+        let (mut owner, req, mut rx) = issue_982_spawn_in_flight(control.clone());
+
+        // Simulate `MemoryHost::unload()` firing while the flight is in-flight
+        // (its `self.terminalize_all(..., None)` skips `round.members`!).
+        owner.service.unload();
+        assert!(owner.service.unloaded);
+
+        // Next `owner.run` while the GPU flight is STILL pending must:
+        // - terminalize `round.members` immediately,
+        // - keep `owner.service.unloaded` latched `true`, and
+        // - report `Ran { in_flight: true, unload: true, .. }`.
+        let (owner, ran1) = issue_982_step_owner(owner, 2);
+        assert!(ran1.in_flight, "flight is still pending on device");
+        assert!(ran1.unload, "must signal unload=true to ExecutionOwner");
+        assert!(owner.service.unloaded, "unloaded latch must stay true across drain");
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let first = rx.poll_next(&mut cx);
+        assert!(
+            matches!(
+                first,
+                std::task::Poll::Ready(Some(Publication::Failed(RequestError::ModelUnloaded {
+                    cause: ModelUnloadCause::MemoryPressure,
+                })))
+            ),
+            "in-flight member's receiver must fail immediately with ModelUnloaded(MemoryPressure), got {first:?}"
+        );
+        assert!(
+            matches!(rx.poll_next(&mut cx), std::task::Poll::Ready(None)),
+            "in-flight member's publication stream must close immediately (no leaked PublicationSender)"
+        );
+
+        // Once the in-flight GPU work finishes during `Draining`, the next
+        // `owner.run` reconciles/aborts cleanly to `Pipeline::Idle` without
+        // launching another flight or clearing `unloaded`.
+        control.resolve(Ok(()));
+        let (owner, ran2) = issue_982_step_owner(owner, 3);
+        assert!(!ran2.in_flight, "drain must complete to Idle without launching a new flight");
+        assert!(ran2.unload, "unloaded latch stays true");
+        assert!(owner.service.unloaded);
+        assert!(matches!(owner.pipeline, Pipeline::Idle(..)));
+        assert!(owner.snapshot(req).is_none(), "drained request must be retired");
     }
 
     /// Sibling deadlock #2 for #660: even when `domain.memory_standing()` reads

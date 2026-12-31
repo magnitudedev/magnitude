@@ -953,7 +953,13 @@ struct EntryScope {
     notifies_selection: bool,
     keeps_token_rows: bool,
     fronts: bool,
-    target_table: Option<(Vec<u64>, seismic::Element, seismic::Element, crate::planning::Holding)>,
+    target_table: Option<(
+        Vec<u64>,
+        seismic::Element,
+        seismic::Element,
+        crate::planning::Holding,
+        Option<Vec<u64>>,
+    )>,
 }
 
 impl EntryScope {
@@ -969,6 +975,7 @@ impl EntryScope {
                     weight.source,
                     weight.resident,
                     weight.holding,
+                    weight.scale.as_ref().map(|s| s.resident_shape()),
                 )
             });
         Self {
@@ -3255,7 +3262,7 @@ mod cache_scope_tests {
             notifies_selection: false,
             keeps_token_rows: false,
             fronts: false,
-            target_table: Some((vec![1024, 256], Element::f16(), Element::bf16(), Holding::Whole)),
+            target_table: Some((vec![1024, 256], Element::f16(), Element::bf16(), Holding::Whole, None)),
         };
         let banked_zero = EntryScope {
             target_table: Some((
@@ -3263,6 +3270,7 @@ mod cache_scope_tests {
                 Element::f16(),
                 Element::bf16(),
                 Holding::Banked { group: 0 },
+                None,
             )),
             ..base.clone()
         };
@@ -3272,17 +3280,29 @@ mod cache_scope_tests {
                 Element::f16(),
                 Element::bf16(),
                 Holding::Banked { group: 1 },
+                None,
             )),
             ..base.clone()
         };
         let different_source = EntryScope {
-            target_table: Some((vec![1024, 256], Element::bf16(), Element::bf16(), Holding::Whole)),
+            target_table: Some((vec![1024, 256], Element::bf16(), Element::bf16(), Holding::Whole, None)),
+            ..base.clone()
+        };
+        let scaled = EntryScope {
+            target_table: Some((
+                vec![1024, 256],
+                Element::f16(),
+                Element::bf16(),
+                Holding::Whole,
+                Some(vec![1024]),
+            )),
             ..base.clone()
         };
         assert_eq!(base, base.clone());
         assert_ne!(base, banked_zero);
         assert_ne!(banked_zero, banked_one);
         assert_ne!(base, different_source);
+        assert_ne!(base, scaled);
     }
 
     #[test]

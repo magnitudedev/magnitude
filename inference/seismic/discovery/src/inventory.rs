@@ -108,7 +108,7 @@ impl Inventory {
     /// identifiers; one that reads differently is a new revision, whose
     /// identifiers are all its own.
     pub fn refresh(&self) -> Result<Arc<DeviceTopology>, DiscoveryError> {
-        let gathered = gather::gather(&self.paths, &*self.store)?;
+        let gathered = gather::refresh(&self.paths, &*self.store)?;
         Ok(self.advance(gathered))
     }
 

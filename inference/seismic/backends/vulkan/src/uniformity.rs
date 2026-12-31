@@ -5638,19 +5638,26 @@ impl<'p, 'a> Analysis<'p, 'a> {
 
     /// The block and condition steering `construct`: a selection's header's;
     /// a loop's first branch, in reverse postorder, under a condition that
-    /// is not uniform.
+    /// varies across lanes when the loop does, or otherwise is not uniform.
     fn steering(&self, construct: usize) -> Option<(usize, u32)> {
         let condition = |block: usize| {
             let terminator = self.flow.program.blocks[block].terminator();
             matches!(terminator[0] & 0xffff, OP_BRANCH_CONDITIONAL | OP_SWITCH).then_some((block, terminator[1]))
         };
+        let varies = self.construct[construct].varies();
         let construct = &self.constructs[construct];
         if construct.is_loop() {
             construct
                 .members
                 .iter()
                 .copied()
-                .find(|block| self.terminator[*block] != Taint::UNIFORM)
+                .find(|block| {
+                    if varies {
+                        self.terminator[*block].varies()
+                    } else {
+                        self.terminator[*block] != Taint::UNIFORM
+                    }
+                })
                 .and_then(condition)
         } else {
             condition(construct.header)
@@ -5844,6 +5851,111 @@ mod tests {
                 relies_on_reconvergence: false,
                 relies_on_maximal_reconvergence: false
             })
+        );
+    }
+
+    /// When a `Taint::SUBGROUP` branch precedes a lane-varying loop exit inside
+    /// a lane-varying loop, `steering()` must report the lane-varying condition
+    /// (with its provenance) rather than the earlier subgroup-uniform branch.
+    #[test]
+    fn steering_reports_lane_varying_loop_exit_past_subgroup_branch() {
+        fn op(module: &mut Vec<u32>, opcode: u32, operands: &[u32]) {
+            module.push(((operands.len() as u32 + 1) << 16) | opcode);
+            module.extend_from_slice(operands);
+        }
+        fn name_op(module: &mut Vec<u32>, id: u32, name: &str) {
+            let mut bytes = name.as_bytes().to_vec();
+            bytes.push(0);
+            while !bytes.len().is_multiple_of(4) {
+                bytes.push(0);
+            }
+            let mut operands = vec![id];
+            operands.extend(bytes.chunks_exact(4).map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap())));
+            op(module, 5, &operands);
+        }
+
+        let name = u32::from_le_bytes(*b"main");
+        let mut next = 1;
+        let mut id = || {
+            next += 1;
+            next - 1
+        };
+        let (void, signature, int, boolean, input_ptr, truth, zero, scope_subgroup, main) =
+            (id(), id(), id(), id(), id(), id(), id(), id(), id());
+        let (sg_var, lane_var, sg_val, lane_val, sg_cond, lane_cond, vote) =
+            (id(), id(), id(), id(), id(), id(), id());
+        let (entry, header, check_sg, body, cont, merge) = (id(), id(), id(), id(), id(), id());
+        let bound = id();
+
+        let mut module = vec![0x0723_0203, 0x0001_0300, 0, bound, 0];
+        // `OpCapability Shader`, `GroupNonUniform`, `GroupNonUniformVote`.
+        op(&mut module, 17, &[1]);
+        op(&mut module, 17, &[61]);
+        op(&mut module, 17, &[62]);
+        // `OpMemoryModel Logical GLSL450`.
+        op(&mut module, 14, &[0, 1]);
+        // `OpEntryPoint GLCompute %main "main" %sg_var %lane_var`.
+        op(&mut module, 15, &[5, main, name, 0, sg_var, lane_var]);
+        // `OpExecutionMode %main LocalSize 64 1 1`.
+        op(&mut module, 16, &[main, 17, 64, 1, 1]);
+        name_op(&mut module, main, "main");
+        name_op(&mut module, sg_var, "sg_id");
+        name_op(&mut module, lane_var, "lane_id");
+        name_op(&mut module, sg_cond, "sg_cond");
+        name_op(&mut module, lane_cond, "lane_cond");
+        // `BuiltIn SubgroupId` (40) -> `Taint::SUBGROUP`;
+        // `BuiltIn SubgroupLocalInvocationId` (41) -> `Taint::LANE` (`varies()`).
+        op(&mut module, 71, &[sg_var, 11, 40]);
+        op(&mut module, 71, &[lane_var, 11, 41]);
+        op(&mut module, 19, &[void]);
+        op(&mut module, 33, &[signature, void]);
+        op(&mut module, 21, &[int, 32, 0]);
+        op(&mut module, 20, &[boolean]);
+        op(&mut module, 32, &[input_ptr, 1, int]);
+        op(&mut module, 41, &[boolean, truth]);
+        op(&mut module, 43, &[int, zero, 0]);
+        op(&mut module, 43, &[int, scope_subgroup, 3]);
+        op(&mut module, 59, &[input_ptr, sg_var, 1]);
+        op(&mut module, 59, &[input_ptr, lane_var, 1]);
+
+        op(&mut module, 54, &[void, main, 0, signature]);
+        op(&mut module, 248, &[entry]);
+        op(&mut module, 61, &[int, sg_val, sg_var]);
+        op(&mut module, 61, &[int, lane_val, lane_var]);
+        op(&mut module, 170, &[boolean, sg_cond, sg_val, zero]);
+        op(&mut module, 170, &[boolean, lane_cond, lane_val, zero]);
+        op(&mut module, 249, &[header]);
+        op(&mut module, 248, &[header]);
+        op(&mut module, 246, &[merge, cont, 0]);
+        op(&mut module, 249, &[check_sg]);
+        op(&mut module, 248, &[check_sg]);
+        // Subgroup-uniform (`Taint::SUBGROUP`) early exit before the lane-varying exit.
+        op(&mut module, 250, &[sg_cond, body, merge]);
+        op(&mut module, 248, &[body]);
+        // Subgroup operation inside the lane-varying loop.
+        op(&mut module, 334, &[boolean, vote, scope_subgroup, truth]);
+        // Lane-varying (`Taint::LANE`) exit making the loop construct lane-varying.
+        op(&mut module, 250, &[lane_cond, cont, merge]);
+        op(&mut module, 248, &[cont]);
+        op(&mut module, 249, &[header]);
+        op(&mut module, 248, &[merge]);
+        op(&mut module, 253, &[]);
+        op(&mut module, 56, &[]);
+
+        let findings = check(&module, false).expect("valid module");
+        assert_eq!(findings.violations.len(), 1, "expected 1 violation, got {:?}", findings.violations);
+        let detail = &findings.violations[0].0;
+        assert!(
+            detail.contains("steered by") && detail.contains("`lane_cond`"),
+            "expected violation to blame `lane_cond`, got: {detail}"
+        );
+        assert!(
+            detail.contains("which differs from") && detail.contains("`lane_id`"),
+            "expected violation to include lane-varying provenance from `lane_id`, got: {detail}"
+        );
+        assert!(
+            !detail.contains("`sg_cond`"),
+            "violation must not misattribute lane-varying loop to `sg_cond`: {detail}"
         );
     }
 }

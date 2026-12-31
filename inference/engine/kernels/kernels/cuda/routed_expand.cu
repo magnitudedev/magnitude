@@ -110,7 +110,7 @@ __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
 // buffers are kernel parameters).
 #define SHARED_EXPERT(Shape, shared, group, INBLOCK)                                                        \
     do {                                                                                                    \
-        projection::stage_points(routed::DecodeReaders<packets::W2, packets::W3>{}); \
+        routed::decode_stage_points(routed::DecodeReaders<packets::W2, packets::W3>{}); \
         const Pro pro{SHARED_ROWS_OF(SHARED_NVFP4), SHARED_STRIDE_OF(SHARED_NVFP4), projection::AllRows{}}; \
         const auto epi = SHARED_SCALED((Epi{SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0}));             \
         const auto gate = KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE));                            \
@@ -124,8 +124,8 @@ __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
         } else if constexpr (Shape::NB == 1) {                                                              \
             if (SEISMIC_DIM_M == 1) {                                                                       \
                 constexpr bool USE_SHARED_ROW =                                                             \
-                    projection::shared_row_fits<SEISMIC_DIM_H, packets::W0, packets::W1, packets::W2,       \
-                                                packets::W3>();                                             \
+                    projection::shared_row_fits_paired<SEISMIC_DIM_H, packets::W0, packets::W1,             \
+                                                       packets::W2, packets::W3>();                         \
                 if constexpr (USE_SHARED_ROW) {                                                             \
                     if constexpr (projection::FP4_MMA && (SHARED_RECIPE == 1 || SHARED_RECIPE == 2))        \
                         projection::gemv_segment_ready<Shape>(                                              \
@@ -194,7 +194,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
     using Shape = routed::DecodeShape<TPW, KSPLIT>;
     using RoutedReaders = routed::DecodeReaders<packets::W0, packets::W1>;
     using SharedReaders = routed::DecodeReaders<packets::W2, packets::W3>;
-    using Points = typename projection::PointsOf<typename routed::DecodeUnion<RoutedReaders, SharedReaders>::type>::type;
+    using Points = typename routed::DecodePointsOf<typename routed::DecodeUnion<RoutedReaders, SharedReaders>::type>::type;
     __shared__ projection::GemvShared<Shape, projection::SharedRow, 0, Points> shared;
     const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));
     const projection::u64 group = Shape::tile_group();
@@ -204,7 +204,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
     // first; the shared expert's issue their first weight loads before.
     if (blockIdx.y < choices) {
         seismic_dependency_start();
-        projection::stage_points(RoutedReaders{});
+        routed::decode_stage_points(RoutedReaders{});
         const projection::u64 m = blockIdx.y / SEISMIC_DIM_K, k = blockIdx.y % SEISMIC_DIM_K;
         const projection::u64 expert = (projection::u64)routes[m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1];
         const projection::u8 *row = EXPERT_ROWS_OF(ROUTED_NVFP4) + m * EXPERT_STRIDE_OF(ROUTED_NVFP4) * 2;
@@ -213,7 +213,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
         const auto up = PACKETS_RECORD(KERNEL_W1, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), expert));
         const auto scaled_epi = EXPERT_SCALED(epi, expert);
         constexpr bool USE_SHARED_ROW =
-            projection::shared_row_fits<SEISMIC_DIM_H, packets::W0, packets::W1, packets::W2, packets::W3>();
+            projection::shared_row_fits_paired<SEISMIC_DIM_H, packets::W0, packets::W1, packets::W2, packets::W3>();
         if constexpr (USE_SHARED_ROW) {
             if constexpr (projection::FP4_MMA && (ROUTED_RECIPE == 1 || ROUTED_RECIPE == 2))
                 routed_expand_run_choice<Shape>(shared, projection::packed_shared_row(row, SEISMIC_DIM_H), group, gate,
@@ -244,7 +244,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
     using Shape = routed::DecodeGatheredShape<GATHER_TPW, GATHER_KSPLIT, NB>;                                  \
     using RoutedReaders = routed::DecodeReaders<packets::W0, packets::W1>;                                     \
     using SharedReaders = routed::DecodeReaders<packets::W2, packets::W3>;                                     \
-    using Points = typename projection::PointsOf<typename routed::DecodeUnion<RoutedReaders, SharedReaders>::type>::type; \
+    using Points = typename routed::DecodePointsOf<typename routed::DecodeUnion<RoutedReaders, SharedReaders>::type>::type; \
     __shared__ projection::GemvShared<Shape, Pro, 0, Points> shared;                                           \
     const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));                     \
     const projection::u64 group = Shape::tile_group();                                                         \
@@ -269,7 +269,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
                             (unsigned)SEISMIC_DIM_M, slots, blockIdx.y, row_stride,                            \
                             SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1))                             \
             return;                                                                                            \
-        projection::stage_points(RoutedReaders{});                                  \
+        routed::decode_stage_points(RoutedReaders{});                                  \
         const projection::u64 expert = (projection::u64)table.expert;                                          \
         const auto gate = PACKETS_RECORD(KERNEL_W0, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), expert)); \
         const auto up = PACKETS_RECORD(KERNEL_W1, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), expert));     \

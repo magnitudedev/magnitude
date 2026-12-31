@@ -38,15 +38,21 @@ NOT_WEIGHTS = {T.Q8_1, T.Q8_K, T.F64, T.I8, T.I16, T.I32, T.I64, T.F32, T.F16, T
 NOT_VECTORED = {T.F8_E4M3}
 
 # Magnitude-native Elastic (Matryoshka SignSwap trellis) weight types:
-# [scale_ue4m3: 1B | init_states: ceil(10*p/8) B | plane_0: 32B | ... | plane_{p-1}: 32B]
-# Canonical 512x4 SignSwap "1_81" base table clamped to [-8, 8] + Fibonacci hash.
+# Single-bank `EQ1..EQ4`: [TrellisBank(p)] -> 35/68/101/134 B
+# Dual-Bank `EQ5..EQ8`: [TrellisBank(4) | TrellisBank(p-4)] -> 169/202/235/268 B
+# Legacy compat `EQ6_LEGACY`/`EQ8_LEGACY`: [TrellisBank(2/4) | S_lo_rel | 128B 4-bit odd] -> 197/263 B
+# `refinement_kind`: 0 = single-bank, 4 = legacy 4-bit odd residual, 5..8 = Dual-Bank (`q = kind - 4`).
 ELASTIC_TYPES = (
     ("EQ1", 1, 0, 256, 35),
     ("EQ2", 2, 0, 256, 68),
     ("EQ3", 3, 0, 256, 101),
     ("EQ4", 4, 0, 256, 134),
-    ("EQ6", 2, 4, 256, 197),
-    ("EQ8", 4, 4, 256, 263),
+    ("EQ5", 4, 5, 256, 169),
+    ("EQ6", 4, 6, 256, 202),
+    ("EQ7", 4, 7, 256, 235),
+    ("EQ8", 4, 8, 256, 268),
+    ("EQ6_LEGACY", 2, 4, 256, 197),
+    ("EQ8_LEGACY", 4, 4, 256, 263),
 )
 _ELASTIC_BASE_SHA256 = "11addebafab3ab56ee741bcc6d556fca1f5e151b0a99b3b30431527cbd065b25"
 _ELASTIC_BASE_ZLIB_B64 = (
@@ -87,11 +93,10 @@ def _ue4m3_to_f32(byte):
     return np.float32((1.0 + m / 8.0) * (2.0 ** (e - 7)))
 
 
-def dequantize_elastic(block, planes, residual_bits, base_table):
-    scale = _ue4m3_to_f32(block[0])
+def _decode_trellis_bank(block, bank_off, planes, base_table):
     init_bytes = (10 * planes + 7) // 8
-    init_bits = int.from_bytes(block[1 : 1 + init_bytes].tobytes(), "little")
-    words_off = 1 + init_bytes
+    init_bits = int.from_bytes(block[bank_off + 1 : bank_off + 1 + init_bytes].tobytes(), "little")
+    words_off = bank_off + 1 + init_bytes
     acc = np.zeros(256, dtype=np.int32)
     for k in range(planes):
         carry = (init_bits >> (10 * k)) & 0x3FF
@@ -114,11 +119,23 @@ def dequantize_elastic(block, planes, residual_bits, base_table):
                     u_k[32 * g + 4 * q + j] = -v if ((sgn >> j) & 1) else v
             carry = w & 0x3FF
         acc = (acc << 1) + u_k
+    return acc
+
+
+def dequantize_elastic(block, planes, residual_bits, base_table):
+    scale = _ue4m3_to_f32(block[0])
+    init_bytes = (10 * planes + 7) // 8
+    acc = _decode_trellis_bank(block, 0, planes, base_table)
     out = acc.astype(np.float32) * scale
-    if residual_bits > 0:
+    if residual_bits > 4:
+        chunk0_bytes = 1 + init_bytes + 32 * planes
+        q_planes = residual_bits - 4
+        rel_scale = _ue4m3_to_f32(block[chunk0_bytes]) * np.float32(1.0 / float(64 << q_planes))
+        acc1 = _decode_trellis_bank(block, chunk0_bytes, q_planes, base_table)
+        out = (acc.astype(np.float32) + rel_scale * acc1.astype(np.float32)) * scale
+    elif residual_bits > 0:
         chunk0_bytes = 1 + init_bytes + 32 * planes
         rel_scale = _ue4m3_to_f32(block[chunk0_bytes]) * np.float32(0.0625)
-        s_lo = np.float32(scale * rel_scale)
         q_lo = np.empty(256, dtype=np.int32)
         res_bytes = block[chunk0_bytes + 1 : chunk0_bytes + 1 + 32 * residual_bits]
         if residual_bits == 2:
@@ -134,7 +151,6 @@ def dequantize_elastic(block, planes, residual_bits, base_table):
         else:
             raise ValueError(f"unsupported residual_bits={residual_bits}")
         out = (acc.astype(np.float32) + rel_scale * q_lo.astype(np.float32)) * scale
-        _ = s_lo
     return out.astype(np.float32)
 
 
