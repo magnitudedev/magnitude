@@ -569,21 +569,25 @@ fn cuda_matrix_configs(
         })
         .filter(|&(_, warps, stages, columns, qreg)| {
             // The declaration's shared bound: the query tile, STAGES K-piece +
-            // V-window stages (16-key tiles above W = 256), the exchange.
+            // V-window stages (16-key tiles above W = 256), the exchange and a
+            // split head's score exchange.
             let w = geometry.w() as u64;
             let keys = if w > 256 { 16 } else { 32 };
             let query = warps * 16 * w;
-            let operands = stages * keys * (w.min(256) + w.min(256 * columns));
+            let split = w > 256 && columns >= 2;
+            let piece = if split { w } else { w.min(256) };
+            let scores = if split { 2 * columns * warps * 1024 } else { 0 };
+            let operands = stages * keys * (piece + w.min(256 * columns));
             let region = if qreg == 1 {
                 query.max(operands)
             } else {
                 query + operands
             };
             geometry.g as u64 <= warps * 16
-                && (qreg == 0 || w <= 256)
+                && (qreg == 0 || w <= 256 || split)
                 && (w <= 256 || w % 256 == 0)
                 && w.min(256 * columns) % (16 * columns) == 0
-                && region * 2 + warps * columns * w * 4 <= 98304
+                && region * 2 + warps * columns * w * 4 + scores + 576 <= 101376
         })
         .map(|(parts, warps, stages, columns, qreg)| {
             vec![
@@ -720,7 +724,7 @@ fn decode_configs(backend: BackendName, geometry: Geometry) -> Vec<Vec<(&'static
                 .collect::<Vec<_>>();
             configs.extend(cuda_matrix_configs(
                 geometry,
-                &[(12, 1, 2, 4), (48, 2, 3, 2), (24, 4, 4, 1)],
+                &[(12, 1, 2, 4), (24, 2, 2, 4), (48, 2, 3, 2), (24, 4, 4, 1)],
             ));
             configs
         }
@@ -2148,10 +2152,12 @@ fn verify_rows_attend_their_history_at_every_width() {
     // Every configuration where other tests sweep them, one per form at
     // Qwen3.6 35B's geometry.
     type Configs = fn(BackendName, Geometry) -> Vec<Vec<(&'static str, u64)>>;
-    let geometries: [(&str, Geometry, u64, Configs); 3] = [
+    let geometries: [(&str, Geometry, u64, Configs); 5] = [
         ("grouped", GROUPED, 120, decode_configs),
         ("qwen35b", QWEN35B, 121, decode_forms),
         ("sliced", SLICED, 122, decode_configs),
+        ("gemma sliding", GEMMA26_SLIDING, 123, decode_configs),
+        ("gemma full", GEMMA26_FULL, 124, decode_configs),
     ];
     let mut failures = Vec::new();
     for device in seismic_native_tests::every_device() {
