@@ -1226,7 +1226,7 @@ impl ResidencyStore {
             .map_err(invalid)
     }
 
-    fn import_planned_target_weight(
+    fn import_planned_weight(
         &mut self,
         charges: &seismic::Charges,
         definition: &magnitude_family_contracts::ModelDefinition,
@@ -1241,7 +1241,7 @@ impl ResidencyStore {
                 .map_err(crate::ResidencyError::from)?,
             crate::ArtifactComponentKind::Projector => {
                 return Err(crate::ResidencyError::from(invalid(
-                    "a target load plans a projector weight",
+                    "a target or draft load plans a projector weight",
                 )));
             }
         };
@@ -1252,10 +1252,10 @@ impl ResidencyStore {
             .map_err(crate::ResidencyError::from)
     }
 
-    /// Pre-import one whole-device target weight ahead of the main sequential
-    /// import pass using its own transient `upload` window, releasing `upload`
-    /// immediately before returning.
-    pub fn preload_target_weight(
+    /// Pre-import one whole-device target or draft weight ahead of the main
+    /// sequential import pass using its own transient `upload` window,
+    /// releasing `upload` immediately before returning.
+    pub fn preload_weight(
         &mut self,
         charges: &seismic::Charges,
         upload: crate::memory::ledger::Held,
@@ -1264,7 +1264,7 @@ impl ResidencyStore {
         weight: &WeightPlan,
     ) -> Result<(), crate::ResidencyError> {
         self.with_upload(upload);
-        let result = self.import_planned_target_weight(charges, definition, package, weight);
+        let result = self.import_planned_weight(charges, definition, package, weight);
         self.release_upload();
         result
     }
@@ -2400,7 +2400,7 @@ impl ResidencyStore {
                 .map_err(crate::ResidencyError::Invalid);
             front_weights.and_then(|front_weights| {
                 for weight in &front_weights {
-                    self.import_planned_target_weight(charges, definition, package, weight)?;
+                    self.import_planned_weight(charges, definition, package, weight)?;
                 }
                 Ok(())
             })
@@ -3129,8 +3129,35 @@ impl<T: Clone> ComponentLoader<T> {
         }
     }
 
+    /// Import one of the component's weights ahead of [`Self::import`], which
+    /// then finds it in the cache: under `held`, the claims of its storage,
+    /// kept until [`Self::unload`], and `upload`, its transient upload window,
+    /// released before this returns. A caller that gives up before the
+    /// component is imported drops what it brought in with [`Self::unload`].
+    pub(crate) fn preload(
+        &self,
+        mut held: crate::memory::ledger::Held,
+        upload: crate::memory::ledger::Held,
+        weight: &WeightPlan,
+    ) -> Result<(), crate::ResidencyError> {
+        assert!(!self.imported(), "invariant violated: a weight preloaded for an imported component");
+        let device = self.store.borrow().device().clone();
+        held.allocate(&device, |charges| {
+            self.store.borrow_mut().preload_weight(
+                charges,
+                upload,
+                &self.definition,
+                &self.package,
+                weight,
+            )
+        })?;
+        self.claims.borrow_mut().extend(held.into_claims());
+        Ok(())
+    }
+
     /// Import the component under `held`, the claims of the bytes its
-    /// import brings into its cache, kept until [`Self::unload`], and
+    /// import brings into its cache beside those [`Self::preload`] did, kept
+    /// until [`Self::unload`], and
     /// `upload`, the transient upload window for import workspaces, released
     /// as soon as the import ends. An attempt made before is returned as it
     /// ended, `held` and `upload` released.
@@ -3147,7 +3174,7 @@ impl<T: Clone> ComponentLoader<T> {
         let imported = held.allocate(&device, |charges| self.load(charges));
         self.store.borrow_mut().release_upload();
         if imported.is_ok() {
-            *self.claims.borrow_mut() = held.into_claims();
+            self.claims.borrow_mut().extend(held.into_claims());
         }
         imported
     }

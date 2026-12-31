@@ -3507,6 +3507,66 @@ impl ShardedDrafterRuntime {
         self.loader.binding_constant_allocations()
     }
 
+    /// Import the drafter's weights in the order its [`crate::planning::ImportPlan`]
+    /// stages them: each front weight claimed and uploaded alone, its upload
+    /// window released before the next, then the rest under the tail window.
+    /// The upload window of the largest weight so never stands beside the
+    /// whole drafter.
+    fn import_weights(&self) -> Result<crate::ResidentHead, String> {
+        use crate::memory::{ClaimDemand, ledger::CommittedKind};
+        let ledgers = self.loader.ledgers();
+        let device = self.loader.device();
+        let execution = self.loader.execution_plan();
+        let load = execution.load();
+        let claim = |weights: ClaimDemand, upload: u64| {
+            let upload = ClaimDemand {
+                device: upload,
+                staged: upload,
+                ..ClaimDemand::default()
+            };
+            ledgers.changes().back(|claiming| {
+                let held = ledgers
+                    .claim(&claiming, &device, CommittedKind::Component, weights)
+                    .map_err(|short| {
+                        format!(
+                            "sharded drafter weight claim failed: allocation requires {} bytes; {} bytes available",
+                            short.required,
+                            short.required.saturating_sub(short.over)
+                        )
+                    })?;
+                let upload = ledgers
+                    .claim(&claiming, &device, CommittedKind::Upload, upload)
+                    .map_err(|short| {
+                        format!(
+                            "sharded drafter upload claim failed: allocation requires {} bytes; {} bytes available",
+                            short.required,
+                            short.required.saturating_sub(short.over)
+                        )
+                    })?;
+                Ok::<_, String>((held, upload))
+            })
+        };
+        let mut rest = load
+            .head_weight_demand()
+            .map_err(|e| format!("sharded drafter weight demands: {e}"))?;
+        for weight in load.head_front_weights()? {
+            let demand = load
+                .weight_storage_demand(weight)
+                .map_err(|e| format!("sharded drafter weight demand: {e}"))?;
+            rest = rest
+                .checked_minus(demand)
+                .ok_or("sharded drafter front weights exceed the drafter's demand")?;
+            let (held, upload) = claim(demand, weight.source_bytes)?;
+            self.loader
+                .preload(held, upload, weight)
+                .map_err(|e| format!("sharded drafter weight import failed: {e}"))?;
+        }
+        let (held, upload) = claim(rest, load.head_import_plan().tail_bytes())?;
+        self.loader
+            .import(held, upload)
+            .map_err(|e| format!("sharded drafter weight import failed: {e}"))
+    }
+
     #[inline(never)]
     pub(crate) fn ensure_program_bound(
         &mut self,
@@ -3520,45 +3580,11 @@ impl ShardedDrafterRuntime {
         use crate::memory::{ClaimDemand, ledger::CommittedKind};
         let ledgers = self.loader.ledgers();
         let device = self.loader.device();
-        let execution = self.loader.execution_plan();
         let resident = match self.loader.resident() {
             Some(resident) => resident,
-            None => {
-                let resident_demand = execution
-                    .load()
-                    .weight_demands()
-                    .map_err(|e| format!("sharded drafter weight demands: {e}"))?[1];
-                let upload_peak = execution.load().head_upload_peak_bytes();
-                let upload_demand = ClaimDemand {
-                    device: upload_peak,
-                    staged: upload_peak,
-                    ..ClaimDemand::default()
-                };
-                let (held, upload) = ledgers.changes().back(|claiming| {
-                    let held = ledgers
-                        .claim(&claiming, &device, CommittedKind::Component, resident_demand)
-                        .map_err(|short| {
-                            format!(
-                                "sharded drafter weight claim failed: allocation requires {} bytes; {} bytes available",
-                                short.required,
-                                short.required.saturating_sub(short.over)
-                            )
-                        })?;
-                    let upload = ledgers
-                        .claim(&claiming, &device, CommittedKind::Upload, upload_demand)
-                        .map_err(|short| {
-                            format!(
-                                "sharded drafter upload claim failed: allocation requires {} bytes; {} bytes available",
-                                short.required,
-                                short.required.saturating_sub(short.over)
-                            )
-                        })?;
-                    Ok::<_, String>((held, upload))
-                })?;
-                self.loader
-                    .import(held, upload)
-                    .map_err(|e| format!("sharded drafter weight import failed: {e}"))?
-            }
+            // A refused import keeps none of the weights it brought in, so a
+            // retry after reclaim starts from the memory this one found.
+            None => self.import_weights().inspect_err(|_| self.loader.unload())?,
         };
         let const_allocs = self.loader.binding_constant_allocations()?;
         let const_bytes = crate::planning::device_claim_bytes_for_allocations(
@@ -16987,7 +17013,7 @@ impl ShardedMeshExecutor {
                     .unwrap_or(0);
                 (
                     weights.saturating_add(constants),
-                    rank.load_plan.head_upload_peak_bytes(),
+                    rank.load_plan.head_import_plan().device_overhead_bytes(),
                 )
             }
             _ => (0, 0),

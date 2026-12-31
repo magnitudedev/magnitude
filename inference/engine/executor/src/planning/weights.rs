@@ -3331,22 +3331,53 @@ impl ModelLoadPlan {
         Ok(ClaimDemand { device: upload, staged: upload, ..ClaimDemand::default() })
     }
 
-    /// Peak upload allocation while importing the drafter head at startup
-    /// (excluding weights whose physical storage is already imported with the
-    /// target, which `load_head` reuses without allocating an upload buffer).
-    pub fn head_upload_peak_bytes(&self) -> u64 {
+    /// The drafter head's weights its import brings onto the device: those
+    /// whose physical storage is already imported with the target, which
+    /// `load_head` reuses without allocating an upload buffer, are left out.
+    fn head_imported_weights(&self) -> impl Iterator<Item = &WeightPlan> {
         let target_storage: FxHashSet<_> = self
             .target
             .iter()
             .map(WeightPlan::storage_identity)
             .collect();
-        super::ImportPlan::new(
-            self.head()
-                .into_iter()
-                .flatten()
-                .filter(|weight| !target_storage.contains(&weight.storage_identity())),
-        )
-        .peak_bytes()
+        self.head()
+            .into_iter()
+            .flatten()
+            .filter(move |weight| !target_storage.contains(&weight.storage_identity()))
+    }
+
+    /// Drafter head import schedule, staged as the target's is
+    /// ([`Self::target_import_plan`]): the largest weights one by one, then
+    /// the rest under the tighter tail bound.
+    pub fn head_import_plan(&self) -> super::ImportPlan {
+        super::ImportPlan::staged(self.head_imported_weights(), |weight| {
+            self.weight_storage_demand(weight)
+                .map_or(weight.resident_bytes, |demand| demand.device)
+        })
+    }
+
+    /// Whole-device drafter head weights scheduled for one-by-one front import
+    /// by [`Self::head_import_plan`], in front-load order.
+    pub fn head_front_weights(&self) -> Result<Vec<&WeightPlan>, String> {
+        self.head_import_plan()
+            .front()
+            .iter()
+            .map(|storage_id| {
+                self.head_imported_weights()
+                    .find(|w| {
+                        super::ImportPlan::is_front_candidate(w)
+                            && w.storage_identity() == *storage_id
+                    })
+                    .ok_or_else(|| "front import weight missing from head load plan".to_owned())
+            })
+            .collect()
+    }
+
+    /// Peak upload allocation while importing the drafter head at startup
+    /// (excluding weights whose physical storage is already imported with the
+    /// target, which `load_head` reuses without allocating an upload buffer).
+    pub fn head_upload_peak_bytes(&self) -> u64 {
+        super::ImportPlan::new(self.head_imported_weights()).peak_bytes()
     }
 
     /// Peak upload allocation while importing the lazy vision encoder
