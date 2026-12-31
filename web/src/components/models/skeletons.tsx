@@ -7,8 +7,8 @@ import { cardClass, Section } from "./parts"
 
 /** The machine card before the hardware report, laid out as `MachineCard`: its photo, name and two figures. */
 export function MachineCardSkeleton({ disclosure = false }: { disclosure?: boolean } = {}) {
-  return <LoadingRegion label="Reading your hardware" className={cn(cardClass, disclosure && "overflow-hidden", "px-5 py-4")}>
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-4">
+  return <LoadingRegion label="Reading your hardware" className={cn(cardClass, "overflow-hidden")}>
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-4 px-5 py-4">
       <Skeleton className="aspect-[4/3] w-16 shrink-0" />
       <div className="min-w-56 flex-1">
         <h2 className="font-heading text-base font-semibold">Your machine</h2>

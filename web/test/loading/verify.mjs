@@ -22,10 +22,12 @@ for(const theme of ['light','dark']) for(const width of (process.env.FIXTURE_WID
    if(name==='chat') nodes=[main.querySelector('section[aria-label="Chat"]'), main.querySelector('section[aria-label="Chat"] .chat-scroll img')?.parentElement];
    if(name==='usage') nodes=[...document.querySelectorAll('[aria-label="Token activity"],[data-usage]')];
    if(name==='settings') nodes=[...document.querySelectorAll('[role=dialog] h2')].filter(n=>n.textContent==='Your machine').map(n=>n.closest('.rounded-xl'));
-   if(name==='models'||name==='connections') nodes=[main.querySelector('article')];
+   if(name==='models') nodes=[main.querySelector('.workspace-page-head')];
+   if(name==='connections') nodes=[main.querySelector('article')];
    return nodes.filter(Boolean).map(n=>{const b=n.getBoundingClientRect();return {x:b.x,y:b.y,width:b.width,height:b.height}})
   },name)
   const before=await stableFrames()
+  assert.ok(before.length > 0, `${name}: no stable frames`)
   assert.ok(await page.locator('[data-slot="skeleton"]').evaluateAll(nodes=>nodes.every(n=>getComputedStyle(n).animationName==='none')),'Reduced motion ignored')
   const loading=await geometry()
   assert.ok(loading.scrollWidth<=loading.width,`${name} loading overflows ${width}: ${loading.scrollWidth}/${loading.width}`)
