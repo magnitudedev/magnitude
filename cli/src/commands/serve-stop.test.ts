@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import { Effect, Exit, Cause } from "effect"
 import { Command } from "@commander-js/extra-typings"
 import type { ApplicationSnapshot } from "@magnitudedev/sdk/desktop-host"
-import { ApplicationControlUnavailable } from "@magnitudedev/daemon-management/desktop-native"
+import { ApplicationControlClosed, ApplicationControlUnavailable } from "@magnitudedev/daemon-management/desktop-native"
 
 const fake = vi.hoisted(() => ({
   observe: undefined as unknown,
@@ -67,5 +67,34 @@ describe("magnitude serve stop", () => {
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) expect((Cause.squash(exit.cause) as { readonly message?: string }).message).toContain("Quit the desktop app")
     expect(fake.quitCalls).toBe(0)
+  })
+
+  it("keeps waiting while the owner is still observed after quit", async () => {
+    let observations = 0
+    fake.quitCalls = 0
+    fake.observe = Effect.suspend(() => {
+      observations += 1
+      return observations <= 2
+        ? Effect.succeed(snapshot({ _tag: "Headless", service: false }))
+        : Effect.fail(new ApplicationControlUnavailable({ message: "not running" }))
+    })
+    fake.quit = Effect.sync(() => { fake.quitCalls += 1; return snapshot({ _tag: "Headless", service: false }) })
+    expect(await Effect.runPromise(stopServe)).toBe("Magnitude server stopped.")
+    expect(fake.quitCalls).toBe(1)
+    expect(observations).toBe(3)
+  })
+
+  it("treats a closed quit reply as stopping, then waits for observe to clear", async () => {
+    let observations = 0
+    fake.quitCalls = 0
+    fake.observe = Effect.suspend(() => {
+      observations += 1
+      return observations === 1
+        ? Effect.succeed(snapshot({ _tag: "Headless", service: false }))
+        : Effect.fail(new ApplicationControlUnavailable({ message: "not running" }))
+    })
+    fake.quit = Effect.suspend(() => { fake.quitCalls += 1; return Effect.fail(new ApplicationControlClosed()) })
+    expect(await Effect.runPromise(stopServe)).toBe("Magnitude server stopped.")
+    expect(fake.quitCalls).toBe(1)
   })
 })
