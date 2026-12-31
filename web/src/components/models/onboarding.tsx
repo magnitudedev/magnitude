@@ -166,7 +166,7 @@ export function OnboardingSurface({
           <button
             type="button"
             onClick={onFinish}
-            className="cursor-pointer font-medium text-slate-400 transition-colors hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-500 dark:hover:text-slate-200"
+            className="cursor-pointer font-medium text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-200"
           >
             Skip
           </button>

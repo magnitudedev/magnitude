@@ -9,7 +9,7 @@ type FitsAssessment = Extract<LocalModelAssessment, { readonly _tag: "Fits" }>
 /** A fitting model's info icon beside its memory, opening what that memory holds. */
 export function MemoryBreakdownInfo({ assessment, contextChoice }: { assessment: FitsAssessment; contextChoice?: LocalModel["contextChoice"] }) {
   return <Tooltip>
-    <TooltipTrigger render={<button type="button" aria-label="Memory breakdown" className="inline-flex shrink-0 rounded-sm text-slate-400 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-500 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3" /></button>} />
+    <TooltipTrigger render={<button type="button" aria-label="Memory breakdown" className="inline-flex shrink-0 rounded-sm text-slate-500 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3" /></button>} />
     <TooltipContent className="max-w-md flex-col items-stretch gap-2 py-2.5"><MemoryBreakdownSummary assessment={assessment} contextChoice={contextChoice} /></TooltipContent>
   </Tooltip>
 }

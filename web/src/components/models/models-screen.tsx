@@ -89,7 +89,7 @@ export function modelRowAction(
       Not supported
       <ActionTooltip
         label={view.unsupported}
-        trigger={<button type="button" aria-label={view.unsupported} className="inline-flex rounded-sm text-slate-400 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-500 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3.5" /></button>}
+        trigger={<button type="button" aria-label={view.unsupported} className="inline-flex rounded-sm text-slate-500 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3.5" /></button>}
       />
     </Status>
   }

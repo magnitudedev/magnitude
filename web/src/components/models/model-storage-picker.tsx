@@ -93,7 +93,7 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
       className="group inline-flex max-w-full items-center gap-1.5 text-left text-xs text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 disabled:opacity-60 dark:text-slate-400 dark:hover:text-slate-200">
       {busy
         ? <CircleNotchIcon aria-hidden="true" className="size-3.5 shrink-0 text-blue-600 motion-safe:animate-spin dark:text-blue-400" />
-        : <FolderSimpleIcon aria-hidden="true" className="size-3.5 shrink-0 text-slate-400 group-hover:text-slate-600 dark:text-slate-500 dark:group-hover:text-slate-300" />}
+        : <FolderSimpleIcon aria-hidden="true" className="size-3.5 shrink-0 text-slate-500 group-hover:text-slate-600 dark:text-slate-400 dark:group-hover:text-slate-300" />}
       <span className="shrink-0">{busy ? "Switching folder…" : "Save to"}</span>
       {!busy && <span className="min-w-0 truncate font-medium text-slate-700 underline decoration-slate-300 decoration-dotted underline-offset-2 group-hover:text-slate-900 group-hover:decoration-slate-500 dark:text-slate-300 dark:decoration-slate-600 dark:group-hover:text-slate-100 dark:group-hover:decoration-slate-400" data-testid="onboarding-storage-path">{compactStoragePath(current.path)}</span>}
       {!busy && <CaretDownIcon aria-hidden="true" className={cn("size-3 shrink-0 text-slate-400 transition-transform group-hover:text-slate-600 dark:group-hover:text-slate-300", open && "rotate-180")} />}

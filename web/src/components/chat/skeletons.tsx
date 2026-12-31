@@ -38,7 +38,7 @@ export function ChatSkeleton({ startingService = false, stoppingService = false,
   const composer = (
     <div className="chat-column mx-auto w-full shrink-0 pb-4 pt-3">
       <div className="chat-composer rounded-xl border border-slate-300 bg-white p-3 dark:border-slate-700 dark:bg-slate-850">
-        <div className="min-h-14 select-none px-1 py-1 text-sm leading-6 text-slate-500 dark:text-slate-600">
+        <div className="min-h-14 select-none px-1 py-1 text-sm leading-6 text-slate-500 dark:text-slate-400">
           Ask Magnitude to do something…
         </div>
         <div className="mt-3 flex items-end justify-end gap-2">

@@ -77,7 +77,7 @@ export function ContextText({ quant, limit, modelName }: { quant: QuantView; lim
         trigger={
           <span data-context-tip="custom" className="inline-flex items-center gap-1 whitespace-nowrap">
             {formatContext(quant.servedContext)} context
-            <SlidersHorizontalIcon aria-hidden="true" className="size-3 text-slate-400 dark:text-slate-500" />
+            <SlidersHorizontalIcon aria-hidden="true" className="size-3 text-slate-500 dark:text-slate-400" />
           </span>
         }
       />
@@ -293,7 +293,7 @@ export function PlacementBar({ quant }: { quant: QuantView }) {
             label={hint}
             side="bottom"
             align="start"
-            trigger={<button type="button" aria-label={hintText} className="inline-flex rounded-sm text-slate-400 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-500 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3" /></button>}
+            trigger={<button type="button" aria-label={hintText} className="inline-flex rounded-sm text-slate-500 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3" /></button>}
           />}
         </span>
       })}
@@ -354,7 +354,7 @@ export function QuantLadder({ quants, selected, recommended, owned, limit, onSel
       const metric = noRoom
         ? `Needs ${formatStorageSize(quant.missingDiskBytes)} more disk`
         : quant.measuring
-          ? <span aria-label="Measuring" title="Measuring speed on this computer" className="inline-flex items-center gap-1.5 text-slate-400 dark:text-slate-500"><CircleNotchIcon className="size-3.5 motion-safe:animate-spin" /></span>
+          ? <span aria-label="Measuring" title="Measuring speed on this computer" className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400"><CircleNotchIcon className="size-3.5 motion-safe:animate-spin" /></span>
           : quant.fits && quant.speed !== null
             ? formatEstSpeed(quant.speed)
             : tightOnly && quant.tightFitContext!.speed !== null
@@ -564,19 +564,19 @@ function MemoryLimitSliderRow({
           <DomainIcon
             className={cn(
               "size-3.5 shrink-0",
-              domain.active ? "text-slate-400 dark:text-slate-500" : "text-slate-300 dark:text-slate-600",
+              domain.active ? "text-slate-500 dark:text-slate-400" : "text-slate-300 dark:text-slate-600",
             )}
           />
           <span
             className={cn(
               "truncate text-[13px] font-medium",
-              domain.active ? "text-slate-800 dark:text-slate-200" : "text-slate-400 dark:text-slate-500",
+              domain.active ? "text-slate-800 dark:text-slate-200" : "text-slate-500 dark:text-slate-400",
             )}
           >
             {domain.shortLabel}
           </span>
           {domain.active && domain.sharePercent !== undefined && (
-            <span className="shrink-0 text-xs tabular-nums text-slate-400 dark:text-slate-500">
+            <span className="shrink-0 text-xs tabular-nums text-slate-500 dark:text-slate-400">
               · {domain.sharePercent}% share
             </span>
           )}
@@ -590,19 +590,19 @@ function MemoryLimitSliderRow({
                   <strong className="font-semibold text-slate-900 dark:text-slate-100">
                     {domain.configuredMaxGb} GB
                   </strong>
-                  <span className="text-slate-400 dark:text-slate-500"> of {domain.totalGb} GB</span>
+                  <span className="text-slate-500 dark:text-slate-400"> of {domain.totalGb} GB</span>
                 </>
               ) : (
                 <>
                   <span className="font-medium text-slate-600 dark:text-slate-300">Auto</span>
-                  <span className="text-slate-400 dark:text-slate-500">
+                  <span className="text-slate-500 dark:text-slate-400">
                     {" "}· up to {domain.autoMaxGb} GB
                   </span>
                 </>
               )}
             </span>
           ) : (
-            <span className="text-xs text-slate-400 dark:text-slate-500">Off</span>
+            <span className="text-xs text-slate-500 dark:text-slate-400">Off</span>
           )}
 
           {showGpuToggle && onToggleGpu && (
@@ -705,13 +705,13 @@ export function MachineStrip({ machine, formFactor }: { machine: MachineView; fo
     : chipDetail
   return <div aria-label={`Your machine: ${machine.name}`} className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-slate-500">
     <span className="inline-flex min-w-0 items-center gap-1.5">
-      <DeviceIcon aria-hidden="true" className="size-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
+      <DeviceIcon aria-hidden="true" className="size-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
       <span>Your machine:</span>
       <span className="truncate font-medium text-slate-700 dark:text-slate-200">{machine.name}</span>
       {subtitle && <span className="truncate text-slate-500">{subtitle}</span>}
     </span>
     {specs.map(spec => <span key={spec.label} className="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums">
-      <spec.icon aria-hidden="true" className="size-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
+      <spec.icon aria-hidden="true" className="size-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
       <span className="font-medium text-slate-700 dark:text-slate-200">{spec.value}</span>
       <span>{spec.label}</span>
     </span>)}
@@ -823,7 +823,7 @@ export function MachineCard({
                 "truncate",
                 memoryLimits.customized
                   ? "font-medium text-slate-700 dark:text-slate-200"
-                  : "text-slate-400 dark:text-slate-500",
+                  : "text-slate-500 dark:text-slate-400",
               )}
             >
               {memoryLimits.collapsedSummary}
@@ -831,7 +831,7 @@ export function MachineCard({
             <CaretDownIcon
               aria-hidden="true"
               className={cn(
-                "size-3 shrink-0 text-slate-400 transition-transform duration-150 dark:text-slate-500",
+                "size-3 shrink-0 text-slate-500 transition-transform duration-150 dark:text-slate-400",
                 drawerOpen && "rotate-180",
               )}
             />
@@ -986,7 +986,7 @@ export function MachineCard({
                 <div className="flex min-w-0 items-center gap-2.5">
                   <GraphicsCardIcon className="size-4 shrink-0 text-slate-400" />
                   <div className="min-w-0">
-                    <p className={cn("truncate text-[13px] font-medium", checked ? "text-slate-800 dark:text-slate-200" : "text-slate-400 dark:text-slate-500")}>
+                    <p className={cn("truncate text-[13px] font-medium", checked ? "text-slate-800 dark:text-slate-200" : "text-slate-500 dark:text-slate-400")}>
                       GPU {index + 1} · {gpu.name}
                     </p>
                     <p className="text-xs text-slate-500">
@@ -1059,8 +1059,8 @@ export function ModelCardShell({ lab, title, badge, note, detail, quant, sizeLab
 export function WithheldCatalogDrafter({ method, fits, note }: { method: string; fits: boolean; note?: string | null }) {
   const tooltip = note ?? `${method} drafter is turned off because this model only fits on your machine without it.`
   return <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400" title={tooltip}>
-    <LightningIcon weight="fill" aria-hidden="true" className="size-3.5 text-slate-400 dark:text-slate-500" />
+    <LightningIcon weight="fill" aria-hidden="true" className="size-3.5 text-slate-500 dark:text-slate-400" />
     <span>{method} drafter off</span>
-    <span className="text-slate-400 dark:text-slate-500">· {fits ? "only fits without it" : "doesn’t fit with it"}</span>
+    <span className="text-slate-500 dark:text-slate-400">· {fits ? "only fits without it" : "doesn’t fit with it"}</span>
   </span>
 }

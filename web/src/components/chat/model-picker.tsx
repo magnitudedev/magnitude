@@ -162,7 +162,7 @@ export function ModelPicker({ models, model, name, disabled, selected, onModel, 
       className="model-picker-trigger">
       {model && <NamedLogo name={model.name} lab={labForName(model.name)} className="size-3 shrink-0" />}
       <span className="truncate">{name}</span>
-      {suffix && <span className="model-picker-suffix shrink-0 text-slate-400 dark:text-slate-500">{suffix}</span>}
+      {suffix && <span className="model-picker-suffix shrink-0 text-slate-500 dark:text-slate-400">{suffix}</span>}
     </Popover.Trigger>
     <Popover.Portal>
       <Popover.Positioner side="top" align="end" sideOffset={6} className="isolate z-50">

@@ -506,7 +506,7 @@ export function Composer({
                 onSubmit()
               }
             }}
-            className="chat-input relative block w-full resize-none bg-transparent p-1 text-sm leading-6 outline-none dark:placeholder:text-slate-500"
+            className="chat-input relative block w-full resize-none bg-transparent p-1 text-sm leading-6 outline-none dark:placeholder:text-slate-400"
           />
           </div>
           {onToggleExpanded && (expanded || grown) && (
