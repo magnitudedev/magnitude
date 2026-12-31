@@ -9,6 +9,7 @@ import { MachineCardSkeleton, ModelsSkeleton } from "./components/models/skeleto
 import { Skeleton } from "./components/ui/skeleton"
 import { pageLayout } from "./components/page-layout"
 import { ServingUsage } from "./components/serving-usage"
+import { InferenceDebugPanel } from "./components/inference-debug"
 import { setAppearancePreference, useAppearancePreference } from "./stores/appearance-store"
 import { Button } from "./components/ui/button"
 import { Switch } from "./components/ui/switch"
@@ -675,7 +676,7 @@ function SignOutRow() {
     alert={Result.isFailure(signingOut) && !signingOut.waiting ? <ErrorNotice title="Couldn’t sign out" description="Check that this device can still reach Magnitude, then try again." /> : undefined}
     control={<Button size="sm" variant="outline" disabled={signingOut.waiting} onClick={() => run()}>Sign out</Button>} />
 }
-type SettingsTab = "general" | "appearance" | "chat" | "skills" | "storage" | "network" | "usage" | "about"
+type SettingsTab = "general" | "appearance" | "chat" | "skills" | "storage" | "network" | "usage" | "debug" | "about"
 const settingsTabs: ReadonlyArray<{ readonly key: SettingsTab; readonly label: string; readonly icon: Icon }> = [
   { key: "general", label: "General", icon: SlidersIcon },
   { key: "appearance", label: "Appearance", icon: PaletteIcon },
@@ -684,6 +685,7 @@ const settingsTabs: ReadonlyArray<{ readonly key: SettingsTab; readonly label: s
   { key: "storage", label: "Storage", icon: HardDrivesIcon },
   { key: "network", label: "Network", icon: WifiHighIcon },
   { key: "usage", label: "Usage", icon: ChartBarIcon },
+  { key: "debug", label: "Live debug", icon: LightningIcon },
   { key: "about", label: "About", icon: InfoIcon },
 ]
 const settingsTabFor = (page: ApplicationPage): SettingsTab => page === "usage" ? page : "general"
@@ -755,6 +757,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
             {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
             {tab === "usage" && <ServingUsage />}
+            {tab === "debug" && <InferenceDebugPanel />}
             {tab === "about" && <><SettingsGroup><AboutRow /><VersionRow /></SettingsGroup>{remote && <SettingsGroup label="This browser"><SignOutRow /></SettingsGroup>}</>}
           </ErrorBoundary>
         </ModalBody>}

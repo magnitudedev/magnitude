@@ -1,0 +1,12 @@
+---
+title: Live inference debugging
+description: Inspect local HTTP generation requests and engine activity.
+---
+
+Open **Settings → Live debug** while Magnitude is running. The engine log updates even when request capture is off. Choose **Start capture** before sending a request from a local client such as OpenAI-compatible applications, including SillyTavern, AnythingLLM and Vibe-Trading.
+
+The list shows admission, receiving, generation, completion, cancellation and error states, the reported engine request ID, elapsed time and any native progress reported by the client stream. Select a request to inspect its original incoming HTTP body, first-output timing and token usage when present. Output events count streamed content events, not model tokens. No extra generation or template application request is sent.
+
+Capture is off by default. It runs for at most 15 minutes, keeps up to 40 request summaries and eight bounded (1 MiB each) bodies in memory, and never writes a second prompt log. The diagnostics routes require local application access and reject LAN callers even when inference access is enabled. Stop capture to clear its contents. Existing engine logs still follow the application's normal log retention.
+
+This initial implementation covers local HTTP generation endpoints. It observes native progress when the inference response supplies it; other model-loading and prefill activity can be seen in the existing engine log. An incoming request body is not the exact post-template prompt. A future engine integration should expose the actual selected `PreparedChat::prompt()` and its input token count over a bounded, explicitly enabled internal channel, not rerender the template or write prompt data to disk. WebSocket and built-in chat requests need their own lifecycle integration.

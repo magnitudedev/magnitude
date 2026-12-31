@@ -20,3 +20,5 @@ export {
   projectInferencePlacement,
   projectInferenceResidency,
 } from "./inference-projection"
+
+export * from "./inference-debug"

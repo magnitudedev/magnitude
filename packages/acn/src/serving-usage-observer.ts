@@ -26,6 +26,7 @@ export const makeUsageObservation = (options: {
   let generationMs: number | null = null
   let firstTokenMs: number | null = null
   let firstOutputAt: number | null = null
+  let outputEvents = 0
   let terminalAt: number | null = null
   let complete = false
   let finished = false
@@ -42,7 +43,10 @@ export const makeUsageObservation = (options: {
       return [part.content, part.reasoning_content].some(text => typeof text === "string" && text.length > 0) || Array.isArray(part.tool_calls) && part.tool_calls.length > 0
     }) || eventType === "content_block_delta" && Object.values(delta).some(text => typeof text === "string" && text.length > 0 && text !== delta.type)
       || eventType.startsWith("response.") && eventType.endsWith(".delta") && typeof frame.delta === "string" && frame.delta.length > 0
-    if (options.streaming && hasOutput && firstOutputAt === null) firstOutputAt = now()
+    if (options.streaming && hasOutput) {
+      outputEvents += 1
+      if (firstOutputAt === null) firstOutputAt = now()
+    }
     const chat = Schema.decodeUnknownOption(Native.Usage)(message.usage)
     const responses = Schema.decodeUnknownOption(Native.ResponseUsage)(message.usage)
     const anthropic = Schema.decodeUnknownOption(Native.UsageResponse)(message.usage)
@@ -79,6 +83,7 @@ export const makeUsageObservation = (options: {
   }
   return {
     push,
+    progress: () => ({ input, output, outputEvents, firstOutputMs: firstOutputAt === null ? null : Math.max(0, firstOutputAt - options.startedAt) }),
     pushJson: (text: string) => { const decoded = json(text); if (Option.isSome(decoded)) push(decoded.value) },
     finish: (): Option.Option<ServingUsageRecord> => {
       if (finished) return Option.none()

@@ -156,6 +156,50 @@ describe("ACN public HTTP listener", () => {
     })).pipe(Effect.provide(Layer.merge(FetchHttpClient.layer, BunContext.layer))))
   })
 
+  it("captures local HTTP inference in the native debug route without exposing request bodies to other origins", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const http = yield* HttpClient.HttpClient
+      const lifecycle = yield* makeAcnServiceLifecycle()
+      const icn = yield* HttpLayerRouter.make
+      const body = JSON.stringify({model: "test-model", messages: [{role: "user", content: "local prompt"}]})
+      yield* icn.add("POST", "/v1/chat/completions", Effect.gen(function* () {
+        const source = yield* HttpServerRequest.HttpServerRequest
+        expect(yield* source.text.pipe(Effect.orDie)).toBe(body)
+        return HttpServerResponse.unsafeJson({model: "test-model", choices: []})
+      }))
+      const icnOrigin = loopbackOrigin(yield* listen(icn, 0))
+      const router = yield* HttpLayerRouter.make
+      const remote = yield* makeRemoteAccess(LOOPBACK_ONLY)
+      yield* installAcnRoutes(router, lifecycle, remote)
+      const origin = loopbackOrigin(yield* listen(router, 0))
+      const headers = {"x-magnitude-debug": "1"}
+      expect((yield* http.get(`${origin}/api/inference-debug`)).status).toBe(403)
+      expect((yield* http.get(`${origin}/api/inference-debug`, {headers: {...headers, origin: "https://untrusted.example"}})).status).toBe(403)
+      const initial = yield* http.get(`${origin}/api/inference-debug`, {headers})
+      expect(initial.status).toBe(200)
+      expect((yield* initial.text)).toContain('"enabled":false')
+      const enable = yield* http.execute(HttpClientRequest.post(`${origin}/api/inference-debug/start`, {headers: {...headers, origin: "magnitude://app"}}))
+      expect(enable.status).toBe(200)
+      yield* lifecycle.becomeReady({
+        rpc: {local: Effect.succeed(HttpServerResponse.empty()), remote: Option.none()},
+        inference: {icn: {origin: new URL(icnOrigin), clientOptions: {headers: {}}}},
+      }, Option.none())
+      const response = yield* http.execute(HttpClientRequest.post(`${origin}/inference/v1/chat/completions`, {body: HttpBody.text(body, "application/json")}))
+      expect(response.status).toBe(200)
+      expect(yield* response.text).toContain("test-model")
+      const snapshot = yield* http.get(`${origin}/api/inference-debug`, {headers})
+      const text = yield* snapshot.text
+      expect(text).not.toContain("local prompt")
+      const request = JSON.parse(text).requests[0]
+      expect(request).toMatchObject({phase: "complete", status: 200})
+      const detail = yield* http.get(`${origin}/api/inference-debug/body?id=${request.id}`, {headers})
+      expect(JSON.parse(yield* detail.text).body).toBe(body)
+      expect((yield* http.execute(HttpClientRequest.post(`${origin}/api/inference-debug/stop`, {headers}))).status).toBe(200)
+      const cleared = yield* http.get(`${origin}/api/inference-debug/body?id=${request.id}`, {headers})
+      expect(JSON.parse(yield* cleared.text).body).toBe(null)
+    })).pipe(Effect.provide(Layer.merge(FetchHttpClient.layer, BunContext.layer))))
+  })
+
   it("returns structured 503 during Starting and Stopping, 404 on /api/health, 200 on /, and transitions atomically on becomeReady", async () => {
     const webDir = await mkdtemp(join(tmpdir(), "magnitude-acn-webapp-"))
     await Bun.write(join(webDir, "index.html"), "<!doctype html><div id=root>Desktop UI</div>")
@@ -318,6 +362,7 @@ describe("ACN network access", () => {
       expect((yield* http.execute(HttpClientRequest.post(`${remote}/auth/session/end`, { headers: { origin: remote } }))).status).toBe(403)
       expect((yield* rpc(remote)).status).toBe(403)
       expect((yield* rpc(remote, { authorization: "Bearer mag-test-key", origin: remote })).status).toBe(403)
+      expect((yield* get(`${remote}/api/inference-debug`, { authorization: "Bearer mag-test-key", "x-magnitude-debug": "1" })).status).toBe(403)
       const unauthenticated = yield* get(`${remote}/inference/v1/models`)
       expect(unauthenticated.status).toBe(401)
       expect(unauthenticated.headers["www-authenticate"]).toContain("Bearer")
