@@ -1,8 +1,10 @@
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, stat, symlink, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
+import * as Command from "@effect/platform/Command"
+import { CommandExecutor, makeExecutor } from "@effect/platform/CommandExecutor"
 import { BunContext } from "@effect/platform-bun"
-import { Effect, Either, Option } from "effect"
+import { Effect, Either, Layer, Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import type { ContentBlock } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { BlobId, ToolCallId } from "@magnitudedev/acn-protocol/schemas/identifier"
@@ -13,7 +15,7 @@ import { readTool } from "../src/tools/read"
 import { globTool, grepTool } from "../src/tools/search"
 import { shellTool } from "../src/tools/shell"
 import { machineShell } from "../src/tools/shell-select"
-import { type Tool, type ToolContext, type ToolFailure, type ToolSuccess } from "../src/tools/tool"
+import { type Tool, type ToolContext, toolDefinition, type ToolFailure, type ToolSuccess } from "../src/tools/tool"
 import { writeTool } from "../src/tools/write"
 
 const context = (root: string, workingDirectory: string = root): ToolContext => ({
@@ -92,6 +94,23 @@ describe("file tools", () => {
     expect(await readFile(file, "utf8")).toBe("Dear Sam,\r\nIt is done.\r\nIt’s ready.\r\nBest\r\n")
     const miss = await run(editTool, { path: file, oldString: "Regards", newString: "x" }, root)
     expect(Either.isLeft(miss) && failText(miss.left)).toContain("was not found")
+  })
+
+  it("tolerates curly quotes, dashes and no-break spaces within a line, keeping the rest of the line", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    const file = join(root, "letter.md")
+    await writeFile(file, "Hi Sam, it’s ready – see page\u00a04. It’s “final”.\nBest,\nAda\n")
+    const edited = await ok(editTool, { path: file, oldString: "it's ready - see page 4", newString: "it’s done" }, root)
+    expect(Option.getOrUndefined(edited.details)).toMatchObject({
+      changes: [{ replacements: Option.some(1), startLine: Option.some(1), before: Option.some("it’s ready – see page\u00a04") }],
+    })
+    expect(await readFile(file, "utf8")).toBe("Hi Sam, it’s done. It’s “final”.\nBest,\nAda\n")
+
+    await writeFile(file, "It’s one. It’s two.\nIt’s\n")
+    const ambiguous = await run(editTool, { path: file, oldString: "It's", newString: "It is" }, root)
+    expect(Either.isLeft(ambiguous) && failText(ambiguous.left)).toContain("appears 3 times")
+    await ok(editTool, { path: file, oldString: "It's", newString: "It is", replaceAll: true }, root)
+    expect(await readFile(file, "utf8")).toBe("It is one. It is two.\nIt is\n")
   })
 
   it("edits through a link, keeps permissions and a BOM, leaves mixed line endings, and edits a Windows-1252 file in Windows-1252", async () => {
@@ -314,6 +333,28 @@ describe("file tools", () => {
     }
   })
 
+  it("matches a glob that starts with ./ or ../ from the folder searched", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    for (const file of ["project/src/app.ts", "project/src/.env", "project/~/local.md", "shared/util.ts", "Pictures/list.txt", "[old]/app/a.txt", "[old]/b.md"]) {
+      await ok(writeTool, { path: file, content: "needle" }, root)
+    }
+    const project = join(root, "project")
+    const find = async (pattern: string, path = project) => bodyText(await ok(globTool, { pattern, path }, root))
+    expect(await find("./src/*.ts")).toBe(join(project, "src/app.ts"))
+    expect(await find("./**/*.ts")).toBe(join(project, "src/app.ts"))
+    expect(await find("./src/.env")).toBe(join(project, "src/.env"))
+    expect(await find("./~/*.md")).toBe(join(project, "~/local.md"))
+    expect(await find("../shared/*.ts")).toBe(join(root, "shared/util.ts"))
+    expect(await find("../shared/**/./*.ts")).toBe(join(root, "shared/util.ts"))
+    // The search starts in the sibling folder itself, so a folder skipped in a home-wide search is still found.
+    expect(await find("../Pictures/*.txt")).toBe(join(root, "Pictures/list.txt"))
+    expect(await find("../*.md", "[old]/app")).toBe(join(root, "[old]/b.md"))
+    const sibling = await ok(globTool, { pattern: "../shared/*.ts", path: project }, root)
+    expect(Option.getOrUndefined(sibling.details)).toMatchObject({ _tag: "search", path: Option.some(join(root, "shared")) })
+    expect(await find("../../shared/util.ts", "project/src")).toBe(join(root, "shared/util.ts"))
+    expect(bodyText(await ok(grepTool, { pattern: "needle", include: "./src/*.ts", path: project }, root))).toBe(`${join(project, "src/app.ts")}:1: needle`)
+  })
+
   it("grounds relative paths, glob, grep, and shell in workingDirectory while allowing explicit ~ and absolute paths outside it", async () => {
     const home = await mkdtemp(join(tmpdir(), "magnitude-home-"))
     const project = join(home, "project")
@@ -345,6 +386,20 @@ describe("file tools", () => {
     // Default shell workdir is the working folder.
     const pwd = await okInProject(shellTool, { command: process.platform === "win32" ? "(Get-Location).Path" : "pwd -P" })
     expect(Option.getOrUndefined(pwd.details)).toMatchObject({ _tag: "command", workdir: Option.some(project), exitCode: Option.some(0) })
+  })
+
+  it("lists the newest files first however many match", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    const names = Array.from({ length: 600 }, (_, index) => join(root, `folder-${index % 40}`, `${index}.pdf`))
+    await Promise.all(names.slice(0, 40).map((name) => mkdir(dirname(name), { recursive: true })))
+    // In batches, so a low limit on open files is never reached.
+    for (let start = 0; start < names.length; start += 50) {
+      await Promise.all(names.slice(start, start + 50).map((name, offset) =>
+        writeFile(name, "").then(() => utimes(name, 1e9 + start + offset, 1e9 + start + offset))))
+    }
+    const found = await ok(globTool, { pattern: "**/*.pdf" }, root)
+    expect(bodyText(found).split("\n")).toEqual(names.slice(-100).reverse())
+    expect(Option.getOrUndefined(found.details)).toMatchObject({ _tag: "search", matches: 100, truncated: true })
   })
 
   it("prunes top-level home media and system folders on home-wide searches, while allowing explicit searches inside them", async () => {
@@ -392,7 +447,7 @@ describe("file tools", () => {
 
     // Within budget: full 3,000-char line reaches caller intact, no cut marker, no truncation, no spill.
     const readRaw = await ok(readTool, { path: "long.txt" }, root)
-    const withinBudget = await Effect.runPromise(
+    const { content: withinBudget } = await Effect.runPromise(
       boundToolOutput(readRaw.content, { sessionDirectory: root, limitBytes: 10 * 1024, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
     )
     expect(withinBudget).toHaveLength(1)
@@ -401,7 +456,7 @@ describe("file tools", () => {
     expect(withinBudget[0]!._tag === "text" && Option.isNone(withinBudget[0]!.saved)).toBe(true)
 
     // Over budget: shared capper marks preview truncated, omits baked cut prose, and saves exact full selected text to blobs/.
-    const overBudget = await Effect.runPromise(
+    const { content: overBudget } = await Effect.runPromise(
       boundToolOutput(readRaw.content, { sessionDirectory: root, limitBytes: 1_024, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
     )
     expect(overBudget).toHaveLength(1)
@@ -421,7 +476,7 @@ describe("file tools", () => {
     await writeFile(join(root, "log.txt"), `${grepLine}\n`)
     const grepRaw = await ok(grepTool, { pattern: "needle", path: root }, root)
     expect(bodyText(grepRaw)).toContain(grepLine)
-    const grepBounded = await Effect.runPromise(
+    const { content: grepBounded } = await Effect.runPromise(
       boundToolOutput(grepRaw.content, { sessionDirectory: root, limitBytes: 256, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
     )
     const grepBlock = grepBounded[0]!
@@ -436,12 +491,56 @@ describe.runIf(process.platform === "win32")("shell on Windows", () => {
     const pidFile = join(root, "orphan.pid")
     await writeFile(join(root, "orphan.ps1"), `$PID | Set-Content -Path '${pidFile}'\nStart-Sleep 60\n`)
     await writeFile(join(root, "middle.ps1"), `Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-File','${join(root, "orphan.ps1")}'\n`)
-    const ran = await ok(shellTool, { command: `& powershell -NoProfile -File '${join(root, "middle.ps1")}'; Start-Sleep 30`, timeout: 8000 }, root)
-    expect(Option.getOrUndefined(ran.details)).toMatchObject({ _tag: "command", timedOut: true })
+    const ran = await ok(shellTool, { command: `& powershell -NoProfile -File '${join(root, "middle.ps1")}'; Start-Sleep 30`, timeoutSeconds: 8 }, root)
+    expect(Option.getOrUndefined(ran.details)).toMatchObject({ _tag: "command", timedOut: true, timeoutMs: Option.some(8_000) })
     const pid = Number((await readFile(pidFile, "utf8")).trim())
     await new Promise((resolve) => setTimeout(resolve, 1000))
     expect(() => process.kill(pid, 0)).toThrow()
   }, 30_000)
+})
+
+describe("searches on a busy machine", () => {
+  const readAfterExit = Layer.effect(CommandExecutor, Effect.map(CommandExecutor, (executor) =>
+    makeExecutor((command) => executor.start(command).pipe(
+      Effect.tap((process) => process.exitCode.pipe(Effect.zipRight(Effect.sleep("50 millis")))),
+    )))).pipe(Layer.provideMerge(BunContext.layer))
+
+  const runLate = <I>(tool: Tool<I>, input: I, root: string) =>
+    Effect.runPromise(Effect.either(tool.execute(input, context(root))).pipe(Effect.provide(readAfterExit)))
+
+  it("keeps matches and errors when ripgrep exits before its output is read", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    await writeFile(join(root, "notes.txt"), "needle\n")
+    const matches = await runLate(grepTool, { pattern: "needle" }, root)
+    expect(Either.isRight(matches) && bodyText(matches.right)).toBe(`${join(root, "notes.txt")}:1: needle`)
+    const found = await runLate(globTool, { pattern: "*.txt" }, root)
+    expect(Either.isRight(found) && bodyText(found.right)).toBe(join(root, "notes.txt"))
+    const bad = await runLate(grepTool, { pattern: "foo(" }, root)
+    expect(Either.isLeft(bad) && failText(bad.left)).toContain("unclosed group")
+  })
+
+  it("only runs taskkill on a process that is still running", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    const log = join(root, "taskkill.log")
+    await writeFile(join(root, "taskkill"), `#!/bin/sh\necho "$2" >> '${log}'\n`, { mode: 0o755 })
+    await writeFile(join(root, "taskkill.cmd"), `@echo %2>> "${log}"\r\n`)
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    const path = process.env.PATH
+    const start = (script: string) => Command.start(Command.make(process.execPath, "-e", script))
+    try {
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+      process.env.PATH = `${root}${delimiter}${path}`
+      const running = await Effect.runPromise(Effect.gen(function* () {
+        const code = yield* Effect.scoped(Effect.flatMap(start("process.exit(2)"), (exited) => exited.exitCode))
+        expect(code).toBe(2)
+        return yield* Effect.scoped(Effect.map(start("setTimeout(() => {}, 1000)"), (process) => process.pid))
+      }).pipe(Effect.provide(BunContext.layer)))
+      expect((await readFile(log, "utf8")).split(/\s+/).filter(Boolean)).toEqual([String(running)])
+    } finally {
+      Object.defineProperty(process, "platform", platform)
+      process.env.PATH = path
+    }
+  })
 })
 
 describe("output cuts and centralized capper", () => {
@@ -458,6 +557,7 @@ describe("output cuts and centralized capper", () => {
     expect(head.partial).toBe(true)
     expect(head.text).not.toContain("[line cut]")
     expect(new TextEncoder().encode(head.text).length).toBeLessThanOrEqual(8 * 1024)
+    expect(cutText("start\nend", 5, "head")).toMatchObject({ text: "start", partial: false })
   })
 
   it("spills oversized text blocks to blobs/, leaves file blocks untouched, and preserves zero-budget text blocks in position", async () => {
@@ -477,7 +577,7 @@ describe("output cuts and centralized capper", () => {
     }
     const big1 = Array.from({ length: 100 }, (_, i) => `block1 line ${i} ${"a".repeat(60)}`).join("\n")
     const big2 = "second text block that gets zero remaining budget"
-    const bounded = await Effect.runPromise(
+    const { content: bounded } = await Effect.runPromise(
       boundToolOutput(
         [
           { _tag: "text", text: big1, saved: Option.none(), truncated: Option.none() },
@@ -504,7 +604,7 @@ describe("output cuts and centralized capper", () => {
     expect(bounded[2]?._tag).toBe("text")
 
     // Exact zero-budget test: first block consumes the entire budget
-    const exactZero = await Effect.runPromise(
+    const { content: exactZero } = await Effect.runPromise(
       boundToolOutput(
         [
           { _tag: "text", text: "a".repeat(100), saved: Option.none(), truncated: Option.none() },
@@ -528,7 +628,30 @@ describe("output cuts and centralized capper", () => {
 })
 
 describe("shell", () => {
-  it("returns structured command details, exit code and duration, and stops a command at its timeout", async () => {
+  it("exposes timeoutSeconds in seconds with bounds 1..600 and rejects out-of-range or non-integer values", () => {
+    const def = toolDefinition(shellTool, machineShell())
+    expect(def.function.description).toContain("default 120 s")
+    const properties = (def.function.parameters as { properties?: Record<string, Record<string, unknown>> }).properties ?? {}
+    expect(properties.timeout).toBeUndefined()
+    expect(properties.timeoutSeconds).toMatchObject({
+      type: "integer",
+      minimum: 1,
+      maximum: 600,
+      description: "Seconds before the command is stopped. Defaults to 120; at most 600.",
+    })
+
+    const decode = Schema.decodeUnknownEither(shellTool.input)
+    expect(Either.isRight(decode({ command: "echo ok" }))).toBe(true)
+    expect(Either.isRight(decode({ command: "echo ok", timeoutSeconds: 1 }))).toBe(true)
+    expect(Either.isRight(decode({ command: "echo ok", timeoutSeconds: 600 }))).toBe(true)
+    expect(Either.isLeft(decode({ command: "echo ok", timeoutSeconds: 0 }))).toBe(true)
+    expect(Either.isLeft(decode({ command: "echo ok", timeoutSeconds: -1 }))).toBe(true)
+    expect(Either.isLeft(decode({ command: "echo ok", timeoutSeconds: 601 }))).toBe(true)
+    expect(Either.isLeft(decode({ command: "echo ok", timeoutSeconds: 120_000 }))).toBe(true)
+    expect(Either.isLeft(decode({ command: "echo ok", timeoutSeconds: 1.5 }))).toBe(true)
+  })
+
+  it("returns structured command details, exit code, duration and timeoutMs, and stops a command at its timeout", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     const ran = await ok(shellTool, { command: "echo hello; exit 3" }, root)
     expect(bodyText(ran)).toBe("hello")
@@ -536,9 +659,14 @@ describe("shell", () => {
       _tag: "command",
       exitCode: Option.some(3),
       timedOut: false,
+      timeoutMs: Option.some(120_000),
     })
-    const slow = await ok(shellTool, { command: "sleep 30", timeout: 500 }, root)
-    expect(Option.getOrUndefined(slow.details)).toMatchObject({ _tag: "command", timedOut: true })
+    const slow = await ok(shellTool, { command: "sleep 30", timeoutSeconds: 1 }, root)
+    expect(Option.getOrUndefined(slow.details)).toMatchObject({
+      _tag: "command",
+      timedOut: true,
+      timeoutMs: Option.some(1_000),
+    })
   }, 15_000)
 
   it.runIf(process.platform !== "win32")("shows output as a terminal leaves it, names a signal, refuses a file as workdir, and caps a flood's saved blob with truncated: true", async () => {
@@ -562,7 +690,7 @@ describe("shell", () => {
     expect(Either.isLeft(file) && failText(file.left)).toContain("is a file, not a folder")
 
     const started = Date.now()
-    const flood = await ok(shellTool, { command: "yes", timeout: 2000 }, root)
+    const flood = await ok(shellTool, { command: "yes", timeoutSeconds: 2 }, root)
     expect(Date.now() - started).toBeLessThan(15_000)
     const floodSaved = firstSaved(flood)
     expect(floodSaved).toBeDefined()
@@ -574,7 +702,7 @@ describe("shell", () => {
   it.runIf(process.platform !== "win32")("returns once the shell exits, leaving a process it started in the background running and marking drained blob truncated", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     const started = Date.now()
-    const ran = await ok(shellTool, { command: "sleep 20 & echo started $!", timeout: 10_000 }, root)
+    const ran = await ok(shellTool, { command: "sleep 20 & echo started $!", timeoutSeconds: 10 }, root)
     expect(Date.now() - started).toBeLessThan(5_000)
     expect(Option.getOrUndefined(ran.details)).toMatchObject({ _tag: "command", exitCode: Option.some(0) })
     const saved = firstSaved(ran)

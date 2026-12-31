@@ -17,7 +17,7 @@ use crate::reference_math::ReferenceScalar;
 use crate::span::Span;
 use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::types::{DType, ValueType};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Optional region simplification and ordered-loop optimization use established
 /// arithmetic. Required initialization and parallel separation retain full proof.
@@ -149,8 +149,8 @@ struct Root {
 }
 #[derive(Clone)]
 struct World {
-    values: HashMap<ir::LocalId, Value>,
-    roots: HashMap<usize, Root>,
+    values: BTreeMap<ir::LocalId, Value>,
+    roots: BTreeMap<usize, Root>,
     path: Path,
     facts: prove::Facts,
     requirements: Vec<Requirement>,
@@ -223,8 +223,8 @@ pub(super) fn check(
         record_loops: true,
     };
     let mut initial = World {
-        values: HashMap::new(),
-        roots: HashMap::new(),
+        values: BTreeMap::new(),
+        roots: BTreeMap::new(),
         path: vec![],
         facts,
         requirements: vec![],
@@ -699,7 +699,7 @@ impl Initialization<'_, '_> {
     }
     /// Materialize one world's separate roots before its private facts escape.
     /// Root geometry owns promotion; only the normalization scopes are shared.
-    fn materialized_writes(&mut self, world: &World, roots: &[usize]) -> HashMap<usize, Region> {
+    fn materialized_writes(&mut self, world: &World, roots: &[usize]) -> BTreeMap<usize, Region> {
         let regions = roots
             .iter()
             .map(|root| world.roots[root].written.clone())
@@ -1654,8 +1654,8 @@ impl Initialization<'_, '_> {
             // A requirement reads only its own root under the call's path;
             // check it in that slice of the world and keep its new effects.
             let mut checked = World {
-                values: HashMap::new(),
-                roots: HashMap::from([(root, world.roots[&root].clone())]),
+                values: BTreeMap::new(),
+                roots: BTreeMap::from([(root, world.roots[&root].clone())]),
                 path: world.path.clone(),
                 facts: world.facts.clone(),
                 requirements: vec![],
@@ -2036,8 +2036,8 @@ impl Initialization<'_, '_> {
     ) -> Option<World> {
         let scope = self.scope_symbols(entry);
         let mut joined = World {
-            values: HashMap::new(),
-            roots: HashMap::new(),
+            values: BTreeMap::new(),
+            roots: BTreeMap::new(),
             path: entry.path.clone(),
             facts: entry.facts.clone(),
             requirements: entry.requirements.clone(),
@@ -2773,7 +2773,7 @@ impl Initialization<'_, '_> {
         symbol: SymbolId,
         binder: ir::LocalId,
         path: &Path,
-        guaranteed: &HashMap<usize, Region>,
+        guaranteed: &BTreeMap<usize, Region>,
         invariants: &[(super::ownership::LocalPlace, Region)],
     ) {
         fn leaves(value: &Value, path: ParameterPath, result: &mut Vec<(ParameterPath, Value)>) {
@@ -3291,7 +3291,7 @@ impl Initialization<'_, '_> {
                 .iter()
                 .copied()
                 .zip(self.normalize_many(guaranteed_regions, &entry.facts))
-                .collect::<HashMap<_, _>>();
+                .collect::<BTreeMap<_, _>>();
             for root in &unwritten {
                 guaranteed.insert(*root, entry.roots[root].written.clone());
             }

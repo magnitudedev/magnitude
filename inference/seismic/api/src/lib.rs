@@ -414,8 +414,8 @@ pub use seismic_native_cpu as cpu;
 pub use seismic_runtime::api::tensor::RecordPlacement;
 pub use seismic_runtime::api::HostRegion;
 pub use seismic_runtime::api::{
-    CallError, OutputError, RegionError, SharedWordError, TensorError, ViewChargeError,
-    WorkflowError,
+    CallError, CompletionOutcome, OutputError, RegionError, SharedWordError, TensorError,
+    ViewChargeError, WorkflowError,
 };
 
 /// The largest block a dedicated device's allocator takes from its driver
@@ -5100,6 +5100,18 @@ impl NativeGraphPlan {
     }
 }
 
+pub struct NativeGraphOutputReclaim {
+    inner: seismic_runtime::native::graph::NativeGraphOutputReclaim,
+}
+
+impl NativeGraphOutputReclaim {
+    pub fn take(&self) -> Option<Result<NativeGraphFamilyOutputSlot, WorkflowError>> {
+        self.inner
+            .take()
+            .map(|result| result.map(|inner| NativeGraphFamilyOutputSlot { inner }))
+    }
+}
+
 pub struct NativeGraphFamilyOutputSlot {
     inner: seismic_runtime::native::graph::NativeGraphFamilyOutputSlot,
 }
@@ -5116,6 +5128,21 @@ impl NativeGraphFamilyOutputSlot {
         self.inner
             .activate(&plan.inner)
             .map(|inner| NativeGraphOutputs { inner })
+    }
+
+    pub fn activate_reclaimable(
+        self,
+        plan: &NativeGraphPlan,
+    ) -> Result<(NativeGraphOutputs, NativeGraphOutputReclaim), (Self, WorkflowError)> {
+        self.inner
+            .activate_reclaimable(&plan.inner)
+            .map(|(outputs, reclaim)| {
+                (
+                    NativeGraphOutputs { inner: outputs },
+                    NativeGraphOutputReclaim { inner: reclaim },
+                )
+            })
+            .map_err(|(slot, error)| (Self { inner: slot }, error))
     }
 }
 
@@ -5940,6 +5967,11 @@ impl NativeGraphSequence {
             .submit_signaled()
             .map(|(inner, sync)| (NativeGraphCompletion { inner }, TransferSync { inner: sync }))
     }
+    pub fn submit_on_transfer(self, transfer: &Transfer) -> Result<(u64, TransferSync), TransferError> {
+        self.inner
+            .submit_on_transfer(&transfer.inner)
+            .map(|(value, sync)| (value, TransferSync { inner: sync }))
+    }
 }
 
 /// Node handles returned by [`NativeGraphSequence::push_pipelined_all_reduce_dag`]
@@ -6040,6 +6072,9 @@ impl NativeGraphCompletion {
     }
     pub fn wait(self) -> Result<(), CallError> {
         self.inner.wait()
+    }
+    pub fn wait_outcome(self) -> CompletionOutcome {
+        self.inner.wait_outcome()
     }
 }
 

@@ -51,7 +51,7 @@ pub struct DeviceCapability {
     #[serde(default)]
     pub rate_source: RateSource,
     /// Elastic-bank-only VRAM reserve (`device.available - for_elastic_bank().device.available`,
-    /// e.g. Windows WDDM `WddmLocal` or Linux Vulkan `TtmSpill` safety margin).
+    /// e.g. Windows WDDM `WddmLocal` or Linux CUDA/Vulkan `Fixed` safety margin).
     /// Resident placement and mandatory streamed bank floors use full
     /// `vram_available_bytes`, while elastic streamed expert-bank slots above
     /// the floor deduct `elastic_bank_reserve_bytes`.

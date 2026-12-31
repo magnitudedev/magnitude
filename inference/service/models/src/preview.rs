@@ -4383,7 +4383,10 @@ mod tests {
                 model_id: CatalogBaseId::new("llama-test").unwrap(),
                 variant_id: CatalogVariantId::new("gguf:q8").unwrap(),
                 configuration: ModelServingConfiguration {
-                    bundle: ServableModelBundle::Standalone { package },
+                    bundle: ServableModelBundle::Standalone {
+                        package,
+                        vision: magnitude_service_contracts::models::VisionChoice::Auto,
+                    },
                     profile: ServingProfile {
                         context_length: 8192,
                     },

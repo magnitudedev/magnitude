@@ -1553,7 +1553,7 @@ pub fn read_device_with_pressure_reserve<F: ProgramFamily>(
     ledger.read(
         ledger.sampled(at),
         crate::memory::supply::Reading::device(total, total.saturating_sub(alloc), NO_LAG)
-            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal),
     );
 }
 

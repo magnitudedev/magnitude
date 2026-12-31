@@ -18,6 +18,14 @@ Apple Silicon uses Metal GPU acceleration. Intel Macs use CPU inference. See [Ha
 3. Open the `.dmg` and drag **Magnitude** into **Applications**.
 4. Open Magnitude from Applications, then follow [Quick start](/get-started). Opening the app registers the CLI; use a new terminal for the `magnitude` command.
 
+## Install with Homebrew
+
+```sh
+brew install --cask magnitude
+```
+
+This installs Magnitude in `/Applications` for Apple Silicon or Intel automatically and links the `magnitude` command onto your `PATH`. Open Magnitude from Applications, then follow [Quick start](/get-started). Updates are handled by Magnitude's built-in updater.
+
 ## Install from the terminal
 
 To install the desktop app from a terminal:
@@ -42,4 +50,4 @@ This installs only the CLI, into `~/.magnitude/cli`, with the `magnitude` comman
 
 Use **Settings → About** to check for updates, switch to or revert to a specific version, or pin the current release (stored as `"pinnedVersion"` in `~/.magnitude/config.json`). You can also pin at install time with `--desktop --version <version>` or from a terminal with `magnitude update install <version>`, `magnitude update pin`, and `magnitude update unpin`. Restarting to update stops the running model and service.
 
-To remove the app, quit Magnitude and move it from Applications to Trash. To remove a CLI-only install, see [CLI only](/installation/cli-only#uninstall). Your downloaded models and settings live separately under `~/.magnitude`; removing the app does not mean that data has been deleted. Keep that folder if you intend to reinstall.
+To remove the app, quit Magnitude and move it from Applications to Trash (or run `brew uninstall --cask magnitude` if you installed with Homebrew). To remove a CLI-only install, see [CLI only](/installation/cli-only#uninstall). Your downloaded models and settings live separately under `~/.magnitude`; removing the app does not delete that data (with Homebrew, only `--zap` removes it). Keep that folder if you intend to reinstall.

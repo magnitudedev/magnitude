@@ -60,13 +60,18 @@ pub(crate) fn hold_repository(store: &Store, record: &Path, wait: bool) -> Resul
     Ok(Some(held))
 }
 
-/// [`hold_repository`] of `repository` in the store at `root`, waiting, across `.await`s: taken
-/// on the blocking pool, as another holder may hold it for a whole download.
-pub(crate) async fn lock_repository(root: &Path, repository: &str) -> Result<seismic_io::OwnedRecord, InventoryError> {
+/// Non-blocking [`hold_repository`] of `repository` in the store at `root`, across `.await`s:
+/// returns `Ok(None)` immediately when another holder owns the repository record so callers can
+/// release global concurrency slots before backing off, preventing starvation of unrelated
+/// repositories and preserving immediate cancellation.
+pub(crate) async fn try_lock_repository(
+    root: &Path,
+    repository: &str,
+) -> Result<Option<seismic_io::OwnedRecord>, InventoryError> {
     let (root, record) = (root.to_owned(), repository_record(repository));
     magnitude_service_utils::blocking::run(move || {
         let store = model_store(&root)?;
-        Ok(hold_repository(&store, &record, true)?.expect("a waiting hold is taken"))
+        hold_repository(&store, &record, false)
     })
     .await
 }

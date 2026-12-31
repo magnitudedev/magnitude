@@ -164,7 +164,7 @@ def test_q8_0_iq4_nl_and_elastic_perturbations_stay_valid_and_move_expected_rate
     iq4_m = p.stored("per_layer_token_embd.weight", Q.IQ4_NL, 128, iq4, rows)
     assert iq4_m.shape == iq4.shape and not np.array_equal(iq4_m, iq4)
 
-    # ELASTIC_1..4 & ELASTIC_6/8: scales stay valid UE4M3 (<= 0x7E) and trellis bitstream bytes stay untouched
+    # ELASTIC_1..8 & legacy compat: scales stay valid UE4M3 (<= 0x7E) and trellis bitstream bytes stay untouched
     for etype, (planes, res_bits, _, bbytes) in ELASTIC_SPECS.items():
         raw = rng.integers(0, 256, (64, 2, bbytes), dtype=np.uint8)
         raw[..., 0] = rng.integers(0, 0x7F, (64, 2), dtype=np.uint8)
@@ -178,3 +178,6 @@ def test_q8_0_iq4_nl_and_elastic_perturbations_stay_valid_and_move_expected_rate
         assert not np.array_equal(moved, raw)
         if res_bits > 0:
             assert (moved[..., chunk0] <= 0x7E).all()
+            if res_bits > 4:
+                # Dual-Bank EQ5..EQ8: Bank-1 trellis bitstream stays untouched.
+                assert np.array_equal(moved[..., chunk0 + 1 :], raw[..., chunk0 + 1 :])

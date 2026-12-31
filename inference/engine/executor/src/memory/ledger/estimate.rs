@@ -661,6 +661,156 @@ mod m5_estimate_derivation_tests {
             "--ram-reserve 24GB must leave exact 24 GiB + band + block untouched with zero double-count"
         );
     }
+
+    /// Regression for issue #961 (`@declan2010`, Linux 7.0 AMD RADV Renoir APU):
+    /// On an `UnwiredUnified` store (`HostBudget`), lazy/unfaulted RADV TTM GTT
+    /// allocations charged during load raise `in_use` before OS `used = total -
+    /// supply` reflects them, temporarily depressing `others`. When Request 1
+    /// faults those pages into `GPUActive` (even across a `settled` startup
+    /// boundary), `State::read` must absorb our own unfaulted pages via
+    /// `deferred_fault` instead of fabricating `observed_rise` / `RiseShort`,
+    /// while still detecting subsequent genuine competing-process growth 1:1.
+    #[test]
+    fn unwired_uma_lazy_gtt_faulting_on_first_request_never_fabricates_rise_short() {
+        use crate::memory::ledger::{
+            CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Reclaim,
+            Sample,
+        };
+        use crate::memory::shortage;
+        use std::sync::Arc;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // Exact @declan2010 geometry: 62.22 GiB OS RAM + 512 MiB UMA carve-out = 67.35 GB.
+        let os_ram: u64 = 66_810_445_824;
+        let dedicated: u64 = 512 * MIB;
+        let gtt_cap: u64 = 48 * GIB + dedicated;
+        let t0 = Instant::now();
+
+        let mk_sample = |at: Instant, supply_bytes: u64| seismic::HostSample {
+            at,
+            page_bytes: 4096,
+            total: os_ram,
+            supply: seismic::Supply {
+                free_beyond_target: supply_bytes as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 128 * MIB,
+            counted: seismic::Counted { at, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 2 * GIB,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        };
+        let grant_at = |left: u64| DeviceGrant::HostBudget {
+            capacity: gtt_cap,
+            left,
+            dedicated,
+            dedicated_left: 0,
+            max_block_left: Some(left),
+        };
+
+        let scope = Ledgers::new();
+        // 1. Pre-load baseline: 35.78 GB supply -> 31.57 GB other processes.
+        let s0 = Sample::scripted(scope.changes(), mk_sample(t0, 35_782_119_424));
+        let (ledgers, _) = DeviceLedgers::unified_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(&s0, grant_at(45 * GIB));
+        let dev = ledgers.device();
+        let baseline_others = dev.estimate().others();
+        assert!(baseline_others > 31 * GIB / 2);
+
+        // 2. Load allocates 5.72 GB committed + 7.72 GB expert bank = 13.44 GB.
+        //    RADV creates lazy GTT BOs (only 1.44 GB faulted during load, 12.0 GB
+        //    still unfaulted in OS MemFree/GPUReclaim).
+        let committed_bytes: u64 = 5_723_374_167;
+        let bank_bytes: u64 = 7_720_000_000;
+        let pool = dev.pool_block(
+            crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
+            std::num::NonZeroU64::new(64 * MIB).unwrap(),
+        );
+        let weights = dev
+            .change(|keeping| dev.claim_at(&keeping.claims(), None, CommittedKind::Upload, committed_bytes))
+            .expect("committed weights fit");
+        let _bank = dev
+            .cache(CacheKind::Bank, bank_bytes, Reclaim::Unbacked)
+            .expect("expert bank fits");
+        let total_alloc = committed_bytes + bank_bytes;
+        let faulted_at_load: u64 = 1_443_374_167;
+        let unfaulted_at_load = total_alloc - faulted_at_load; // 12.0 GB
+        let entry_w = weights.entry();
+        let entry_b = pool.blocks.clone();
+        let chg = entry_w.change();
+        let _w_charge = seismic::memory::Charge::take(
+            &chg,
+            &entry_w,
+            committed_bytes,
+            seismic::memory::Wiring::Pageable,
+        )
+        .expect("take weights");
+        let _b_charge = seismic::memory::Charge::take(
+            &chg,
+            &entry_b,
+            bank_bytes,
+            seismic::memory::Wiring::Pageable,
+        )
+        .expect("take bank");
+        drop(chg);
+
+        // Post-load reading + settled startup boundary (`after_idle = true`).
+        let loaded_supply = 35_782_119_424 - faulted_at_load;
+        let s1 = Sample::scripted(scope.changes(), mk_sample(t0 + Duration::from_secs(1), loaded_supply));
+        ledgers.read_granted(&s1, grant_at(32 * GIB));
+        let s_settled = Sample::scripted(scope.changes(), mk_sample(t0 + Duration::from_secs(2), loaded_supply));
+        ledgers.read_granted_after(&s_settled, grant_at(32 * GIB), true);
+        assert_eq!(dev.estimate().guarantee(), 0);
+
+        // 3. Request 1 faults all 12.0 GB of lazy RADV GTT pages into `GPUActive`:
+        //    supply drops by 12.0 GB while `in_use` is unchanged. Must NOT
+        //    fabricate `guarantee` or trigger `Cause::RiseShort`.
+        let post_req1_supply = loaded_supply - unfaulted_at_load;
+        let s2 = Sample::scripted(scope.changes(), mk_sample(t0 + Duration::from_secs(3), post_req1_supply));
+        ledgers.read_granted(&s2, grant_at(32 * GIB));
+        let est_req1 = dev.estimate();
+        assert_eq!(
+            est_req1.guarantee(),
+            0,
+            "faulting own lazy RADV GTT pages on Request 1 must produce 0 guarantee, got {}",
+            est_req1.guarantee()
+        );
+        assert_eq!(est_req1.others(), baseline_others);
+        assert!(
+            dev.shortage(&std::collections::BTreeSet::new()).is_none(),
+            "faulting own lazy GTT pages must never trigger RiseShort"
+        );
+
+        // 4. Subsequent genuine competing-process allocation (+6 GiB) IS detected 1:1.
+        let s3 = Sample::scripted(
+            scope.changes(),
+            mk_sample(t0 + Duration::from_secs(4), post_req1_supply - 6 * GIB),
+        );
+        ledgers.read_granted(&s3, grant_at(32 * GIB));
+        let est_compete = dev.estimate();
+        assert_eq!(
+            est_compete.guarantee(),
+            6 * GIB,
+            "genuine competing-process rise after lazy fault must be detected 1:1"
+        );
+        assert_eq!(est_compete.others(), baseline_others + 6 * GIB);
+        assert!(!matches!(
+            dev.shortage(&std::collections::BTreeSet::new()).map(|s| s.cause),
+            Some(shortage::Cause::FloorShort { .. })
+        ));
+    }
 }
 
 /// Update a time-decayed high-water pulse envelope (`peak_rise` or
@@ -845,6 +995,14 @@ pub(super) struct Read {
     cap: Option<u64>,
     /// User-configured hard ceiling (`MemoryLimits::max_bytes`), if any.
     user_cap: Option<u64>,
+    /// Live untracked bytes held by THIS process on a discrete device store
+    /// beside ledger-tracked `in_use` (e.g. CUDA primary context, cuBLAS/NCCL
+    /// pools, or unledgered device allocations), queried via `Footprints`
+    /// (NVML on non-Windows, DXGI `CurrentUsage` on Windows WDDM) when
+    /// `user_cap` is set. Subtracted from `user_cap` via
+    /// [`Self::effective_user_cap`] so total process VRAM
+    /// (`in_use + own_untracked`) never overshoots `--vram-max`.
+    own_untracked: u64,
     /// Growth is admissible at the reading: the store reads no paging
     /// signals, or a baseline judges harm and no growth step's window λ_h
     /// is open.
@@ -857,6 +1015,12 @@ impl Read {
     /// what its grants' processes hold of their grants.
     fn in_use(&self) -> u64 {
         self.visible - self.nonresident - self.unobserved + self.credited
+    }
+
+    /// Effective user cap available to ledger-tracked holdings after
+    /// subtracting [`Self::own_untracked`].
+    fn effective_user_cap(&self) -> Option<u64> {
+        self.user_cap.map(|cap| cap.saturating_sub(self.own_untracked))
     }
 }
 
@@ -1038,6 +1202,13 @@ impl Estimate {
         self.read.others
     }
 
+    /// Live untracked bytes held by THIS process on a discrete device store
+    /// when a `user_cap` (`--vram-max`) is active, deducted from `user_cap` so
+    /// total process VRAM never overshoots the configured cap.
+    pub fn own_untracked(&self) -> u64 {
+        self.read.own_untracked
+    }
+
     /// The process's pageable bytes the OS reported holding outside RAM
     /// at the reading, compressed or swapped
     /// (`seismic::HostSample::own_reclaimed`): the process's still, held by
@@ -1147,25 +1318,25 @@ impl Estimate {
     }
 
     /// Room in the store's own supply without the wired GPU grant ceiling:
-    /// `min(user_cap, (in_use + supply).max(0)) - committed - guarantee`.
+    /// `min(effective_user_cap, (in_use + supply).max(0)) - committed - guarantee`.
     pub fn host_room(&self) -> u64 {
         let room = u64::try_from(
             (i128::from(self.read.in_use()) + i128::from(self.read.supply)).max(0),
         )
         .expect("a store's bytes fit u64");
-        let room = self.read.user_cap.map_or(room, |cap| room.min(cap));
+        let room = self.read.effective_user_cap().map_or(room, |cap| room.min(cap));
         room.saturating_sub(self.committed.saturating_add(self.guarantee()))
     }
 
-    /// What the process may hold in the store: `min(user_cap, grant, in_use +
-    /// supply)`, `in_use` what the store's use holds of the process's
+    /// What the process may hold in the store: `min(effective_user_cap, grant,
+    /// in_use + supply)`, `in_use` what the store's use holds of the process's
     /// allocated bytes as the sample shows them (those out of RAM come
     /// back only into the supply), the grant the wired ceiling's where one
     /// bounds the store (§4.3).
     pub fn budget(&self) -> u64 {
         let room = u64::try_from((i128::from(self.read.in_use()) + i128::from(self.read.supply)).max(0)).expect("a store's bytes fit u64");
         let base = self.read.grant.map_or(room, |grant| grant.min(room));
-        self.read.user_cap.map_or(base, |cap| base.min(cap))
+        self.read.effective_user_cap().map_or(base, |cap| base.min(cap))
     }
 
     /// Room a new holding may take: the budget less everything held and
@@ -1210,7 +1381,7 @@ impl Estimate {
         )
         .expect("a store's bytes fit u64");
         let base = self.read.grant.map_or(room, |grant| grant.min(room));
-        self.read.user_cap.map_or(base, |cap| base.min(cap))
+        self.read.effective_user_cap().map_or(base, |cap| base.min(cap))
     }
 
     /// Room a new optional elastic cache holding (`CacheKind::Prefix`,
@@ -1326,6 +1497,16 @@ impl Estimate {
         self.budget().saturating_sub(self.committed.saturating_add(self.guarantee()))
     }
 
+    /// Room available for resident admission on a live Windows WDDM discrete
+    /// store (`headroom(false).resident_budget - committed - guarantee`),
+    /// preserving `wddm_local_cache_reserve` below live `DXGI.Budget` while
+    /// bounding directly by `effective_user_cap` without double-taxing it.
+    pub fn wddm_resident_room(&self) -> u64 {
+        self.headroom(false)
+            .resident_budget
+            .saturating_sub(self.committed.saturating_add(self.guarantee()))
+    }
+
     /// The boundary B: the most the process may hold, where it stands. Never
     /// falls below `self.committed` (matching `Boundary::cap`), so mandatory
     /// committed admissions between readings stay above floor while optional
@@ -1359,7 +1540,7 @@ impl Estimate {
     fn pinned_supply_budget(&self) -> u64 {
         let supply = i128::from(self.read.immediate_supply) - i128::from(self.read.pinned_reserve);
         let raw = u64::try_from((i128::from(self.read.in_use()) + supply).max(0)).expect("a store's bytes fit u64");
-        self.read.user_cap.map_or(raw, |cap| raw.min(cap))
+        self.read.effective_user_cap().map_or(raw, |cap| raw.min(cap))
     }
 
     /// Host-RAM supply ceiling for elastic wired-Metal (`HostGrant::Wired`)
@@ -1370,7 +1551,7 @@ impl Estimate {
     fn elastic_supply_budget(&self) -> u64 {
         let supply = i128::from(self.read.supply) - i128::from(self.read.pinned_reserve);
         let raw = u64::try_from((i128::from(self.read.in_use()) + supply).max(0)).expect("a store's bytes fit u64");
-        self.read.user_cap.map_or(raw, |cap| raw.min(cap))
+        self.read.effective_user_cap().map_or(raw, |cap| raw.min(cap))
     }
 
     /// Single-owner headroom snapshot from [`StoreReservePolicy::compute`].
@@ -1388,6 +1569,7 @@ impl Estimate {
         )
         .expect("a store's bytes fit u64");
         self.read.policy.compute(StoreHeadroomInput {
+            mode: crate::platform::FitMode::Live,
             total: self.read.total,
             capacity: self.read.capacity,
             budget,
@@ -1398,7 +1580,7 @@ impl Estimate {
             unit: self.read.unit,
             guarantee: self.guarantee(),
             cap: self.cap(),
-            user_cap: self.read.user_cap,
+            user_cap: self.read.effective_user_cap(),
             pressure: self.read.pressure,
             allow_critical_veto,
         })
@@ -1428,8 +1610,8 @@ impl Estimate {
     ///   `cache_reserve` and one `unit` cushion (and `grant - cache_reserve - unit`);
     /// - on discrete stores, delegates to
     ///   [`DiscreteCacheReservePolicy::safe_occupancy`] (`WddmLocal` reserves
-    ///   `wddm_local_cache_reserve` below `budget()`, `TtmSpill` enforces
-    ///   `discrete_device_safe_occupancy`, and `Fixed` subtracts `cache_reserve`).
+    ///   `wddm_local_cache_reserve` below `budget()`, and `Fixed` subtracts
+    ///   `cache_reserve`).
     pub fn bank_budget(&self) -> u64 {
         self.headroom(false).elastic_bank_budget
     }
@@ -1445,9 +1627,9 @@ impl Estimate {
 
     /// Bytes by which live physical residency exceeds `min(bank_hold_ceiling(), cap())`:
     /// on Windows WDDM discrete devices (`WddmLocal`), equals `wddm_reserve - live_left`
-    /// at the reading instant; on Linux Vulkan (`TtmSpill`), equals TTM spill excess;
-    /// on Linux CUDA (`Fixed`), equals external-context headroom deficit; on UMA/Metal,
-    /// equals compaction / wired / reclaim-band excess.
+    /// at the reading instant; on non-WDDM discrete CUDA/Vulkan (`Fixed`), equals
+    /// fixed elastic-headroom deficit; on UMA/Metal, equals compaction / wired /
+    /// reclaim-band excess.
     pub fn bank_reserve_excess(&self) -> u64 {
         let ceiling = self.bank_hold_ceiling();
         let limit = self.cap().map_or(ceiling, |cap| ceiling.min(cap));
@@ -1458,7 +1640,7 @@ impl Estimate {
     /// proactively preserve by reclaiming backed elastic cache before eating
     /// into the store's reserve band:
     /// - On discrete device stores (`StoreReserveKind::Discrete`: Windows WDDM
-    ///   `WddmLocal`, Linux Vulkan `TtmSpill`, Linux CUDA `Fixed`), which have
+    ///   `WddmLocal`, Linux CUDA/Vulkan `Fixed`), which have
     ///   no OS paging/pressure `Boundary`, returns [`Self::bank_hold_ceiling`]
     ///   so committed KV/scratch/component allocations never silently push VRAM
     ///   into WDDM VidMm or AMDGPU TTM paging while backed elastic cache sits
@@ -1725,10 +1907,8 @@ impl Estimate {
                 wired_room: None,
                 grant: None,
                 cap: self.cap(),
-                user_cap: self.read.user_cap.or(sample.user_cap),
+                user_cap: self.read.effective_user_cap().or(sample.user_cap),
                 discrete_live: None,
-                total: sample.total,
-                others: self.read.others,
             },
         )
     }
@@ -1786,10 +1966,8 @@ impl Estimate {
             wired_room: None,
             grant: None,
             cap: self.cap(),
-            user_cap: self.read.user_cap,
+            user_cap: self.read.effective_user_cap(),
             discrete_live: Some((live_budget, live_left)),
-            total: self.read.total,
-            others: self.read.others,
         })
     }
 
@@ -1887,10 +2065,8 @@ impl Estimate {
             wired_room: None,
             grant,
             cap: self.cap(),
-            user_cap: self.read.user_cap,
+            user_cap: self.read.effective_user_cap(),
             discrete_live: None,
-            total: self.read.total,
-            others: self.read.others,
         })
     }
 
@@ -2130,10 +2306,8 @@ impl Estimate {
             wired_room,
             grant: self.read.grant,
             cap: self.cap(),
-            user_cap: self.read.user_cap.or(sample.user_cap),
+            user_cap: self.read.effective_user_cap().or(sample.user_cap),
             discrete_live: None,
-            total: sample.total,
-            others: self.read.others,
         })
     }
 
@@ -2517,10 +2691,22 @@ impl State {
     }
 
     /// Fold in `reading`, sampled at `at` (§4.1-4.3), `events`, the OS's
-    /// pressure events in the store no reading took yet, and `after_idle`,
-    /// whether the store had no readings across an unmonitored idle sleep;
-    /// each grant's process's footprint read from `footprints`.
-    pub(super) fn read(&mut self, store: &seismic::StoreIdentity, at: Sampled, reading: Reading, events: u64, after_idle: bool, footprints: &super::grant::Footprinted) {
+    /// pressure events in the store no reading took yet, `after_idle`,
+    /// whether the store had no readings across an unmonitored idle sleep,
+    /// `footprints`, each grant's process's footprint, and `own_footprint`,
+    /// this process's live device footprint when `user_cap` is set on a
+    /// discrete device store.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn read(
+        &mut self,
+        store: &seismic::StoreIdentity,
+        at: Sampled,
+        reading: Reading,
+        events: u64,
+        after_idle: bool,
+        footprints: &super::grant::Footprinted,
+        own_footprint: seismic::ProcessFootprint,
+    ) {
         self.readings += 1;
         self.waiting = false;
         let settled = after_idle && events == 0;
@@ -2667,15 +2853,48 @@ impl State {
         // second stale, left 285 of 1,184 readings unshown on an M4 Pro,
         // and each one regrew a slot just shed into that rise). A reading
         // after an idle sleep judges none: the rise is none.
+        // On unwired unified GPU stores (`HostLimit` / `HostBudget`, e.g. Linux
+        // AMD RADV / `amdgpu` TTM GTT), lazy/unfaulted GPU allocations charged
+        // during load raise `in_use` before OS `used = total - supply` reflects
+        // them, temporarily depressing `others` by up to `Δin_use`. Track that
+        // unfaulted own credit across readings (including across `settled`
+        // startup boundaries) so faulting or freeing those own pages on Request
+        // 1 never fabricates a competing-process `observed_rise` (`RiseShort`,
+        // #961).
+        let tracks_deferred_fault = reading.reserve_policy_spec(u64::MAX).is_unwired_unified();
+        let mut faulted_own = 0u64;
         let observed_rise = match prev_read.filter(|_| !settled) {
-            None => 0,
+            None => {
+                if tracks_deferred_fault {
+                    if let Some(before) = prev_read {
+                        let risen = others.saturating_sub(before.others);
+                        self.deferred_fault = self.deferred_fault.saturating_sub(risen);
+                    }
+                }
+                0
+            }
             Some(before) if !(before.shown && shown) => before.rise,
             Some(before) => {
                 let risen = others.saturating_sub(before.others);
                 let fall = i128::from(before.supply) - i128::from(supply) - (i128::from(in_use) - i128::from(before.in_use()));
-                risen.min(u64::try_from(fall.max(0)).expect("a supply's fall fits u64"))
+                let raw_rise = risen.min(u64::try_from(fall.max(0)).expect("a supply's fall fits u64"));
+                if tracks_deferred_fault {
+                    faulted_own = raw_rise.min(self.deferred_fault);
+                    self.deferred_fault -= faulted_own;
+                }
+                raw_rise - faulted_own
             }
         };
+        if tracks_deferred_fault {
+            if let Some(before) = prev_read {
+                let own_growth = in_use.saturating_sub(before.in_use());
+                let others_drop = before.others.saturating_sub(others);
+                self.deferred_fault = self
+                    .deferred_fault
+                    .saturating_add(own_growth.min(others_drop));
+            }
+            self.deferred_fault = self.deferred_fault.min(in_use);
+        }
         if let Some(paging) = reading.paging() {
             let reconciled_supply_total = u64::try_from(figures.free_beyond_target.max(0))
                 .unwrap_or(0)
@@ -2700,7 +2919,9 @@ impl State {
             });
         }
         let rise = match (prev_read.filter(|_| !settled), self.boundary.harmed()) {
-            (Some(before), Some(_)) if before.shown && shown => others.saturating_sub(before.others),
+            (Some(before), Some(_)) if before.shown && shown => {
+                others.saturating_sub(before.others).saturating_sub(faulted_own)
+            }
             _ => observed_rise,
         };
         let mut wired_others = prev.and_then(|before| before.wired_others);
@@ -2822,6 +3043,26 @@ impl State {
         let pinned_reserve = reading.pinned_reserve(unit);
         let cache_reserve = reading.cache_reserve();
         let policy = reading.reserve_policy_spec(u64::MAX);
+        // On a discrete device with an explicit `--vram-max` (`user_cap`),
+        // deduct this process's own untracked VRAM (CUDA primary context,
+        // cuBLAS/NCCL pools, unledgered buffers) from `user_cap` so total
+        // process VRAM (`in_use + own_untracked`) never overshoots the cap.
+        // `ProcessFootprint::Observed` (NVML on Linux, DXGI `CurrentUsage` on
+        // Windows WDDM) isolates our own PID from external processes; when
+        // truly unobserved, fall back to `0` so external desktop/browser VRAM
+        // (`others`) is never double-subtracted from `user_cap`.
+        let own_untracked = if reading.user_cap().is_some()
+            && matches!(store, seismic::StoreIdentity::DeviceMemory(_))
+        {
+            match own_footprint {
+                seismic::ProcessFootprint::Observed(own_fp) => {
+                    own_fp.saturating_sub(in_use).min(others)
+                }
+                seismic::ProcessFootprint::Unobserved => 0,
+            }
+        } else {
+            0
+        };
         let (cap, grows) = (self.boundary.cap(), !paged || self.boundary.admits_growth());
         let active_shrink = self.releasing > 0;
         let now = at.at();
@@ -2886,6 +3127,7 @@ impl State {
             swap_used: reading.paging().map_or(0, |p| p.swap_used),
             cap,
             user_cap: reading.user_cap(),
+            own_untracked,
             grows,
         };
         self.folded = Some(FoldedReading { read, wired_others, answered: prev.and_then(|before| before.answered) });

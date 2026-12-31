@@ -153,6 +153,12 @@ struct Sharing {
     /// Interactive kernel-tuning holds ([`DeviceLock::quiet_for_tuning`]): while non-zero,
     /// `share_after_measurement` waits rather than starting new host-CPU work.
     tuning: usize,
+    /// Active foreground waiters blocked on pending measurements
+    /// ([`DeviceLock::demand_measurement`]): while non-zero, background host-CPU work yields the
+    /// device and `measurement::run` does not wait for the background assessment pool to settle
+    /// (preventing a deadlock when a foreground load pauses background assessments while waiting
+    /// for standing figures).
+    price_waiters: usize,
     /// Shares currently waiting to preempt a job ([`DeviceLock::share`]): while non-zero, no job
     /// starts and any running job's [`Preemption::preempted`] resolves.
     wanted_shares: usize,
@@ -244,6 +250,22 @@ impl Drop for TuningQuiet {
     fn drop(&mut self) {
         self.sharing.send_modify(|sharing| {
             sharing.tuning -= 1;
+        });
+    }
+}
+
+/// RAII hold registering an active foreground waiter blocked on pending measurements
+/// ([`DeviceLock::demand_measurement`]). While held, background host-CPU assessments yield the
+/// device and `measurement::run` proceeds without waiting for the background assessment pool to
+/// settle.
+pub struct MeasurementDemand {
+    sharing: Arc<watch::Sender<Sharing>>,
+}
+
+impl Drop for MeasurementDemand {
+    fn drop(&mut self) {
+        self.sharing.send_modify(|sharing| {
+            sharing.price_waiters -= 1;
         });
     }
 }
@@ -481,6 +503,25 @@ impl Requested {
     }
 }
 
+/// Level-triggered observer for active foreground measurement demand
+/// ([`DeviceLock::demand_measurement`]).
+pub struct MeasurementDemands(watch::Receiver<Sharing>);
+
+impl MeasurementDemands {
+    /// Return immediately if a foreground waiter is currently blocked on pending measurements, or
+    /// once one arrives; never returns once the lock is gone.
+    pub async fn wait_active(&mut self) {
+        if self
+            .0
+            .wait_for(|sharing| sharing.price_waiters > 0)
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// The job holds' ends that a waiter holding nothing of the device waits for:
 /// a measurement job ending has stored what it measured and reports whether it
 /// recorded progress. Unrelated [`DeviceShare`] releases do not wake this
@@ -537,7 +578,7 @@ impl DeviceLock {
             let wait_until = {
                 let state = sharing.borrow_and_update();
                 let residency_shares = state.shares.saturating_sub(state.host_shares);
-                if !state.job && state.tuning == 0 {
+                if !state.job && state.tuning == 0 && state.price_waiters == 0 {
                     if residency_shares == 0 {
                         Ok(())
                     } else if let (Some(_), Some(since)) = (&state.idle, state.idle_since) {
@@ -566,7 +607,8 @@ impl DeviceLock {
                             .as_ref()
                             .zip(state.idle_since)
                             .is_some_and(|(_, since)| since + QUIET_FLOOR <= now);
-                    shared = !state.job && state.tuning == 0 && quiet;
+                    shared =
+                        !state.job && state.tuning == 0 && state.price_waiters == 0 && quiet;
                     if shared {
                         state.shares += 1;
                         state.host_shares += 1;
@@ -718,9 +760,27 @@ impl DeviceLock {
         self.requested.send_modify(|requested| *requested = requested.wrapping_add(1));
     }
 
+    /// Register an active foreground waiter blocked on pending measurements until the returned
+    /// [`MeasurementDemand`] drops, and signal [`Self::requested`] so idle or backed-off
+    /// measurement loops wake immediately.
+    pub fn demand_measurement(&self) -> MeasurementDemand {
+        self.sharing.send_modify(|sharing| {
+            sharing.price_waiters += 1;
+        });
+        self.requested();
+        MeasurementDemand {
+            sharing: Arc::clone(&self.sharing),
+        }
+    }
+
     /// Explicit measurement requests from now on ([`Requested`]).
     pub fn requests(&self) -> Requested {
         Requested(self.requested.subscribe())
+    }
+
+    /// Level-triggered observer for foreground measurement demand ([`MeasurementDemands`]).
+    pub fn measurement_demands(&self) -> MeasurementDemands {
+        MeasurementDemands(self.sharing.subscribe())
     }
 
     /// The job holds' ends from now on ([`Releases`]).
@@ -1307,5 +1367,48 @@ mod tests {
         assert!(!waiting_vacant.is_finished());
         drop(resident);
         let _bg2 = waiting_vacant.await.unwrap();
+    }
+
+    /// While a foreground load holds `demand_measurement()`, background host-CPU shares yield the
+    /// device (preventing starvation of `device.measurement()`), `measurement_demands()` resolves
+    /// immediately, and background host shares resume as soon as the demand drops.
+    #[tokio::test]
+    async fn measurement_demand_blocks_background_host_shares_and_resumes_on_drop() {
+        let lock = DeviceLock::default();
+        let mut demands = lock.measurement_demands();
+
+        let waiting_demand = tokio::spawn(async move {
+            demands.wait_active().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting_demand.is_finished());
+
+        let demand = lock.demand_measurement();
+        waiting_demand.await.unwrap();
+
+        // A freshly subscribed observer also sees the level-triggered active demand immediately.
+        let mut fresh_demands = lock.measurement_demands();
+        tokio::time::timeout(Duration::from_millis(50), fresh_demands.wait_active())
+            .await
+            .expect("level-triggered demand must resolve immediately");
+
+        let waiting_bg = tokio::spawn({
+            let lock = lock.clone();
+            async move { lock.share_for_background_host().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !waiting_bg.is_finished(),
+            "background host share must yield while foreground measurement demand is active"
+        );
+
+        // Interactive host shares remain unblocked until a measurement job actually holds the device.
+        drop(lock.share_after_measurement().await);
+
+        drop(demand);
+        let _bg = tokio::time::timeout(Duration::from_millis(50), waiting_bg)
+            .await
+            .expect("background host share must resume after measurement demand drops")
+            .unwrap();
     }
 }

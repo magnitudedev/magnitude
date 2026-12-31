@@ -1,0 +1,30 @@
+Stop synthesizing a closed `[THINK][/THINK]` reasoning prefix on Mistral v15 (NemoChonk).
+
+Patch 0047 unconditionally appended `[THINK][/THINK]` to `prompt` and `generation_prompt`
+and disabled reasoning extraction in `common/parsers/ministral3.cpp` whenever
+`enable_thinking` was `false`. Unlike older Ministral 3 templates (`!is_v15`), Mistral v15
+templates (`is_v15`, carrying `[MODEL_SETTINGS]`) declare an explicit closed
+`reasoning_effort` domain (`low`, `high`, `max`) without a disabled mode; synthesizing
+`[THINK][/THINK]` caused reasoning inspection to fabricate a `none` effort instead of
+honestly reporting `["low", "high", "max"]` and returning `CannotDisable` when reasoning
+is disabled.
+
+Gate `reasoning_closed_in_prefix` on `!is_v15` so Mistral v15 leaves `prompt`,
+`generation_prompt`, and the compiled parser unchanged on `enable_thinking: false`, while
+older Ministral 3 (`!is_v15`) keeps its existing closed-prefix behavior.
+diff --git a/common/parsers/ministral3.cpp b/common/parsers/ministral3.cpp
+index d159a60da..879da323e 100644
+--- a/common/parsers/ministral3.cpp
++++ b/common/parsers/ministral3.cpp
+@@ -93,7 +93,10 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
+     }
+ 
+     const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
+-    const bool reasoning_closed_in_prefix = reasoning_disabled && !inputs.has_continuation();
++    // Mistral v15 (Tekken v15 / NemoChonk) declares explicit `reasoning_effort` levels in
++    // `[MODEL_SETTINGS]` (`low`, `high`, `max`) and does not support disabling reasoning;
++    // only older Ministral 3 templates (`!is_v15`) synthesize a closed `[THINK][/THINK]` prefix.
++    const bool reasoning_closed_in_prefix = !is_v15 && reasoning_disabled && !inputs.has_continuation();
+     if (reasoning_closed_in_prefix) {
+         data.generation_prompt += "[THINK][/THINK]";
+         data.prompt            += "[THINK][/THINK]";

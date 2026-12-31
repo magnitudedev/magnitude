@@ -31,7 +31,7 @@ export const fits: Extract<LocalModelAssessment, { readonly _tag: "Fits" }> = {
   },
 }
 export const doesNotFit: Extract<LocalModelAssessment, { readonly _tag: "DoesNotFit" }> = {
-  _tag: "DoesNotFit", assessmentId, environmentId, profile: { contextLength: 32_768 }, shortfall: { contextLength: 32_768 }, memoryDomains: [], totalRequiredBytes: 0, deficitBytes: 4 * GB, limitingResource: "system", tightFitContext: Option.none(),
+  _tag: "DoesNotFit", assessmentId, environmentId, profile: { contextLength: 32_768 }, shortfall: { contextLength: 32_768 }, memoryDomains: [], totalRequiredBytes: 0, deficitBytes: 4 * GB, limitingResource: "system", tightFitContext: Option.none(), fitsWithoutVision: false,
 }
 export const unsupported = (...reasons: [UnsupportedReason, ...UnsupportedReason[]]): LocalModelAssessment => ({
   _tag: "Unsupported", environmentId, profile: Option.some({ contextLength: 32_768 }), reasons, detail: "engine detail",
@@ -70,7 +70,10 @@ export const catalogModel = (): LocalModel => ({
   drafterWithheld: false,
   drafterChoice: { _tag: "Auto" },
   contextChoice: { _tag: "Auto" },
+  visionChoice: { _tag: "Auto" },
   recommendedDrafter: Option.none(),
+  projectorBytes: Option.none(),
+  projectorRejected: false,
   missingProjectorBytes: Option.none(),
   acquisitionState: { _tag: "Installed", installation: { _tag: "Resolved", installedBytes: 24 * GB, primaryPath: "/models/qwen.gguf", ownership: "Magnitude" }, residencyState: { _tag: "Unloaded" } },
   servingState: { _tag: "Assessed", capabilities, speculativeMethod: Option.none(), metadata, assessment: fits },
@@ -116,7 +119,10 @@ export const customModel = (origin: LocalModelOrigin, overrides: Partial<LocalMo
   drafterWithheld: false,
   drafterChoice: { _tag: "Auto" },
   contextChoice: { _tag: "Auto" },
+  visionChoice: { _tag: "Auto" },
   recommendedDrafter: Option.none(),
+  projectorBytes: Option.none(),
+  projectorRejected: false,
   missingProjectorBytes: Option.none(),
   acquisitionState: origin._tag === "Added"
     ? { _tag: "Installed", installation: { _tag: "Resolved", installedBytes: 23 * GB, primaryPath: "/models/qwen.gguf", ownership: "Magnitude" }, residencyState: { _tag: "Unloaded" } }

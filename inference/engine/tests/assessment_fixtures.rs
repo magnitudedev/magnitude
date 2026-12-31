@@ -367,7 +367,7 @@ fn gguf_header(directory: &Directory) -> Vec<u8> {
         for dimension in tensor.shape.iter().rev() {
             out.extend(dimension.to_le_bytes());
         }
-        out.extend((tensor.encoding as u32).to_le_bytes());
+        out.extend(tensor.encoding.ggml_id().to_le_bytes());
         out.extend(offset.to_le_bytes());
         offset += tensor.nbytes.div_ceil(alignment) * alignment;
     }

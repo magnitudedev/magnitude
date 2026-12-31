@@ -87,10 +87,6 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
         supports_reasoning && reasoning_disabled && !inputs.has_continuation() &&
         think_pos != std::string::npos &&
         data.generation_prompt.find(THINK_END, think_pos + THINK_START.size()) != std::string::npos;
-    const bool thinking_opened =
-        supports_reasoning && !reasoning_closed_in_prefix &&
-        think_pos != std::string::npos &&
-        data.generation_prompt.find(THINK_END, think_pos + THINK_START.size()) == std::string::npos;
     const bool parse_reasoning = extract_reasoning && !reasoning_closed_in_prefix;
     const std::string parser_prefix = reasoning_closed_in_prefix ? data.generation_prompt : GEN_PROMPT;
     const std::string parser_key    = reasoning_closed_in_prefix ? data.generation_prompt : "";
@@ -98,8 +94,7 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
     common_chat_apply_cached_parser(tmpl, inputs, parser_key, data, [&](common_chat_params & data) {
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(parser_prefix);
-        if (supports_reasoning && reasoning_disabled && !inputs.has_continuation() &&
-            extract_reasoning && !thinking_opened) {
+        if (reasoning_closed_in_prefix && extract_reasoning) {
             generation_prompt = generation_prompt + p.stray_reasoning_close(THINK_END);
         }
         auto end = p.end();

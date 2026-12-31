@@ -1745,3 +1745,476 @@ fn open_group_whole_bank_on_live_budget_unwired_unified_respects_reserve_ceiling
         domain.close_group().unwrap();
     }
 }
+
+/// Helper: build a discrete split-store `DeviceLedgers` (`has_separate_host() == true`)
+/// with `host_total` OS RAM (`host_free` available) and `dev_total` VRAM.
+fn split_host_ledgers(
+    host_total: u64,
+    host_free: u64,
+    dev_total: u64,
+) -> (crate::memory::ledger::Ledgers, crate::memory::ledger::DeviceLedgers) {
+    use crate::memory::ledger::{DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+    use crate::memory::supply::DiscreteCacheReservePolicy;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let scope = Ledgers::new();
+    let shape = Arc::new(LoadShape { stores: Vec::new() });
+    let now = Instant::now();
+    let host = seismic::HostSample {
+        at: now,
+        page_bytes: 4096,
+        total: host_total,
+        supply: seismic::Supply {
+            free_beyond_target: host_free as i64,
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: 0,
+        counted: seismic::Counted { at: now, lag: Duration::ZERO },
+        cold: seismic::ColdPages::default(),
+        evicted_anon: 0,
+        swap_used: 0,
+        own_reclaimed: None,
+        wired: None,
+        harm: None,
+        pressure: None,
+        psi_stall_us: None,
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: 0,
+        user_reserve: 0,
+        user_cap: None,
+        commit_headroom: None,
+    };
+    let sample = Sample::scripted(scope.changes(), host);
+    let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape).read_granted(
+        &sample,
+        DeviceGrant::Own {
+            capacity: dev_total,
+            free: dev_total,
+            cache_reserve: 512 << 20,
+            reserve_policy: DiscreteCacheReservePolicy::Fixed,
+        },
+    );
+    assert!(ledgers.has_separate_host(), "discrete_in must produce split host/device ledgers");
+    (scope, ledgers)
+}
+
+/// Discriminator #1 (Bug #12): when GPU host aperture (e.g. Vulkan `heap[1]`)
+/// is short while OS `HostRam` has ample free RAM, `reclaim_host_for_aperture`
+/// MUST skip pageable non-GPU-mapped `CacheKind::Table` (`HostOverflow`, even
+/// when valued lower than `Bank`) and reclaim aperture-backed `CacheKind::Bank`
+/// (`HostTier`) directly. Falls back to `CacheKind::Table` ONLY when aperture
+/// reclaim returns `0` AND OS `HostRam` `free() < reclaim_need`.
+#[test]
+fn host_aperture_reclaim_skips_pageable_host_overflow_and_reclaims_host_bank() {
+    use crate::memory::ledger::{
+        CacheKind, CommittedKind, LocalReclaimer, Reclaim, ReclaimOutcome, ReliefBoundary, Value,
+    };
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    let (_scope, ledgers) = split_host_ledgers(128 * GIB, 64 * GIB, 24 * GIB);
+    let host = ledgers.host().clone();
+
+    let overflow_calls = Arc::new(AtomicUsize::new(0));
+    let bank_calls = Arc::new(AtomicUsize::new(0));
+    let overflow_bytes = 2 * GIB;
+    let bank_bytes = 2 * GIB;
+
+    let ov_c = Arc::clone(&overflow_calls);
+    let ov_reclaimer = LocalReclaimer::new(move |need, _| {
+        ov_c.fetch_add(1, Ordering::SeqCst);
+        Ok(ReclaimOutcome::Reclaimed(need.min(overflow_bytes)))
+    });
+    let bk_c = Arc::clone(&bank_calls);
+    let bk_reclaimer = LocalReclaimer::new(move |need, _| {
+        bk_c.fetch_add(1, Ordering::SeqCst);
+        Ok(ReclaimOutcome::Reclaimed(need.min(bank_bytes)))
+    });
+
+    let ov_cache = host
+        .cache(
+            CacheKind::Table,
+            overflow_bytes,
+            Reclaim::Backed(Arc::downgrade(&ov_reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>),
+        )
+        .expect("HostOverflow fits");
+    let bk_cache = host
+        .cache(
+            CacheKind::Bank,
+            bank_bytes,
+            Reclaim::Backed(Arc::downgrade(&bk_reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>),
+        )
+        .expect("HostTier fits");
+    // Price `HostOverflow` (`Table`) LOWER than `HostTier` (`Bank`) so naive
+    // `host.reclaim()` would evict `HostOverflow` first!
+    ov_cache.value(Value::recompute(0.001, 1, NonZeroU64::new(overflow_bytes).unwrap()));
+    bk_cache.value(Value::recompute(10.0, 1, NonZeroU64::new(bank_bytes).unwrap()));
+
+    // 1. Aperture short (`128 MiB < 512 MiB`) with ample OS RAM (60 GiB free):
+    //    MUST skip `Table` (`HostOverflow`) and reclaim `Bank` (`HostTier`)!
+    //    Also test deficit < aperture.available (`required = 544 MiB`,
+    //    `available = 400 MiB`, `deficit = 144 MiB`)!
+    let freed = super::reclaim_host_for_aperture(
+        &host,
+        true,
+        Some(seismic::HostTierHeadroom { available: 400 * MIB, excess: 0 }),
+        544 * MIB,
+        144 * MIB,
+        ReliefBoundary::Idle,
+    );
+    assert!(freed >= 144 * MIB, "must reclaim aperture-backed HostTier (freed={freed})");
+    assert_eq!(overflow_calls.load(Ordering::SeqCst), 0, "HostOverflow (Table) must NEVER be evicted when aperture is short");
+    assert_eq!(bank_calls.load(Ordering::SeqCst), 1, "HostTier (Bank) must be reclaimed directly");
+
+    // 2. When `HostTier` is at floor (`AtFloor` -> freed == 0) AND OS `HostRam`
+    //    still has ample free (`free() >= need`), `HostOverflow` is STILL untouched.
+    drop(bk_cache);
+    let bk_floor = LocalReclaimer::new(|_, _| Ok(ReclaimOutcome::AtFloor));
+    let bk_cache_floor = host
+        .cache(
+            CacheKind::Bank,
+            bank_bytes,
+            Reclaim::Backed(Arc::downgrade(&bk_floor) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>),
+        )
+        .expect("HostTier at floor fits");
+    let freed_at_floor = super::reclaim_host_for_aperture(
+        &host,
+        true,
+        Some(seismic::HostTierHeadroom { available: 64 * MIB, excess: 0 }),
+        512 * MIB,
+        448 * MIB,
+        ReliefBoundary::Idle,
+    );
+    assert_eq!(freed_at_floor, 0);
+    assert_eq!(overflow_calls.load(Ordering::SeqCst), 0, "ample OS RAM must not evict pageable HostOverflow");
+
+    // 3. When `HostTier` is at floor (`freed == 0`) AND OS `HostRam` is ALSO
+    //    short (`free() < need`), fallback reclaims `HostOverflow` (`Table`).
+    let drain_ram = host.estimate().free().saturating_sub(64 * MIB);
+    let ram_filler = host
+        .change(|k| host.claim_at(&k.claims(), None, CommittedKind::Load, drain_ram))
+        .expect("drain OS RAM");
+    assert!(host.estimate().free() < 448 * MIB);
+    let freed_fallback = super::reclaim_host_for_aperture(
+        &host,
+        true,
+        Some(seismic::HostTierHeadroom { available: 64 * MIB, excess: 0 }),
+        512 * MIB,
+        448 * MIB,
+        ReliefBoundary::Idle,
+    );
+    assert!(freed_fallback >= 448 * MIB, "OS RAM shortage fallback must reclaim HostOverflow");
+    assert_eq!(overflow_calls.load(Ordering::SeqCst), 1);
+
+    drop(ram_filler);
+    drop(bk_cache_floor);
+    drop(ov_cache);
+}
+
+/// Discriminator #2 (Bug #12): `plan_relief_excluding_with_aperture` excludes
+/// pageable `CacheKind::Table` (`HostOverflow`) for `ResourceKind::HostStaging`
+/// when GPU host aperture is short while OS `HostRam` has free space, so
+/// `Relief` targets aperture-backed `CacheKind::Bank` (`HostTier`) instead.
+#[test]
+fn host_staging_plan_relief_excludes_host_overflow_when_aperture_short() {
+    use crate::memory::ledger::{
+        CacheKind, Frees, LocalReclaimer, Reclaim, ReclaimOutcome, Relief, ReliefBoundary, Value,
+    };
+    use std::collections::BTreeSet;
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    let (_scope, ledgers) = split_host_ledgers(128 * GIB, 64 * GIB, 24 * GIB);
+    let host = ledgers.host().clone();
+
+    let overflow_calls = Arc::new(AtomicUsize::new(0));
+    let bank_calls = Arc::new(AtomicUsize::new(0));
+    let ov_c = Arc::clone(&overflow_calls);
+    let bk_c = Arc::clone(&bank_calls);
+    let ov_reclaimer = LocalReclaimer::new(move |need, _| {
+        ov_c.fetch_add(1, Ordering::SeqCst);
+        Ok(ReclaimOutcome::Reclaimed(need))
+    });
+    let bk_reclaimer = LocalReclaimer::new(move |need, _| {
+        bk_c.fetch_add(1, Ordering::SeqCst);
+        Ok(ReclaimOutcome::Reclaimed(need))
+    });
+
+    let ov_cache = host
+        .cache(
+            CacheKind::Table,
+            2 * GIB,
+            Reclaim::Backed(Arc::downgrade(&ov_reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>),
+        )
+        .expect("HostOverflow fits");
+    let bk_cache = host
+        .cache(
+            CacheKind::Bank,
+            2 * GIB,
+            Reclaim::Backed(Arc::downgrade(&bk_reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>),
+        )
+        .expect("HostTier fits");
+    ov_cache.value(Value::recompute(0.001, 1, NonZeroU64::new(2 * GIB).unwrap()));
+    bk_cache.value(Value::recompute(10.0, 1, NonZeroU64::new(2 * GIB).unwrap()));
+
+    let plan = super::plan_relief_excluding_with_aperture(
+        &host,
+        crate::ResourceKind::HostStaging,
+        512 * MIB,
+        Relief::CacheOnly,
+        Frees::Room,
+        &BTreeSet::new(),
+        Some(seismic::HostTierHeadroom { available: 64 * MIB, excess: 0 }),
+    )
+    .expect("aperture-backed Bank covers HostStaging relief");
+    let owed = host.change(|k| host.execute(&k.claims(), plan, ReliefBoundary::Idle));
+    assert!(owed.reclaimed >= 512 * MIB);
+    assert_eq!(overflow_calls.load(Ordering::SeqCst), 0, "HostStaging relief must exclude HostOverflow when aperture is short");
+    assert_eq!(bank_calls.load(Ordering::SeqCst), 1, "HostStaging relief must reclaim HostTier Bank");
+
+    drop(bk_cache);
+    drop(ov_cache);
+}
+
+/// Discriminator #3 (Bug #12): `multi_place_host_room_with_aperture` bounds
+/// OS `HostRam` room by live `HostTierHeadroom` plus aperture-backed caches
+/// (`Bank + GraphSlots + releasable_spare`), explicitly excluding pageable
+/// `CacheKind::Table` (`HostOverflow`).
+#[test]
+fn multi_place_host_room_bounds_by_live_host_aperture_excluding_host_overflow() {
+    use crate::memory::ledger::{CacheKind, Reclaim};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    let (_scope, ledgers) = split_host_ledgers(128 * GIB, 64 * GIB, 24 * GIB);
+    let host = ledgers.host().clone();
+
+    let ov_cache = host
+        .cache(CacheKind::Table, 8 * GIB, Reclaim::Unbacked)
+        .expect("8 GiB HostOverflow fits");
+    let bk_cache = host
+        .cache(CacheKind::Bank, 512 * MIB, Reclaim::Unbacked)
+        .expect("512 MiB HostTier fits");
+    let gs_cache = host
+        .cache(CacheKind::GraphSlots, 128 * MIB, Reclaim::Unbacked)
+        .expect("128 MiB GraphSlots fits");
+
+    let est = host.estimate();
+    // Without aperture reading: full OS HostRam room (~64 GiB).
+    let unbounded = super::multi_place_host_room_with_aperture(&est, None);
+    assert!(unbounded >= 32 * GIB, "without aperture, host_ram_room reflects OS RAM ({unbounded})");
+
+    // With live Vulkan heap[1] aperture (`available = 256 MiB, excess = 0`):
+    // bounded strictly to `256 MiB + 512 MiB (Bank) + 128 MiB (GraphSlots) = 896 MiB`,
+    // completely excluding the 8 GiB `HostOverflow` (`Table`) and 64 GiB OS RAM!
+    let bounded = super::multi_place_host_room_with_aperture(
+        &est,
+        Some(seismic::HostTierHeadroom { available: 256 * MIB, excess: 0 }),
+    );
+    assert_eq!(
+        bounded,
+        (256 + 512 + 128) * MIB,
+        "multi_place_host_room must bound by aperture + Bank + GraphSlots + spare, excluding HostOverflow"
+    );
+
+    // Excess reduces available aperture room cleanly.
+    let bounded_excess = super::multi_place_host_room_with_aperture(
+        &est,
+        Some(seismic::HostTierHeadroom { available: 256 * MIB, excess: 64 * MIB }),
+    );
+    assert_eq!(bounded_excess, (192 + 512 + 128) * MIB);
+
+    drop(gs_cache);
+    drop(bk_cache);
+    drop(ov_cache);
+}
+
+/// Discriminator #4 (Bug #12): proactive aperture reclaim before
+/// `class.allocate()` adds Vulkan pool-slab margin (`(on_host / 16).clamp(32 MiB, 128 MiB)`),
+/// reclaims aperture-backed `HostTier` (skipping `HostOverflow`), updates live
+/// aperture headroom above `on_host`, and lets `class.allocate()` succeed on
+/// the first try with ZERO allocation refusals.
+#[test]
+fn claim_group_class_proactive_aperture_reclaim_succeeds_with_zero_refusals() {
+    use crate::memory::ledger::{CacheKind, LocalReclaimer, Reclaim, ReclaimOutcome, Value};
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    let (_scope, ledgers) = split_host_ledgers(128 * GIB, 64 * GIB, 24 * GIB);
+    let host = ledgers.host().clone();
+
+    let live_aperture = Arc::new(AtomicU64::new(128 * MIB));
+    let overflow_calls = Arc::new(AtomicUsize::new(0));
+    let bank_reclaimed = Arc::new(AtomicU64::new(0));
+
+    let ov_c = Arc::clone(&overflow_calls);
+    let ov_reclaimer = LocalReclaimer::new(move |need, _| {
+        ov_c.fetch_add(1, Ordering::SeqCst);
+        Ok(ReclaimOutcome::Reclaimed(need))
+    });
+    let ap_live = Arc::clone(&live_aperture);
+    let bk_rec = Arc::clone(&bank_reclaimed);
+    let bk_reclaimer = LocalReclaimer::new(move |need, _| {
+        let freed = need.min(512 * MIB);
+        ap_live.fetch_add(freed, Ordering::SeqCst);
+        bk_rec.fetch_add(freed, Ordering::SeqCst);
+        Ok(ReclaimOutcome::Reclaimed(freed))
+    });
+
+    let ov_cache = host
+        .cache(
+            CacheKind::Table,
+            4 * GIB,
+            Reclaim::Backed(Arc::downgrade(&ov_reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>),
+        )
+        .expect("HostOverflow fits");
+    let bk_cache = host
+        .cache(
+            CacheKind::Bank,
+            512 * MIB,
+            Reclaim::Backed(Arc::downgrade(&bk_reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>),
+        )
+        .expect("HostTier fits");
+    ov_cache.value(Value::recompute(0.001, 1, NonZeroU64::new(4 * GIB).unwrap()));
+    bk_cache.value(Value::recompute(10.0, 1, NonZeroU64::new(512 * MIB).unwrap()));
+
+    // `on_host = 256 MiB`, `slab_margin = (256/16).clamp(32, 128) = 32 MiB`,
+    // `target = 288 MiB`, `live_aperture = 128 MiB` -> proactively reclaims
+    // `160 MiB` from `HostTier` -> `live_aperture` rises to `288 MiB >= 256 MiB` ->
+    // returns `Ok(())` so `class.allocate()` succeeds with ZERO refusals!
+    let prepared = super::proactive_host_aperture_prepare(
+        &host,
+        true,
+        4,
+        1,
+        256 * MIB,
+        || Some(seismic::HostTierHeadroom { available: live_aperture.load(Ordering::SeqCst), excess: 0 }),
+    );
+    assert_eq!(prepared, Ok(()), "proactive aperture reclaim must satisfy on_host + slab_margin with zero refusals");
+    assert_eq!(overflow_calls.load(Ordering::SeqCst), 0, "HostOverflow must not be touched");
+    assert_eq!(bank_reclaimed.load(Ordering::SeqCst), 160 * MIB, "must reclaim exact target (256 + 32) - 128 = 160 MiB");
+    assert_eq!(live_aperture.load(Ordering::SeqCst), 288 * MIB);
+
+    drop(bk_cache);
+    drop(ov_cache);
+}
+
+/// Discriminator #5 (Bug #12): when `HostTier` is already at floor (`freed == 0`)
+/// and live aperture cannot fit `places`, `proactive_host_aperture_prepare` and
+/// `fast_forward_places` jump straight to the feasible place count in pure
+/// arithmetic (eliminating blind `places -= 1` linear refusal storms), and
+/// `release_idle_slots_now` releases partially allocated oversized slots when
+/// `idle_places.is_none()`.
+#[test]
+fn claim_group_class_aperture_at_floor_releases_partial_slots_and_skips_linear_stepdown() {
+    use crate::memory::ledger::{CacheKind, LocalReclaimer, Reclaim, ReclaimOutcome};
+    use std::sync::Arc;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    let (_scope, ledgers) = split_host_ledgers(128 * GIB, 64 * GIB, 24 * GIB);
+    let host = ledgers.host().clone();
+
+    let bk_floor = LocalReclaimer::new(|_, _| Ok(ReclaimOutcome::AtFloor));
+    let bk_cache = host
+        .cache(
+            CacheKind::Bank,
+            512 * MIB,
+            Reclaim::Backed(Arc::downgrade(&bk_floor) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>),
+        )
+        .expect("HostTier at floor fits");
+
+    // 1. `places = 8, min_places = 1, on_host = 800 MiB`, live aperture = `120 MiB`
+    //    with `HostTier` at floor: fast-forwards straight from `8 -> 1` in one step
+    //    without calling `class.allocate()` for places 8, 7, 6, 5, 4, 3, or 2!
+    let jumped = super::proactive_host_aperture_prepare(
+        &host,
+        true,
+        8,
+        1,
+        800 * MIB,
+        || Some(seismic::HostTierHeadroom { available: 120 * MIB, excess: 0 }),
+    );
+    assert_eq!(
+        jumped,
+        Err((1, 120 * MIB)),
+        "at-floor aperture (120 MiB < 800 MiB) must fast-forward 8 -> 1 directly, skipping linear stepdown"
+    );
+
+    // 2. Proportional fast-forward arithmetic invariants:
+    //    - 8 places @ 800 MiB with 250 MiB avail -> 2 places (skips 7..3)
+    //    - 8 places @ 800 MiB with 750 MiB avail -> 7 places (strictly < places)
+    //    - 8 places @ 800 MiB with 0 avail -> min_places (2)
+    assert_eq!(super::fast_forward_places(8, 1, 800 * MIB, 250 * MIB), 2);
+    assert_eq!(super::fast_forward_places(8, 1, 800 * MIB, 750 * MIB), 7);
+    assert_eq!(super::fast_forward_places(8, 2, 800 * MIB, 0), 2);
+
+    // 3. Verify `release_idle_slots_now` frees partially grown unheld slots on
+    //    a real `ExecutorDomain` (matching the reactive rollback when
+    //    `idle_places.is_none()` and `class.allocate()` fails mid-way).
+    let definition = super::super::fixtures::tiny_definition();
+    let (domain, _bindings) = super::super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::super::fixtures::limits(512, 4, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        16,
+    );
+    let device = domain.domain.device().clone();
+    let limits = domain.execution.policy().limits();
+    let fronts = domain.execution.load().chains_front();
+    let dev_alloc_before = domain.resources.ledgers().device().estimate().allocated();
+    // Simulate a partial `grow_class` whose slots were never committed to `hold_class`.
+    let partial_claims = domain
+        .resources
+        .ledgers()
+        .device()
+        .change(|k| {
+            domain
+                .resources
+                .ledgers()
+                .device()
+                .claim_at(&k.claims(), None, crate::memory::ledger::CommittedKind::GroupClass, 64 * MIB)
+        })
+        .expect("partial claim fits");
+    let mut class = domain.resources.ledgers().holding(
+        crate::memory::ledger::CommittedKind::GroupClass,
+        vec![partial_claims],
+    );
+    let _slots = class
+        .allocate(&device, |charges| {
+            domain.resources.grow_class(charges, limits.class_slots(4, fronts))
+        })
+        .expect("grow_class allocates partial slots");
+    let mut partial_idle = class.into_claims();
+    partial_idle.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
+    assert!(
+        domain.resources.ledgers().device().estimate().allocated() > dev_alloc_before,
+        "precondition: partial grow_class allocated slot memory"
+    );
+    // Roll back partial unheld slots immediately (just like reactive `claim_group_class`).
+    domain.resources.release_idle_slots_now(Vec::new(), None);
+    partial_idle.clear();
+    assert_eq!(
+        domain.resources.ledgers().device().estimate().allocated(),
+        dev_alloc_before,
+        "release_idle_slots_now must immediately free stranded partial slots back to baseline"
+    );
+
+    drop(bk_cache);
+}

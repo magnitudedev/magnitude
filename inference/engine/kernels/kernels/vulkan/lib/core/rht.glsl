@@ -115,4 +115,20 @@ uint rht_fixed_mask_word(uint idx) {
         } \
     } while (false)
 
+// Inverse static basis mode (`0`: identity, `1`: inverse fixed RHT256
+// `((y @ H_256) / 16) * D`, `2`: self-inverse WHT256 `(y @ H_256) / 16`).
+#define RHT_FWHT_256_WARP_INVERSE_MODE(EVEN_VAR, ODD_VAR, MODE_ARG, LANE_ARG) \
+    do { \
+        const int _rht_mode = (MODE_ARG); \
+        if (_rht_mode != 0) { \
+            const uint _rht_lane = (LANE_ARG); \
+            RHT_DETAIL_FWHT_256_BODY(EVEN_VAR, ODD_VAR, _rht_lane); \
+            if (_rht_mode == 1) { \
+                const uint _rht_bm = (rht_fixed_mask_word(_rht_lane >> 2u) >> ((_rht_lane & 3u) << 3u)) & 0xFFu; \
+                (EVEN_VAR) = uintBitsToFloat(floatBitsToUint(EVEN_VAR) ^ (((uvec4(_rht_bm) >> uvec4(0u, 2u, 4u, 6u)) & 1u) << 31u)); \
+                (ODD_VAR) = uintBitsToFloat(floatBitsToUint(ODD_VAR) ^ (((uvec4(_rht_bm) >> uvec4(1u, 3u, 5u, 7u)) & 1u) << 31u)); \
+            } \
+        } \
+    } while (false)
+
 #endif

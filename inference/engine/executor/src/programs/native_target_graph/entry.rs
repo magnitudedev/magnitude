@@ -103,6 +103,9 @@ pub(crate) enum EntryTokens {
 pub(crate) struct PreparedTargetEntryGraph {
     pub plan: NativeGraphPlan,
     pub table: NativePort,
+    /// Optional second-level scale port (`token_embd.scale` / `token_embd.row_scale`)
+    /// when the embedding table carries a resident scale tensor.
+    pub table_scale: Option<NativePort>,
     /// The directory the embedding addresses the table through: a streamed
     /// table's for selected tokens, else empty (`RowDirectory`).
     pub directory: NativePort,
@@ -176,6 +179,8 @@ impl PreparedTargetEntryGraph {
             Some(layout) => device.native_graph_with_layout(layout),
             None => device.native_graph(),
         };
+        let weight = load.weight(TARGET_TABLE).map_err(|error| error.to_string())?;
+        let rht_mode = embedding_rht_mode(geometry, weight.resident);
         let draft = entry_graph_topology(
             graph,
             embedding,
@@ -187,8 +192,12 @@ impl PreparedTargetEntryGraph {
             landing.map(LandingEntries::native),
             load.keeps_token_rows(),
             load.fronts_target(),
-            &load.weight(TARGET_TABLE).map_err(|error| error.to_string())?,
-            EntryWidth { hidden: &Dim::from(geometry.hidden), transform: transform_arguments(embedding_transform(geometry)) },
+            &weight,
+            EntryWidth {
+                hidden: &Dim::from(geometry.hidden),
+                transform: transform_arguments(embedding_transform(geometry)),
+                rht_mode,
+            },
             &Dim::from(rows),
             source,
         )
@@ -197,6 +206,7 @@ impl PreparedTargetEntryGraph {
             plan: crate::programs::graph::seal_plan_with_mode(draft.graph, submission)
                 .map_err(|error| error.to_string())?,
             table: draft.table,
+            table_scale: draft.table_scale,
             directory: draft.directory,
             tokens: draft.tokens,
             hidden: draft.hidden,
@@ -248,6 +258,7 @@ pub(super) fn target_view(load: &ModelLoadPlan, kind: WeightKind) -> Result<Weig
 pub(super) struct EntryGraphDraft<G> {
     pub(super) graph: G,
     table: NativePort,
+    table_scale: Option<NativePort>,
     directory: NativePort,
     tokens: NativePort,
     hidden: WorkflowTensor,
@@ -277,7 +288,32 @@ pub(super) fn entry_graph_topology<'a, G: GraphDraft + 'a>(
     if copy.is_some() != (notifies || keeps_tokens || keeps_guesses) {
         return Err("the token row copy entry is given exactly where token rows are copied".into());
     }
+    let mut constants = Vec::new();
     let table = graph.weight_port(weight.resident, &weight.shape)?;
+    let (table_scale_port, table_scale_tensor, scale_extent) = match &weight.scale {
+        None => {
+            let absent = GraphConstant::absent(&mut graph, &mut constants)?;
+            let tensor = absent.tensor().clone();
+            (None, tensor, Dim::from(0))
+        }
+        Some(shape) => match shape.as_slice() {
+            [extent] => {
+                let port = graph.weight_port(Element::f32(), shape)?;
+                let tensor = port.tensor().clone();
+                (Some(port), tensor, extent.clone())
+            }
+            _ => {
+                return Err(format!(
+                    "embedding table {:?} has rank-{} scale at 1D scale port",
+                    weight.role,
+                    shape.len()
+                )
+                .into());
+            }
+        },
+    };
+    let rht_dim = Dim::from(width.rht_mode);
+    let rht_tag = GraphConstant::empty_of(&mut graph, Element::i32(), &[0, width.rht_mode], &mut constants)?;
     let two = Dim::from(2);
     // Uploaded tokens are the host's: of a streamed table it writes their
     // slots. Selected tokens are the device's, which finds their slots in
@@ -287,7 +323,15 @@ pub(super) fn entry_graph_topology<'a, G: GraphDraft + 'a>(
         EntryTokens::Selected => weight.directory.clone(),
     };
     let table_rows = weight.shape.first().ok_or("the token table has no rows")?;
-    let dimensions = [("M", rows), ("V", table_rows), ("D", width.hidden), ("R", &entries), ("F", &fields)];
+    let dimensions = [
+        ("M", rows),
+        ("V", table_rows),
+        ("D", width.hidden),
+        ("R", &entries),
+        ("F", &fields),
+        ("WS", &scale_extent),
+        ("RHT", &rht_dim),
+    ];
     let tokens = match source {
         EntryTokens::Uploaded => graph.input_for(embedding, "tokens", &dimensions)?,
         EntryTokens::Selected => graph.port(Element::i32(), &[rows, &two])?,
@@ -337,6 +381,8 @@ pub(super) fn entry_graph_topology<'a, G: GraphDraft + 'a>(
                 table: table.tensor().into(),
                 tokens: tokens.tensor().into(),
                 directory: directory.tensor().into(),
+                table_scale: (&table_scale_tensor).into(),
+                rht: (&rht_tag).into(),
                 scale,
                 normalize: normalize.into(),
                 epsilon,
@@ -360,7 +406,6 @@ pub(super) fn entry_graph_topology<'a, G: GraphDraft + 'a>(
         }
         _ => (embed(&mut graph)?, None),
     };
-    let mut constants = Vec::new();
     let (hidden, entry_norm_port) = match entry_norm {
         Some((norm_kernel, norm_view, norm_eps)) => {
             let norm_port = graph.weight_port(norm_view.resident, &norm_view.shape)?;
@@ -398,6 +443,7 @@ pub(super) fn entry_graph_topology<'a, G: GraphDraft + 'a>(
     Ok(EntryGraphDraft {
         graph,
         table,
+        table_scale: table_scale_port,
         directory,
         tokens,
         hidden,
@@ -454,6 +500,7 @@ pub(super) fn certify_entry<L: Certified>(
         .as_ref()
         .map(|(view, _)| [("NW", view.resident)]);
     let landing = CheckedLandingEntries::of(load, TARGET_TABLE)?;
+    let rht_mode = embedding_rht_mode(geometry, weight.resident);
     let (layout, _) = L::certify_group(backend, row_classes, |draft, rows| {
         let built = entry_graph_topology(
             draft,
@@ -470,6 +517,7 @@ pub(super) fn certify_entry<L: Certified>(
             EntryWidth {
                 hidden: &Dim::from(geometry.hidden),
                 transform: transform_arguments(embedding_transform(geometry)),
+                rht_mode,
             },
             &Dim::from(rows),
             source,
@@ -481,12 +529,26 @@ pub(super) fn certify_entry<L: Certified>(
     Ok(layout)
 }
 
-/// What an entry graph embeds into: the rows' width and `embedding_rows`'
-/// transform (`embedding_transform`).
+/// What an entry graph embeds into: the rows' width, `embedding_rows`'
+/// transform (`embedding_transform`), and static inverse basis mode (`0` =
+/// none, `1` = inverse fixed `RHT256`, `2` = `WHT256`).
 #[derive(Clone, Copy)]
 pub(super) struct EntryWidth<'d> {
     pub(super) hidden: &'d Dim,
     pub(super) transform: (Argument<f32>, i32, Argument<f32>),
+    pub(super) rht_mode: u64,
+}
+
+/// Static inverse basis mode for `embedding_rows` given the decoder's
+/// `input_basis` and the resident embedding element: active only on trellis
+/// (`ELASTIC_1..8`) tables.
+pub(crate) fn embedding_rht_mode(geometry: &Decoder, table: Element) -> u64 {
+    match geometry.input_basis.filter(|_| table.is_trellis()) {
+        None => 0,
+        Some(basis) => basis
+            .static_rht_mode()
+            .expect("planned trellis embedding table must use a static input basis"),
+    }
 }
 
 /// A constant transform (`embedding_transform`) as `embedding_rows` takes
@@ -535,6 +597,7 @@ pub(crate) fn checked_entry_graph_storage(
         .as_ref()
         .map(|(view, _)| [("NW", view.resident)]);
     let landing = CheckedLandingEntries::of(load, TARGET_TABLE)?;
+    let rht_mode = embedding_rht_mode(geometry, weight.resident);
     let draft = entry_graph_topology(
         NativeGraphMetadata::new(backend),
         &elements,
@@ -547,7 +610,11 @@ pub(crate) fn checked_entry_graph_storage(
         load.keeps_token_rows(),
         load.fronts_target(),
         &weight,
-        EntryWidth { hidden: &Dim::from(geometry.hidden), transform: transform_arguments(embedding_transform(geometry)) },
+        EntryWidth {
+            hidden: &Dim::from(geometry.hidden),
+            transform: transform_arguments(embedding_transform(geometry)),
+            rht_mode,
+        },
         &Dim::from(rows),
         if uploaded {
             EntryTokens::Uploaded

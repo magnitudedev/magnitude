@@ -1,8 +1,5 @@
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-
-// Reject ASCII control characters, path separators, and ':' (Windows drive-relative
-// paths such as `C:foo` and alternate data streams).
-const UNSAFE_SEGMENT_RE = /[\x00-\x1f\x7f/\\:]/
+import { isSafePathSegment } from '@magnitudedev/acn-protocol/schemas/identifier'
 
 /**
  * Validates that a dynamic storage identifier (`sessionId`, `traceId`, `jobId`,
@@ -10,13 +7,7 @@ const UNSAFE_SEGMENT_RE = /[\x00-\x1f\x7f/\\:]/
  * directory separators, traversal markers, or control characters.
  */
 export function assertSafePathSegment(segment: string, label: string): string {
-  if (
-    typeof segment !== 'string' ||
-    segment.length === 0 ||
-    segment === '.' ||
-    segment === '..' ||
-    UNSAFE_SEGMENT_RE.test(segment)
-  ) {
+  if (!isSafePathSegment(segment)) {
     throw new Error(`Invalid ${label}: must be a single safe path segment`)
   }
   return segment

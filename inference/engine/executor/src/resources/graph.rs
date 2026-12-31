@@ -1053,6 +1053,11 @@ pub struct NativeGraphOutputLease {
 pub struct ActiveGraphOutput {
     slot_id: u64,
     outputs: Option<NativeGraphOutputs>,
+    /// Recovery channel that receives the physical [`NativeGraphFamilyOutputSlot`]
+    /// if `outputs` is moved into a fallible closure (`run` / `run_outputs`) and
+    /// dropped on `Err` or unwind before returning. Cleared when ownership is
+    /// handed off via [`Self::publish`] or [`NativeGraphOutputLease::hold`].
+    reclaim: Option<seismic::NativeGraphOutputReclaim>,
     claims: Vec<crate::memory::ledger::Claim>,
     floor: bool,
     free: FreeSlots<NativeGraphFamilyOutputSlot>,
@@ -1088,6 +1093,7 @@ impl ActiveGraphOutput {
     /// recycles it into the same admitted pool.
     pub fn publish(mut self) -> GraphOutputOwner {
         let outputs = self.outputs.take().expect("active graph output is live");
+        self.reclaim = None;
         GraphOutputOwner {
             claim: Rc::new(GraphOutputClaim {
                 slot_id: self.slot_id,
@@ -1102,12 +1108,34 @@ impl ActiveGraphOutput {
 
 impl Drop for ActiveGraphOutput {
     fn drop(&mut self) {
-        let Some(outputs) = self.outputs.take() else {
+        let slot = if let Some(outputs) = self.outputs.take() {
+            self.reclaim = None;
+            outputs
+                .recycle()
+                .expect("an active graph output was dropped while exported tensor views were still live")
+        } else if let Some(reclaim) = self.reclaim.take() {
+            match reclaim.take() {
+                Some(Ok(slot)) => slot,
+                Some(Err(error)) => {
+                    if std::thread::panicking() {
+                        return;
+                    }
+                    panic!(
+                        "an active graph output was dropped while exported tensor views were still live: {error}"
+                    );
+                }
+                None => {
+                    if std::thread::panicking() {
+                        return;
+                    }
+                    panic!(
+                        "an active graph output lost its outputs without dropping or returning them"
+                    );
+                }
+            }
+        } else {
             return;
         };
-        let slot = outputs
-            .recycle()
-            .expect("an active graph output was dropped while exported tensor views were still live");
         self.free.borrow_mut().push(Claimed {
             slot_id: self.slot_id,
             slot,
@@ -1129,14 +1157,21 @@ impl NativeGraphOutputLease {
         let LeaseSlot::Free(slot) = std::mem::replace(&mut self.slot, LeaseSlot::Empty) else {
             panic!("graph output lease is live");
         };
+        let (outputs, reclaim) = match slot.activate_reclaimable(plan) {
+            Ok(pair) => pair,
+            Err((slot, error)) => {
+                self.slot = LeaseSlot::Free(slot);
+                return Err(InvariantError {
+                    context: "target graph output",
+                    detail: error.to_string(),
+                });
+            }
+        };
         let claims = std::mem::take(&mut self.claims);
-        let outputs = slot.activate(plan).map_err(|error| InvariantError {
-            context: "target graph output",
-            detail: error.to_string(),
-        })?;
         Ok(ActiveGraphOutput {
             slot_id: self.slot_id,
             outputs: Some(outputs),
+            reclaim: Some(reclaim),
             claims,
             floor: self.floor,
             free: self.free.clone(),
@@ -1155,6 +1190,7 @@ impl NativeGraphOutputLease {
             "active graph output belongs to a different pool"
         );
         let outputs = active.outputs.take().expect("active graph output is live");
+        active.reclaim = None;
         self.slot_id = active.slot_id;
         self.slot = LeaseSlot::Active(outputs);
         self.claims = std::mem::take(&mut active.claims);
@@ -1400,6 +1436,134 @@ mod tests {
             pool.available_output(),
             1,
             "dropping the emptied lease does not double-return"
+        );
+    }
+
+    /// Returning `Err` from `ActiveGraphOutput::run` or `run_outputs` after
+    /// `outputs` was moved into the closure must still recycle the physical
+    /// output slot back into its pool rather than permanently leaking capacity.
+    #[test]
+    fn active_graph_output_run_error_recycles_slot_to_pool() {
+        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+        let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+            .expect("the CPU backend opens");
+        let implementation = magnitude_kernels::selection_notice::native_implementation(&device)
+            .expect("selection_notice implementation")
+            .expect("CPU supports selection_notice");
+        let copy = magnitude_kernels::selection_notice::native_for_device(
+            &device,
+            &implementation
+                .default_specialization(&seismic::NativeSpecialization::new())
+                .expect("default specialization"),
+        )
+        .expect("selection_notice compiles");
+        let mut graph = device.native_graph();
+        let src = graph.port(seismic::Element::i32(), &[2, 2]).expect("src port");
+        let mut dst = graph
+            .local_for(&copy, "notice", &[("M", 2)])
+            .expect("dst local");
+        graph
+            .enqueue(
+                &copy,
+                magnitude_kernels::selection_notice::WorkflowArgs {
+                    selection: src.tensor().into(),
+                    notice: dst.tensor_mut().into(),
+                },
+            )
+            .expect("enqueue");
+        graph.export(dst.tensor()).expect("export");
+        let plan = graph.seal().expect("seal");
+        let family = seismic::NativeGraphFamily::new(&[plan.clone()], 0).expect("family");
+        let charges = seismic::Charges::tally(&device);
+        let arena = seismic::NativeExecutionArena::new(&charges, family.workspace_bytes().max(1))
+            .expect("arena");
+        let charge = crate::NativeGraphCharge {
+            activations: 1,
+            output_slots: 2,
+            workspace_bytes: family.workspace_bytes(),
+            sync_bytes: family.sync_bytes(),
+            output_bytes: family.output_bytes(),
+            upload_regions: crate::planning::serial_upload_regions(family.upload_bytes()),
+            mirrors_upload: family.mirrors_upload(),
+            committed_bytes: 0,
+            graphs: family.graphs(),
+        };
+        let pool = super::NativeGraphPool::new(
+            crate::ResourceDomainId::new("test").expect("domain"),
+            &family,
+            &charge,
+            &arena,
+            &charges,
+            super::Outputs::Host,
+            2,
+        )
+        .expect("pool");
+        assert_eq!(pool.available_output(), 2);
+
+        // `run()` fails and drops the moved `NativeGraphOutputs`.
+        {
+            let mut lease = pool.acquire_output().expect("acquire output");
+            assert_eq!(pool.available_output(), 1);
+            let err: Result<_, &'static str> = lease
+                .activate(&plan)
+                .expect("activate")
+                .run(|outputs| -> Result<(seismic::NativeGraphOutputs, ()), &'static str> {
+                    drop(outputs);
+                    Err("simulated mid-submit capacity refusal")
+                });
+            assert!(err.is_err());
+        }
+        assert_eq!(
+            pool.available_output(),
+            2,
+            "ActiveGraphOutput::run error must recycle output slot back to floor pool"
+        );
+
+        // `run_outputs()` fails and drops the moved `NativeGraphOutputs`.
+        {
+            let mut lease = pool.acquire_output().expect("acquire output");
+            assert_eq!(pool.available_output(), 1);
+            let err: Result<_, &'static str> = lease
+                .activate(&plan)
+                .expect("activate")
+                .run_outputs(|outputs| {
+                    drop(outputs);
+                    Err("simulated run_outputs error")
+                });
+            assert!(err.is_err());
+        }
+        assert_eq!(
+            pool.available_output(),
+            2,
+            "ActiveGraphOutput::run_outputs error must recycle output slot back to floor pool"
+        );
+
+        // Plan mismatch during `activate()` must also preserve the slot in the lease.
+        {
+            let mut other_graph = device.native_graph();
+            let other_src = other_graph.port(seismic::Element::i32(), &[2, 2]).expect("src");
+            let mut other_dst = other_graph
+                .local_for(&copy, "notice", &[("M", 2)])
+                .expect("dst");
+            other_graph
+                .enqueue(
+                    &copy,
+                    magnitude_kernels::selection_notice::WorkflowArgs {
+                        selection: other_src.tensor().into(),
+                        notice: other_dst.tensor_mut().into(),
+                    },
+                )
+                .expect("enqueue");
+            other_graph.export(other_dst.tensor()).expect("export");
+            let foreign_plan = other_graph.seal().expect("seal");
+
+            let mut lease = pool.acquire_output().expect("acquire output");
+            assert!(lease.activate(&foreign_plan).is_err());
+        }
+        assert_eq!(
+            pool.available_output(),
+            2,
+            "plan mismatch during NativeGraphOutputLease::activate must not leak slot"
         );
     }
 

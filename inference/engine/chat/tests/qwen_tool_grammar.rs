@@ -623,6 +623,10 @@ impl TokenTable for BpeLikeTable {
     fn stop_tokens(&self) -> &BTreeSet<TokenId> {
         &self.stops
     }
+    fn is_special(&self, token: TokenId) -> bool {
+        self.bytes(token)
+            .is_some_and(|text| text.len() > 1 && text.starts_with(b"<") && text.ends_with(b">"))
+    }
     fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
         Ok(self.greedy_encode(text))
     }

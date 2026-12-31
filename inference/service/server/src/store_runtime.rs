@@ -1833,6 +1833,22 @@ impl LocalModels for SwappableRuntime {
                         .collect()
                 })
                 .unwrap_or_default();
+            let previous_vision: std::collections::BTreeMap<
+                ModelId,
+                magnitude_service_contracts::models::VisionChoice,
+            > = active
+                .model_services
+                .local
+                .configuration()
+                .await
+                .ok()
+                .map(|cfg| {
+                    cfg.vision
+                        .iter()
+                        .map(|entry| (entry.model_id.clone(), entry.vision))
+                        .collect()
+                })
+                .unwrap_or_default();
             let updated = active.model_services.local.configure(configuration).await?;
             let next_contexts: std::collections::BTreeMap<ModelId, ContextChoice> = updated
                 .contexts
@@ -1846,6 +1862,14 @@ impl LocalModels for SwappableRuntime {
                 .drafters
                 .iter()
                 .map(|entry| (entry.model_id.clone(), entry.drafter.clone()))
+                .collect();
+            let next_vision: std::collections::BTreeMap<
+                ModelId,
+                magnitude_service_contracts::models::VisionChoice,
+            > = updated
+                .vision
+                .iter()
+                .map(|entry| (entry.model_id.clone(), entry.vision))
                 .collect();
             let mut changed_context_models = std::collections::BTreeSet::new();
             for (model_id, choice) in &previous_contexts {
@@ -1863,6 +1887,26 @@ impl LocalModels for SwappableRuntime {
                     .get(model_id)
                     .copied()
                     .unwrap_or(ContextChoice::Auto)
+                    != *choice
+                {
+                    changed_context_models.insert(model_id.clone());
+                }
+            }
+            for (model_id, choice) in &previous_vision {
+                if next_vision
+                    .get(model_id)
+                    .copied()
+                    .unwrap_or(magnitude_service_contracts::models::VisionChoice::Auto)
+                    != *choice
+                {
+                    changed_context_models.insert(model_id.clone());
+                }
+            }
+            for (model_id, choice) in &next_vision {
+                if previous_vision
+                    .get(model_id)
+                    .copied()
+                    .unwrap_or(magnitude_service_contracts::models::VisionChoice::Auto)
                     != *choice
                 {
                     changed_context_models.insert(model_id.clone());

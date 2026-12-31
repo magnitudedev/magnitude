@@ -203,7 +203,7 @@ inline void project_channels_tgem(thread const In &in, thread const projection::
     for (uint r = 0; r < ROWS; ++r)
         n[r] = min(first + g + G * r, rows - 1u);
     float acc[ROWS];
-    constexpr bool USE_TGEM = packets::trellis_planes<W>::value >= 2u;
+    constexpr bool USE_TGEM = packets::trellis_planes<W>::value >= 1u;
     project_channels_one_impl<W, ROWS, LANES, COLUMNS, STAGE, USE_TGEM>(in, w, n, P, region, lane, acc, tgem_lut);
     if constexpr (STAGE > 0)
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -520,7 +520,7 @@ inline void project_channels_published(thread const In &raw, thread const projec
         for (uint m = 0; m < MAXM; ++m)
             acc[r][m] = 0.0f;
     }
-    constexpr bool USE_TGEM_LUT = TGEM_LUT && (packets::trellis_planes<W>::value >= 2u);
+    constexpr bool USE_TGEM_LUT = TGEM_LUT && (packets::trellis_planes<W>::value >= 1u);
     if constexpr (USE_TGEM_LUT)
         packets::trellis_stage_lut<W>(tgem_lut, tid, THREADS);
     const StagedRows<STAGE_PKTS> staged_in{staged};

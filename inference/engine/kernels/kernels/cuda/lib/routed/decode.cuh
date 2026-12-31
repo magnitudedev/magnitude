@@ -204,12 +204,24 @@ using DecodeGatheredShape = DecodeShape<TPW, KSPLIT, NB>;
 
 // The grid-point readers and points source of a routed decode GEMV over
 // weights WA (and optional paired WB). Multi-branch kernels combine their
-// branches' readers with `DecodeUnion` so `GemvShared` uses `BlockPoints`
-// whenever any branch reads a grid.
+// branches' readers with `DecodeUnion` so `GemvShared` uses `BlockPoints` /
+// `TrellisOpBlockPoints` whenever any branch reads a grid.
 template <class WA, class WB = projection::NoWeight>
 using DecodeReaders = typename projection::GemvPointReaders<false, WA, WB>::type;
+template <class Readers> struct DecodePointsOf {
+    static constexpr bool TRELLIS_OP = projection::TrellisWeightsOf<Readers>::any;
+    using type = typename element::Select<
+        TRELLIS_OP, typename projection::TrellisOpPointsOf<projection::Op, Readers>::type,
+        typename projection::PointsOf<Readers>::type>::type;
+};
 template <class WA, class WB = projection::NoWeight>
-using DecodePoints = typename projection::PointsOf<DecodeReaders<WA, WB>>::type;
+using DecodePoints = typename DecodePointsOf<DecodeReaders<WA, WB>>::type;
+template <class Readers> __device__ __forceinline__ void decode_stage_points(Readers readers) {
+    if constexpr (projection::TrellisWeightsOf<Readers>::any)
+        projection::stage_trellis_op_points<projection::Op>(readers);
+    else
+        projection::stage_points(readers);
+}
 template <class A, class B> struct DecodeUnion;
 template <class... As, class... Bs> struct DecodeUnion<projection::Types<As...>, projection::Types<Bs...>> {
     using type = projection::Types<As..., Bs...>;

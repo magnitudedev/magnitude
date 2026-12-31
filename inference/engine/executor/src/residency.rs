@@ -1367,6 +1367,12 @@ impl ResidencyStore {
         &self.ledgers
     }
 
+    pub(crate) fn sharded_state_pools(&self) -> Option<magnitude_state::StatePools> {
+        self.pools
+            .sharded_growing_state
+            .then(|| self.pools.state_pools())
+    }
+
     /// Changes coordinator of this store's ledgers' scope.
     pub(crate) fn changes(&self) -> &std::sync::Arc<crate::memory::ledger::Changes> {
         self.ledgers.changes()
@@ -2625,7 +2631,10 @@ fn fuse_row_scale_bytes(
                 .map_err(|_| invalid("row scale slice start overflow"))?;
             let l = usize::try_from(*len)
                 .map_err(|_| invalid("row scale slice len overflow"))?;
-            vec![(row_offset + s, l)]
+            let r_start = row_offset
+                .checked_add(s)
+                .ok_or_else(|| invalid("row scale slice start overflow"))?;
+            vec![(r_start, l)]
         }
         crate::mesh::AxisSlice::MultiRows(ranges) => ranges
             .iter()
@@ -2634,11 +2643,23 @@ fn fuse_row_scale_bytes(
                     .map_err(|_| invalid("row scale multi-row start overflow"))?;
                 let l = usize::try_from(len)
                     .map_err(|_| invalid("row scale multi-row len overflow"))?;
-                Ok((row_offset + s, l))
+                let r_start = row_offset
+                    .checked_add(s)
+                    .ok_or_else(|| invalid("row scale multi-row offset overflow"))?;
+                Ok((r_start, l))
             })
             .collect::<Result<Vec<_>, WeightImportError>>()?,
         _ => vec![(row_offset, rows)],
     };
+    let perm_order: Vec<usize> = scale
+        .row_permutation
+        .iter()
+        .map(|&idx| {
+            usize::try_from(idx)
+                .map_err(|_| invalid("row scale permutation index exceeds host address range"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let perm_period = perm_order.len();
     let mut out = Vec::with_capacity(
         extent
             .checked_mul(rows)
@@ -2660,25 +2681,62 @@ fn fuse_row_scale_bytes(
             .checked_mul(stored_rows)
             .ok_or_else(|| invalid("row scale matrix base overflow"))?;
         for &(r_start, r_len) in &row_ranges {
-            let elem_start = matrix_row_base
-                .checked_add(r_start)
-                .ok_or_else(|| invalid("row scale elem start overflow"))?;
-            let byte_start = elem_start
-                .checked_mul(size_of::<u16>())
-                .ok_or_else(|| invalid("row scale byte start overflow"))?;
-            let byte_end = elem_start
-                .checked_add(r_len)
-                .and_then(|end| end.checked_mul(size_of::<u16>()))
-                .ok_or_else(|| invalid("row scale byte end overflow"))?;
-            if byte_end > row_values.len() {
-                return Err(invalid(format!(
-                    "per-row scale {:?} slice exceeds stored bytes",
-                    scale.row_tensor
-                )));
-            }
-            for pair in row_values[byte_start..byte_end].chunks_exact(2) {
-                let r = seismic::f16_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
-                out.extend_from_slice(&(t_scale * r).to_le_bytes());
+            if perm_period == 0 {
+                let elem_start = matrix_row_base
+                    .checked_add(r_start)
+                    .ok_or_else(|| invalid("row scale elem start overflow"))?;
+                let byte_start = elem_start
+                    .checked_mul(size_of::<u16>())
+                    .ok_or_else(|| invalid("row scale byte start overflow"))?;
+                let byte_end = elem_start
+                    .checked_add(r_len)
+                    .and_then(|end| end.checked_mul(size_of::<u16>()))
+                    .ok_or_else(|| invalid("row scale byte end overflow"))?;
+                if byte_end > row_values.len() {
+                    return Err(invalid(format!(
+                        "per-row scale {:?} slice exceeds stored bytes",
+                        scale.row_tensor
+                    )));
+                }
+                for pair in row_values[byte_start..byte_end].chunks_exact(2) {
+                    let r = seismic::f16_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+                    out.extend_from_slice(&(t_scale * r).to_le_bytes());
+                }
+            } else {
+                for local in 0..r_len {
+                    let logical_r = r_start
+                        .checked_add(local)
+                        .ok_or_else(|| invalid("row scale logical row overflow"))?;
+                    let group = logical_r / perm_period;
+                    let stored_r = group
+                        .checked_mul(perm_period)
+                        .and_then(|base| base.checked_add(perm_order[logical_r % perm_period]))
+                        .ok_or_else(|| invalid("row scale permuted row overflow"))?;
+                    if stored_r >= stored_rows {
+                        return Err(invalid(format!(
+                            "per-row scale {:?} permuted row {stored_r} exceeds stored rows {stored_rows}",
+                            scale.row_tensor
+                        )));
+                    }
+                    let byte_off = matrix_row_base
+                        .checked_add(stored_r)
+                        .and_then(|idx| idx.checked_mul(size_of::<u16>()))
+                        .ok_or_else(|| invalid("row scale byte offset overflow"))?;
+                    if byte_off
+                        .checked_add(size_of::<u16>())
+                        .is_none_or(|end| end > row_values.len())
+                    {
+                        return Err(invalid(format!(
+                            "per-row scale {:?} permuted index exceeds stored bytes",
+                            scale.row_tensor
+                        )));
+                    }
+                    let r = seismic::f16_to_f32(u16::from_le_bytes([
+                        row_values[byte_off],
+                        row_values[byte_off + 1],
+                    ]));
+                    out.extend_from_slice(&(t_scale * r).to_le_bytes());
+                }
             }
         }
     }
@@ -2892,6 +2950,27 @@ impl<T: Clone> ComponentLoader<T> {
     /// The ledger `Changes` coordinator of this component's residency store.
     pub(crate) fn changes(&self) -> std::sync::Arc<crate::memory::ledger::Changes> {
         self.store.borrow().changes().clone()
+    }
+
+    /// The device ledgers of this component's residency store.
+    pub(crate) fn ledgers(&self) -> crate::memory::ledger::DeviceLedgers {
+        self.store.borrow().ledgers.clone()
+    }
+
+    /// The opened device of this component's residency store.
+    pub(crate) fn device(&self) -> Device {
+        (*self.store.borrow().device).clone()
+    }
+
+    /// The execution plan of this component's residency store.
+    pub(crate) fn execution_plan(&self) -> ExecutionPlan {
+        self.store.borrow().execution.clone()
+    }
+
+    /// Sharded growing state pools opened on this component's residency store,
+    /// when loaded via [`crate::experts::LoadPools::open_sharded_at`].
+    pub(crate) fn sharded_state_pools(&self) -> Option<magnitude_state::StatePools> {
+        self.store.borrow().sharded_state_pools()
     }
 
     /// Drop the imports the component brought into its cache; another
@@ -3647,6 +3726,7 @@ mod tests {
                         row_tensor: None,
                         stored_rows: 0,
                         row_offset: 0,
+                        row_permutation: Vec::new(),
                         stacked: false,
                         folded_per_expert: false,
                         extent: 1,
@@ -3826,6 +3906,7 @@ mod tests {
                 row_tensor: None,
                 stored_rows: 0,
                 row_offset: 0,
+                row_permutation: Vec::new(),
                 stacked: true,
                 folded_per_expert: false,
                 extent: 4,
@@ -4042,6 +4123,7 @@ mod tests {
             rows: 3,
             stored_rows: 6,
             row_offset: 3,
+            row_permutation: Vec::new(),
             resident_bytes: 4 * 3 * 4,
         };
         let fused = fuse_row_scale_bytes(
@@ -4075,6 +4157,7 @@ mod tests {
             rows: 3,
             stored_rows: 6,
             row_offset: 0,
+            row_permutation: Vec::new(),
             resident_bytes: 2 * 3 * 4,
         };
         let sliced_tscale = slice_scale_bytes(&tscale_bytes, &gate_plan, &shard_slice).unwrap();
@@ -4095,6 +4178,41 @@ mod tests {
                     "shard local_e={local_e} r={r}"
                 );
             }
+        }
+
+        // Case 3: Periodic `PermuteRows` (e.g. rotary `half_split_rows`) + TP `Rows` slice.
+        let order = vec![0u64, 2, 1, 3]; // [even..., odd...] for period 4
+        let perm_f16: [u16; 8] = [0x3800, 0x3A00, 0x3C00, 0x3D00, 0x3E00, 0x4000, 0x4100, 0x4200];
+        let perm_row_bytes: Vec<u8> = perm_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let perm_tscale = 0.25f32;
+        let perm_plan = crate::WeightScalePlan {
+            tensor: Some("blk.0.attn_q.scale".into()),
+            row_tensor: Some("blk.0.attn_q.row_scale".into()),
+            stacked: false,
+            folded_per_expert: false,
+            stored: 1,
+            extent: 1,
+            rows: 4,
+            stored_rows: 8,
+            row_offset: 0,
+            row_permutation: order.clone(),
+            resident_bytes: 4 * 4,
+        };
+        let perm_fused = fuse_row_scale_bytes(
+            Some(&perm_tscale.to_le_bytes()),
+            &perm_row_bytes,
+            &perm_plan,
+            &crate::mesh::AxisSlice::Rows { start: 4, len: 4 },
+        )
+        .unwrap();
+        let perm_vals: Vec<f32> = perm_fused
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(perm_vals.len(), 4);
+        for (i, &src_in_head) in order.iter().enumerate() {
+            let want = perm_tscale * seismic::f16_to_f32(perm_f16[4 + src_in_head as usize]);
+            assert_eq!(perm_vals[i].to_bits(), want.to_bits(), "perm head 1 lane {i}");
         }
     }
 }

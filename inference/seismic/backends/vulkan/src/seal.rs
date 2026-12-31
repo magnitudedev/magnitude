@@ -31,7 +31,67 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Version of these passes and of the emitted contract; part of the
 /// formation identity and SPIR-V cache key, so a kept module was formed
 /// under the current contract.
-pub const SEAL_VERSION: u32 = 19;
+pub const SEAL_VERSION: u32 = 21;
+
+/// How helper function calls are lowered in shipped SPIR-V.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InlineCalls {
+    /// Keep helper function calls as glslang emitted them (NVIDIA,
+    /// `AMD_PROPRIETARY`, `AMD_OPEN_SOURCE`, etc.). Individual shaders that
+    /// require call inlining across barriers and LDS opt in via
+    /// `#pragma seismic_inline_calls` (`formation::INLINE_CALLS_PRAGMA`).
+    None,
+    /// Inline helper calls (`InlineExhaustive` + `EliminateDeadFunctions` +
+    /// `DeadBranchElim` + `AggressiveDCE` + dead variable/constant cleanup,
+    /// preceded by `DeadBranchElim` + `MergeReturn` whenever
+    /// `merge_maximal_reconvergence_returns` or a called helper has an early
+    /// return), while preserving glslang's canonical non-SSA structured CFG
+    /// (zero `OpPhi`, unmerged 4-block `OpLoopMerge` loops).
+    ///
+    /// Scoped to `vk::DriverId::QUALCOMM_PROPRIETARY` (Adreno QGLC, Issue
+    /// #688), where un-inlined array-passing call chains hit an internal
+    /// assertion error in `vkCreateComputePipelines`, while `#724`'s
+    /// post-inline `SSARewrite` (`OpPhi`) + `CFGCleanup` / `BlockMerge`
+    /// (collapsed `OpLoopMerge` headers and continue targets) cause QGLC
+    /// (`E17.52.16.00`, driver `32.0.187.1`) to reject `compute_numerics`'s
+    /// `gemv` probe with `VK_ERROR_UNKNOWN`.
+    InlineOnly,
+    /// Inline helper calls and run the post-inline SPIR-V bloat reduction
+    /// pipeline (`promote_function_struct_access_chains`, `SSARewrite`,
+    /// `InsertExtractElim`, `demote_limited_use_narrow_constants`,
+    /// `fold_constant_int_bool_branches`, `DeadBranchElim`, `CFGCleanup`,
+    /// `BlockMerge`, `eliminate_dead_function_locals`, dead variable/constant
+    /// cleanup, and `CompactIds`).
+    ///
+    /// Scoped to `vk::DriverId::MESA_RADV` and
+    /// `vk::DriverId::INTEL_OPEN_SOURCE_MESA` (Mesa ANV, Issues #356/#724),
+    /// whose `spirv_to_nir` frontend handles SSA `OpPhi` and merged loop
+    /// blocks cleanly and benefits from 78–85% SPIR-V word reduction to avoid
+    /// multi-minute cold compiles.
+    InlineAndOptimize,
+}
+
+impl InlineCalls {
+    /// Whether helper calls are inlined into `main` in shipped SPIR-V.
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Whether `#724`'s post-inline SSA/CFG optimization passes run after
+    /// inlining.
+    pub const fn optimizes(self) -> bool {
+        matches!(self, Self::InlineAndOptimize)
+    }
+
+    /// Stable token used in `FormationTarget::identity()` and cache keys.
+    pub const fn identity(self) -> &'static str {
+        match self {
+            Self::None => "false",
+            Self::InlineOnly => "plain",
+            Self::InlineAndOptimize => "true",
+        }
+    }
+}
 
 /// The execution modes a sealed module declares beyond the fixed ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,17 +125,8 @@ pub struct Environment {
     /// `vkCreateComputePipelines`; disabled elsewhere because `MergeReturn`
     /// regressed `attention_decode_k8v4` by +17.67% on NVIDIA Vulkan.
     pub merge_maximal_reconvergence_returns: bool,
-    /// Helper function calls are inlined into `main` in shipped SPIR-V
-    /// (`InlineExhaustive` + `EliminateDeadFunctions` + `DeadBranchElim` +
-    /// `AggressiveDCE`, preceded by `DeadBranchElim` + `MergeReturn` whenever
-    /// `merge_maximal_reconvergence_returns` or a called helper has an early
-    /// return). Scoped to `vk::DriverId::MESA_RADV` (where Mesa 23.x's
-    /// `nir_inline_functions` / `nir_opt_copy_prop_vars` exhibits exponential
-    /// compile time and multi-gigabyte RAM blowup on deeply nested SPIR-V call
-    /// graphs) and `vk::DriverId::QUALCOMM_PROPRIETARY` (where Adreno QGLC hits
-    /// an internal assertion error in `vkCreateComputePipelines` on un-inlined
-    /// array-passing call chains, Issue #688).
-    pub inline_calls: bool,
+    /// How helper function calls are lowered in shipped SPIR-V ([`InlineCalls`]).
+    pub inline_calls: InlineCalls,
 }
 
 const OP_EXTENSION: u32 = 10;
@@ -105,6 +156,11 @@ const CAPABILITY_ROUNDING_MODE_RTE: u32 = 4467;
 /// explicit workgroup layout without 8-bit access; the Vulkan floor does not
 /// require 8-bit workgroup access (Issue #653).
 pub const CAPABILITY_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_8_BIT_ACCESS: u32 = 4429;
+/// `Int64Atomics`: Intel's proprietary Windows Vulkan driver (`igvk64.dll`)
+/// reports `shaderBufferInt64Atomics = false` on Gen12 / Xe-LP (Iris Xe,
+/// Issue #891), so the Vulkan floor does not require 64-bit buffer atomics
+/// and no Vulkan shader may emit `OpCapability Int64Atomics`.
+pub const CAPABILITY_INT64_ATOMICS: u32 = 12;
 const MODE_SUBGROUP_UNIFORM_CONTROL_FLOW: u32 = 4421;
 const SUBGROUP_UNIFORM_CONTROL_FLOW: &str = "SPV_KHR_subgroup_uniform_control_flow";
 /// `MaximallyReconvergesKHR` of `SPV_KHR_maximal_reconvergence`, which
@@ -777,6 +833,9 @@ fn matrix_operands(words: &[u32]) -> Vec<u32> {
 ///   Vulkan floor requires base, 16-bit, and scalar explicit workgroup layout
 ///   without 8-bit access (e.g. Qualcomm Adreno X2-90, Issue #653), so no
 ///   formed module may depend on 8-bit explicit workgroup layout;
+/// - `OpCapability Int64Atomics` (`12`): the Vulkan floor does not require
+///   `shaderBufferInt64Atomics` (Intel Windows Gen12 / Iris Xe reports it
+///   false, Issue #891), so no formed module may emit 64-bit atomics;
 /// - signed 8-bit (`OpTypeInt 8 1`) `PhysicalStorageBuffer` loads or stores:
 ///   real Seismic kernels load/store unsigned `uint8_t` and sign-extend in
 ///   32-bit; signed 8-bit BDA accesses are unexercised by model kernels and
@@ -824,6 +883,10 @@ pub fn contract(module: &[u32]) -> Result<Vec<Violation>, MalformedModule> {
                         .to_owned(),
                 )
             }
+            OP_CAPABILITY if words.len() > 1 && words[1] == CAPABILITY_INT64_ATOMICS => Some(
+                "OpCapability Int64Atomics (not in the Vulkan floor; avoid 64-bit buffer atomics; #891)"
+                    .to_owned(),
+            ),
             OP_FUNCTION => {
                 function = Some(words[2]);
                 None
@@ -1138,7 +1201,7 @@ mod tests {
         subgroup_uniform_control_flow: false,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: InlineCalls::None,
     };
 
     /// Whether `module` declares `MaximallyReconvergesKHR` on its entry
@@ -1205,6 +1268,26 @@ mod tests {
         assert_eq!(violations.len(), 1);
         assert!(
             violations[0].0.contains("WorkgroupMemoryExplicitLayout8BitAccessKHR"),
+            "unexpected violation: {:?}",
+            violations
+        );
+    }
+
+    #[test]
+    fn contract_forbids_int64_atomics() {
+        let base = module();
+        assert!(
+            contract(&base).expect("contract").is_empty(),
+            "module without Int64Atomics must pass the contract"
+        );
+
+        let mut with_int64_atomics = base;
+        // Insert OpCapability Int64Atomics (12) right after OpCapability Shader (words 5..7).
+        with_int64_atomics.splice(7..7, [(2 << 16) | OP_CAPABILITY, CAPABILITY_INT64_ATOMICS]);
+        let violations = contract(&with_int64_atomics).expect("contract");
+        assert_eq!(violations.len(), 1);
+        assert!(
+            violations[0].0.contains("Int64Atomics"),
             "unexpected violation: {:?}",
             violations
         );

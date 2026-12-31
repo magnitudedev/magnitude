@@ -1,3 +1,4 @@
+import { Option } from "effect"
 import type { OfferedSkill } from "./services"
 import { CHARS_PER_TOKEN } from "./policy"
 
@@ -28,6 +29,43 @@ Lines in square brackets inside tool results, such as [Exit code 0. Took 1.2 s.]
 
 /** Fallback system prompt when the selected local model does not support tool calling. */
 export const PLAIN_SYSTEM_PROMPT = `You are Magnitude, a helpful assistant running entirely on the user's own computer with a local model. Keep replies clear and concise.`
+
+/** Configured chat prompt overrides resolved live from host settings. */
+export interface AgentPromptSettings {
+  readonly systemPrompt: Option.Option<string>
+  readonly instructions: Option.Option<string>
+}
+
+export const EMPTY_AGENT_PROMPT_SETTINGS: AgentPromptSettings = {
+  systemPrompt: Option.none(),
+  instructions: Option.none(),
+}
+
+const nonEmpty = (value: Option.Option<string>): Option.Option<string> =>
+  Option.flatMap(value, (text) => {
+    const trimmed = text.trim()
+    return trimmed.length === 0 ? Option.none() : Option.some(trimmed)
+  })
+
+/**
+ * Single owner for assembling the `messages[0]` system prompt.
+ * `systemPrompt` replaces the built-in base (`SYSTEM_PROMPT` / `PLAIN_SYSTEM_PROMPT`);
+ * `instructions` is appended into a dedicated section at the end.
+ */
+export const buildSystemPrompt = (args: {
+  readonly tools: boolean
+  readonly systemPrompt: Option.Option<string>
+  readonly instructions: Option.Option<string>
+}): string => {
+  const base = Option.getOrElse(
+    nonEmpty(args.systemPrompt),
+    () => (args.tools ? SYSTEM_PROMPT : PLAIN_SYSTEM_PROMPT),
+  )
+  return Option.match(nonEmpty(args.instructions), {
+    onNone: () => base,
+    onSome: (extra) => `${base}\n\nAdditional instructions from the user:\n${extra}`,
+  })
+}
 
 /** The opening environment reminder built from live host ambients. */
 export const environmentMessage = (context: HostContext) => `<system-reminder>

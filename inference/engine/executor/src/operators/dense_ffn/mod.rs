@@ -209,5 +209,125 @@ mod tests {
         .expect("plain dense FFN with non-trellis up and trellis down rotates down cleanly");
         assert!(!ok.rht_up());
         assert!(ok.rht_down());
+        assert_eq!(ok.fused_rht_up(), 0);
+        assert_eq!(ok.fused_rht_down(), 0);
+        assert!(ok.needs_external_rht_down());
+    }
+
+    #[test]
+    fn gated_dense_ffn_and_post_norm_fuse_static_rht_without_external_fwht() {
+        use crate::SublayerTail;
+        use magnitude_family_contracts::RmsNorm;
+
+        let dense = DenseFfn {
+            intermediate: 512,
+            up: FeedForwardUp::Gated {
+                gate: weight_desc("blk.0.ffn_gate.weight", [512, 256]),
+                up: weight_desc("blk.0.ffn_up.weight", [512, 256]),
+                activation: ActivationFunction::Silu,
+                limit: None,
+            },
+            down: weight_desc("blk.0.ffn_down.weight", [256, 512]),
+        };
+        let bf16 = Element::dense(seismic::DType::BF16);
+        let f32_el = Element::f32();
+        let el4 = Element::named("el4p4@rows16").expect("el4p4@rows16");
+        let fixed_rht = Some(InputBasis::Rht256 {
+            seed: magnitude_kernels::constants::RHT_FIXED_SEED as u64,
+        });
+        let custom_rht = Some(InputBasis::Rht256 { seed: 42 });
+        let post_norm = OutputForm::PostNorm(RmsNorm {
+            weight: weight_desc("blk.0.post_ffw_norm.weight", [256, 1]),
+            epsilon: 1e-6,
+        });
+
+        // PostNorm + universal fixed RHT256: both up (dense_expand) and down (project_rows) fuse RHT=1.
+        let fused_post = binding(
+            &dense,
+            &post_norm,
+            false,
+            fixed_rht,
+            |_| Ok(f32_el),
+            |_| {
+                Ok(ScalableWeight {
+                    element: el4,
+                    scale: 0,
+                    scale_rows: 0,
+                })
+            },
+            bf16,
+        )
+        .expect("PostNorm gated dense FFN with fixed RHT256");
+        assert!(matches!(fused_post.tail, SublayerTail::PostNorm { .. }));
+        assert_eq!(fused_post.fused_rht_up(), 1);
+        assert_eq!(fused_post.fused_rht_down(), 1);
+        assert!(!fused_post.needs_external_rht_up());
+        assert!(!fused_post.needs_external_rht_down());
+
+        // PostNorm + pure WHT256: fuses RHT=2 on both up and down.
+        let fused_wht = binding(
+            &dense,
+            &post_norm,
+            false,
+            Some(InputBasis::Wht256),
+            |_| Ok(f32_el),
+            |_| {
+                Ok(ScalableWeight {
+                    element: el4,
+                    scale: 0,
+                    scale_rows: 0,
+                })
+            },
+            bf16,
+        )
+        .expect("PostNorm gated dense FFN with WHT256");
+        assert_eq!(fused_wht.fused_rht_up(), 2);
+        assert_eq!(fused_wht.fused_rht_down(), 2);
+        assert!(!fused_wht.needs_external_rht_up());
+        assert!(!fused_wht.needs_external_rht_down());
+
+        // Residual tail + fixed RHT256: up fuses into dense_expand (1), down stays external (dense_output).
+        let residual = binding(
+            &dense,
+            &OutputForm::Residual,
+            false,
+            fixed_rht,
+            |_| Ok(f32_el),
+            |_| {
+                Ok(ScalableWeight {
+                    element: el4,
+                    scale: 0,
+                    scale_rows: 0,
+                })
+            },
+            bf16,
+        )
+        .expect("Residual gated dense FFN with fixed RHT256");
+        assert_eq!(residual.fused_rht_up(), 1);
+        assert_eq!(residual.fused_rht_down(), 0);
+        assert!(!residual.needs_external_rht_up());
+        assert!(residual.needs_external_rht_down());
+
+        // Custom-seed RHT256 cannot fuse statically: both fall back cleanly to external block_fwht_256.
+        let custom = binding(
+            &dense,
+            &post_norm,
+            false,
+            custom_rht,
+            |_| Ok(f32_el),
+            |_| {
+                Ok(ScalableWeight {
+                    element: el4,
+                    scale: 0,
+                    scale_rows: 0,
+                })
+            },
+            bf16,
+        )
+        .expect("PostNorm gated dense FFN with custom RHT256");
+        assert_eq!(custom.fused_rht_up(), 0);
+        assert_eq!(custom.fused_rht_down(), 0);
+        assert!(custom.needs_external_rht_up());
+        assert!(custom.needs_external_rht_down());
     }
 }

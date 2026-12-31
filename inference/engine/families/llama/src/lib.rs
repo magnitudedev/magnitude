@@ -245,10 +245,22 @@ pub fn inspect_components(
         return Err(Error::Projector);
     }
     let m = Metadata::new(directory, FAMILY_ID);
+    let input_basis = m
+        .input_basis()
+        .map_err(|error| Error::Geometry(error.to_string()))?;
     m.reject_rope_scaling()?;
     let block_count = m.bounded_block_count("block_count")?;
     let context_limit = m.integer("context_length")?;
     let hidden = m.integer("embedding_length")?;
+    if let Some(basis) = input_basis {
+        if !hidden.is_multiple_of(magnitude_family_common::INPUT_BASIS_BLOCK_SIZE) {
+            return Err(Error::Geometry(format!(
+                "Llama: {} input basis requires embedding_length ({hidden}) to be divisible by {}",
+                basis.kind_name(),
+                magnitude_family_common::INPUT_BASIS_BLOCK_SIZE,
+            )));
+        }
+    }
     let intermediate = m.integer("feed_forward_length")?;
     let heads = m.integer("attention.head_count")?;
     let kv_heads = m.optional_integer("attention.head_count_kv")?.unwrap_or(heads);
@@ -392,7 +404,7 @@ pub fn inspect_components(
                 softcap: None,
                 unpadded_vocabulary: None,
             },
-            input_basis: None,
+            input_basis: input_basis.map(|b| b.to_contract()),
         },
         head: None,
         vision: None,

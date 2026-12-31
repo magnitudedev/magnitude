@@ -336,7 +336,42 @@ guards `anyOf` distribution before cloning children past the budget (#892). Path
 relaxation and soundly keep one side (a superset of the intersection) instead of expanding
 exponentially in memory or emitting multi-megabyte GBNFs.
 
-Patch 0059 gives each definition a `$ref` names its own grammar rule. The converter named the rule
+Patch 0059 gates `stray_reasoning_close` strictly on `reasoning_closed_in_prefix && extract_reasoning`
+in `lfm2.cpp`, `kimi-k2.cpp`, `qwen3-coder.cpp`, and `chat-auto-parser-generator.cpp` (adding
+`reasoning_closed_in_prefix` / `parse_reasoning` handling to `kimi-k2.cpp` and removing the unused
+`thinking_opened` local in `lfm2.cpp`), matching `ergo.cpp`, `gemma4.cpp`, `minicpm5.cpp`, and
+`ministral3.cpp`. Templates that ignore `enable_thinking` and leave `<think>` to the model (such as
+`LFM2.5-1.2B-Thinking` and `Kimi-K2-Thinking`) no longer mutate the compiled parser on
+`enable_thinking: false` (#918).
+
+Patch 0060 aligns `parse_class` in `common/json-schema-to-grammar.cpp` with ECMA-262 Annex B
+`CharacterRangeOrUnion` when `-` is adjacent to a character class shorthand escape (`\d`, `\w`,
+`\s`) so native GBNF grammar construction agrees with `inference/engine/chat/src/schema.rs` (#920).
+When a class shorthand escape is followed by `-` and another atom before `]`, `parse_class` now
+consumes `-` and the right atom as literal union members rather than letting the right atom start a
+subsequent range (such as `[\d-a-f]` or `[\w--f]`), and when a single atom is followed by `-` and a
+class shorthand escape (such as `[a-\d]` or `[0-\d]`), it emits both operands and literal `-` as
+union members instead of throwing `Unsupported`.
+
+Patch 0061 adds `parse_numeric_negation_expression` to `common/jinja/parser.cpp` so unary `-` is
+accepted at the start of any operand expression, including when the lexer classifies `-` after a
+keyword such as `else` or `not` as `additive_binary_operator` (as in NemoChonk's
+`... if condition else -1`) (#955). It reuses the existing `unary_expression` numeric negation
+evaluator and `depth_guard`.
+
+Patch 0062 gates synthetic `[THINK][/THINK]` prefix closing in `common/parsers/ministral3.cpp` on
+`!is_v15` so Mistral v15 (NemoChonk) templates — whose `[MODEL_SETTINGS]` block declares an explicit
+closed `reasoning_effort` domain (`low`, `high`, `max`) without a disabled mode — no longer
+synthesize a fake `enable_thinking: false` `[THINK][/THINK]` prefill or mutate the compiled parser
+when `enable_thinking` is false, while older Ministral 3 templates (`!is_v15`) keep their existing
+behavior.
+
+Patch 0063 collapses `KIND_ANY_OF` directly to `KIND_ANY` in `common_chat_schema_builder::settle()`
+(`common/json-schema.cpp`) whenever any settled alternative is `KIND_ANY` (`ANY ∪ X = ANY`),
+avoiding redundant overlapping `value | null` GBNF alternations for unconstrained optional schemas
+such as `{"anyOf": [{}, {"type": "null"}]}` (#996).
+
+Patch 0064 gives each definition a `$ref` names its own grammar rule. The converter named the rule
 by the reference's text and reused any rule of that name, but one converter serves every tool of a
 request, and a `$defs` name is only unique in its own schema: of two tools that each define
 `#/$defs/Item`, one was held to the other's arguments. Within one schema, names that differ only in

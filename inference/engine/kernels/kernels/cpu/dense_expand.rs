@@ -5,8 +5,29 @@
 // it projects against every normalized row and combines as the portable body
 // publishes: the `glu` of gate and up, `act` by the `activation` code.
 
-use lib::core::{activation, functions};
+use lib::core::{activation, functions, rht};
 use lib::projection::projection;
+
+#[inline(always)]
+fn dense_expand_rht<L: Isa, E: Elements>(
+    _l: L,
+    cx: &Context<'_, E>,
+    group: [u64; 3],
+    _shared: &mut [u8],
+) {
+    let (o, h) = (cx.dim_o() as usize, cx.dim_h() as usize);
+    let row = group[0] as usize;
+    // SAFETY: `form` wrote `scratch_rows` before this launch, and each work item
+    // owns its own row in `rht_rows` and `rht_quantized`.
+    let src = unsafe { cx.scratch_rows().slice::<f32>(4 * row * h, h) };
+    let dst = unsafe { cx.scratch_rht_rows().slice_mut::<f32>(4 * row * h, h) };
+    dst.copy_from_slice(src);
+    rht::transform_row_mode_published::<E::A>(dst, cx.dim_rht() as u32);
+    if cx.param_int8() == 1 {
+        let tiles = projection::tiled(o, &[&cx.arg_gate_weight(), &cx.arg_up_weight()]);
+        unsafe { projection::quantize_columns(dst, row, o, 0, h, tiles, cx.scratch_rht_quantized(), 0) };
+    }
+}
 
 #[inline(always)]
 fn dense_expand_rows<L: Isa, E: Elements>(
@@ -28,10 +49,16 @@ fn dense_expand_rows<L: Isa, E: Elements>(
     let (gate_scale_arg, up_scale_arg) = (cx.arg_gate_scale(), cx.arg_up_scale());
     let gate_scale = functions::dense_scale(cx.dim_gs(), |r| gate_scale_arg.get([r]));
     let up_scale = functions::dense_scale(cx.dim_us(), |r| up_scale_arg.get([r]));
-    // SAFETY: the form launch (or the operand's producer) wrote every row before this launch.
-    let normalized = unsafe { cx.scratch_rows().slice::<f32>(0, o * h) };
+    // SAFETY: the form launch (or the operand's producer) wrote every row before this launch,
+    // and `dense_expand_rht` wrote `scratch_rht_rows` / `scratch_rht_quantized` when RHT != 0.
+    let normalized = if cx.dim_rht() != 0 {
+        unsafe { cx.scratch_rht_rows().slice::<f32>(0, o * h) }
+    } else {
+        unsafe { cx.scratch_rows().slice::<f32>(0, o * h) }
+    };
     let quantized = (cx.param_int8() == 1).then(|| unsafe {
-        projection::quantized(cx.scratch_quantized(), 0, o, h, projection::tiled(o, &[&cx.arg_gate_weight(), &cx.arg_up_weight()]))
+        let buf = if cx.dim_rht() != 0 { cx.scratch_rht_quantized() } else { cx.scratch_quantized() };
+        projection::quantized(buf, 0, o, h, projection::tiled(o, &[&cx.arg_gate_weight(), &cx.arg_up_weight()]))
     });
     let mut buf = [0.0f32; projection::MAX_ROWS];
     projection::project_pair_staged_arithmetic(

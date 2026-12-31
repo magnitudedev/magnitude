@@ -2347,6 +2347,13 @@ impl PreparedTargetGraphs {
                     (&entry.table, resident.embedding.tensor()),
                     (&entry.directory, directory),
                 ];
+                if let Some(port) = &entry.table_scale {
+                    let scale = resident
+                        .embedding
+                        .scale()
+                        .ok_or("the embedding table has no second-level scale")?;
+                    fixed.push((port, scale));
+                }
                 if let Some((port, tensor)) = entry_norm_tensor {
                     fixed.push((port, tensor));
                 }
@@ -2431,6 +2438,13 @@ impl PreparedTargetGraphs {
                 (&entry.table, resident.embedding.tensor()),
                 (&entry.directory, directory),
             ];
+            if let Some(port) = &entry.table_scale {
+                let scale = resident
+                    .embedding
+                    .scale()
+                    .ok_or("the embedding table has no second-level scale")?;
+                fixed.push((port, scale));
+            }
             if let Some((port, tensor)) = entry_norm_tensor {
                 fixed.push((port, tensor));
             }
@@ -2475,10 +2489,18 @@ impl PreparedTargetGraphs {
                             &[],
                         )
                         .map_err(|error| error.to_string())?;
+                        let no_rht = seismic::Tensor::from_host(
+                            charges,
+                            Element::i32(),
+                            &[0, 0],
+                            &[],
+                        )
+                        .map_err(|error| error.to_string())?;
                         let mut fixed = vec![
                             (&graph.ports.projection, weights.projection.tensor()),
                             (&graph.ports.norm, weights.norm.tensor()),
                             (&graph.ports.absent, &absent),
+                            (&graph.ports.rht, &no_rht),
                         ];
                         if let Some(port) = &graph.ports.projection_scale {
                             let scale = weights

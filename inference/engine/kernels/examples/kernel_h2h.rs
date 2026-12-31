@@ -280,7 +280,7 @@ fn start() {
             let offered = seismic::generated::native_offered::<project_rows::Entry>(&device, project_rows::native_entry_with(elements()).elements())
                 .unwrap()
                 .expect("a CPU project_rows");
-            let statics = [("G", 1), ("K", k), ("N", n), ("WS", 0), ("WB", 0)]
+            let statics = [("G", 1), ("K", k), ("N", n), ("WS", 0), ("WB", 0), ("RHT", 0)]
                 .into_iter()
                 .filter(|(name, _)| offered.implementation().statics.iter().any(|declared| declared == name))
                 .fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(name, value as u64));
@@ -296,10 +296,11 @@ fn start() {
                 project_rows::native_for_device_with(&device, elements(), &chosen(r, i)).ok().map(|kernel| ((r, i), kernel))
             });
             let configurations = configurations.collect::<std::collections::BTreeMap<_, _>>();
+            let no_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
             for &m in &rows {
                 let activations = f32_tensor(&device, &[m as u64, k as u64], &x[..m * k]);
                 let calls = if m <= 8 { copies } else { 1 };
-                let args = |weight| project_rows::Args { source: &activations, weight, weight_scale: &empty, weight_bound: &empty };
+                let args = |weight| project_rows::Args { source: &activations, weight, weight_scale: &empty, weight_bound: &empty, rht: &no_rht };
                 let points = configurations
                     .iter()
                     .map(|(config, kernel)| (*config, kernel.point(&charges, weights[..calls].iter().map(args).collect()).expect("a placed rotation")))

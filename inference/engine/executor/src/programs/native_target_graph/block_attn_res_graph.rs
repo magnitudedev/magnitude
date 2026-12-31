@@ -2258,6 +2258,7 @@ fn enqueue_project(
         Some(b) => sc.bind_tensor(graph, b)?,
         None => sc.bind_empty(graph, Element::f32(), &[0])?,
     };
+    let rht_port = sc.bind_empty(graph, Element::i32(), &[0, 0])?;
     Ok(graph
         .enqueue(
             kernel,
@@ -2266,6 +2267,7 @@ fn enqueue_project(
                 weight: w_port.tensor().into(),
                 weight_scale: scale_port.tensor().into(),
                 weight_bound: bound_port.tensor().into(),
+                rht: rht_port.tensor().into(),
             },
         )
         .map_err(|e| format!("enqueue project_rows: {e}"))?
@@ -2822,6 +2824,7 @@ fn enqueue_cross_pass_split_qkv(
                         .value;
 
                     let empty_f32 = sc.bind_empty(graph, Element::f32(), &[0])?;
+                    let empty_rht = sc.bind_empty(graph, Element::i32(), &[0, 0])?;
                     graph
                         .enqueue(
                             down_k,
@@ -2830,6 +2833,7 @@ fn enqueue_cross_pass_split_qkv(
                                 weight: down3_port.tensor().into(),
                                 weight_scale: empty_f32.tensor().into(),
                                 weight_bound: empty_f32.tensor().into(),
+                                rht: empty_rht.tensor().into(),
                             },
                         )
                         .map_err(|e| format!("enqueue G=3 W_down project_rows: {e}"))?
@@ -2895,6 +2899,7 @@ fn enqueue_cross_pass_split_qkv(
                 } else {
                     let gf_k = gf_ranged_opt.unwrap().for_static_rows(m);
                     let empty_f32 = sc.bind_empty(graph, Element::f32(), &[0])?;
+                    let empty_rht = sc.bind_empty(graph, Element::i32(), &[0, 0])?;
                     let gf3 = graph
                         .enqueue(
                             gf_k,
@@ -2903,6 +2908,7 @@ fn enqueue_cross_pass_split_qkv(
                                 weight: gf3_port.tensor().into(),
                                 weight_scale: empty_f32.tensor().into(),
                                 weight_bound: empty_f32.tensor().into(),
+                                rht: empty_rht.tensor().into(),
                             },
                         )
                         .map_err(|e| format!("enqueue G=3 gain+forget project_rows: {e}"))?

@@ -47,6 +47,34 @@ describe("application menu", () => {
     expect(actions.quit).not.toHaveBeenCalled()
   })
 
+  it.each(["darwin", "linux", "win32"] as const)("wires Zoom In, Zoom Out, and Actual Size shortcuts in View menu on %s", platform => {
+    const zoom = { in: vi.fn(), out: vi.fn(), reset: vi.fn() }
+    const actions = { open: vi.fn(), quit: vi.fn(), zoom }
+    const view = buildApplicationMenu(platform, actions).find(item => item.label === "View")
+    if (!Array.isArray(view?.submenu)) throw new Error("View menu missing")
+    const zoomItems = view.submenu.filter(item =>
+      item.label === "Zoom In" || item.label === "Zoom Out" || item.label === "Actual Size",
+    )
+    expect(zoomItems.map(item => [item.label, item.accelerator, item.visible ?? true, item.acceleratorWorksWhenHidden ?? false])).toEqual([
+      ["Actual Size", "CmdOrCtrl+0", true, false],
+      ["Zoom In", "CmdOrCtrl+Plus", true, false],
+      ["Zoom In", "CmdOrCtrl+=", false, true],
+      ["Zoom In", "CmdOrCtrl+numadd", false, true],
+      ["Zoom Out", "CmdOrCtrl+-", true, false],
+      ["Zoom Out", "CmdOrCtrl+numsub", false, true],
+      ["Actual Size", "CmdOrCtrl+num0", false, true],
+    ])
+    for (const item of zoomItems) {
+      if (!item.click) throw new Error(`Zoom action missing for ${item.label}`)
+      Reflect.apply(item.click, undefined, [])
+    }
+    expect(zoom.in).toHaveBeenCalledTimes(3)
+    expect(zoom.out).toHaveBeenCalledTimes(2)
+    expect(zoom.reset).toHaveBeenCalledTimes(2)
+    expect(actions.open).not.toHaveBeenCalled()
+    expect(actions.quit).not.toHaveBeenCalled()
+  })
+
 })
 
 describe("context menu", () => {

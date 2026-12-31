@@ -287,8 +287,6 @@ class Weights:
                 else:
                     rs = row_scale
                 value = value * rs.unsqueeze(-1)
-            if name == "token_embd.weight":
-                return value
             return _inverse_input_basis(value, explicit_basis or self.input_basis)
         if (scale := self.global_scale(name)) is not None:
             value = value * (scale if expert is None else scale[expert])

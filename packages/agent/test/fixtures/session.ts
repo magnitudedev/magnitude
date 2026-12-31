@@ -40,7 +40,11 @@ const settings = { temperature: Option.none(), maxOutputTokens: Option.none(), t
 
 export type Message = { readonly role: string; readonly content: unknown }
 
-export const textOf = (message: Message) => typeof message.content === "string" ? message.content : JSON.stringify(message.content)
+/** A message's text; an assistant's or a tool's content may be absent, so it is an `Option`. */
+export const textOf = (message: Message) => {
+  const content = Option.isOption(message.content) ? Option.getOrNull(message.content) : message.content
+  return typeof content === "string" ? content : JSON.stringify(content)
+}
 
 export interface Turn {
   readonly text: string
@@ -48,10 +52,13 @@ export interface Turn {
   readonly mentions?: ReadonlyArray<unknown>
 }
 
+/** A model's reply, or how it answers the request it gets. */
+export type Script = ReadonlyArray<Native.ChatCompletionChunk> | ((request: Native.ChatCompletionRequest) => ReadonlyArray<Native.ChatCompletionChunk>)
+
 export interface Conversation {
   readonly root: string
   readonly turns: ReadonlyArray<Turn>
-  readonly scripts: ReadonlyArray<ReadonlyArray<Native.ChatCompletionChunk>>
+  readonly scripts: ReadonlyArray<Script>
   readonly skills?: Ref.Ref<ReadonlyArray<OfferedSkill>>
   readonly vision?: boolean
   readonly before?: (turn: number) => Effect.Effect<void>
@@ -73,7 +80,7 @@ export const converse = async (conversation: Conversation): Promise<ReadonlyArra
       if (conversation.summary !== undefined && asksForSummary(request)) return Stream.fromIterable(conversation.summary)
       const script = scripts[Math.min(call, scripts.length - 1)]!
       call += 1
-      return Stream.fromIterable(script)
+      return Stream.fromIterable(typeof script === "function" ? script(request) : script)
     })),
   })
   const skills = conversation.skills ?? Ref.unsafeMake<ReadonlyArray<OfferedSkill>>([])

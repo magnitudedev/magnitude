@@ -7,10 +7,10 @@ class of the definition: those with the same grammar whose references lead to th
 share one rule, whatever schema they come from. A definition that refers to itself reserves an unused name, which its
 rule then takes.
 diff --git a/common/json-schema-to-grammar.cpp b/common/json-schema-to-grammar.cpp
-index 8ed2bacb5..755faf799 100644
+index e1c0b1d46..5c39d316a 100644
 --- a/common/json-schema-to-grammar.cpp
 +++ b/common/json-schema-to-grammar.cpp
-@@ -801,11 +801,167 @@ static void parse_class(const std::string & pattern, size_t & i, codepoint_range
+@@ -827,11 +827,167 @@ static void parse_class(const std::string & pattern, size_t & i, codepoint_range
      i++;
  }
  
@@ -179,7 +179,7 @@ index 8ed2bacb5..755faf799 100644
      std::vector<std::string> _errors;
  
      template <typename T>
-@@ -1196,20 +1352,46 @@ private:
+@@ -1222,20 +1378,46 @@ private:
          return out;
      }
  

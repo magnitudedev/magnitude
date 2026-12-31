@@ -28,6 +28,9 @@ impl TokenTable for ByteTable {
     fn stop_tokens(&self) -> &BTreeSet<TokenId> {
         &self.stops
     }
+    fn is_special(&self, token: TokenId) -> bool {
+        self.stops.contains(&token)
+    }
     fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
         Ok(text.bytes().map(|byte| TokenId(byte.into())).collect())
     }
@@ -559,6 +562,9 @@ fn vocabulary_rejects_out_of_range_stop_tokens() {
         fn stop_tokens(&self) -> &BTreeSet<TokenId> {
             &self.stops
         }
+        fn is_special(&self, token: TokenId) -> bool {
+            self.stops.contains(&token)
+        }
         fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
             Ok(text.bytes().map(|byte| TokenId(byte.into())).collect())
         }
@@ -778,6 +784,7 @@ struct MultiTokenTable {
     bytes: Vec<Vec<u8>>,
     stops: BTreeSet<TokenId>,
     unusable: BTreeSet<u32>,
+    special: BTreeSet<TokenId>,
 }
 
 impl MultiTokenTable {
@@ -806,10 +813,17 @@ impl MultiTokenTable {
             b"bar[baz",
             b"a\"b\\c",
             b"12345",
+            b"<tool",
+            b"\n<",
+            b"}<",
         ];
         for extra in extras {
             bytes.push(extra.to_vec());
         }
+        let special = (256..bytes.len())
+            .filter(|&id| bytes[id].starts_with(b"<") && bytes[id].ends_with(b">"))
+            .map(|id| TokenId(id as u32))
+            .collect();
         // Add synthetic BPE-like word tokens to exercise trie slicing.
         for i in 0..2000u32 {
             bytes.push(format!(" w{i}").into_bytes());
@@ -825,11 +839,17 @@ impl MultiTokenTable {
             bytes,
             stops: BTreeSet::from([stop_id]),
             unusable,
+            special,
         })
     }
 
     fn stop_token(&self) -> TokenId {
         *self.stops.iter().next().unwrap()
+    }
+
+    fn token(&self, text: &str) -> TokenId {
+        let id = self.bytes.iter().position(|bytes| bytes == text.as_bytes());
+        TokenId(id.unwrap() as u32)
     }
 }
 
@@ -846,8 +866,85 @@ impl TokenTable for MultiTokenTable {
     fn stop_tokens(&self) -> &BTreeSet<TokenId> {
         &self.stops
     }
+    fn is_special(&self, token: TokenId) -> bool {
+        self.special.contains(&token)
+    }
     fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
-        Ok(text.bytes().map(|b| TokenId(b.into())).collect())
+        let mut tokens = Vec::new();
+        let mut rest = text.as_bytes();
+        while let Some(&byte) = rest.first() {
+            let token = self
+                .special
+                .iter()
+                .copied()
+                .find(|token| rest.starts_with(&self.bytes[token.0 as usize]))
+                .unwrap_or(TokenId(byte.into()));
+            rest = &rest[self.bytes[token.0 as usize].len()..];
+            tokens.push(token);
+        }
+        Ok(tokens)
+    }
+}
+
+#[test]
+fn a_required_marker_is_written_by_its_own_token() {
+    let table = MultiTokenTable::new(false);
+    let limits = CacheLimits {
+        entries: 0,
+        bytes: 0,
+    };
+    let mut vocabulary = Vocabulary::new(table.clone(), table.len(), limits).unwrap();
+    for (gbnf, before, admitted, removed) in [
+        (
+            r#"root ::= ("<think>" [a-z]* "</think>")? "\n"? "<tool_call>" [a-z}]+ "</tool_call>""#,
+            "",
+            vec!["<think>", "<tool_call>", "\n"],
+            vec!["<", "<tool", "\n<"],
+        ),
+        (
+            r#"root ::= "<tool_call>" [a-z}]+ "</tool_call>""#,
+            "<tool_call>a",
+            vec!["</tool_call>", "}", "hello"],
+            vec!["<", "}<"],
+        ),
+        (
+            r#"root ::= [a-z]+ ("<tool_call>" | "<b>")"#,
+            "a",
+            vec!["<tool_call>", "<", "hello"],
+            vec![],
+        ),
+        (
+            r#"root ::= text "<tool_call>"
+text ::= | [^<] text | "<" [^t] text"#,
+            "a",
+            vec!["<tool_call>", "<", "\n<", "}<"],
+            vec![],
+        ),
+        (
+            r#"root ::= [a-z]+ ("<" | "<tool_call>")"#,
+            "a",
+            vec!["<tool_call>", "<"],
+            vec![],
+        ),
+    ] {
+        let grammar = compile(gbnf).unwrap().grammar;
+        let mut state = vocabulary.bind(&grammar, &[]).unwrap();
+        if !before.is_empty() {
+            state = state.advance(&table.encode(before).unwrap()).unwrap();
+        }
+        let mask = Constraint::mask(&state).unwrap();
+        for text in admitted {
+            assert!(
+                vocabulary::allowed(&mask, table.token(text)),
+                "{gbnf}: {text:?} left out"
+            );
+        }
+        for text in removed {
+            assert!(
+                !vocabulary::allowed(&mask, table.token(text)),
+                "{gbnf}: {text:?} admitted"
+            );
+        }
     }
 }
 
@@ -1055,6 +1152,9 @@ fn unconstrained_projection_returns_none_mask_in_preview() {
         }
         fn stop_tokens(&self) -> &BTreeSet<TokenId> {
             &self.stops
+        }
+        fn is_special(&self, token: TokenId) -> bool {
+            self.stops.contains(&token)
         }
         fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
             Ok(text
@@ -1400,6 +1500,9 @@ fn irreducible_multi_entry_scc_renders_exact_language() {
             lex(2, 1, e),
             lex(3, 1, f),
         ],
+        key: None,
+        call_ancestors: Vec::new(),
+        flattened_rules: BTreeSet::new(),
     }]);
     let rendered = lark::render(&plan, &terms);
     let grammar = Grammar {
@@ -1415,4 +1518,227 @@ fn irreducible_multi_entry_scc_renders_exact_language() {
             "should reject {invalid}"
         );
     }
+}
+
+#[test]
+fn unfolding_recursive_dispatch_keeps_regular_siblings_word_level() {
+    // `value` is a non-self-recursive `Alt` dispatch rule in the `value`/`object`/`array`
+    // SCC. Unfolding it outside its SCC lets regular siblings (`null`, `boolean`, `string`)
+    // merge cleanly with its own regular alternatives without hiding behind a recursive call.
+    const PREAMBLE_VALUE_OR_NULL: &str = r#"root ::= text "[T]" tool-call
+text ::= | "[" t1 | [^\[] text
+t1 ::= | "[" t1 | "T" t2 | [^\[T] text
+t2 ::= | "[" t1 | [^\[\]] text
+tool-call ::= "probe_0[ARGS]{\"x\":" (value | null) "}"
+value ::= object | array | string | number | boolean | null
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+boolean ::= "true" | "false"
+null ::= "null"
+"#;
+
+    let report = check_language(
+        PREAMBLE_VALUE_OR_NULL,
+        &[
+            r#"[T]probe_0[ARGS]{"x":null}"#,
+            r#"plan [not a tag][T]probe_0[ARGS]{"x":true}"#,
+            r#"say [T ok[T]probe_0[ARGS]{"x":"hello"}"#,
+            r#"[T]probe_0[ARGS]{"x":42}"#,
+            r#"[T]probe_0[ARGS]{"x":[1,null,{"k":[false]}]}"#,
+            r#"[T]probe_0[ARGS]{"x":{"a":"b","c":[]}}"#,
+        ],
+        &[
+            r#"[T]probe_0[ARGS]{}"#,
+            r#"[T]probe_0[ARGS]{"x":}"#,
+            r#"[T]probe_0[ARGS]{"x":{"a":}}"#,
+            r#"[T]probe_0[ARGS]{"x":[1,]}"#,
+        ],
+    );
+    assert_eq!(report.scanners, 1, "{report:?}");
+    assert_eq!(report.character_lexemes, 0, "{report:?}");
+
+    // Also verify multiple regular siblings alongside `value` (as in 6-branch `anyOf`).
+    const MULTI_SIBLING: &str = r#"root ::= "{" "\"v\":" (value | null | boolean | string) "}"
+value ::= object | array | string | number | boolean | null
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+boolean ::= "true" | "false"
+null ::= "null"
+"#;
+
+    let report = check_language(
+        MULTI_SIBLING,
+        &[
+            r#"{"v":null}"#,
+            r#"{"v":false}"#,
+            r#"{"v":"abc"}"#,
+            r#"{"v":123}"#,
+            r#"{"v":[1,{"k":"v"}]}"#,
+        ],
+        &[r#"{"v":}"#, r#"{"v":tru}"#, r#"{"v":[}"#],
+    );
+    assert_eq!(report.character_lexemes, 0, "{report:?}");
+}
+
+#[test]
+fn overlapping_regular_and_recursive_branches_preserve_scanner_lexemes() {
+    // 1. Standalone `closed_obj | object` and `array<string> | array`.
+    const STANDALONE_CLOSED_OR_OPEN_OBJ: &str = r#"root ::= closed-obj | object
+closed-obj ::= "{" "\"a\"" ":" string "}"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+value ::= object | array | string | number | "null"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+"#;
+
+    let report = check_language(
+        STANDALONE_CLOSED_OR_OPEN_OBJ,
+        &[
+            r#"{"a":"x"}"#,
+            r#"{}"#,
+            r#"{"a":1,"b":[2,{"c":null}]}"#,
+            r#"{"other":"y"}"#,
+        ],
+        &[r#"{"a":}"#, r#"{"a":"x""#, r#"[]"#, r#""str""#],
+    );
+    assert_eq!(report.character_lexemes, 0, "{report:?}");
+
+    const STANDALONE_STR_ARRAY_OR_ARRAY: &str = r#"root ::= str-array | array
+str-array ::= "[" (string ("," string)*)? "]"
+array ::= "[" (value ("," value)*)? "]"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+value ::= object | array | string | number | "null"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+"#;
+
+    let report = check_language(
+        STANDALONE_STR_ARRAY_OR_ARRAY,
+        &[
+            r#"[]"#,
+            r#"["a","b"]"#,
+            r#"[1,"a",{"k":[null]}]"#,
+            r#"[[1,2]]"#,
+        ],
+        &[r#"["a",]"#, r#"["a""#, r#"{}"#, r#"123"#],
+    );
+    assert_eq!(report.character_lexemes, 0, "{report:?}");
+
+    // 2. Behind an `until`-style scanner preamble with structural tool rules
+    //    (conflict-driven unflattening keeps the scanner fused with its delimiter
+    //    while isolating the local `anyOf` overlap).
+    const SCANNED_STRUCTURAL_OVERLAP: &str = r#"root ::= text tool-call
+text ::= | "<" u1 | [^<] text
+u1 ::= | "<" u1 | "c" u2 | [^<c] text
+u2 ::= | "<" u1 | [^<>] text
+tool-call ::= "<c>" tool-0
+tool-0 ::= "probe:" tool-0-arg
+tool-0-arg ::= "{" "\"o\"" ":" (closed-obj | object) "," "\"a\"" ":" (str-array | array) "}"
+closed-obj ::= "{" "\"a\"" ":" string "}"
+str-array ::= "[" (string ("," string)*)? "]"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+value ::= object | array | string | number | "null"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+"#;
+
+    let report = check_language(
+        SCANNED_STRUCTURAL_OVERLAP,
+        &[
+            r#"<c>probe:{"o":{"a":"v"},"a":["x","y"]}"#,
+            r#"thinking <not-tag> <c ok<c>probe:{"o":{"k":[1,{"n":null}]},"a":[1,[]]}"#,
+            r#"<c>probe:{"o":{},"a":[]}"#,
+        ],
+        &[
+            r#"<c>probe:{"o":1,"a":[]}"#,
+            r#"<c>probe:{"o":{},"a":{}}"#,
+            r#"no delimiter"#,
+            r#"<c>probe:{"o":{"a":"v"}}"#,
+        ],
+    );
+    assert_eq!(report.scanners, 1, "{report:?}");
+    assert_eq!(
+        report.character_lexemes,
+        0,
+        "{report:?}\n{}",
+        compile(SCANNED_STRUCTURAL_OVERLAP).unwrap().grammar.lark()
+    );
+    assert!(
+        report.earley_rules < 20,
+        "scanner must not explode into character rules: {report:?}"
+    );
+
+    // 3. Directly behind an `until`-style scanner preamble with NO intermediate
+    //    structural rule (tests incremental step-down keeping `text "<c>"` fused).
+    const SCANNED_DIRECT_OVERLAP: &str = r#"root ::= text "<c>" (closed-obj | object)
+text ::= | "<" u1 | [^<] text
+u1 ::= | "<" u1 | "c" u2 | [^<c] text
+u2 ::= | "<" u1 | [^<>] text
+closed-obj ::= "{" "\"a\"" ":" string "}"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+value ::= object | array | string | number | "null"
+string ::= "\"" [^"]* "\""
+number ::= [0-9]+
+"#;
+
+    let report = check_language(
+        SCANNED_DIRECT_OVERLAP,
+        &[
+            r#"<c>{"a":"v"}"#,
+            r#"free <text> <c x<c>{"k":[1,{"z":null}]}"#,
+            r#"<c>{}"#,
+        ],
+        &[r#"<c>[]"#, r#"<c>{"a":}"#, r#"free text"#],
+    );
+    assert_eq!(report.scanners, 1, "{report:?}");
+    assert_eq!(report.character_lexemes, 0, "{report:?}");
+    assert!(
+        report.earley_rules < 20,
+        "direct scanner overlap must stay word-level: {report:?}"
+    );
+}
+
+/// Regression: production worker threads run under `seismic_threads`'s
+/// abort-on-panic hook (`Panics::ENDS`). `Regexes::ask` must enter
+/// `seismic_threads::recoverable` (not raw `std::panic::catch_unwind`) so any
+/// upstream `derivre 0.3.12` `trie_rec` panic during overlapping `anyOf` +
+/// unconstrained `additionalProperties` tool-schema compilation unwinds cleanly
+/// into a sound fallback instead of aborting the server process with `SIGABRT`.
+#[test]
+fn overlapping_anyof_compilation_survives_production_panic_policy() {
+    const OVERLAPPING_ANYOF_TOOL_GRAMMAR: &str = r#"root ::= text tool-call
+text ::= | "<" u1 | [^<] text
+u1 ::= | "<" u1 | "t" u2 | [^<t] text
+u2 ::= | "<" u1 | [^<>] text
+tool-call ::= "<t>" tool-0 "</t>"
+tool-0 ::= "{\"name\":\"query_records\",\"arguments\":" tool-0-arg "}"
+tool-0-arg ::= "{" "\"nullable_any\"" ":" (value | "null") "," "\"mixed_container\"" ":" (closed-obj | object | array | "null") "," "\"extra_meta\"" ":" nested-object "}"
+closed-obj ::= "{" "\"id\"" ":" string "," "\"tags\"" ":" str-array "}"
+str-array ::= "[" (string ("," string)*)? "]"
+nested-object ::= "{" (string ":" object ("," string ":" object)*)? "}"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+value ::= object | array | string | number | "true" | "false" | "null"
+string ::= "\"" ([^"\\] | "\\" ["\\/bfnrt])* "\""
+number ::= "-"? [0-9]+ ("." [0-9]+)?
+"#;
+
+    let compiled = seismic_threads::spawn("grammar-ends-policy", || {
+        compile(OVERLAPPING_ANYOF_TOOL_GRAMMAR)
+    })
+    .expect("spawn production-policy thread")
+    .join()
+    .expect("thread must not panic or abort on overlapping anyOf tool schema")
+    .expect("overlapping anyOf tool schema must compile cleanly");
+    assert!(
+        !compiled.grammar.lark().is_empty(),
+        "compiled grammar must be non-empty"
+    );
 }

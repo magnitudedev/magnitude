@@ -363,7 +363,7 @@ fn local_gguf_loading_shares_artifact_identity_with_tokenizer_and_templates() {
         for dimension in tensor.shape.iter().rev() {
             bytes.extend_from_slice(&dimension.to_le_bytes());
         }
-        bytes.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+        bytes.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
         bytes.extend_from_slice(&offset.to_le_bytes());
         offset = (offset + tensor.nbytes).div_ceil(32) * 32;
     }

@@ -311,13 +311,24 @@ pub fn block_bytes(sizing: BlockSizing) -> Result<BlockSize, SizingError> {
 /// across 17 mixed-quant pools) that strand hundreds of MiB of VRAM in unused
 /// trailing blocks, while reducing cleanly to [`block_bytes`] when
 /// `max_granules` is `None`.
+/// Upper cap on the soft block size lifted by `NativeAllocations::target_pool_objects`
+/// for large finite-capacity pools (matches `FIRST_BLOCK_BYTES`, 64 MiB), so
+/// WDDM large-pool BDA packing never bloats a single block beyond 64 MiB.
+const LARGE_POOL_PACKING_CAP_BYTES: u64 = 64 << 20;
+
 pub fn block_bytes_for_capacity(
     sizing: BlockSizing,
     max_granules: Option<u64>,
 ) -> Result<BlockSize, SizingError> {
     let BlockSizing {
         granule,
-        allocations: NativeAllocations { least, granularity, max_allocation },
+        allocations:
+            NativeAllocations {
+                least,
+                granularity,
+                max_allocation,
+                target_pool_objects,
+            },
     } = sizing;
     if granule == 0 || granularity == 0 {
         return Err(SizingError::NoGranule);
@@ -337,11 +348,19 @@ pub fn block_bytes_for_capacity(
             .checked_mul(granule)
             .and_then(|bytes| Some(BlockSize { bytes, held: bytes.checked_next_multiple_of(granularity)?, absent }))
     };
-    let fewest = least.max(granule).div_ceil(granule);
+    let mut fewest = least.max(granule).div_ceil(granule);
     let max_held = (max_allocation / granularity) * granularity;
     let max_granules_by_limit = max_held / granule;
     if max_granules_by_limit == 0 || fewest > max_granules_by_limit {
         return Err(SizingError::ExceedsMaxAllocation);
+    }
+    let cap = max_granules.filter(|&n| n > 0);
+    if let Some(cap) = cap {
+        if target_pool_objects > 0 {
+            let packed = cap.div_ceil(target_pool_objects);
+            let soft_cap_granules = (LARGE_POOL_PACKING_CAP_BYTES / granule).max(1);
+            fewest = fewest.max(packed.min(soft_cap_granules).min(max_granules_by_limit));
+        }
     }
     let unit = least.max(granularity);
     let span_most = match unit.checked_mul(MAX_BLOCK_UNITS) {
@@ -349,7 +368,6 @@ pub fn block_bytes_for_capacity(
         None if max_allocation < u64::MAX => max_granules_by_limit,
         None => return Err(SizingError::Overflow),
     };
-    let cap = max_granules.filter(|&n| n > 0);
     let most = match cap {
         Some(cap) => span_most.min(max_granules_by_limit).min(cap.max(fewest)).max(fewest),
         None => span_most.min(max_granules_by_limit).max(fewest),

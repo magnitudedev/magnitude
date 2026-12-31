@@ -975,6 +975,28 @@ impl DeviceLedgers {
         Ok(MeasurementCharges { charges, _held: held })
     }
 
+    /// Open a growing committed entry of `kind` in each store `device` reaches
+    /// and wrap them in [`seismic::Charges`]. Allocations made through the
+    /// returned charges are tracked on the store's ledger (including `--vram-max`
+    /// enforcement) and released automatically as allocations drop.
+    ///
+    /// # Panics
+    /// Where `device` reaches a store these ledgers do not keep.
+    pub fn growing_charges(
+        &self,
+        device: &seismic::Device,
+        kind: CommittedKind,
+    ) -> seismic::Charges {
+        device.charges(|store| {
+            let ledger = self.keeping(store).unwrap_or_else(|| {
+                panic!(
+                    "invariant violated: device reaches {store:?}, a store its ledgers do not keep"
+                )
+            });
+            Arc::new(ledger.growing(kind))
+        })
+    }
+
     /// Mint temporary non-yielding [`seismic::Charges`] for bounded transient
     /// allocations (such as idle-boundary rehome wave-copy scratch or
     /// `<= 16 MiB` disk import upload buffers) whose backing tensors drop
@@ -1677,28 +1699,30 @@ pub(crate) fn try_device_grant(
                     None => grant_from_status()?,
                 }
                 .min(capacity);
-                let used = capacity.saturating_sub(free);
-                let user_limit = sample.status().sample.memory_limits.for_store(topology, store_id);
-                let (mut cache_reserve, reserve_policy) =
-                    discrete_own_cache_reserve(executor, capacity, used);
-                if reserve_policy == crate::memory::supply::DiscreteCacheReservePolicy::Fixed {
-                    cache_reserve =
-                        cache_reserve.saturating_sub(user_limit.reserve_bytes.unwrap_or(0));
-                }
+                let reserve_bytes = sample
+                    .status()
+                    .sample
+                    .memory_limits
+                    .for_store(topology, store_id)
+                    .reserve_bytes
+                    .unwrap_or(0);
+                let (cache_reserve, reserve_policy) =
+                    discrete_own_cache_reserve(executor, capacity, reserve_bytes);
                 Ok(DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy })
             }
             seismic::GrantKind::DeviceOpened => {
                 let store_id = first.store();
                 let capacity = store_capacity(store_id);
                 let free = grant_from_status()?.min(capacity);
-                let used = capacity.saturating_sub(free);
-                let user_limit = sample.status().sample.memory_limits.for_store(topology, store_id);
-                let (mut cache_reserve, reserve_policy) =
-                    discrete_own_cache_reserve(executor, capacity, used);
-                if reserve_policy == crate::memory::supply::DiscreteCacheReservePolicy::Fixed {
-                    cache_reserve =
-                        cache_reserve.saturating_sub(user_limit.reserve_bytes.unwrap_or(0));
-                }
+                let reserve_bytes = sample
+                    .status()
+                    .sample
+                    .memory_limits
+                    .for_store(topology, store_id)
+                    .reserve_bytes
+                    .unwrap_or(0);
+                let (cache_reserve, reserve_policy) =
+                    discrete_own_cache_reserve(executor, capacity, reserve_bytes);
                 Ok(DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy })
             }
             seismic::GrantKind::DiscreteHostAperture => {
@@ -1717,36 +1741,20 @@ pub(crate) fn try_device_grant(
 /// - Windows WDDM discrete CUDA and Vulkan (`DiscreteCacheReservePolicy::WddmLocal`)
 ///   keep [`wddm_local_cache_reserve`] below `process_budget` without
 ///   double-counting `others` already deducted from `DXGI.Budget`.
-/// - Non-WDDM discrete Vulkan (`DiscreteCacheReservePolicy::TtmSpill`, Linux
-///   AMDGPU/RADV TTM) enables the smooth projected-occupancy reserve around the
-///   75% TTM spill point (`discrete_device_cache_reserve` /
-///   `discrete_device_safe_occupancy`).
-/// - Non-WDDM discrete CUDA (`DiscreteCacheReservePolicy::Fixed`, Linux /
-///   Windows TCC) retains full VRAM utilization, reserving only the bounded
-///   capacity-derived elastic cushion (`discrete_cuda_elastic_headroom`),
-///   structurally immune to external-process VRAM contention and stale global
-///   state (Issue #431).
+/// - Non-WDDM discrete CUDA and Vulkan (`DiscreteCacheReservePolicy::Fixed`,
+///   Linux / Windows TCC) retain full VRAM utilization, reserving only the
+///   bounded capacity-derived elastic cushion
+///   (`discrete_fixed_elastic_headroom`), structurally immune to
+///   external-process VRAM contention and stale global state (Issues #431,
+///   #1006).
 fn discrete_own_cache_reserve(
     executor: &seismic::Executor,
     capacity: u64,
-    used: u64,
+    reserve_bytes: u64,
 ) -> (u64, crate::memory::supply::DiscreteCacheReservePolicy) {
     use crate::memory::supply::DiscreteCacheReservePolicy;
     let policy = DiscreteCacheReservePolicy::for_discrete_executor(executor);
-    let reserve = match policy {
-        DiscreteCacheReservePolicy::TtmSpill => {
-            crate::memory::supply::discrete_device_cache_reserve(capacity, used)
-        }
-        DiscreteCacheReservePolicy::WddmLocal => {
-            crate::memory::supply::wddm_local_cache_reserve(capacity)
-        }
-        DiscreteCacheReservePolicy::Fixed => match executor.backend() {
-            seismic::BackendName::Cuda => {
-                crate::memory::supply::discrete_cuda_elastic_headroom(capacity)
-            }
-            _ => 0,
-        },
-    };
+    let reserve = policy.own_cache_reserve(executor, capacity, reserve_bytes);
     (reserve, policy)
 }
 
@@ -1756,9 +1764,7 @@ fn discrete_own_cache_reserve_for_test(
     capacity: u64,
     free: u64,
 ) -> DeviceGrant {
-    let used = capacity.saturating_sub(free);
-    let (cache_reserve, reserve_policy) =
-        discrete_own_cache_reserve(executor, capacity, used);
+    let (cache_reserve, reserve_policy) = discrete_own_cache_reserve(executor, capacity, 0);
     DeviceGrant::Own {
         capacity,
         free,
@@ -1877,10 +1883,12 @@ mod tests {
         let live_left = 16 * seismic::fixtures::GB;
         sample.grant = Some(seismic::memory::Grant::of(live_left));
 
+        let expected_cap = LUNAR_LAKE_WINDOWS_DEDICATED + LUNAR_LAKE_WINDOWS_HOST / 2;
+        assert!(LUNAR_LAKE_WINDOWS_HEAP > expected_cap);
         let grant = try_device_grant(&topology, vulkan, &sample).expect("discrete/unified Vulkan grant");
         match grant {
             DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left, .. } => {
-                assert_eq!(capacity, LUNAR_LAKE_WINDOWS_HEAP);
+                assert_eq!(capacity, expected_cap);
                 assert_eq!(left, live_left);
                 assert_eq!(dedicated, LUNAR_LAKE_WINDOWS_DEDICATED);
                 assert_eq!(dedicated_left, LUNAR_LAKE_WINDOWS_DEDICATED);
@@ -1890,7 +1898,7 @@ mod tests {
 
         let (_, reading) = DeviceLedgers::unified_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
             .read_granted(&sample, grant);
-        assert_eq!(reading.device.capacity(), LUNAR_LAKE_WINDOWS_HEAP);
+        assert_eq!(reading.device.capacity(), expected_cap);
         assert_eq!(reading.device.budget(), live_left);
     }
 
@@ -2112,12 +2120,12 @@ mod tests {
         };
         assert_eq!(
             reserve_policy,
-            crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill,
-            "Linux discrete Vulkan grant must select TtmSpill reserve policy",
+            crate::memory::supply::DiscreteCacheReservePolicy::Fixed,
+            "Linux discrete Vulkan grant must select Fixed reserve policy (#1006)",
         );
         assert_eq!(
             cache_reserve,
-            crate::memory::supply::discrete_device_cache_reserve(capacity, capacity - low_free),
+            crate::memory::supply::discrete_fixed_elastic_headroom(capacity),
         );
     }
 
@@ -2227,7 +2235,7 @@ mod tests {
         let est = ledgers.device().estimate();
         assert_eq!(est.budget(), dxgi_budget, "resident admission budget unaffected");
         assert_eq!(est.room(), dxgi_budget - committed, "resident admission room unaffected");
-        let safe_ceiling = reserve_policy.safe_occupancy(capacity, capacity - dxgi_budget, dxgi_budget, cache_reserve);
+        let safe_ceiling = reserve_policy.safe_occupancy(dxgi_budget, cache_reserve);
         assert_eq!(est.import_room(), safe_ceiling - committed);
         assert_eq!(est.hold_room(), safe_ceiling - committed);
         assert_eq!(
@@ -2252,7 +2260,7 @@ mod tests {
         assert_eq!(recovered_est.budget(), recovered_dxgi, "live DXGI budget must recover above startup dip");
         assert_eq!(
             recovered_est.bank_budget(),
-            reserve_policy.safe_occupancy(capacity, capacity - recovered_dxgi, recovered_dxgi, cache_reserve),
+            reserve_policy.safe_occupancy(recovered_dxgi, cache_reserve),
             "elastic bank budget must recover dynamically with live DXGI budget"
         );
         let dropped_dxgi = 4_500 * MIB;
@@ -2292,7 +2300,7 @@ mod tests {
         );
         assert_eq!(
             linux_reserve,
-            crate::memory::supply::discrete_cuda_elastic_headroom(linux_cap),
+            crate::memory::supply::discrete_fixed_elastic_headroom(linux_cap),
             "Linux discrete CUDA must use capacity-derived elastic headroom"
         );
     }
@@ -2464,5 +2472,158 @@ mod tests {
         assert_eq!(host_est.budget(), 2 * GIB);
         assert_eq!(rank0.host().estimate().budget(), 2 * GIB);
         assert_eq!(host_est.room(), 0);
+    }
+
+    /// Regression for GitHub Issue #982:
+    /// On Linux discrete CUDA (`DiscreteCacheReservePolicy::Fixed`), setting
+    /// `--vram-reserve` (e.g. `1500M` or `3G` on a 12 GiB RTX 3060) shifts both
+    /// `total` and `free_beyond_target` in `Reading::device_with_limits`, so
+    /// `budget()` already excludes `reserve_bytes`. `try_device_grant` must
+    /// NOT subtract `reserve_bytes` a second time from `cache_reserve`: doing so
+    /// collapses `bank_budget() == budget()` with 0 bytes of elastic cushion,
+    /// causing any first-prefill ~98 MiB CUDA driver/module/stack spike to trip
+    /// `FloorShort` and unload the model.
+    #[test]
+    fn issue_982_discrete_cuda_vram_reserve_preserves_elastic_headroom_below_budget() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        const VRAM_12G: u64 = 12 * GIB;
+        const EXPECTED_384M: u64 = 384 * MIB;
+
+        // Build a 12 GiB Linux non-WDDM discrete CUDA topology (RTX 3060 shape).
+        let mut reports = seismic::fixtures::rtx3090();
+        reports.vulkan.clear();
+        reports.cuda[0].luid = None;
+        reports.cuda[0].total = VRAM_12G;
+        reports.cuda[0].max_allocation = VRAM_12G;
+        reports.cuda[0].memory = seismic::fixtures::CudaMemory::Own { usable: Ok(VRAM_12G) };
+        let topology = seismic::fixtures::topology(&reports);
+        let cuda = topology
+            .executors()
+            .iter()
+            .find(|exec| exec.backend() == BackendName::Cuda && !executor_shares_host(&topology, exec))
+            .expect("Linux 12 GiB discrete CUDA executor");
+        assert!(!cuda.is_wddm());
+        let dev_path = cuda.paths(Contract::DeviceOnly)[0];
+        let dev_store = topology.access_path(dev_path).unwrap().store();
+        assert_eq!(topology.store(dev_store).unwrap().capacity().value, VRAM_12G);
+
+        let make_sample = |scope: &Ledgers, at: Instant, raw_free: u64, reserve_bytes: u64| {
+            let mut host = windows_host_sample(32 * GIB, 16 * GIB);
+            host.at = at;
+            host.counted.at = at;
+            let mut memory_limits = seismic::MemoryLimits::default();
+            memory_limits.vram.reserve_bytes = Some(reserve_bytes);
+            let status = seismic::Status {
+                sample: seismic::Sample {
+                    taken: std::time::SystemTime::now(),
+                    host,
+                    volumes: Vec::new(),
+                    executors: vec![cuda.id()],
+                    grants: Vec::new(),
+                    memory_limits,
+                },
+                runtime: seismic::RuntimeStatus {
+                    grants: vec![(
+                        dev_path,
+                        Ok(seismic::Reported::new(raw_free, seismic::ReportedBy::CudaFree)),
+                    )],
+                },
+            };
+            Sample::with_status(scope.changes(), status)
+        };
+
+        // 1. `--vram-reserve 1500M` and `--vram-reserve 3G` must BOTH preserve
+        //    the full 384 MiB elastic cushion below `budget()`.
+        for reserve_bytes in [1500 * MIB, 3 * GIB] {
+            let scope = Ledgers::new();
+            let t0 = Instant::now();
+            let s0 = make_sample(&scope, t0, VRAM_12G, reserve_bytes);
+            let grant = super::try_device_grant(&topology, cuda, &s0).expect("grant succeeds");
+            let DeviceGrant::Own {
+                capacity,
+                free,
+                cache_reserve,
+                reserve_policy,
+            } = grant
+            else {
+                panic!("expected DeviceGrant::Own");
+            };
+            assert_eq!(capacity, VRAM_12G);
+            assert_eq!(free, VRAM_12G);
+            assert_eq!(reserve_policy, crate::memory::supply::DiscreteCacheReservePolicy::Fixed);
+            assert_eq!(
+                cache_reserve,
+                EXPECTED_384M,
+                "12 GiB Linux CUDA with --vram-reserve={} MiB must keep full 384 MiB elastic cushion",
+                reserve_bytes / MIB
+            );
+
+            let (ledgers, initial) = DeviceLedgers::discrete_in(
+                &scope,
+                Arc::new(LoadShape { stores: Vec::new() }),
+            )
+            .read_granted(&s0, grant);
+            let expected_budget = VRAM_12G - reserve_bytes;
+            assert_eq!(initial.device.budget(), expected_budget);
+            assert_eq!(initial.device.bank_budget(), expected_budget - EXPECTED_384M);
+            assert_eq!(initial.device.bank_hold_ceiling(), expected_budget - EXPECTED_384M);
+
+            // Fill VRAM right up to `bank_budget()` (committed + elastic bank),
+            // leaving the 384 MiB cushion intact, then simulate a 98 MiB
+            // untracked first-prefill CUDA driver/module/stack spike.
+            let committed = 6 * GIB;
+            let bank_bytes = initial.device.bank_budget() - committed;
+            let _load_claim = ledgers
+                .device()
+                .change(|keeping| {
+                    ledgers
+                        .device()
+                        .claim_at(&keeping.claims(), None, super::CommittedKind::Load, committed)
+                })
+                .expect("load claim fits");
+            ledgers
+                .device()
+                .change(|_| {
+                    _load_claim.entry().take(
+                        &_load_claim.entry().change(),
+                        committed,
+                        seismic::memory::Wiring::Pageable,
+                    )
+                })
+                .expect("load alloc fits");
+            let _pool = ledgers.device().pool_block(
+                super::PoolClass::PRIMARY_RECORDS,
+                std::num::NonZeroU64::new(64 * MIB).unwrap(),
+            );
+            let _bank_entry = ledgers
+                .device()
+                .cached(super::CacheKind::Bank, bank_bytes)
+                .expect("bank fits up to bank_budget");
+
+            let spike = 98 * MIB;
+            let allocated = committed + bank_bytes;
+            let raw_free_after_spike = VRAM_12G - allocated - spike;
+            let s1 = make_sample(&scope, t0 + Duration::from_secs(1), raw_free_after_spike, reserve_bytes);
+            let grant1 = super::try_device_grant(&topology, cuda, &s1).expect("grant1 succeeds");
+            let reading1 = ledgers.read_granted(&s1, grant1);
+            assert_eq!(reading1.device.budget(), expected_budget - spike);
+            assert_eq!(
+                reading1.device.free(),
+                EXPECTED_384M - spike,
+                "98 MiB first-prefill CUDA driver spike must stay absorbed inside the 384 MiB cushion"
+            );
+        }
+
+        // 2. Extreme `--vram-reserve 11.5G` (512 MiB usable): cushion bounds at
+        //    `usable / 4 == 128 MiB` (matching `--vram-max 512M`).
+        let scope = Ledgers::new();
+        let s_tight = make_sample(&scope, Instant::now(), VRAM_12G, VRAM_12G - 512 * MIB);
+        let DeviceGrant::Own { cache_reserve, .. } =
+            super::try_device_grant(&topology, cuda, &s_tight).expect("tight grant succeeds")
+        else {
+            panic!("expected DeviceGrant::Own");
+        };
+        assert_eq!(cache_reserve, 128 * MIB);
     }
 }

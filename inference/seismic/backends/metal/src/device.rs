@@ -900,8 +900,94 @@ pub fn quiesce_for_process_exit() {
     }
 }
 
+/// Maximum committed `MTLCommandBuffer`s allowed in flight simultaneously on
+/// one [`MetalDevice`]'s `MTLCommandQueue`.
+///
+/// Bounding committed in-flight command buffers below Metal's default 64-buffer
+/// queue ring prevents deep MoE models (which can flush 128–2,000+ command
+/// buffers across a chained step) from flooding Apple Silicon AGX / IOGPU
+/// submission rings while keeping the GPU saturated. Command buffers still held
+/// in [`HoldQueue`] behind an unsignaled [`HostGate`] are uncommitted and do
+/// not count toward this ceiling, so host-gated encoding can never deadlock.
+pub(crate) const MAX_IN_FLIGHT_COMMAND_BUFFERS: usize = 32;
+
+/// One committed command buffer's slot in [`HoldQueue`]'s in-flight ceiling.
+///
+/// Owned by the command buffer's Metal completion handler (`addCompletedHandler`),
+/// releasing the slot immediately when the callback fires and guaranteeing
+/// at-most-once release even if the handler block is dropped without running.
+struct InFlightPermit {
+    hold: Weak<HoldQueue>,
+    released: AtomicBool,
+}
+
+impl InFlightPermit {
+    fn new(hold: Weak<HoldQueue>) -> Self {
+        Self {
+            hold,
+            released: AtomicBool::new(false),
+        }
+    }
+
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            if let Some(hold) = self.hold.upgrade() {
+                hold.complete_in_flight();
+            }
+        }
+    }
+}
+
+impl Drop for InFlightPermit {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Ensures [`HoldQueueState::draining`] is cleared even if a panic unwinds
+/// while committing outside `HoldQueue::state`.
+struct DrainGuard<'a> {
+    hold: &'a HoldQueue,
+    armed: bool,
+}
+
+impl<'a> DrainGuard<'a> {
+    fn new(hold: &'a HoldQueue) -> Self {
+        Self { hold, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self
+                .hold
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.draining = false;
+            drop(state);
+            self.hold.changed.notify_all();
+        }
+    }
+}
+
 struct HoldQueueState {
     held: VecDeque<HeldCommand>,
+    /// True while one thread is actively draining ready command buffers from
+    /// `held` (waiting for an in-flight slot and calling `command.commit()`).
+    /// Preserves strict FIFO Metal commit order without holding `HoldQueue::state`
+    /// across `command.commit()` or in-flight waits.
+    draining: bool,
+    /// Number of committed command buffers whose completion handler has not yet
+    /// run.
+    in_flight: usize,
+    #[cfg(test)]
+    peak_in_flight: usize,
     closed: bool,
 }
 
@@ -915,25 +1001,45 @@ struct HoldQueueState {
 /// `SharedEvent::signal` raises the gate keeps unsignaled host waits off the
 /// GPU queue while preserving strict Metal commit order and host-write
 /// visibility (every host write before `signal` happens-before `commit()`).
+///
+/// `state` is never held across `command.commit()`, so
+/// [`quiesce_for_process_exit`] (`HoldQueue::close`) can always discard
+/// uncommitted buffers and wake waiters even if a commit is blocked in IOGPU.
 pub(crate) struct HoldQueue {
     state: Mutex<HoldQueueState>,
     changed: Condvar,
+    max_in_flight: usize,
+    #[cfg(test)]
+    commit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl HoldQueue {
     pub(crate) fn new() -> Self {
+        Self::with_max_in_flight(MAX_IN_FLIGHT_COMMAND_BUFFERS)
+    }
+
+    pub(crate) fn with_max_in_flight(max_in_flight: usize) -> Self {
+        assert!(max_in_flight > 0, "Metal in-flight command buffer limit must be positive");
         Self {
             state: Mutex::new(HoldQueueState {
                 held: VecDeque::new(),
+                draining: false,
+                in_flight: 0,
+                #[cfg(test)]
+                peak_in_flight: 0,
                 closed: false,
             }),
             changed: Condvar::new(),
+            max_in_flight,
+            #[cfg(test)]
+            commit_hook: Mutex::new(None),
         }
     }
 
     /// Close the hold queue for process exit: discard all uncommitted held
     /// command buffers so they never reach Metal/AGX, reject any future
-    /// commits, and wake any threads waiting in [`Self::wait_committed`].
+    /// commits, and wake any threads waiting in [`Self::wait_committed`] or
+    /// awaiting an in-flight command buffer slot.
     pub(crate) fn close(&self) {
         let discarded = {
             let mut state = self
@@ -945,6 +1051,19 @@ impl HoldQueue {
         };
         self.changed.notify_all();
         let _ = crate::try_pooled(move || drop(discarded));
+    }
+
+    fn complete_in_flight(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.in_flight = state
+            .in_flight
+            .checked_sub(1)
+            .expect("invariant violated: Metal in-flight command buffer count underflowed");
+        drop(state);
+        self.changed.notify_all();
     }
 
     fn gates_satisfied(gates: &[HostGate]) -> bool {
@@ -959,73 +1078,154 @@ impl HoldQueue {
     }
 
     fn commit_now(
+        &self,
         command: &ProtocolObject<dyn MTLCommandBuffer>,
         handed: Option<&OnceLock<(f64, f64)>>,
+        permit: InFlightPermit,
     ) {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .commit_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            hook();
+        }
+        let handler = block2::RcBlock::new(
+            move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                permit.release();
+            },
+        );
         std::sync::atomic::fence(Ordering::Acquire);
         if let Some(slot) = handed {
             let committed = crate::direct::host_seconds();
-            crate::pooled(|| command.commit());
+            crate::pooled(|| {
+                // SAFETY: Metal copies the block, which owns `permit` and
+                // releases the in-flight slot once the command buffer finishes.
+                unsafe { command.addCompletedHandler(block2::RcBlock::as_ptr(&handler)) };
+                command.commit();
+            });
             let taken = crate::direct::host_seconds();
             let _ = slot.set((committed, taken));
         } else {
-            crate::pooled(|| command.commit());
+            crate::pooled(|| {
+                // SAFETY: Metal copies the block, which owns `permit` and
+                // releases the in-flight slot once the command buffer finishes.
+                unsafe { command.addCompletedHandler(block2::RcBlock::as_ptr(&handler)) };
+                command.commit();
+            });
+        }
+    }
+
+    /// Drain every held command buffer from the front of the queue whose host
+    /// gates are raised, in strict FIFO order, without holding `self.state`
+    /// across `command.commit()` or in-flight waits. Caller must have set
+    /// `state.draining = true`.
+    fn drain_ready(self: &Arc<Self>) {
+        let mut guard = DrainGuard::new(self);
+        let mut state = self.state.lock().expect("Metal hold queue lock poisoned");
+        let mut committed_any = false;
+        loop {
+            if state.closed {
+                break;
+            }
+            let Some(front) = state.held.front() else {
+                break;
+            };
+            if !Self::gates_satisfied(&front.gates) {
+                break;
+            }
+            if state.in_flight >= self.max_in_flight {
+                state = self
+                    .changed
+                    .wait(state)
+                    .expect("Metal hold queue lock poisoned");
+                continue;
+            }
+            let ready = state.held.pop_front().expect("checked non-empty front");
+            state.in_flight += 1;
+            #[cfg(test)]
+            {
+                state.peak_in_flight = state.peak_in_flight.max(state.in_flight);
+            }
+            let permit = InFlightPermit::new(Arc::downgrade(self));
+            drop(state);
+
+            self.commit_now(&ready.command, ready.handed.as_deref(), permit);
+
+            state = self.state.lock().expect("Metal hold queue lock poisoned");
+            // Publish `committed` under `self.state` before notifying `changed`
+            // so `wait_committed` can never miss the transition.
+            ready.committed.store(true, Ordering::Release);
+            committed_any = true;
+            self.changed.notify_all();
+        }
+        state.draining = false;
+        guard.disarm();
+        drop(state);
+        if committed_any {
+            self.changed.notify_all();
         }
     }
 
     /// Submit `command` in strict FIFO order once every gate in `gates` has
-    /// been raised by the host. When nothing is held ahead of it and every
-    /// gate is already raised, commits immediately without queuing. When closed
-    /// for process exit, returns an uncommitted handle without committing or
-    /// queuing.
+    /// been raised by the host and an in-flight command-buffer slot is
+    /// available. When nothing is held ahead of it and every gate is already
+    /// raised, drains and commits without holding `self.state` across
+    /// `command.commit()`. When closed for process exit, returns an
+    /// uncommitted handle without committing or queuing.
     pub(crate) fn submit(
-        &self,
+        self: &Arc<Self>,
         command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
         gates: Vec<HostGate>,
         handed: Option<HandedSlot>,
     ) -> CommittedCommand {
         let committed = Arc::new(AtomicBool::new(false));
-        let mut state = self.state.lock().expect("Metal hold queue lock poisoned");
-        if state.closed {
-            drop(state);
-            return CommittedCommand { command, committed };
-        }
-        if state.held.is_empty() && Self::gates_satisfied(&gates) {
-            Self::commit_now(&command, handed.as_deref());
-            committed.store(true, Ordering::Release);
-        } else {
+        let should_drain = {
+            let mut state = self.state.lock().expect("Metal hold queue lock poisoned");
+            if state.closed {
+                return CommittedCommand { command, committed };
+            }
             state.held.push_back(HeldCommand {
                 command: command.clone(),
                 gates,
                 handed,
                 committed: Arc::clone(&committed),
             });
+            if !state.draining {
+                state.draining = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_drain {
+            self.drain_ready();
         }
-        drop(state);
         CommittedCommand { command, committed }
     }
 
     /// Commit every held command buffer from the front of the queue whose host
     /// gates are now raised, in strict FIFO order. No-op once closed for
     /// process exit.
-    pub(crate) fn release(&self) {
-        let mut state = self.state.lock().expect("Metal hold queue lock poisoned");
-        if state.closed {
-            return;
-        }
-        let mut released = false;
-        while let Some(front) = state.held.front() {
-            if !Self::gates_satisfied(&front.gates) {
-                break;
+    pub(crate) fn release(self: &Arc<Self>) {
+        let should_drain = {
+            let mut state = self.state.lock().expect("Metal hold queue lock poisoned");
+            if state.closed || state.draining {
+                return;
             }
-            let ready = state.held.pop_front().expect("checked non-empty front");
-            Self::commit_now(&ready.command, ready.handed.as_deref());
-            ready.committed.store(true, Ordering::Release);
-            released = true;
-        }
-        drop(state);
-        if released {
-            self.changed.notify_all();
+            let Some(front) = state.held.front() else {
+                return;
+            };
+            if !Self::gates_satisfied(&front.gates) {
+                return;
+            }
+            state.draining = true;
+            true
+        };
+        if should_drain {
+            self.drain_ready();
         }
     }
 
@@ -1050,6 +1250,30 @@ impl HoldQueue {
     #[cfg(test)]
     pub(crate) fn held_len(&self) -> usize {
         self.state.lock().expect("Metal hold queue lock poisoned").held.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.state
+            .lock()
+            .expect("Metal hold queue lock poisoned")
+            .in_flight
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_in_flight(&self) -> usize {
+        self.state
+            .lock()
+            .expect("Metal hold queue lock poisoned")
+            .peak_in_flight
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_commit_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .commit_hook
+            .lock()
+            .expect("Metal commit hook lock poisoned") = hook;
     }
 }
 
@@ -2527,5 +2751,243 @@ mod mapped_tests {
             assert!(drain.error().is_none());
         })
         .unwrap();
+    }
+
+    /// Issue #807: `HoldQueue::state` must never be held across `command.commit()`,
+    /// so `HoldQueue::close()` (called by `quiesce_for_process_exit()`) never
+    /// deadlocks even if another thread is blocked inside `commit()`, discards
+    /// queued command buffers, and wakes `wait_committed()` immediately.
+    #[test]
+    fn hold_queue_close_does_not_deadlock_while_commit_is_blocked() {
+        use objc2_metal::MTLCommandBufferStatus;
+
+        let Ok(handle) = DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel();
+        let unblock_rx = Mutex::new(unblock_rx);
+        let entered_tx = Mutex::new(Some(entered_tx));
+        device.hold().set_commit_hook(Some(Arc::new(move || {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = unblock_rx.lock().unwrap().recv();
+            }
+        })));
+
+        // Thread 1 begins submitting cmd1 and pauses inside commit_now().
+        let dev1 = device.clone();
+        let submitter = std::thread::spawn(move || {
+            let cmd1 = dev1.command_buffer().unwrap();
+            dev1.submit_command(cmd1, Vec::new(), None)
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("submitter must enter commit_now");
+
+        // While Thread 1 is blocked inside commit_now(), a concurrent submit must
+        // NOT block on HoldQueue::state; it queues cmd2 and returns immediately.
+        let cmd2 = device.command_buffer().unwrap();
+        let submitted2 = Arc::new(device.submit_command(cmd2, Vec::new(), None));
+        assert!(
+            !submitted2.is_committed(),
+            "cmd2 must wait in held behind in-progress cmd1"
+        );
+        assert_eq!(device.hold().held_len(), 1);
+
+        // Start a waiter on cmd2.
+        let wait_hold = Arc::clone(device.hold());
+        let wait_cmd2 = Arc::clone(&submitted2);
+        let (wait_entered_tx, wait_entered_rx) = std::sync::mpsc::channel();
+        let (wait_done_tx, wait_done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            wait_entered_tx.send(()).unwrap();
+            let committed = wait_hold.wait_committed(&wait_cmd2);
+            wait_done_tx.send(committed).unwrap();
+        });
+        wait_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Calling HoldQueue::close() (the first step of quiesce_for_process_exit)
+        // while commit_now() is blocked MUST NOT deadlock!
+        let close_hold = Arc::clone(device.hold());
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            close_hold.close();
+            closed_tx.send(()).unwrap();
+        });
+        closed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("HoldQueue::close() deadlocked while commit_now() was blocked");
+        closer.join().unwrap();
+
+        // cmd2 must have been discarded and its waiter woken with `false`.
+        assert!(
+            !wait_done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "wait_committed must unblock with false when closed mid-commit"
+        );
+        waiter.join().unwrap();
+        assert_eq!(device.hold().held_len(), 0);
+        assert!(!submitted2.is_committed());
+        assert_eq!(
+            crate::pooled(|| submitted2.raw().status()),
+            MTLCommandBufferStatus::NotEnqueued
+        );
+
+        // Unblock Thread 1's commit_now() and verify cmd1 finishes cleanly while
+        // cmd2 is never committed and the queue drains cleanly.
+        unblock_tx.send(()).unwrap();
+        let submitted1 = submitter.join().unwrap();
+        assert!(submitted1.is_committed());
+        crate::pooled(|| submitted1.raw().waitUntilCompleted());
+        assert_eq!(
+            crate::pooled(|| submitted1.raw().status()),
+            MTLCommandBufferStatus::Completed
+        );
+        assert_eq!(
+            crate::pooled(|| submitted2.raw().status()),
+            MTLCommandBufferStatus::NotEnqueued
+        );
+        device.hold().set_commit_hook(None);
+    }
+
+    /// Issue #807: `HoldQueue` must bound committed in-flight `MTLCommandBuffer`s
+    /// to `max_in_flight` on real Apple Silicon Metal, drain cleanly to 0, and
+    /// never block uncommitted command buffers held behind an unsignaled host gate.
+    #[test]
+    fn hold_queue_bounds_in_flight_command_buffers_and_drains_cleanly() {
+        use objc2_metal::MTLCommandBufferStatus;
+
+        let Ok(handle) = DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+        let entry = crate::test_support::entry();
+        let buf = device.allocate_bytes(4 << 20, &entry).unwrap();
+
+        // 1. Test tight custom cap (4) with 64 real blit command buffers.
+        let small_cap = 4usize;
+        let hold = Arc::new(HoldQueue::with_max_in_flight(small_cap));
+        let mut submitted = Vec::with_capacity(64);
+        for i in 0..64u8 {
+            let cmd = device.command_buffer().unwrap();
+            crate::pooled(|| {
+                let blit = cmd.blitCommandEncoder().unwrap();
+                blit.fillBuffer_range_value(buf.raw(), NSRange::new(0, 4 << 20), i);
+                blit.endEncoding();
+            });
+            submitted.push(hold.submit(cmd, Vec::new(), None));
+        }
+        let last = submitted.last().unwrap();
+        assert!(hold.wait_committed(last));
+        crate::pooled(|| last.raw().waitUntilCompleted());
+        // Wait briefly for the final Metal completion handler to fire.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hold.in_flight() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(hold.in_flight(), 0, "all in-flight permits must drain to 0");
+        assert!(
+            hold.peak_in_flight() <= small_cap,
+            "peak in-flight {} exceeded cap {}",
+            hold.peak_in_flight(),
+            small_cap
+        );
+        assert!(
+            hold.peak_in_flight() >= 1,
+            "expected at least 1 in-flight CB recorded"
+        );
+        for cmd in &submitted {
+            assert!(cmd.is_committed());
+            assert_eq!(
+                crate::pooled(|| cmd.raw().status()),
+                MTLCommandBufferStatus::Completed
+            );
+            assert!(crate::pooled(|| cmd.raw().error()).is_none());
+        }
+
+        // 2. Host-gated CBs held behind an unsignaled gate must NOT count toward
+        //    in_flight and must NOT block submit(), then drain under the cap once
+        //    signaled.
+        let raw_event = crate::pooled(|| device.handle().raw().newSharedEvent()).unwrap();
+        let gated_count = small_cap * 3;
+        let mut gated = Vec::with_capacity(gated_count);
+        for i in 0..gated_count {
+            let cmd = device.command_buffer().unwrap();
+            crate::pooled(|| {
+                let blit = cmd.blitCommandEncoder().unwrap();
+                blit.fillBuffer_range_value(buf.raw(), NSRange::new(0, 1 << 20), i as u8);
+                blit.endEncoding();
+            });
+            let gates = if i == 0 {
+                vec![HostGate {
+                    event: raw_event.clone(),
+                    value: 1,
+                }]
+            } else {
+                Vec::new()
+            };
+            gated.push(hold.submit(cmd, gates, None));
+        }
+        assert_eq!(hold.in_flight(), 0, "uncommitted gated CBs must not consume in-flight slots");
+        assert_eq!(hold.held_len(), gated_count);
+        crate::pooled(|| raw_event.setSignaledValue(1));
+        hold.release();
+        let last_gated = gated.last().unwrap();
+        assert!(hold.wait_committed(last_gated));
+        crate::pooled(|| last_gated.raw().waitUntilCompleted());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hold.in_flight() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(hold.in_flight(), 0);
+        assert_eq!(hold.held_len(), 0);
+        assert!(
+            hold.peak_in_flight() <= small_cap,
+            "peak in-flight {} exceeded cap {} after host-gate release",
+            hold.peak_in_flight(),
+            small_cap
+        );
+        for cmd in &gated {
+            assert_eq!(
+                crate::pooled(|| cmd.raw().status()),
+                MTLCommandBufferStatus::Completed
+            );
+        }
+
+        // 3. Test MetalDevice's default MAX_IN_FLIGHT_COMMAND_BUFFERS (32) with
+        //    96 real blit command buffers (exceeding Metal's default 64-CB ring
+        //    without needing ensure_command_buffer_capacity).
+        let mut burst = Vec::with_capacity(96);
+        for i in 0..96u8 {
+            let cmd = device.command_buffer().unwrap();
+            crate::pooled(|| {
+                let blit = cmd.blitCommandEncoder().unwrap();
+                blit.fillBuffer_range_value(buf.raw(), NSRange::new(0, 2 << 20), i);
+                blit.endEncoding();
+            });
+            burst.push(device.submit_command(cmd, Vec::new(), None));
+        }
+        let last_burst = burst.last().unwrap();
+        assert!(device.wait_command_committed(last_burst));
+        crate::pooled(|| last_burst.raw().waitUntilCompleted());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while device.hold().in_flight() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(device.hold().in_flight(), 0);
+        assert!(
+            device.hold().peak_in_flight() <= MAX_IN_FLIGHT_COMMAND_BUFFERS,
+            "device peak in-flight {} exceeded MAX_IN_FLIGHT_COMMAND_BUFFERS ({})",
+            device.hold().peak_in_flight(),
+            MAX_IN_FLIGHT_COMMAND_BUFFERS
+        );
+        for cmd in &burst {
+            assert_eq!(
+                crate::pooled(|| cmd.raw().status()),
+                MTLCommandBufferStatus::Completed
+            );
+        }
     }
 }

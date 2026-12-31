@@ -945,7 +945,9 @@ pub struct DenseRhtKernels {
     pub basis: magnitude_family_contracts::InputBasis,
     pub rht_up: bool,
     pub rht_down: bool,
-    pub rht: NativeKernel<block_fwht_256::Entry>,
+    pub fused_up: u64,
+    pub fused_down: u64,
+    pub rht: Option<NativeKernel<block_fwht_256::Entry>>,
     pub pre_norm: Option<NativeKernel<readout_features_rows::Entry>>,
     pub gated_up: Option<(
         RangedKernels<magnitude_kernels::project_segments::Entry>,

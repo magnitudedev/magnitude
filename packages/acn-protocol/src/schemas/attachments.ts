@@ -1,9 +1,21 @@
 import { Schema } from "effect"
 
-export const ImageMediaType = Schema.Literal(
+/** Image media types `magnitude-inference` decodes natively (`image` crate features). */
+export const VIEWABLE_IMAGE_MEDIA_TYPES = [
   "image/png",
   "image/jpeg",
   "image/webp",
+] as const
+export type ViewableImageMediaType = (typeof VIEWABLE_IMAGE_MEDIA_TYPES)[number]
+
+const VIEWABLE_IMAGE_MEDIA_TYPE_SET: ReadonlySet<string> = new Set(VIEWABLE_IMAGE_MEDIA_TYPES)
+
+/** Whether `mediaType` is an image format `magnitude-inference` can decode as vision input. */
+export const isViewableImageMediaType = (mediaType: string): mediaType is ViewableImageMediaType =>
+  VIEWABLE_IMAGE_MEDIA_TYPE_SET.has(mediaType)
+
+export const ImageMediaType = Schema.Literal(
+  ...VIEWABLE_IMAGE_MEDIA_TYPES,
   "image/gif",
 )
 export type ImageMediaType = Schema.Schema.Type<typeof ImageMediaType>

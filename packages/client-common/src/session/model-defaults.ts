@@ -1,5 +1,6 @@
 import { Equal, Option } from "effect"
 import {
+  EMPTY_SAMPLING_DEFAULTS,
   type InferenceModel,
   type ModelDefaults,
   type RequestedTurnSettings,
@@ -24,6 +25,26 @@ export const chatStartingSettings = (
     ...(defaults?.settings ?? defaultTurnSettings),
     model: Option.some(ServingModelId.make(model.id)),
     reasoningEffort: reasoningEffortFor(model, defaults?.reasoningEffort ?? Option.none()),
+  }
+}
+
+/**
+ * The per-turn settings Chat sends on the wire for this model: Chat-only fields (`maxOutputTokens`,
+ * `seed`, `stop`) come from saved defaults, while the 7 shared sampling parameters are left unset
+ * (`Option.none()`) so the inference engine applies the single-owner per-model `models.sampling`
+ * defaults directly without duplicating them on the wire.
+ */
+export const chatSendSettings = (
+  model: InferenceModel,
+  saved: SavedModelDefaults,
+): RequestedTurnSettings => {
+  const defaults = saved[ServingModelId.make(model.id)]
+  const settings = defaults?.settings ?? defaultTurnSettings
+  return {
+    ...EMPTY_SAMPLING_DEFAULTS,
+    maxOutputTokens: settings.maxOutputTokens,
+    seed: settings.seed,
+    stop: settings.stop,
   }
 }
 

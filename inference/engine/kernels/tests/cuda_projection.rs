@@ -9,9 +9,9 @@ mod common;
 mod declared;
 
 use magnitude_kernels::{
-    dense_expand, dense_output, dense_up, embedding_rows, gated_delta_project, project_rows,
-    readout_features_rows, readout_head_rows, readout_project_rows, readout_selected_rows,
-    sample_rows, shape_rows, short_conv_project,
+    attention_project, dense_expand, dense_output, dense_up, embedding_rows, gated_delta_project,
+    project_rows, readout_features_rows, readout_head_rows, readout_project_rows,
+    readout_selected_rows, sample_rows, shape_rows, short_conv_project,
 };
 mod cuda_common;
 
@@ -130,6 +130,7 @@ fn dense_expand_matches_host_model(format: Format) {
                     up_scale: &f32_tensor(&device, &[0], &[]),
                     gate_bound: &f32_tensor(&device, &[0], &[]),
                     up_bound: &f32_tensor(&device, &[0], &[]),
+                    rht: &i32_tensor(&device, &[0, 0], &[]),
                 })
                 .unwrap()
                 .value;
@@ -218,19 +219,24 @@ fn grouped_project_rows_match_host_model(format: Format) {
     let mut rng = Rng(29);
     let (groups, n, k) = (3usize, 48usize, 512usize);
     let weight = weight(&device, format, groups * n, k, &mut rng);
+    let entry = project_rows::native_entry_with(project_rows::Elements {
+        A: Element::bf16(),
+        W: format.resident(),
+        Y: Element::f32(),
+    });
+    let entry_for_params = entry.clone();
     let projection = Mapped::new(
-        project_rows::native_entry_with(project_rows::Elements {
-            A: Element::bf16(),
-            W: format.resident(),
-            Y: Element::f32(),
-        }),
-        move |_: &Device, mapping: Mapping| {
-            mapping.single_params(
+        entry,
+        move |device: &Device, mapping: Mapping| {
+            mapping.single_params_for(
+                device,
+                &entry_for_params,
                 NativeSpecialization::new()
                     .with_static("G", groups as u64)
                     .with_static("K", k as u64)
                     .with_static("N", n as u64)
-                    .with_static("WS", 0),
+                    .with_static("WS", 0)
+                    .with_static("RHT", 0),
             )
         },
     );
@@ -270,6 +276,7 @@ fn grouped_project_rows_match_host_model(format: Format) {
                     weight: &weight.tensor,
                     weight_scale: &f32_tensor(&device, &[0], &[]),
                     weight_bound: &f32_tensor(&device, &[0], &[]),
+                    rht: &i32_tensor(&device, &[0, 0], &[]),
                 })
                 .unwrap()
                 .value;
@@ -312,7 +319,8 @@ fn cuda_int8_activations_follow_the_cpu_rule() {
                     .with_static("G", 1)
                     .with_static("K", k as u64)
                     .with_static("N", n as u64)
-                    .with_static("WS", 0),
+                    .with_static("WS", 0)
+                    .with_static("RHT", 0),
             )
         },
     );
@@ -332,6 +340,7 @@ fn cuda_int8_activations_follow_the_cpu_rule() {
                 weight: &weight,
                 weight_scale: &f32_tensor(&device, &[0], &[]),
                 weight_bound: &f32_tensor(&device, &[0], &[]),
+                rht: &i32_tensor(&device, &[0, 0], &[]),
             })
             .unwrap()
             .value;
@@ -410,6 +419,7 @@ fn gemm_row_bands_match_host_model(format: Format) {
                     up_scale: &f32_tensor(&device, &[0], &[]),
                     gate_bound: &f32_tensor(&device, &[0], &[]),
                     up_bound: &f32_tensor(&device, &[0], &[]),
+                    rht: &i32_tensor(&device, &[0, 0], &[]),
                 })
                 .unwrap()
                 .value;
@@ -521,6 +531,7 @@ fn cuda_dense_expand_scoped_tuning_is_factored() {
                 up_scale: &absent_scale,
                 gate_bound: &absent_scale,
                 up_bound: &absent_scale,
+                rht: &no_limit,
             }],
             initialize: None,
             written: Default::default(),
@@ -540,7 +551,8 @@ fn cuda_dense_expand_scoped_tuning_is_factored() {
         .with_static("F", f as u64)
         .with_static("GS", 0)
         .with_static("US", 0)
-        .with_static("LB", 0);
+        .with_static("LB", 0)
+        .with_static("RHT", 0);
     let result = dense_expand::native_tune_with(
         &charges,
         dense_expand::Elements {
@@ -697,6 +709,7 @@ fn cuda_dense_weights_match_host_model() {
                     up_scale: &f32_tensor(&device, &[0], &[]),
                     gate_bound: &f32_tensor(&device, &[0], &[]),
                     up_bound: &f32_tensor(&device, &[0], &[]),
+                    rht: &i32_tensor(&device, &[0, 0], &[]),
                 })
                 .unwrap()
                 .value;
@@ -1151,11 +1164,12 @@ fn dense_expand_host_model_matches_portable_body(format: Format) {
         Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::I32, vec![o], rows))),
         Arg::Scalar(ReferenceScalar::F32(EPSILON.to_bits())),
         Arg::Scalar(ReferenceScalar::I32(0)),
-        // No scales, no bounds and no clamp.
+        // No scales, no bounds, no clamp, no RHT.
         Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::F32, vec![0], vec![]))),
         Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::F32, vec![0], vec![]))),
         Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::F32, vec![0], vec![]))),
         Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::F32, vec![0], vec![]))),
+        Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::I32, vec![0, 0], vec![]))),
         Arg::Tensor(interpreter.add_tensor(TensorData::dense(DType::I32, vec![0, 0], vec![]))),
     ];
     let outcome = interpreter.run(&args).unwrap();
@@ -1190,19 +1204,25 @@ fn embedding_rows_decode_table_rows(format: Format) {
         .flat_map(|token| [*token, 0])
         .collect::<Vec<_>>();
     let tokens = i32_tensor(&device, &[tokens_values.len() as u64, 2], &rows);
+    let empty_scale = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+    let zero_rht = i32_tensor(&device, &[0, 0], &[]);
     let result = declared::prepared(
         &device,
         &embedding_rows::native_entry_with(embedding_rows::Elements {
             EW: format.resident(),
             A: Element::bf16(),
         }),
-        &NativeSpecialization::new().with_static("D", d as u64),
+        &NativeSpecialization::new()
+            .with_static("D", d as u64)
+            .with_static("RHT", 0),
     )
     .unwrap()
     .call(&charges, embedding_rows::Args {
         table: &table.tensor,
         tokens: &tokens,
         directory: &i32_tensor(&device, &[0, 1], &[]),
+        table_scale: &empty_scale,
+        rht: &zero_rht,
         scale: 1.0,
         normalize: 0,
         epsilon: 0.0,
@@ -1245,6 +1265,8 @@ fn embedding_rows_of_rows16_slots_equal_the_mma16_table(format: Format) {
     let direct = i32_tensor(&device, &[0, 1], &[]);
     let external = format.external(&mut rng, &shape, WEIGHT_SCALE);
     let source = format.source();
+    let empty_scale = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+    let zero_rht = i32_tensor(&device, &[0, 0], &[]);
     let read = |layout: Layout, normalize: i32| {
         let element = format.element(layout);
         let bytes = element
@@ -1257,13 +1279,17 @@ fn embedding_rows_of_rows16_slots_equal_the_mma16_table(format: Format) {
                 EW: element,
                 A: Element::bf16(),
             }),
-            &NativeSpecialization::new().with_static("D", d as u64),
+            &NativeSpecialization::new()
+                .with_static("D", d as u64)
+                .with_static("RHT", 0),
         )
         .unwrap()
         .call(&charges, embedding_rows::Args {
             table: &table,
             tokens: &tokens,
             directory: &direct,
+            table_scale: &empty_scale,
+            rht: &zero_rht,
             scale: 0.75,
             normalize,
             epsilon: 1e-6,
@@ -1305,13 +1331,17 @@ fn embedding_rows_read_the_slots_their_directory_names(format: Format) {
     let directory = i32_tensor(&device, &[logical as u64, 1], &directory_values);
     let direct = i32_tensor(&device, &[0, 1], &[]);
     let table = weight(&device, format, v, d, &mut rng);
+    let empty_scale = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+    let zero_rht = i32_tensor(&device, &[0, 0], &[]);
     let kernel = declared::prepared(
         &device,
         &embedding_rows::native_entry_with(embedding_rows::Elements {
             EW: format.resident(),
             A: Element::bf16(),
         }),
-        &NativeSpecialization::new().with_static("D", d as u64),
+        &NativeSpecialization::new()
+            .with_static("D", d as u64)
+            .with_static("RHT", 0),
     )
     .unwrap();
     for rows in [1usize, 3, 64, 513] {
@@ -1335,6 +1365,8 @@ fn embedding_rows_read_the_slots_their_directory_names(format: Format) {
                     table: &table.tensor,
                     tokens: &i32_tensor(&device, &[rows as u64, 2], pairs),
                     directory,
+                    table_scale: &empty_scale,
+                    rht: &zero_rht,
                     scale: 1.0,
                     normalize: 0,
                     epsilon: 0.0,
@@ -1705,6 +1737,7 @@ fn short_conv_project_int8_blocks_admission() {
                 .with_static("K", h as u64)
                 .with_static("N", ch as u64)
                 .with_static("WS", 0)
+                .with_static("RHT", 0)
                 .with_param("INT8", 1)
                 .with_launch_param(DENSE_PAIR_GEMM, "BLOCKS", blocks)
         },
@@ -1889,7 +1922,7 @@ fn cuda_mixed_paired_iq3_and_q8_matches_the_host() {
                 "H" | "NM" => h as u64,
                 "F" => f as u64,
                 "PT" => 1,
-                "GS" | "US" | "LB" => 0,
+                "GS" | "US" | "LB" | "RHT" => 0,
                 other => panic!("unexpected static {other}"),
             },
             &[("INT8", 0), ("K64", 0), ("OPERAND", 0)],
@@ -1918,6 +1951,7 @@ fn cuda_mixed_paired_iq3_and_q8_matches_the_host() {
                         up_scale: &f32_tensor(&device, &[0], &[]),
                         gate_bound: &f32_tensor(&device, &[0], &[]),
                         up_bound: &f32_tensor(&device, &[0], &[]),
+                        rht: &i32_tensor(&device, &[0, 0], &[]),
                     },
                 )
                 .unwrap()
@@ -2488,7 +2522,7 @@ fn project_rows_wide_k_40960_ergo_dspark_parity() {
             "G" => 1,
             "K" => k as u64,
             "N" => n as u64,
-            "WS" => 0,
+            "WS" | "RHT" => 0,
             other => panic!("unexpected static {other}"),
         },
         &[],
@@ -2531,6 +2565,7 @@ fn project_rows_wide_k_40960_ergo_dspark_parity() {
                     weight: &weight_tensor,
                     weight_scale: &absent,
                     weight_bound: &absent,
+                    rht: &i32_tensor(&device, &[0, 0], &[]),
                 },
             )
             .unwrap_or_else(|e| panic!("project_rows K={k} N={n} M={m} failed: {e}"))
@@ -2702,13 +2737,14 @@ fn wide_k_40960_rms_and_packed_zero_smem_parity() {
             "G" => 1,
             "K" => k as u64,
             "N" => n as u64,
-            "WS" => 0,
+            "WS" | "RHT" => 0,
             other => panic!("unexpected static {other}"),
         },
         &[],
     )
     .expect("project_rows q4k K=40960 specializes");
     let q4k_kernel = declared::prepared(&device, &q4k_entry, &q4k_spec).expect("q4k prepares");
+    let no_rht = i32_tensor(&device, &[0, 0], &[]);
     let q4k_m1 = read_f32(
         &q4k_kernel
             .call(
@@ -2718,6 +2754,7 @@ fn wide_k_40960_rms_and_packed_zero_smem_parity() {
                     weight: &q4k_w.tensor,
                     weight_scale: &absent,
                     weight_bound: &absent,
+                    rht: &no_rht,
                 },
             )
             .expect("project_rows q4k K=40960 M=1 runs")
@@ -2732,6 +2769,7 @@ fn wide_k_40960_rms_and_packed_zero_smem_parity() {
                     weight: &q4k_w.tensor,
                     weight_scale: &absent,
                     weight_bound: &absent,
+                    rht: &no_rht,
                 },
             )
             .expect("project_rows q4k K=40960 M=2 runs")
@@ -2752,7 +2790,14 @@ fn cuda_elastic_residual_super_word_boundary_gemm() {
     let Some(device) = cuda() else { return };
     let charges = seismic::Charges::tally(&device);
     let mut rng = Rng(613);
-    for encoding in [magnitude_ggml::Encoding::Elastic6, magnitude_ggml::Encoding::Elastic8] {
+    for encoding in [
+        magnitude_ggml::Encoding::Elastic5,
+        magnitude_ggml::Encoding::Elastic6,
+        magnitude_ggml::Encoding::Elastic7,
+        magnitude_ggml::Encoding::Elastic8,
+        magnitude_ggml::Encoding::Elastic6Legacy,
+        magnitude_ggml::Encoding::Elastic8Legacy,
+    ] {
         let format = Format::rounded(encoding);
         for &(n, k) in &[(16usize, 256usize), (32usize, 512usize)] {
             let w = weight(&device, format, n, k, &mut rng);
@@ -2775,11 +2820,13 @@ fn cuda_elastic_residual_super_word_boundary_gemm() {
                             .with_static("G", 1)
                             .with_static("K", k as u64)
                             .with_static("N", n as u64)
-                            .with_static("WS", 0),
+                            .with_static("WS", 0)
+                            .with_static("RHT", 0),
                     )
                 },
             );
             let absent = f32_tensor(&device, &[0], &[]);
+            let no_rht = i32_tensor(&device, &[0, 0], &[]);
             for m in [17usize, 32usize] {
                 let source_values: Vec<f32> = (0..m * k)
                     .map(|_| bf16_round(rng.uniform(-1.0, 1.0)))
@@ -2811,6 +2858,7 @@ fn cuda_elastic_residual_super_word_boundary_gemm() {
                                 weight: &w.tensor,
                                 weight_scale: &absent,
                                 weight_bound: &absent,
+                                rht: &no_rht,
                             },
                         )
                         .unwrap()
@@ -2825,5 +2873,160 @@ fn cuda_elastic_residual_super_word_boundary_gemm() {
                 assert!(ran > 0, "elastic boundary {format:?} N={n} K={k} M={m} admitted 0 mappings");
             }
         }
+    }
+}
+
+/// Regression for deduplicated IQ2/IQ3/IQ1 SMEM table reserves, `records_block_tables`,
+/// and `SegmentsPointReaders` at Muse-Glimmer's `H = 6656` width:
+/// - `dense_expand` (`(IQ3_XXS, IQ3_XXS)`, `(IQ2_XS, IQ2_XS)`, mixed `(IQ1_M, Q3_K)`)
+/// - `attention_project` (`(IQ3_XXS, IQ3_XXS, IQ3_XXS)`, `(IQ2_XS, IQ2_XS, IQ2_XS)`)
+///
+/// M=1 (`shared_row`) must run without trapping and match row 0 of M=2 bit-for-bit.
+#[test]
+fn cuda_iq2_iq3_deduplicated_shared_row_and_records_tables() {
+    use magnitude_ggml::Encoding;
+    let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let mut rng = Rng(907);
+    let h = 6656usize;
+    let f = 128usize;
+    let absent = f32_tensor(&device, &[0], &[]);
+    let no_rht = i32_tensor(&device, &[0, 0], &[]);
+
+    let residual_f32: Vec<f32> = (0..2 * h).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let norm_f32: Vec<f32> = (0..h).map(|_| rng.uniform(0.5, 1.5)).collect();
+    let residual = f32_tensor(&device, &[2, h as u64], &residual_f32);
+    let norm = f32_tensor(&device, &[h as u64], &norm_f32);
+    let out_rows_1 = i32_tensor(&device, &[1], &[0]);
+    let out_rows_2 = i32_tensor(&device, &[2], &[0, 1]);
+
+    for (gate_fmt, up_fmt) in [
+        (Format::rounded(Encoding::Iq3Xxs), Format::rounded(Encoding::Iq3Xxs)),
+        (Format::rounded(Encoding::Iq2Xs), Format::rounded(Encoding::Iq2Xs)),
+        (Format::rounded(Encoding::Iq1M), Format::rounded(Encoding::Q3K)),
+    ] {
+        let gate = weight(&device, gate_fmt, f, h, &mut rng);
+        let up = weight(&device, up_fmt, f, h, &mut rng);
+        let entry = dense_expand::native_entry_with(dense_expand::Elements {
+            NW: Element::f32(),
+            GW: gate_fmt.resident(),
+            UW: up_fmt.resident(),
+            A: Element::bf16(),
+        });
+        let spec = declared::declared(
+            &device,
+            &entry,
+            |dim| match dim {
+                "H" | "NM" => h as u64,
+                "F" => f as u64,
+                "PT" => 1,
+                "GS" | "US" | "LB" | "RHT" => 0,
+                other => panic!("unexpected static {other}"),
+            },
+            &[("INT8", 0), ("K64", 0), ("OPERAND", 0)],
+        )
+        .unwrap();
+        let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+        let call = |out_rows: &Tensor| {
+            read_bf16(
+                &kernel
+                    .call(
+                        &charges,
+                        dense_expand::Args {
+                            residual: &residual,
+                            norm: &norm,
+                            gate_weight: &gate.tensor,
+                            up_weight: &up.tensor,
+                            out_rows,
+                            eps: EPSILON,
+                            activation: 0,
+                            glu_limit: &no_rht,
+                            gate_scale: &absent,
+                            up_scale: &absent,
+                            gate_bound: &absent,
+                            up_bound: &absent,
+                            rht: &no_rht,
+                        },
+                    )
+                    .unwrap()
+                    .value,
+            )
+        };
+        let m1 = call(&out_rows_1);
+        let m2 = call(&out_rows_2);
+        assert_eq!(m1, &m2[..f], "dense_expand ({gate_fmt:?}, {up_fmt:?}) H={h} M=1 vs M=2 row 0");
+        assert!(m1.iter().all(|v| v.is_finite()));
+    }
+
+    let hidden_m1 = f32_tensor(&device, &[1, h as u64], &residual_f32[..h]);
+    let hidden_m2 = f32_tensor(&device, &[2, h as u64], &residual_f32);
+    let (q_n, kv_n) = (128usize, 64usize);
+    for fmt in [Format::rounded(Encoding::Iq3Xxs), Format::rounded(Encoding::Iq2Xs)] {
+        let qw = weight(&device, fmt, q_n, h, &mut rng);
+        let kw = weight(&device, fmt, kv_n, h, &mut rng);
+        let vw = weight(&device, fmt, kv_n, h, &mut rng);
+        let empty_w = qw.tensor.slice_leading(0, 0).unwrap();
+        let entry = attention_project::native_entry_with(attention_project::Elements {
+            A: Element::bf16(),
+            Y: Element::bf16(),
+            IY: Element::bf16(),
+            NW: Element::f32(),
+            QW: fmt.resident(),
+            GW: fmt.resident(),
+            KW: fmt.resident(),
+            VW: fmt.resident(),
+            IQW: fmt.resident(),
+            IKW: fmt.resident(),
+        });
+        let spec = declared::declared(
+            &device,
+            &entry,
+            |dim| match dim {
+                "D" | "NM" => h as u64,
+                "PT" => 1,
+                "Q" => q_n as u64,
+                "K" | "V" => kv_n as u64,
+                "GR" | "IQ" | "IK" | "QS" | "GS" | "KS" | "VS" | "RHT" => 0,
+                other => panic!("unexpected static {other}"),
+            },
+            &[("INT8", 0), ("K64", 0), ("OPERAND", 0), ("GEMM_SPLIT", 1)],
+        )
+        .unwrap();
+        let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+        let call = |hidden: &Tensor| {
+            kernel
+                .call(
+                    &charges,
+                    attention_project::Args {
+                        hidden,
+                        input_norm: &norm,
+                        query_weight: &qw.tensor,
+                        gate_weight: &empty_w,
+                        key_weight: &kw.tensor,
+                        value_weight: &vw.tensor,
+                        indexer_query_weight: &empty_w,
+                        indexer_key_weight: &empty_w,
+                        epsilon: EPSILON,
+                        project_mode: 0,
+                        query_scale: &absent,
+                        gate_scale: &absent,
+                        key_scale: &absent,
+                        value_scale: &absent,
+                        query_bound: &absent,
+                        gate_bound: &absent,
+                        key_bound: &absent,
+                        value_bound: &absent,
+                        indexer_query_bound: &absent,
+                        indexer_key_bound: &absent,
+                        rht: &no_rht,
+                    },
+                )
+                .unwrap()
+        };
+        let r1 = call(&hidden_m1);
+        let r2 = call(&hidden_m2);
+        assert_eq!(read_bf16(&r1.r0), &read_bf16(&r2.r0)[..q_n], "attention_project {fmt:?} Q M=1 vs M=2");
+        assert_eq!(read_bf16(&r1.r2), &read_bf16(&r2.r2)[..kv_n], "attention_project {fmt:?} K M=1 vs M=2");
+        assert_eq!(read_bf16(&r1.r3), &read_bf16(&r2.r3)[..kv_n], "attention_project {fmt:?} V M=1 vs M=2");
     }
 }

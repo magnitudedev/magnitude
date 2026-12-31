@@ -43,13 +43,13 @@ kernel void routed_output_project_rht_stage(
 template <uint ROWS, uint LANES>
 kernel void routed_output_project_summed(ROUTED_OUTPUT_PROJECT_PORTS) {
     constexpr uint TILE = routed::output_tile<ROWS, LANES>();
-    constexpr bool USE_TGEM_LUT = (packets::trellis_planes<packets::W0>::value >= 2u)
-        || (packets::trellis_planes<packets::W1>::value >= 2u);
+    constexpr bool USE_TGEM_LUT = (packets::trellis_planes<packets::W0>::value >= 1u)
+        || (packets::trellis_planes<packets::W1>::value >= 1u);
     const element::Out<ELEMENT_OF(SEISMIC_RESULT_0)> published(published_cells);
     threadgroup float projected[uint(SEISMIC_DIM_K) + 1][routed::output_region<ROWS, LANES>()];
     threadgroup uint tgem_lut[USE_TGEM_LUT ? 1024u : 1u];
     if constexpr (USE_TGEM_LUT) {
-        if constexpr (packets::trellis_planes<packets::W0>::value >= 2u)
+        if constexpr (packets::trellis_planes<packets::W0>::value >= 1u)
             packets::trellis_stage_lut<packets::W0>(tgem_lut, tid, (uint(SEISMIC_DIM_K) + 1u) * 32u);
         else
             packets::trellis_stage_lut<packets::W1>(tgem_lut, tid, (uint(SEISMIC_DIM_K) + 1u) * 32u);
@@ -117,8 +117,8 @@ kernel void routed_output_project_gathered_one(
     constexpr uint SLOTS = uint(SEISMIC_DIM_K) + 1;
     constexpr uint ONE_PKTS = ((uint(SEISMIC_DIM_F) + 31u) / 32u) < 64u
         ? (((uint(SEISMIC_DIM_F) + 31u) / 32u) < LANES ? LANES : ((uint(SEISMIC_DIM_F) + 31u) / 32u)) : 64u;
-    constexpr bool USE_TGEM_LUT = (packets::trellis_planes<packets::W0>::value >= 2u)
-        || (packets::trellis_planes<packets::W1>::value >= 2u);
+    constexpr bool USE_TGEM_LUT = (packets::trellis_planes<packets::W0>::value >= 1u)
+        || (packets::trellis_planes<packets::W1>::value >= 1u);
     threadgroup routed::GatheredSummedShared<LANES, true, false, USE_TGEM_LUT, ONE_PKTS> tg;
     const uint first = group.x * (routed::GATHERED_SUMMED_SIMDGROUPS * TILE);
     const routed::OutPublishedSlots<SLOTS> published{
@@ -137,8 +137,8 @@ kernel void routed_output_project_gathered(
     device const routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]]) {
     constexpr uint TILE = routed::output_tile<ROWS, LANES>();
     constexpr uint SLOTS = uint(SEISMIC_DIM_K) + 1;
-    constexpr bool USE_TGEM_LUT = (packets::trellis_planes<packets::W0>::value >= 2u)
-        || (packets::trellis_planes<packets::W1>::value >= 2u);
+    constexpr bool USE_TGEM_LUT = (packets::trellis_planes<packets::W0>::value >= 1u)
+        || (packets::trellis_planes<packets::W1>::value >= 1u);
     threadgroup routed::GatheredSummedShared<LANES, false, false, USE_TGEM_LUT> tg;
     const uint first = group.x * (routed::GATHERED_SUMMED_SIMDGROUPS * TILE);
     const routed::OutPublishedSlots<SLOTS> published{

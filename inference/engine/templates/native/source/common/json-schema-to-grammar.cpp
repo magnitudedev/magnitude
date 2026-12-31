@@ -767,15 +767,35 @@ static void parse_class(const std::string & pattern, size_t & i, codepoint_range
             throw Unsupported("unsupported escape in character class: " + pattern.substr(i, 2));
         }
     };
+    auto append_class_escape = [&](const codepoint_ranges & escaped, bool escaped_negated) {
+        if (escaped_negated) {
+            throw Unsupported("negated class escape inside a character class");
+        }
+        ranges.insert(ranges.end(), escaped.begin(), escaped.end());
+    };
     while (i < pattern.size() && pattern[i] != ']') {
         codepoint_ranges escaped;
         bool             escaped_negated = false;
         if (pattern[i] == '\\' && i + 1 < pattern.size() && class_escape(pattern[i + 1], escaped, escaped_negated)) {
-            if (escaped_negated) {
-                throw Unsupported("negated class escape inside a character class");
-            }
-            ranges.insert(ranges.end(), escaped.begin(), escaped.end());
+            append_class_escape(escaped, escaped_negated);
             i += 2;
+            // ECMA-262 Annex B CharacterRangeOrUnion: `ClassEscape - ClassAtom` evaluates as a
+            // union containing literal `-` and the right atom, consuming both so the right atom
+            // cannot start a subsequent range (e.g. `[\d-a-f]`, `[\w--f]`).
+            if (i + 1 < pattern.size() && pattern[i] == '-' && pattern[i + 1] != ']') {
+                ranges.push_back({ '-', '-' });
+                i++;
+                codepoint_ranges right_escaped;
+                bool             right_negated = false;
+                if (pattern[i] == '\\' && i + 1 < pattern.size() && class_escape(pattern[i + 1], right_escaped, right_negated)) {
+                    append_class_escape(right_escaped, right_negated);
+                    i += 2;
+                } else {
+                    uint32_t right = 0;
+                    atom(right);
+                    ranges.push_back({ right, right });
+                }
+            }
             continue;
         }
         uint32_t first = 0;
@@ -783,7 +803,13 @@ static void parse_class(const std::string & pattern, size_t & i, codepoint_range
         if (i + 1 < pattern.size() && pattern[i] == '-' && pattern[i + 1] != ']') {
             i++;
             if (pattern[i] == '\\' && i + 1 < pattern.size() && class_escape(pattern[i + 1], escaped, escaped_negated)) {
-                throw Unsupported("class escape as a range endpoint");
+                // ECMA-262 Annex B CharacterRangeOrUnion: `ClassAtom - ClassEscape` evaluates as
+                // a union containing the left atom, literal `-`, and the class escape.
+                ranges.push_back({ first, first });
+                ranges.push_back({ '-', '-' });
+                append_class_escape(escaped, escaped_negated);
+                i += 2;
+                continue;
             }
             uint32_t last = 0;
             atom(last);

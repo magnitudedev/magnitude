@@ -1,8 +1,10 @@
 // Address a component region in a slab-stored tensor, or a record of a
-// record port. The table is a U32 [capacity, 2] tensor; each pair stores one
-// little-endian 64-bit device pointer, already offset to this component's
-// region, or to that record. The caller passes an allocated slot; a span uses
-// `region` once, while a write uses `row`.
+// record port. The table is an 8-byte-aligned array of little-endian 64-bit
+// device pointers (typed as U32 [capacity, 2] on the ABI boundary), each
+// already offset to this component's region, or to that record. Loaded as a
+// single 64-bit word so concurrent host-visible repoints never tear between
+// halves. The caller passes an allocated slot; a span uses `region` once,
+// while a write uses `row`.
 #pragma once
 
 namespace slab {
@@ -11,7 +13,7 @@ using u64 = unsigned long long;
 using u8 = unsigned char;
 
 __device__ __forceinline__ u8 *region(const u32 *table, u64 slab_index) {
-    const u64 address = (u64)table[2 * slab_index] | ((u64)table[2 * slab_index + 1] << 32);
+    const u64 address = reinterpret_cast<const u64 *>(table)[slab_index];
     return reinterpret_cast<u8 *>(address);
 }
 

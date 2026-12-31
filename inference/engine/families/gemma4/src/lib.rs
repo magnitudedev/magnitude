@@ -225,6 +225,7 @@ pub fn inspect_components(
 ) -> Result<ModelDefinition, Error> {
     recognize(directory)?;
     let m = Metadata::new(directory, ARCHITECTURE);
+    let input_basis = m.input_basis()?;
     let layers = m.bounded_block_count("block_count")?;
     let shape = Shape {
         hidden: m.integer("embedding_length")?,
@@ -232,6 +233,15 @@ pub fn inspect_components(
         epsilon: m.positive_number("attention.layer_norm_rms_epsilon")?,
     };
     let hidden = shape.hidden;
+    if let Some(basis) = input_basis {
+        if !hidden.is_multiple_of(magnitude_family_common::INPUT_BASIS_BLOCK_SIZE) {
+            return Err(invalid(format!(
+                "Gemma 4: {} input basis requires embedding_length ({hidden}) to be divisible by {}",
+                basis.kind_name(),
+                magnitude_family_common::INPUT_BASIS_BLOCK_SIZE,
+            )));
+        }
+    }
     let context_limit = m.integer("context_length")?;
     let kv_heads = m.per_layer("attention.head_count_kv", layers)?;
     let feed_forward = m.per_layer("feed_forward_length", layers)?;
@@ -334,7 +344,14 @@ pub fn inspect_components(
                 input: InputNorm::Rms(
                     shape.rms(b.bind(&format!("{p}pre_ffw_norm_2.weight"), &[hidden])?),
                 ),
-                op: routed(&mut b, &shape, &p, experts)?,
+                op: routed(
+                    &mut b,
+                    &shape,
+                    &p,
+                    u32::try_from(layer).map_err(|_| invalid("layer index exceeds u32"))?,
+                    experts,
+                    input_basis,
+                )?,
                 output: BranchOutput::Norm(
                     shape.rms(b.bind(&format!("{p}post_ffw_norm_2.weight"), &[hidden])?),
                 ),
@@ -424,7 +441,7 @@ pub fn inspect_components(
                 softcap: Some(softcap),
                 unpadded_vocabulary: None,
             },
-            input_basis: None,
+            input_basis: input_basis.map(|b| b.to_contract()),
         },
         head: None,
         vision,
@@ -530,10 +547,58 @@ fn dense(b: &mut Tensors, p: &str, hidden: u64, intermediate: u64) -> Result<Ope
 /// `RMS(residual)·scale/√D` choosing the top experts with renormalized
 /// weights, each expert's gate and up (stored fused as gate‖up, split by
 /// rows, or as two stacks), and a per-expert output scale.
-fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<Operator, Error> {
+fn routed(
+    b: &mut Tensors,
+    shape: &Shape,
+    p: &str,
+    layer: u32,
+    experts: &Experts,
+    input_basis: Option<magnitude_family_common::InputBasisSpec>,
+) -> Result<Operator, Error> {
     let hidden = shape.hidden;
     let fused = format!("{p}ffn_gate_up_exps.weight");
-    let (gate, up) = if b.contains(&fused) {
+    let gate_name = format!("{p}ffn_gate_exps.weight");
+    let up_name = format!("{p}ffn_up_exps.weight");
+    let down = format!("{p}ffn_down_exps.weight");
+    let use_fused = b.contains(&fused);
+    let routed_input_basis = if let Some(basis) = input_basis {
+        let names: &[&str] = if use_fused {
+            &[fused.as_str(), down.as_str()]
+        } else {
+            &[gate_name.as_str(), up_name.as_str(), down.as_str()]
+        };
+        let (mut any_elastic, mut all_elastic) = (false, true);
+        for &n in names {
+            let is_elastic = b.encoding(n)?.is_elastic();
+            any_elastic |= is_elastic;
+            all_elastic &= is_elastic;
+        }
+        if any_elastic && !all_elastic {
+            return Err(Error::invalid(format!(
+                "Gemma 4 layer {layer}: routed expert weights cannot mix Elastic and non-Elastic encodings under {}",
+                basis.kind_name()
+            )));
+        }
+        if all_elastic {
+            if !experts
+                .intermediate
+                .is_multiple_of(magnitude_family_common::INPUT_BASIS_BLOCK_SIZE)
+            {
+                return Err(invalid(format!(
+                    "Gemma 4 layer {layer}: {} input basis requires expert intermediate ({}) to be divisible by {}",
+                    basis.kind_name(),
+                    experts.intermediate,
+                    magnitude_family_common::INPUT_BASIS_BLOCK_SIZE,
+                )));
+            }
+            Some(basis.for_layer(layer))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (gate, up) = if use_fused {
         let fused_shape = [experts.count, product(&[2, experts.intermediate])?, hidden];
         let fused = b.bind(&fused, &fused_shape)?;
         let rows = |start| {
@@ -544,10 +609,7 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
         (rows(0)?, rows(experts.intermediate)?)
     } else {
         let stacked = [experts.count, experts.intermediate, hidden];
-        (
-            b.bind(&format!("{p}ffn_gate_exps.weight"), &stacked)?,
-            b.bind(&format!("{p}ffn_up_exps.weight"), &stacked)?,
-        )
+        (b.bind(&gate_name, &stacked)?, b.bind(&up_name, &stacked)?)
     };
     let expert_up = FeedForwardUp::Gated {
         activation: ActivationFunction::GeluTanh,
@@ -565,7 +627,6 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             factor: 1.0 / (hidden as f64).sqrt(),
         }],
     )?;
-    let down = format!("{p}ffn_down_exps.weight");
     let down_scale = format!("{p}ffn_down_exps.scale");
     let expert_scale = match b.encoding(&down)? {
         Encoding::Nvfp4 => None,
@@ -602,7 +663,7 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
         expert_down,
         expert_scale,
         expert_output_norm: None,
-        input_basis: None,
+        input_basis: routed_input_basis,
         latent: None,
         shared: None,
         routed_input: None,
@@ -701,7 +762,9 @@ mod tests {
         let valid = nvfp4_routed_directory(true);
         let meta = Metadata::new(&valid, ARCHITECTURE);
         let mut tensors = Tensors::new(&meta).unwrap();
-        let Operator::RoutedFfn(op) = routed(&mut tensors, &shape, "blk.0.", &experts).unwrap() else {
+        let Operator::RoutedFfn(op) =
+            routed(&mut tensors, &shape, "blk.0.", 0, &experts, None).unwrap()
+        else {
             panic!("expected RoutedFfn");
         };
         assert!(op.expert_scale.is_none());
@@ -714,7 +777,7 @@ mod tests {
         let missing = nvfp4_routed_directory(false);
         let meta = Metadata::new(&missing, ARCHITECTURE);
         let mut tensors = Tensors::new(&meta).unwrap();
-        let err = routed(&mut tensors, &shape, "blk.0.", &experts).unwrap_err();
+        let err = routed(&mut tensors, &shape, "blk.0.", 0, &experts, None).unwrap_err();
         assert_eq!(
             err.to_string(),
             "missing weight \"blk.0.ffn_down_exps.scale\""

@@ -617,7 +617,10 @@ impl Lattice {
                 .map(|(ordinal, plane)| {
                     let steps = if matches!(
                         plane.name,
-                        "trellis_init" | "trellis_residual" | "trellis_residual_scale"
+                        "trellis_init"
+                            | "trellis_bank1_init"
+                            | "trellis_residual"
+                            | "trellis_residual_scale"
                     ) {
                         Steps::Fixed
                     } else {

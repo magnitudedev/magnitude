@@ -84,7 +84,7 @@ fn container(big: bool, entries: &[Entry<'_>], metadata: &[(&str, u32, Vec<u8>)]
 }
 
 fn entry() -> Entry<'static> {
-    ("weight", vec![256, 2], Encoding::Q4K as u32, 0)
+    ("weight", vec![256, 2], Encoding::Q4K.ggml_id(), 0)
 }
 
 fn temporary_directory(label: &str) -> PathBuf {
@@ -162,10 +162,10 @@ fn gguf_strips_trailing_ggml_unit_dimensions() {
     let bytes = container(
         false,
         &[
-            ("vec", vec![3, 1, 1, 1], Encoding::F32 as u32, 0),
-            ("mat", vec![32, 8, 1, 1], Encoding::F32 as u32, 64),
-            ("stack", vec![32, 4, 2, 1], Encoding::F32 as u32, 1152),
-            ("conv", vec![4, 1, 16, 1], Encoding::F32 as u32, 2240),
+            ("vec", vec![3, 1, 1, 1], Encoding::F32.ggml_id(), 0),
+            ("mat", vec![32, 8, 1, 1], Encoding::F32.ggml_id(), 64),
+            ("stack", vec![32, 4, 2, 1], Encoding::F32.ggml_id(), 1152),
+            ("conv", vec![4, 1, 16, 1], Encoding::F32.ggml_id(), 2240),
         ],
         &[],
     );
@@ -339,7 +339,7 @@ fn open_source_pins_tensor_bytes_and_projector_discovery_is_unambiguous() {
 fn bf16_is_a_dense_two_byte_container_encoding() {
     let bytes = container(
         false,
-        &[("weight", vec![4, 2], Encoding::BF16 as u32, 0)],
+        &[("weight", vec![4, 2], Encoding::BF16.ggml_id(), 0)],
         &[],
     );
     let directory = gguf::read_directory(&mut Cursor::new(bytes)).unwrap();
@@ -394,8 +394,12 @@ fn audited_encoding_ids_and_block_geometry_match_pinned_ggml() {
         (Encoding::Elastic2, 10102, 256, 68),
         (Encoding::Elastic3, 10103, 256, 101),
         (Encoding::Elastic4, 10104, 256, 134),
-        (Encoding::Elastic6, 10106, 256, 197),
-        (Encoding::Elastic8, 10108, 256, 263),
+        (Encoding::Elastic5, 10105, 256, 169),
+        (Encoding::Elastic6, 10106, 256, 202),
+        (Encoding::Elastic7, 10107, 256, 235),
+        (Encoding::Elastic8, 10108, 256, 268),
+        (Encoding::Elastic6Legacy, 10106, 256, 197),
+        (Encoding::Elastic8Legacy, 10108, 256, 263),
     ];
     assert_eq!(
         cases.map(|(encoding, ..)| encoding),
@@ -404,19 +408,118 @@ fn audited_encoding_ids_and_block_geometry_match_pinned_ggml() {
     );
 
     for (encoding, type_id, block_elements, block_bytes) in cases {
-        assert_eq!(encoding as u32, type_id);
+        assert_eq!(encoding.ggml_id(), type_id);
         assert_eq!(encoding.block_elements(), block_elements);
         assert_eq!(encoding.block_bytes(), block_bytes);
 
+        if matches!(encoding, Encoding::Elastic6Legacy | Encoding::Elastic8Legacy) {
+            // Legacy 197 B / 263 B blocks share wire IDs 10106 / 10108 and are
+            // unambiguously detected from their tensor span (to next tensor or EOF).
+            let blocks = 8u64;
+            let legacy_bytes = blocks * block_bytes;
+            let next_off = legacy_bytes.next_multiple_of(32);
+            let bytes = container(
+                false,
+                &[
+                    ("weight", vec![block_elements, blocks], type_id, 0),
+                    ("scale", vec![1], Encoding::F32.ggml_id(), next_off),
+                ],
+                &[],
+            );
+            let directory = gguf::read_directory(&mut Cursor::new(bytes)).unwrap();
+            let tensor = directory.tensor("weight").unwrap();
+            assert_eq!(tensor.encoding, encoding);
+            assert_eq!(tensor.nbytes, legacy_bytes);
+        } else {
+            let bytes = container(
+                false,
+                &[("weight", vec![block_elements, 2], type_id, 0)],
+                &[],
+            );
+            let directory = gguf::read_directory(&mut Cursor::new(bytes)).unwrap();
+            let tensor = directory.tensor("weight").unwrap();
+            assert_eq!(tensor.encoding, encoding);
+            assert_eq!(tensor.nbytes, block_bytes * 2);
+        }
+    }
+    // Legacy EQ6 (10106) vote propagates file-wide to trailing ambiguous EQ8 (10108).
+    {
+        let blocks = 8u64;
+        let eq6_leg = blocks * Encoding::Elastic6Legacy.block_bytes();
+        let eq8_leg = blocks * Encoding::Elastic8Legacy.block_bytes();
+        let off_eq8 = eq6_leg.next_multiple_of(32);
         let bytes = container(
             false,
-            &[("weight", vec![block_elements, 2], type_id, 0)],
+            &[
+                ("w6", vec![256, blocks], Encoding::Elastic6.ggml_id(), 0),
+                ("w8", vec![256, blocks], Encoding::Elastic8.ggml_id(), off_eq8),
+            ],
             &[],
         );
-        let directory = gguf::read_directory(&mut Cursor::new(bytes)).unwrap();
-        let tensor = directory.tensor("weight").unwrap();
-        assert_eq!(tensor.encoding, encoding);
-        assert_eq!(tensor.nbytes, block_bytes * 2);
+        // Header-only read (`read_header`): w8 has no next tensor and no file size hint,
+        // so it must inherit Legacy from w6's inter-tensor span.
+        let directory = gguf::read_header(bytes).unwrap();
+        assert_eq!(directory.tensor("w6").unwrap().encoding, Encoding::Elastic6Legacy);
+        assert_eq!(directory.tensor("w8").unwrap().encoding, Encoding::Elastic8Legacy);
+        assert_eq!(directory.tensor("w8").unwrap().nbytes, eq8_leg);
+    }
+
+    // Legacy single-tensor file at EOF disambiguates via file length hint/require_size.
+    {
+        let root = temporary_directory("legacy-eof-disambig");
+        let path = root.join("legacy_eq8.gguf");
+        let blocks = 8u64;
+        let eq8_leg = blocks * Encoding::Elastic8Legacy.block_bytes();
+        let mut bytes = container(
+            false,
+            &[("w8", vec![256, blocks], Encoding::Elastic8.ggml_id(), 0)],
+            &[],
+        );
+        // `container` appends 1024 dummy payload bytes after `data_offset`; replace with exact legacy payload.
+        let data_offset = bytes.len() - 1024;
+        bytes.resize(data_offset + eq8_leg as usize, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        let inspected = gguf::inspect_header(&path).unwrap();
+        assert_eq!(inspected.tensor("w8").unwrap().encoding, Encoding::Elastic8Legacy);
+        assert_eq!(inspected.tensor("w8").unwrap().nbytes, eq8_leg);
+        let opened = gguf::GgufArtifact::open(&path).unwrap();
+        assert_eq!(opened.directory().tensor("w8").unwrap().encoding, Encoding::Elastic8Legacy);
+        assert_eq!(opened.directory().tensor("w8").unwrap().nbytes, eq8_leg);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // Conflicting legacy + Dual-Bank spans in one GGUF fail closed.
+    {
+        let blocks = 8u64;
+        let eq6_leg = (blocks * Encoding::Elastic6Legacy.block_bytes()).next_multiple_of(32);
+        let eq6_dual = (blocks * Encoding::Elastic6.block_bytes()).next_multiple_of(32);
+        let bytes = container(
+            false,
+            &[
+                ("legacy_w", vec![256, blocks], Encoding::Elastic6.ggml_id(), 0),
+                ("dual_w", vec![256, blocks], Encoding::Elastic6.ggml_id(), eq6_leg),
+                ("tail", vec![1], Encoding::F32.ggml_id(), eq6_leg + eq6_dual),
+            ],
+            &[],
+        );
+        let err = gguf::read_directory(&mut Cursor::new(bytes)).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "expected Invalid on mixed layouts, got {err:?}");
+    }
+
+    // Corrupt span strictly between legacy aligned end and dual-bank byte length fails closed.
+    {
+        let blocks = 10u64; // legacy = 1970 (aligned 1984), dual = 2020 (aligned 2048)
+        let corrupt_next = 2016u64; // neither aligned_legacy (1984) nor aligned_dual (2048)
+        let bytes = container(
+            false,
+            &[
+                ("w6", vec![256, blocks], Encoding::Elastic6.ggml_id(), 0),
+                ("next", vec![1], Encoding::F32.ggml_id(), corrupt_next),
+            ],
+            &[],
+        );
+        let err = gguf::read_directory(&mut Cursor::new(bytes)).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "expected Invalid on corrupt overlap, got {err:?}");
     }
 }
 
@@ -424,7 +527,7 @@ fn audited_encoding_ids_and_block_geometry_match_pinned_ggml() {
 /// it is named with its tensor count, and the rest of the directory is still read.
 #[test]
 fn removed_or_unknown_encoding_ids_are_reported_with_the_rest_of_the_directory() {
-    for type_id in [4, 5, 31, 32, 33, 36, 37, 38, 44, 48, 50, 200, 10105, 10107, u32::MAX] {
+    for type_id in [4, 5, 31, 32, 33, 36, 37, 38, 44, 48, 50, 200, 10100, 10109, u32::MAX] {
         let error = gguf::read_directory(&mut Cursor::new(container(
             false,
             &[("weight", vec![32], type_id, 0), ("norm", vec![32], 0, 32)],
@@ -512,7 +615,7 @@ fn write_split(root: &std::path::Path, header_only: bool) -> Vec<PathBuf> {
             1,
             3,
             2,
-            &[("first", vec![256, 2], Encoding::Q4K as u32, 0)],
+            &[("first", vec![256, 2], Encoding::Q4K.ggml_id(), 0)],
             &[],
             0x11,
         ),
@@ -520,7 +623,7 @@ fn write_split(root: &std::path::Path, header_only: bool) -> Vec<PathBuf> {
             2,
             3,
             2,
-            &[("second", vec![32, 3], Encoding::Q8_0 as u32, 0)],
+            &[("second", vec![32, 3], Encoding::Q8_0.ggml_id(), 0)],
             &[],
             0x22,
         ),
@@ -662,6 +765,44 @@ fn split_gguf_requires_the_split_naming_and_consistent_shards() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `gguf-split --merge` writes one whole file that keeps the first shard's
+/// split metadata, with a count of zero.
+#[test]
+fn a_merged_split_gguf_opens_as_one_file() {
+    let root = temporary_directory("split-merged");
+    let path = root.join("model.gguf");
+    let entries = [
+        ("first", vec![256, 2], Encoding::Q4K.ggml_id(), 0),
+        ("second", vec![32, 3], Encoding::Q8_0.ggml_id(), 288),
+    ];
+    let merged = shard(
+        0,
+        0,
+        2,
+        &entries,
+        &[("general.name", 8, string_value("merged"))],
+        0x11,
+    );
+    std::fs::write(&path, merged).unwrap();
+    let artifact = gguf::GgufArtifact::open(&path).unwrap();
+    assert_eq!(artifact.sources().len(), 1);
+    let second = artifact.tensor("second").unwrap();
+    assert_eq!(second.read().unwrap(), vec![0x11; 102]);
+    let inspected = PackageHeaders::open(&path, None).unwrap();
+    assert_eq!(inspected.target().tensors, artifact.directory().tensors);
+
+    // A later shard still needs a count that holds it.
+    let stray = root.join("stray.gguf");
+    std::fs::write(&stray, shard(1, 0, 2, &entries, &[], 0x11)).unwrap();
+    assert!(matches!(
+        gguf::GgufArtifact::open(&stray),
+        Err(Error::Split(
+            magnitude_artifacts::SplitError::InconsistentMetadata(_)
+        ))
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A header encodes back to the bytes it was read from, every metadata value in its own stored
 /// type, and an edited copy keeps those types.
 #[test]
@@ -696,7 +837,7 @@ fn a_stored_header_encodes_back_to_its_bytes() {
     ];
     let bytes = container(
         false,
-        &[entry(), ("norm", vec![32], Encoding::F32 as u32, 1024)],
+        &[entry(), ("norm", vec![32], Encoding::F32.ggml_id(), 1024)],
         &metadata,
     );
     let header = gguf::StoredHeader::read(&mut Cursor::new(bytes.clone())).unwrap();
@@ -732,4 +873,243 @@ fn a_stored_header_encodes_back_to_its_bytes() {
     assert_eq!(reread.tensors, laid_out.tensors);
     edited[2].metadata.value = Value::Scalar(Scalar::Unsigned(70_000));
     assert!(gguf::StoredHeader::new(3, edited, []).unwrap().encode().is_err());
+}
+
+#[test]
+fn stored_header_read_disambiguates_single_and_trailing_legacy_elastic() {
+    let blocks = 8u64;
+    let eq6_leg = blocks * Encoding::Elastic6Legacy.block_bytes();
+    let eq8_leg = blocks * Encoding::Elastic8Legacy.block_bytes();
+
+    // 1. Single-tensor legacy V3 EQ8 file read via `StoredHeader::read` must use stream length
+    //    as hint_size so it does not misclassify as Dual-Bank EQ8.
+    let mut single = container(
+        false,
+        &[("w8", vec![256, blocks], Encoding::Elastic8.ggml_id(), 0)],
+        &[],
+    );
+    let data_offset = single.len() - 1024;
+    single.resize(data_offset + eq8_leg as usize, 0);
+    let header = gguf::StoredHeader::read(&mut Cursor::new(single.clone())).unwrap();
+    assert_eq!(header.tensors.len(), 1);
+    assert_eq!(header.tensors[0].encoding, Encoding::Elastic8Legacy);
+    assert_eq!(header.tensors[0].nbytes, eq8_leg);
+    assert_eq!(header.encode().unwrap(), single[..data_offset]);
+
+    // 2. Multi-tensor file where the only 10106/10108 tensor is last (no next tensor):
+    //    `StoredHeader::read` must still disambiguate it via EOF tail length.
+    let mut trailing = container(
+        false,
+        &[
+            ("norm", vec![8], Encoding::F32.ggml_id(), 0),
+            ("w6", vec![256, blocks], Encoding::Elastic6.ggml_id(), 32),
+        ],
+        &[],
+    );
+    let trailing_data_offset = trailing.len() - (32 + 1024);
+    trailing.resize(trailing_data_offset + 32 + eq6_leg as usize, 0);
+    let header = gguf::StoredHeader::read(&mut Cursor::new(trailing)).unwrap();
+    assert_eq!(header.tensors[1].encoding, Encoding::Elastic6Legacy);
+    assert_eq!(header.tensors[1].nbytes, eq6_leg);
+
+    // 3. Header-only stream (no payload bytes after data_offset) must still succeed and
+    //    default ambiguous 10108 to canonical Dual-Bank Elastic8.
+    let header_only = gguf::StoredHeader::read(&mut Cursor::new(&single[..data_offset])).unwrap();
+    assert_eq!(header_only.tensors[0].encoding, Encoding::Elastic8);
+    assert_eq!(
+        header_only.tensors[0].nbytes,
+        blocks * Encoding::Elastic8.block_bytes()
+    );
+}
+
+#[test]
+fn split_gguf_propagates_legacy_elastic_votes_and_rejects_contradictory_shards() {
+    let blocks = 8u64;
+    let eq6_leg = blocks * Encoding::Elastic6Legacy.block_bytes(); // 1576, aligned 1600
+    let eq6_leg_aligned = eq6_leg.next_multiple_of(32); // 1600
+    let eq6_dual = blocks * Encoding::Elastic6.block_bytes(); // 1616, aligned 1632
+    let eq6_dual_aligned = eq6_dual.next_multiple_of(32); // 1632
+    let small_blocks = 2u64;
+    let eq8_small_leg = small_blocks * Encoding::Elastic8Legacy.block_bytes(); // 526, aligned 544
+    // Note: 2 * 268 = 536 also aligns to 544, so a 32B-aligned 2-block EQ8 shard is
+    // inherently ambiguous on its own even with full payload!
+    assert_eq!(
+        eq8_small_leg.next_multiple_of(32),
+        (small_blocks * Encoding::Elastic8.block_bytes()).next_multiple_of(32)
+    );
+
+    let build_exact_shard = |index: u16,
+                             count: u16,
+                             total: i32,
+                             entries: &[Entry<'_>],
+                             payload_len: usize|
+     -> Vec<u8> {
+        let mut all = vec![
+            ("split.no", 2, u16_value(index)),
+            ("split.count", 2, u16_value(count)),
+            ("split.tensors.count", 5, total.to_le_bytes().to_vec()),
+        ];
+        if index == 0 {
+            all.push(("general.name", 8, string_value("elastic-split")));
+        }
+        let mut bytes = container(false, entries, &all);
+        let max_off = entries
+            .iter()
+            .map(|(_, _, _, off)| *off as usize + 1024)
+            .max()
+            .unwrap_or(0);
+        let data_offset = bytes.len() - max_off;
+        bytes.resize(data_offset + payload_len, 0);
+        bytes
+    };
+
+    // Case 1: Forward & backward propagation across shards (full files + header-only inspection).
+    // Shard 0: single 2-block EQ8 padded to 32B (ambiguous on its own).
+    // Shard 1: legacy EQ6 followed by F32 at offset 1600 (unambiguously Legacy).
+    // Shard 2: single 8-block EQ6; header-only in header inspection (ambiguous on its own).
+    {
+        let root = temporary_directory("split-elastic-propagate");
+        let s0_bytes = build_exact_shard(
+            0,
+            3,
+            4,
+            &[("w8_small", vec![256, small_blocks], Encoding::Elastic8.ggml_id(), 0)],
+            eq8_small_leg.next_multiple_of(32) as usize,
+        );
+        let s1_bytes = build_exact_shard(
+            1,
+            3,
+            4,
+            &[
+                ("w6_anchor", vec![256, blocks], Encoding::Elastic6.ggml_id(), 0),
+                ("norm", vec![8], Encoding::F32.ggml_id(), eq6_leg_aligned),
+            ],
+            (eq6_leg_aligned + 32) as usize,
+        );
+        let s2_bytes = build_exact_shard(
+            2,
+            3,
+            4,
+            &[("w6_tail", vec![256, blocks], Encoding::Elastic6.ggml_id(), 0)],
+            eq6_leg as usize,
+        );
+        let p0 = root.join("m-00001-of-00003.gguf");
+        let p1 = root.join("m-00002-of-00003.gguf");
+        let p2 = root.join("m-00003-of-00003.gguf");
+        std::fs::write(&p0, &s0_bytes).unwrap();
+        std::fs::write(&p1, &s1_bytes).unwrap();
+        std::fs::write(&p2, &s2_bytes).unwrap();
+
+        let opened = gguf::GgufArtifact::open(&p0).unwrap();
+        let dir = opened.directory();
+        assert_eq!(dir.tensor("w8_small").unwrap().encoding, Encoding::Elastic8Legacy);
+        assert_eq!(dir.tensor("w8_small").unwrap().nbytes, eq8_small_leg);
+        assert_eq!(dir.tensor("w6_anchor").unwrap().encoding, Encoding::Elastic6Legacy);
+        assert_eq!(dir.tensor("w6_anchor").unwrap().nbytes, eq6_leg);
+        assert_eq!(dir.tensor("w6_tail").unwrap().encoding, Encoding::Elastic6Legacy);
+        assert_eq!(dir.tensor("w6_tail").unwrap().nbytes, eq6_leg);
+
+        // Header-only files (truncated to data_offset): shard 0 and shard 2 are both
+        // ambiguous on their own, so shard 1's inter-tensor Legacy vote must propagate
+        // to both shard 0 (backward) and shard 2 (forward).
+        let h_root = temporary_directory("split-elastic-propagate-header-only");
+        let hp0 = h_root.join("m-00001-of-00003.gguf");
+        let hp1 = h_root.join("m-00002-of-00003.gguf");
+        let hp2 = h_root.join("m-00003-of-00003.gguf");
+        let d0 = gguf::read_header(s0_bytes.clone()).unwrap().data_offset as usize;
+        let d1 = gguf::read_header(s1_bytes.clone()).unwrap().data_offset as usize;
+        let d2 = gguf::read_header(s2_bytes.clone()).unwrap().data_offset as usize;
+        std::fs::write(&hp0, &s0_bytes[..d0]).unwrap();
+        std::fs::write(&hp1, &s1_bytes[..d1]).unwrap();
+        std::fs::write(&hp2, &s2_bytes[..d2]).unwrap();
+
+        let (inspected, _) = gguf::inspect_component_header(&hp0, &gguf::FileHeaders).unwrap();
+        assert_eq!(
+            inspected.tensor("w8_small").unwrap().encoding,
+            Encoding::Elastic8Legacy
+        );
+        assert_eq!(inspected.tensor("w8_small").unwrap().nbytes, eq8_small_leg);
+        assert_eq!(
+            inspected.tensor("w6_anchor").unwrap().encoding,
+            Encoding::Elastic6Legacy
+        );
+        assert_eq!(
+            inspected.tensor("w6_tail").unwrap().encoding,
+            Encoding::Elastic6Legacy
+        );
+        assert_eq!(inspected.tensor("w6_tail").unwrap().nbytes, eq6_leg);
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&h_root).ok();
+    }
+
+    // Case 2: Contradictory shards (one unambiguously Legacy, sibling unambiguously Dual-Bank)
+    // must fail closed via both inter-tensor gap and EOF file-size evidence.
+    {
+        let root = temporary_directory("split-elastic-conflict-gap");
+        let s0 = build_exact_shard(
+            0,
+            2,
+            4,
+            &[
+                ("w6_leg", vec![256, blocks], Encoding::Elastic6.ggml_id(), 0),
+                ("n0", vec![8], Encoding::F32.ggml_id(), eq6_leg_aligned),
+            ],
+            (eq6_leg_aligned + 32) as usize,
+        );
+        let s1 = build_exact_shard(
+            1,
+            2,
+            4,
+            &[
+                ("w6_dual", vec![256, blocks], Encoding::Elastic6.ggml_id(), 0),
+                ("n1", vec![8], Encoding::F32.ggml_id(), eq6_dual_aligned),
+            ],
+            (eq6_dual_aligned + 32) as usize,
+        );
+        let p0 = root.join("c-00001-of-00002.gguf");
+        let p1 = root.join("c-00002-of-00002.gguf");
+        std::fs::write(&p0, &s0).unwrap();
+        std::fs::write(&p1, &s1).unwrap();
+        assert!(matches!(
+            gguf::GgufArtifact::open(&p0),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            gguf::inspect_component_header(&p0, &gguf::FileHeaders),
+            Err(Error::Invalid(_))
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    {
+        let root = temporary_directory("split-elastic-conflict-eof");
+        let s0 = build_exact_shard(
+            0,
+            2,
+            2,
+            &[("w6_leg", vec![256, blocks], Encoding::Elastic6.ggml_id(), 0)],
+            eq6_leg as usize,
+        );
+        let s1 = build_exact_shard(
+            1,
+            2,
+            2,
+            &[("w6_dual", vec![256, blocks], Encoding::Elastic6.ggml_id(), 0)],
+            eq6_dual as usize,
+        );
+        let p0 = root.join("e-00001-of-00002.gguf");
+        let p1 = root.join("e-00002-of-00002.gguf");
+        std::fs::write(&p0, &s0).unwrap();
+        std::fs::write(&p1, &s1).unwrap();
+        assert!(matches!(
+            gguf::GgufArtifact::open(&p0),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            gguf::inspect_component_header(&p0, &gguf::FileHeaders),
+            Err(Error::Invalid(_))
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

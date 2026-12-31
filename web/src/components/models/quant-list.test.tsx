@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import { ExpandingModel, type OfferedModel } from "./expanding-model"
-import { fitLabel, PlacementBar, QuantLadder, QuantList, visibleLadderRungs } from "./parts"
+import { fitLabel, ModelCardShell, PlacementBar, QuantLadder, QuantList, RepositoryLink, visibleLadderRungs } from "./parts"
 import type { QuantView } from "./view"
 
 const quant = {
@@ -21,6 +21,23 @@ it("chooses a size when its name is clicked, opening Hugging Face only from the 
   expect(html).toMatch(/<span class="truncate">bartowski BF16<\/span><a href="https:\/\/huggingface.co\/bartowski\/LFM3-1.7B-GGUF"[^>]*aria-label="Open bartowski\/LFM3-1.7B-GGUF on Hugging Face"/)
   expect(html).toContain('aria-label="16-bit bartowski BF16"')
   expect(html).not.toMatch(/<button\b(?:(?!<\/button>).)*<a\b/s)
+})
+
+it("isolates stretched-link rows in QuantList and ModelCardShell so z-10 repository links cannot escape above sticky headers", () => {
+  const listHtml = renderToStaticMarkup(<QuantList quants={[quant]} selected={null} recommended={null} owned={new Set()} onSelect={() => {}} />)
+  expect(listHtml).toMatch(/<div class="[^"]*\brelative\b[^"]*\bisolate\b[^"]*"><button type="button"[^>]*class="[^"]*\babsolute inset-0\b/)
+
+  const cardHtml = renderToStaticMarkup(
+    <ModelCardShell
+      lab={undefined}
+      title="LFM3 1.7B"
+      detail={<RepositoryLink repository="bartowski/LFM3-1.7B-GGUF">bartowski</RepositoryLink>}
+      quant={quant}
+      active={false}
+      onSelect={() => {}}
+    />,
+  )
+  expect(cardHtml).toMatch(/<div class="[^"]*\brelative\b[^"]*\bisolate\b[^"]*\[&amp;_a\]:z-10[^"]*"><button type="button"[^>]*class="[^"]*\babsolute inset-0\b/)
 })
 
 describe("visibleLadderRungs", () => {

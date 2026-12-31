@@ -130,9 +130,26 @@ impl Ledger {
     /// fresh baseline rather than counting as one active step's rise.
     pub fn read_after(&self, at: Sampled, reading: Reading, after_idle: bool) -> Estimate {
         let footprints = self.footprints();
+        let own_footprint = if reading.user_cap().is_some()
+            && matches!(self.store.identity, seismic::StoreIdentity::DeviceMemory(_))
+        {
+            self.store
+                .footprints
+                .footprint(seismic::ProcessId::current(), &self.store.identity)
+        } else {
+            seismic::ProcessFootprint::Unobserved
+        };
         let mut state = self.state();
         if !state.folded.is_some_and(|latest| !latest.read.at.precedes(&at)) {
-            state.read(&self.store.identity, at, reading, self.store.pressure.take(), after_idle, &footprints);
+            state.read(
+                &self.store.identity,
+                at,
+                reading,
+                self.store.pressure.take(),
+                after_idle,
+                &footprints,
+                own_footprint,
+            );
         }
         state.judged(&self.store.identity, self.rank)
     }

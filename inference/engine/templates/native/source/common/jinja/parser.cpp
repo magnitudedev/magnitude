@@ -516,7 +516,7 @@ private:
 
     statement_ptr parse_filter_expression() {
         chain_depth_guard cg(*this);
-        auto operand = parse_call_member_expression();
+        auto operand = parse_numeric_negation_expression();
         while (is(token::pipe)) {
             cg.step();
             size_t start_pos = current;
@@ -526,6 +526,18 @@ private:
             operand = mk_stmt<filter_expression>(start_pos, std::move(operand), std::move(filter));
         }
         return operand;
+    }
+
+    statement_ptr parse_numeric_negation_expression() {
+        // The lexer can classify '-' after a keyword such as 'else' as binary.
+        // At the start of an operand it can only be a prefix operator.
+        if ((is(token::unary_operator) || is(token::additive_binary_operator)) && peek().value == "-") {
+            depth_guard dg(*this);
+            const size_t start_pos = current;
+            auto op = next();
+            return mk_stmt<unary_expression>(start_pos, op, parse_numeric_negation_expression());
+        }
+        return parse_call_member_expression();
     }
 
     statement_ptr parse_call_member_expression() {

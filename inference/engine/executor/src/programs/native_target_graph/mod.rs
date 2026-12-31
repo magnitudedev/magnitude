@@ -34,7 +34,9 @@ pub(crate) use classes::{
 };
 #[cfg(test)]
 pub(crate) use entry::checked_entry_graph_storage;
-pub(crate) use entry::{EntryTokens, PreparedTargetEntryGraph, TARGET_TABLE, embedding_transform};
+pub(crate) use entry::{
+    EntryTokens, PreparedTargetEntryGraph, TARGET_TABLE, embedding_rht_mode, embedding_transform,
+};
 pub use heap::{PlannedSealedGraphs, SealedGraphsHeap};
 pub(crate) use prepared::block_scopes;
 pub use prepared::{PreparedTargetGraphs, SealReport};

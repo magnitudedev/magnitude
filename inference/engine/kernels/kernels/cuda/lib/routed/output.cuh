@@ -179,7 +179,7 @@ struct SharedPublishEpi {
     using Shape = routed::DecodeShape<TPW, KSPLIT>;                                                                \
     using ExpertReaders = routed::DecodeReaders<packets::W0>;                                                      \
     using SharedReaders = routed::DecodeReaders<packets::W1>;                                                      \
-    using Points = typename projection::PointsOf<                                                                  \
+    using Points = typename routed::DecodePointsOf<                                                                \
         typename routed::DecodeUnion<ExpertReaders, SharedReaders>::type>::type;                                   \
     constexpr projection::u64 CHANNELS = Shape::GROUPS * TPW * 16;                                                 \
     __shared__ projection::GemvShared<Shape, projection::SharedRow, 0, Points> shared;                             \
@@ -198,7 +198,7 @@ struct SharedPublishEpi {
             seismic_dependency_start();                                                                            \
             routed::zero_block_rows<Shape>(H, [&](projection::u64 n) { epi.published.put(n * s2, 0.0f); });        \
         } else {                                                                                                   \
-            projection::stage_points(ExpertReaders{});                                                             \
+            routed::decode_stage_points(ExpertReaders{});                                                          \
             constexpr bool EXPERT_INLINE_RHT = (SEISMIC_STATIC_RHT != 0) && USE_SHARED_ROW;                        \
             constexpr bool EXPERT_STAGED_RHT = (SEISMIC_STATIC_RHT != 0) && !USE_SHARED_ROW;                       \
             static_assert(!EXPERT_INLINE_RHT || !EXPERT_NVFP4,                                                     \
@@ -232,7 +232,7 @@ struct SharedPublishEpi {
                 expert_epi);                                                                                       \
         }                                                                                                          \
     } else {                                                                                                       \
-        projection::stage_points(SharedReaders{});                                                                 \
+        routed::decode_stage_points(SharedReaders{});                                                              \
         constexpr bool SHARED_INLINE_RHT = (SEISMIC_STATIC_SRHT != 0) && USE_SHARED_ROW;                           \
         constexpr bool SHARED_STAGED_RHT = (SEISMIC_STATIC_SRHT != 0) && !USE_SHARED_ROW;                          \
         static_assert(!SHARED_INLINE_RHT || !SHARED_NVFP4,                                                         \
@@ -267,7 +267,7 @@ struct SharedPublishEpi {
     using Shape = routed::DecodeGatheredShape<TPW, KSPLIT, NB>;                                                    \
     using ExpertReaders = routed::DecodeReaders<packets::W0>;                                                      \
     using SharedReaders = routed::DecodeReaders<packets::W1>;                                                      \
-    using Points = typename projection::PointsOf<                                                                  \
+    using Points = typename routed::DecodePointsOf<                                                                \
         typename routed::DecodeUnion<ExpertReaders, SharedReaders>::type>::type;                                   \
     constexpr projection::u64 CHANNELS = Shape::GROUPS * TPW * 16;                                                 \
     __shared__ projection::GemvShared<Shape, routed::GatheredRows, 0, Points> shared;                              \
@@ -318,7 +318,7 @@ struct SharedPublishEpi {
                     routed::zero_block_rows<Shape>(                                                                \
                         H, [&](projection::u64 n) { published.put(table.products[r] + n * s2, 0.0f); });           \
             } else {                                                                                               \
-                projection::stage_points(ExpertReaders{});                                                         \
+                routed::decode_stage_points(ExpertReaders{});                                                      \
                 routed::gemv_gathered_or_inblock<Shape, EXPERT_INBLOCK, EXPERT_RECIPE, true, SEISMIC_STATIC_RHT,   \
                                                  EXPERT_RHT_INBLOCK>(                                              \
                     shared, table, SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_PRODUCT), EXPERT_ROWS, (unsigned)M,           \
@@ -328,7 +328,7 @@ struct SharedPublishEpi {
             seismic_dependency_start();                                                                            \
         }                                                                                                          \
     } else {                                                                                                       \
-        projection::stage_points(SharedReaders{});                                                                 \
+        routed::decode_stage_points(SharedReaders{});                                                              \
         const auto epi = projection::scaling<(SEISMIC_DIM_SDS != 0), (SEISMIC_DIM_SDS > 1), false>::wrap(          \
             SharedPublishEpi{published.offset(K * (ROUTED_PUBLISHED_S1)), ROUTED_PUBLISHED_S0, s2},                \
             projection::dense_scale_ref<(SEISMIC_DIM_SDS > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_DOWN_SCALE),      \

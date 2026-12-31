@@ -643,36 +643,27 @@
       },
       "sources": [
         {
-          "repository": "magnitudedev/Muse-Glimmer-1.5-30B-GGUF",
+          "repository": "magnitudedev/Muse-Glimmer-1.5-30B-Magnitude",
           "variants": [
             {
-              "variantId": "gguf:iq2-qat",
-              "format": "IQ2_XXS",
-              "path": "IQ2_XXS/Muse-Glimmer-1.5-30B-IQ2_XXS.gguf",
-              "variantLabel": "IQ2 QAT",
+              "variantId": "gguf:eq2",
+              "format": "EQ2",
+              "path": "EQ2/Muse-Glimmer-1.5-30B-EQ2.gguf",
+              "variantLabel": "EQ2",
               "quantizationAware": true
             },
             {
-              "variantId": "gguf:iq3-qat",
-              "format": "IQ3_XXS",
-              "path": "IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf",
-              "variantLabel": "IQ3 QAT",
+              "variantId": "gguf:eq3",
+              "format": "EQ3",
+              "path": "EQ3/Muse-Glimmer-1.5-30B-EQ3.gguf",
+              "variantLabel": "EQ3",
               "quantizationAware": true
-            }
-          ],
-          "projector": {
-            "path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
-          },
-          "license": "apache-2.0"
-        },
-        {
-          "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
-          "variants": [
+            },
             {
-              "variantId": "gguf:q4-qat",
-              "format": "INT4-Q4_K",
-              "path": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
-              "variantLabel": "Q4 QAT",
+              "variantId": "gguf:eq4",
+              "format": "EQ4",
+              "path": "EQ4/Muse-Glimmer-1.5-30B-EQ4.gguf",
+              "variantLabel": "EQ4",
               "quantizationAware": true
             }
           ],

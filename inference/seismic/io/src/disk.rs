@@ -32,7 +32,7 @@ pub(crate) use platform::{refuses_direct, refuses_direct_sink};
 pub(crate) use probe::LEAST_READ;
 pub(crate) use volume::VolumeReads;
 
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(test)]
 pub(crate) use platform::cached;
 #[cfg(all(test, unix))]
 pub(crate) use platform::drop_pages;

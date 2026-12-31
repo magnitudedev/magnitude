@@ -161,10 +161,12 @@ struct SelectedLogits {
 template <int GATHER_TPW, int GATHER_KSPLIT>
 __launch_bounds__(routed::DECODE_THREADS) __global__ void readout_project_rows_gather_choice(SEISMIC_KERNEL_PARAMS) {
     using Shape = routed::DecodeShape<GATHER_TPW, GATHER_KSPLIT>;
-    __shared__ projection::GemvShared<Shape, projection::SharedRow> shared;
+    using Readers = routed::DecodeReaders<packets::W0>;
+    __shared__ projection::GemvShared<Shape, projection::SharedRow, 0, routed::DecodePoints<packets::W0>> shared;
     const projection::u64 m = blockIdx.y / SEISMIC_DIM_I, choice = blockIdx.y % SEISMIC_DIM_I;
     // Block-collective: before any warp leaves.
     constexpr bool USE_SHARED_ROW = projection::shared_row_fits<SEISMIC_DIM_D, packets::W0>();
+    routed::decode_stage_points(Readers{});
     const projection::u8 *gather_staged = nullptr;
 #ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
     if constexpr (SEISMIC_STATIC_RHT != 0)

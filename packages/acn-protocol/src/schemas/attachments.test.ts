@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest"
 import { Schema } from "effect"
 import {
+  ImageMediaType,
+  isViewableImageMediaType,
   MAX_TEXT_FILE_UPLOAD_BYTES,
   RawMessageUpload,
   RawMessageUploads,
+  VIEWABLE_IMAGE_MEDIA_TYPES,
 } from "./attachments"
 
 describe("RawMessageUpload", () => {
@@ -36,5 +39,16 @@ describe("RawMessageUpload", () => {
         data: "YQ==",
       })),
     )).toThrow()
+  })
+
+  it("shares viewable image media types while keeping ImageMediaType backward-compatible with image/gif", () => {
+    expect(VIEWABLE_IMAGE_MEDIA_TYPES).toEqual(["image/png", "image/jpeg", "image/webp"])
+    for (const mime of VIEWABLE_IMAGE_MEDIA_TYPES) {
+      expect(isViewableImageMediaType(mime)).toBe(true)
+      expect(Schema.is(ImageMediaType)(mime)).toBe(true)
+    }
+    expect(isViewableImageMediaType("image/gif")).toBe(false)
+    expect(isViewableImageMediaType("image/svg+xml")).toBe(false)
+    expect(Schema.is(ImageMediaType)("image/gif")).toBe(true)
   })
 })

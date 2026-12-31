@@ -534,6 +534,12 @@ fn compositions_lower_exactly() {
             vec!["0", "15"],
             vec!["3", "25"],
         ),
+        // An anyOf containing an unconstrained `{}` absorbs siblings (`ANY ∪ X = ANY`, #996).
+        (
+            json!({"anyOf": [{}, {"type": "null"}]}),
+            vec!["null", "true", "42", "\"hi\"", "[1, null]", "{\"a\": {\"b\": [false]}}"],
+            vec!["undefined", "{bad}"],
+        ),
     ];
     for (schema, accepted, rejected) in cases {
         let prepared = output.prepare(schema.clone());
@@ -1047,5 +1053,47 @@ fn exponential_allof_anyof_and_diamond_ref_relax_cleanly() {
             relaxations.iter().any(|r| r.keyword == "allOf"),
             "{label} should record an allOf relaxation, got {relaxations:?}"
         );
+    }
+}
+
+/// `{"anyOf": [{}, {"type": "null"}]}` (common for `Optional[Any]`) settles to
+/// `KIND_ANY` (`ANY ∪ X = ANY`), lowering identically to `{}` with zero
+/// relaxations and zero character-level lexemes (#996).
+#[test]
+fn anyof_with_unconstrained_any_lowers_to_any() {
+    let mut output = JsonOutput::new();
+    let any_of = output.prepare(json!({
+        "type": "object",
+        "properties": {"x": {"anyOf": [{}, {"type": "null"}]}},
+        "required": ["x"],
+        "additionalProperties": false
+    }));
+    let bare_any = output.prepare(json!({
+        "type": "object",
+        "properties": {"x": {}},
+        "required": ["x"],
+        "additionalProperties": false
+    }));
+    assert!(relaxations(&any_of).is_empty());
+    assert_eq!(
+        any_of.constraint().unwrap().report.character_lexemes,
+        0
+    );
+    assert_eq!(
+        any_of.native().description().grammar,
+        bare_any.native().description().grammar,
+        "anyOf([{{}}, null]) must collapse to the same GBNF as {{}}"
+    );
+    for valid in [
+        r#"{"x": null}"#,
+        r#"{"x": true}"#,
+        r#"{"x": 42}"#,
+        r#"{"x": "hello"}"#,
+        r#"{"x": [1, {"nested": [false, null]}]}"#,
+    ] {
+        assert!(output.accepts(&any_of, valid), "should accept {valid}");
+    }
+    for invalid in [r#"{}"#, r#"{"x": 1, "y": 2}"#, r#"{"x": undefined}"#] {
+        assert!(!output.accepts(&any_of, invalid), "should reject {invalid}");
     }
 }

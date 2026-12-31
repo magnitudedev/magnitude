@@ -5,6 +5,7 @@ import type { SessionId, StepId } from "@magnitudedev/acn-protocol/schemas/ident
 import type { ResponseTimings, ResponseUsage } from "@magnitudedev/acn-protocol/schemas/model-call"
 import type { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
 import type { AgentModelCapabilities } from "./capabilities"
+import type { AgentPromptSettings } from "./prompt"
 
 /** A skill currently offered to the agent (live ambient; never persisted as an event). */
 export interface OfferedSkill {
@@ -82,8 +83,9 @@ export interface AgentSkills {
 }
 export const AgentSkills = Context.GenericTag<AgentSkills>("@magnitudedev/agent/AgentSkills")
 
-/** Live agent settings resolved from host configuration when each turn begins. */
+/** Live agent settings resolved from host configuration when each turn or step runs. */
 export interface AgentSettings {
   readonly maxToolCallsPerTurn: Effect.Effect<MaxToolCallsPerTurn>
+  readonly prompt: Effect.Effect<AgentPromptSettings>
 }
 export const AgentSettings = Context.GenericTag<AgentSettings>("@magnitudedev/agent/AgentSettings")

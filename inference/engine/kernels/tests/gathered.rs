@@ -131,7 +131,9 @@ fn embedding_rows_at(device: &Device, width: usize) -> seismic::NativeKernel<emb
     });
     let statics = match is_cpu(device) {
         true => NativeSpecialization::new(),
-        false => NativeSpecialization::new().with_static("D", width as u64),
+        false => NativeSpecialization::new()
+            .with_static("D", width as u64)
+            .with_static("RHT", 0),
     };
     let spec = entry.offered(device).unwrap().unwrap().default_specialization(&statics).unwrap();
     entry.prepare(device, &spec).unwrap()
@@ -413,12 +415,16 @@ fn embedding_rows_through_a_hashed_directory_read_the_slots_it_names() {
             &[slots as u64, width as u64],
             &table,
         );
+        let empty_scale = tensor(&device, Element::f32(), &[0], &[]);
+        let zero_rht = ints(&device, &[0, 0], &[]);
         let read_through = |selections: &[i32], directory: &[i32], shape: [u64; 2]| {
             let result = kernel
                 .call(&charges, embedding_rows::Args {
                     table: &table,
                     tokens: &ints(&device, &[selections.len() as u64 / 2, 2], selections),
                     directory: &ints(&device, &shape, directory),
+                    table_scale: &empty_scale,
+                    rht: &zero_rht,
                     scale: 1.0,
                     normalize: 0,
                     epsilon: 0.0,
@@ -485,12 +491,16 @@ fn a_row_that_names_no_table_row_reads_zeros() {
         )
         .unwrap();
         let backend = device.backend();
+        let empty_scale = tensor(&device, Element::f32(), &[0], &[]);
+        let zero_rht = ints(&device, &[0, 0], &[]);
         let embed = |tokens: &[i32], directory: &[i32], shape: [u64; 2], normalize: i32| {
             let result = embedding
                 .call(&charges, embedding_rows::Args {
                     table: &table,
                     tokens: &ints(&device, &[tokens.len() as u64 / 2, 2], tokens),
                     directory: &ints(&device, &shape, directory),
+                    table_scale: &empty_scale,
+                    rht: &zero_rht,
                     scale: 1.0,
                     normalize,
                     epsilon: 1e-6,
