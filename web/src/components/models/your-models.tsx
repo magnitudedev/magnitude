@@ -109,7 +109,7 @@ function FindToggle({ value, onChange, placeholder }: { value: string; onChange:
   const [open, setOpen] = useState(false)
   if (!open && value === "") return <Button size="icon-sm" variant="ghost" aria-label={placeholder} title={placeholder} onClick={() => setOpen(true)}><MagnifyingGlassIcon /></Button>
   return <span className="relative">
-    <MagnifyingGlassIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-400" />
+    <MagnifyingGlassIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-500 dark:text-slate-400" />
     <Input autoFocus value={value} onChange={event => onChange(event.target.value)} placeholder={placeholder} className="h-7 w-44 pl-8 text-xs"
       onBlur={() => { if (value === "") setOpen(false) }}
       onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onChange(""); setOpen(false) } }} />
@@ -129,7 +129,7 @@ function FilterMenu({ filters, setFilters, labs }: { filters: ModelFilters; setF
     {open && <div role="menu" aria-label="Filter your models" className="absolute right-0 top-8 z-30 w-56 rounded-lg border border-slate-200 bg-white p-1.5 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200">
       <p className="px-2 pb-1 pt-1.5 text-[11px] font-medium text-slate-500">Lab</p>
       {[null, ...labs].map(lab => <button key={lab?.name ?? "any"} type="button" onClick={() => setFilters({ ...filters, lab })} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800">
-        {lab ? <LabLogo lab={lab} className="size-4" /> : <CubeIcon className="size-4 text-slate-400" />}{lab?.name ?? "Any lab"}{(filters.lab?.name ?? null) === (lab?.name ?? null) && <CheckIcon className="ml-auto size-3.5 text-blue-600" />}
+        {lab ? <LabLogo lab={lab} className="size-4" /> : <CubeIcon className="size-4 text-slate-500 dark:text-slate-400" />}{lab?.name ?? "Any lab"}{(filters.lab?.name ?? null) === (lab?.name ?? null) && <CheckIcon className="ml-auto size-3.5 text-blue-600" />}
       </button>)}
       <div className="my-1 border-t border-slate-200 dark:border-slate-750" />
       <label className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"><input type="checkbox" checked={filters.fitsOnly === true} onChange={event => setFilters({ ...filters, fitsOnly: event.target.checked })} className="accent-blue-600" />Fits on this machine</label>
@@ -229,7 +229,7 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
     : model.quant.servedContext !== null
       ? <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
           <span>Auto</span>
-          <span className="text-slate-400">·</span>
+          <span className="text-slate-500 dark:text-slate-400">·</span>
           <span className="tabular-nums text-slate-600 dark:text-slate-300">
             {formatContext(model.quant.servedContext)}
             {model.contextLimit !== null && model.quant.servedContext < model.contextLimit && (
@@ -268,7 +268,7 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
           ? <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
               <span>{model.drafter.method}</span>
               {model.drafter.sizeBytes !== null && model.drafter.sizeBytes > 0 && <>
-                <span className="text-slate-400">·</span>
+                <span className="text-slate-500 dark:text-slate-400">·</span>
                 <span className="tabular-nums text-slate-600 dark:text-slate-300">{formatStorageSize(model.drafter.sizeBytes)}</span>
               </>}
             </span>
@@ -285,7 +285,7 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
         <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
           <span>On</span>
           {model.vision.sizeBytes > 0 && <>
-            <span className="text-slate-400">·</span>
+            <span className="text-slate-500 dark:text-slate-400">·</span>
             <span className="tabular-nums text-slate-600 dark:text-slate-300">{formatStorageSize(model.vision.sizeBytes)}</span>
           </>}
         </span>
@@ -402,7 +402,7 @@ function HiddenRow({ model, onUnhide, onDelete }: {
     <span className="flex shrink-0 items-center gap-1.5">
       <Button size="sm" variant="outline" disabled={model.managementPending} onClick={() => onUnhide(model)}><EyeIcon />Show</Button>
       {!model.found && onDelete && (
-        <Button size="icon-sm" variant="ghost" disabled={model.managementPending} aria-label={`Delete ${model.name}`} title="Delete…" className="text-slate-400 hover:text-red-600 dark:hover:text-red-400" onClick={() => setConfirming(true)}>
+        <Button size="icon-sm" variant="ghost" disabled={model.managementPending} aria-label={`Delete ${model.name}`} title="Delete…" className="text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400" onClick={() => setConfirming(true)}>
           <TrashIcon className="size-3.5" />
         </Button>
       )}

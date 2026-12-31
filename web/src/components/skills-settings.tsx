@@ -67,7 +67,7 @@ export function SkillsSettings({ onOpenChat }: { onOpenChat: () => void }) {
       </SettingsHeading>
       {skills.length === 0 ? (
         <div className="rounded-lg border border-dashed border-slate-300 px-4 py-8 text-center dark:border-slate-700">
-          <LightningIcon aria-hidden="true" className="mx-auto mb-2 size-6 text-slate-400" />
+          <LightningIcon aria-hidden="true" className="mx-auto mb-2 size-6 text-slate-500 dark:text-slate-400" />
           <p className="text-sm font-medium">No skills yet</p>
           <p className="mx-auto mt-1 max-w-sm text-xs text-slate-500">Magnitude looks for skills in the folders above: each skill is a folder with a SKILL.md inside. Add a folder that holds yours.</p>
           <Button size="sm" variant="outline" className="mt-3" onClick={choose}><FolderPlusIcon />Add folder…</Button>
@@ -129,7 +129,7 @@ function SkillRow({ skill, skills, folders, home, onOpen }: { skill: Skill; skil
         onSome: (problem) => <p className="text-xs text-orange-700 dark:text-orange-400">{problem}</p>,
         onNone: () => skill.description.length > 0 && <p className="truncate text-xs text-slate-600 dark:text-slate-400" title={skill.description}>{skill.description}</p>,
       })}
-      <p className="truncate text-[11px] text-slate-400" title={skill.path}>
+      <p className="truncate text-[11px] text-slate-500 dark:text-slate-400" title={skill.path}>
         {Option.match(winner, {
           onSome: (used) => `Not used: the skill with this name in ${shortPath(used.path, home)} is used instead`,
           onNone: () => folder ? `From ${shortPath(folder.path, home)}` : shortPath(skill.path, home),

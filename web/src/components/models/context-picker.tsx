@@ -189,7 +189,7 @@ function RungRow({
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-1.5">
           <span className="font-medium tabular-nums">{formatContext(rung.tokens)}</span>
-          {rung.isNative && <span className="text-[11px] text-slate-400">Native</span>}
+          {rung.isNative && <span className="text-[11px] text-slate-500 dark:text-slate-400">Native</span>}
           {isAutoPick && <Badge>Auto pick</Badge>}
           {flippedResident && (
             <span className="inline-flex items-center rounded bg-green-200/40 px-1.5 py-0.5 text-[11px] font-medium leading-4 text-green-700 dark:bg-green-800/35 dark:text-green-300">
@@ -230,7 +230,7 @@ function RungRow({
             )}
           </span>
         ) : (
-          <span className="text-xs text-slate-400">—</span>
+          <span className="text-xs text-slate-500 dark:text-slate-400">—</span>
         )}
       </span>
     </button>
@@ -366,7 +366,7 @@ export function ContextSection({
         title="Choose the context window this model is served at."
         className="group inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400"
       >
-        <ArrowsOutLineHorizontalIcon className="size-3.5 text-slate-400" />
+        <ArrowsOutLineHorizontalIcon className="size-3.5 text-slate-500 dark:text-slate-400" />
         <span>
           Context{" "}
           <span className="font-medium text-slate-800 underline decoration-slate-300 decoration-dotted underline-offset-2 group-hover:text-blue-700 group-hover:decoration-blue-700 dark:text-slate-200 dark:decoration-slate-600 dark:group-hover:text-blue-400">
@@ -375,7 +375,7 @@ export function ContextSection({
         </span>
         <CaretDownIcon
           className={cn(
-            "size-3 text-slate-400 transition-transform group-hover:text-slate-600",
+            "size-3 text-slate-500 dark:text-slate-400 transition-transform group-hover:text-slate-600",
             open && "rotate-180",
           )}
         />
@@ -424,7 +424,7 @@ export function LiveContextSection({
         title="Choose the context window this model is served at."
         className="group inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400"
       >
-        <ArrowsOutLineHorizontalIcon className="size-3.5 text-slate-400" />
+        <ArrowsOutLineHorizontalIcon className="size-3.5 text-slate-500 dark:text-slate-400" />
         <span>
           Context{" "}
           <span className="font-medium text-slate-800 underline decoration-slate-300 decoration-dotted underline-offset-2 group-hover:text-blue-700 group-hover:decoration-blue-700 dark:text-slate-200 dark:decoration-slate-600 dark:group-hover:text-blue-400">
@@ -433,7 +433,7 @@ export function LiveContextSection({
         </span>
         <CaretDownIcon
           className={cn(
-            "size-3 text-slate-400 transition-transform group-hover:text-slate-600",
+            "size-3 text-slate-500 dark:text-slate-400 transition-transform group-hover:text-slate-600",
             open && "rotate-180",
           )}
         />

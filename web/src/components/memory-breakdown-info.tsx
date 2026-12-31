@@ -31,7 +31,7 @@ export function MemoryBreakdownSummary({ assessment, contextChoice }: { assessme
         <span aria-hidden="true" className={`size-1.5 rounded-full ${part.color}`} />
         {part.label} <span className="tabular-nums text-white dark:text-slate-100">{formatMemorySize(part.bytes)}</span>
       </span>)}
-      {Option.isSome(unserved) && <span className="text-slate-400">({unserved.value})</span>}
+      {Option.isSome(unserved) && <span className="text-slate-500 dark:text-slate-400">({unserved.value})</span>}
     </span>
   </>
 }

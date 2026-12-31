@@ -259,9 +259,9 @@ export function SupportedFamiliesDropdown({
         onClick={() => setOpen(value => !value)}
         className="h-11 gap-2 rounded-lg border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-600 hover:text-slate-900 dark:border-slate-750 dark:bg-slate-850 dark:text-slate-300 dark:hover:text-slate-100"
       >
-        <InfoIcon aria-hidden="true" className="size-4 text-slate-400" />
+        <InfoIcon aria-hidden="true" className="size-4 text-slate-500 dark:text-slate-400" />
         <span>Supported families</span>
-        <CaretDownIcon aria-hidden="true" className={cn("size-3 text-slate-400 transition-transform", open && "rotate-180")} />
+        <CaretDownIcon aria-hidden="true" className={cn("size-3 text-slate-500 dark:text-slate-400 transition-transform", open && "rotate-180")} />
       </Button>
       {open && (
         <div
@@ -549,7 +549,7 @@ function ExpandedPickPanel({
             type="button"
             onClick={onClose}
             aria-label="Close details"
-            className="cursor-pointer rounded p-0.5 text-slate-400 transition-colors hover:text-slate-700 dark:hover:text-slate-200"
+            className="cursor-pointer rounded p-0.5 text-slate-500 dark:text-slate-400 transition-colors hover:text-slate-700 dark:hover:text-slate-200"
           >
             <XIcon className="size-4" />
           </button>
@@ -1408,7 +1408,7 @@ export function ExploreView({
   return <div>
     <div className="mb-7 flex flex-wrap items-center gap-2.5">
       <div className="relative min-w-60 flex-1">
-        <MagnifyingGlassIcon aria-hidden="true" className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-slate-400" />
+        <MagnifyingGlassIcon aria-hidden="true" className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-slate-500 dark:text-slate-400" />
         <Input
           value={query}
           onChange={event => selectQuery(event.target.value)}
@@ -1420,7 +1420,7 @@ export function ExploreView({
             type="button"
             aria-label="Clear search"
             onClick={() => selectQuery("")}
-            className="absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            className="absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
           >
             <XIcon className="size-4" />
           </button>

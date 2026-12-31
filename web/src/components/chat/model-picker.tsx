@@ -52,7 +52,7 @@ export function ModelSearch({ inputRef, value, onChange, onPickFirst }: {
   onPickFirst: () => void
 }) {
   return <div className="model-picker-search">
-    <MagnifyingGlassIcon aria-hidden="true" className="pointer-events-none absolute left-4.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-400" />
+    <MagnifyingGlassIcon aria-hidden="true" className="pointer-events-none absolute left-4.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-500 dark:text-slate-400" />
     <Input ref={inputRef} value={value} onChange={event => onChange(event.target.value)} placeholder="Find a model" aria-label="Find a model"
       className="h-8 pl-8 text-[13px]" onKeyDown={event => {
         if (composingKey(event.nativeEvent.isComposing, event.keyCode)) { event.stopPropagation(); return }
@@ -86,7 +86,7 @@ export function ModelPickerOption({ entry, current, disabled, onSelect }: {
         <span className="min-w-0 truncate">{entry.name}</span>
         {entry.loaded && <span className="model-picker-loaded"><span aria-hidden="true" className="model-picker-loaded-dot" />Loaded</span>}
       </span>
-      <span className="shrink-0 text-xs text-slate-400">{contextLabel(entry.context)}</span>
+      <span className="shrink-0 text-xs text-slate-500 dark:text-slate-400">{contextLabel(entry.context)}</span>
       <span className="flex size-4 shrink-0 items-center justify-center">{current && <CheckIcon className="size-3.5" />}</span>
     </span>
     {entry.note && <span className="model-picker-row-note">{entry.note}</span>}

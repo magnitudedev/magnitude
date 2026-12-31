@@ -41,7 +41,7 @@ export const quantSource = (quant: Pick<QuantView, "publisher" | "name">) => qua
 
 export function LabMark({ lab, className = "size-8" }: { lab: ModelLab | undefined; className?: string }) {
   return <span className={cn("flex shrink-0 items-center justify-center", className)}>
-    {lab ? <img src={lab.src} alt="" className={cn("size-full object-contain", lab.theme)} /> : <CubeIcon className="size-full text-slate-400" />}
+    {lab ? <img src={lab.src} alt="" className={cn("size-full object-contain", lab.theme)} /> : <CubeIcon className="size-full text-slate-500 dark:text-slate-400" />}
   </span>
 }
 
@@ -211,7 +211,7 @@ export function InteractiveMiniPlacementBar({
                 <span className="inline-flex items-center gap-1.5 tabular-nums">
                   <span className={cn("size-2 shrink-0 rounded-full", tierDotColor[tier.kind])} />
                   <span>{formatStorageSize(tier.bytes)}</span>
-                  <span className="font-normal text-slate-400">{phraseFor(tier.kind)}</span>
+                  <span className="font-normal text-slate-500 dark:text-slate-400">{phraseFor(tier.kind)}</span>
                 </span>
               </span>
             )}
@@ -984,7 +984,7 @@ export function MachineCard({
               const lastActive = checked && enabledCount <= 1
               return <div key={id} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                 <div className="flex min-w-0 items-center gap-2.5">
-                  <GraphicsCardIcon className="size-4 shrink-0 text-slate-400" />
+                  <GraphicsCardIcon className="size-4 shrink-0 text-slate-500 dark:text-slate-400" />
                   <div className="min-w-0">
                     <p className={cn("truncate text-[13px] font-medium", checked ? "text-slate-800 dark:text-slate-200" : "text-slate-500 dark:text-slate-400")}>
                       GPU {index + 1} · {gpu.name}
@@ -1009,7 +1009,7 @@ export function MachineCard({
           </div>
         </div>
         {gpuPicker.mode === "automatic" && heterogeneous && <p className="flex items-start gap-1.5 text-xs text-slate-500">
-          <InfoIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-slate-400" />
+          <InfoIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
           <span>Mismatched GPUs are balanced automatically. Faster or larger GPUs take a larger share of each model.</span>
         </p>}
         {gpuPicker.mode === "custom" && <p className="text-xs text-slate-500">
@@ -1047,7 +1047,7 @@ export function ModelCardShell({ lab, title, badge, note, detail, quant, sizeLab
           <span className="min-w-0"><span className="block whitespace-nowrap text-[14px] font-medium tabular-nums text-slate-900 dark:text-slate-100">{formatStorageSize(quant.sizeBytes)}</span><span className="block truncate whitespace-nowrap text-[11px] text-slate-500">{sizeLabel}</span></span>
         </span>
         {disclosure === "chevron"
-          ? <CaretDownIcon aria-hidden="true" className={cn("size-4 shrink-0 text-slate-400 transition-transform", active && "rotate-180 text-blue-600 dark:text-blue-400")} />
+          ? <CaretDownIcon aria-hidden="true" className={cn("size-4 shrink-0 text-slate-500 dark:text-slate-400 transition-transform", active && "rotate-180 text-blue-600 dark:text-blue-400")} />
           : <span className={cn("flex size-5 items-center justify-center rounded-full border", active ? "border-blue-600 bg-blue-600 text-white dark:border-blue-400 dark:bg-blue-400 dark:text-slate-925" : "border-slate-300 dark:border-slate-700")}>{active && <CheckIcon className="size-3" />}</span>}
       </span>
     </div>
