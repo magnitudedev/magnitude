@@ -15,7 +15,10 @@ export const serveStopRefusal = (owner: ApplicationSnapshot["owner"]): string | 
 export const stopServe = Effect.gen(function* () {
   const observed = yield* desktopApplication.observe.pipe(
     Effect.map(Option.some),
-    Effect.catchTag("ApplicationControlUnavailable", () => Effect.succeed(Option.none<ApplicationSnapshot>())),
+    Effect.catchTags({
+      ApplicationControlUnavailable: () => Effect.succeed(Option.none<ApplicationSnapshot>()),
+      ApplicationControlClosed: () => Effect.succeed(Option.none<ApplicationSnapshot>()),
+    }),
   )
   if (Option.isNone(observed)) return "Magnitude server is not running."
   const refusal = serveStopRefusal(observed.value.owner)

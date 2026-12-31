@@ -45,6 +45,24 @@ describe("magnitude serve stop", () => {
     expect(await Effect.runPromise(stopServe)).toBe("Magnitude server is not running.")
   })
 
+  it("treats a control endpoint that closes during the first observation as not running", async () => {
+    fake.quitCalls = 0
+    fake.observe = Effect.fail(new ApplicationControlClosed())
+    fake.quit = Effect.sync(() => { fake.quitCalls += 1; return snapshot({ _tag: "Headless", service: false }) })
+    expect(await Effect.runPromise(stopServe)).toBe("Magnitude server is not running.")
+    expect(fake.quitCalls).toBe(0)
+  })
+
+  it("refuses without sending quit when a system service manages the server", async () => {
+    fake.quitCalls = 0
+    fake.observe = Effect.succeed(snapshot({ _tag: "Headless", service: true }))
+    fake.quit = Effect.sync(() => { fake.quitCalls += 1; return snapshot({ _tag: "Headless", service: true }) })
+    const exit = await Effect.runPromiseExit(stopServe)
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isFailure(exit)) expect((Cause.squash(exit.cause) as { readonly message?: string }).message).toContain("system service")
+    expect(fake.quitCalls).toBe(0)
+  })
+
   it("asks a serve-owned server to stop and waits for it to go", async () => {
     let observations = 0
     fake.quitCalls = 0
