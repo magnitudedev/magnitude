@@ -124,7 +124,8 @@ function ThisMachineLocal({ hardware }: { readonly hardware: LocalInferenceHardw
 function ThisMachine() {
   const { remote } = useRemoteAccess()
   const hardware = useLocalInferenceHardware()
-  if (!Result.isSuccess(hardware)) return <MachineCardSkeleton />
+  if (Result.isFailure(hardware)) return <ErrorNotice className="mb-5" title="Couldn’t read this computer’s hardware" description="Hardware details aren’t available right now." />
+  if (!Result.isSuccess(hardware)) return <MachineCardSkeleton disclosure={!remote} />
   return remote
     ? <MachineCard machine={machineView(hardware.value)} />
     : <ThisMachineLocal hardware={hardware.value} />

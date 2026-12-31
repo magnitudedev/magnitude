@@ -6,8 +6,8 @@ import { cn } from "@/lib/utils"
 import { cardClass, Section } from "./parts"
 
 /** The machine card before the hardware report, laid out as `MachineCard`: its photo, name and two figures. */
-export function MachineCardSkeleton() {
-  return <LoadingRegion label="Reading your hardware" className={cn(cardClass, "px-5 py-4")}>
+export function MachineCardSkeleton({ disclosure = false }: { disclosure?: boolean } = {}) {
+  return <LoadingRegion label="Reading your hardware" className={cn(cardClass, disclosure && "overflow-hidden", "px-5 py-4")}>
     <div className="flex flex-wrap items-center gap-x-4 gap-y-4">
       <Skeleton className="aspect-[4/3] w-16 shrink-0" />
       <div className="min-w-56 flex-1">
@@ -21,6 +21,10 @@ export function MachineCardSkeleton() {
         </div>)}
       </div>
     </div>
+    {disclosure && <div className="flex w-full items-center justify-between gap-4 border-t border-slate-200/80 px-5 py-2.5 dark:border-slate-750/80">
+      <SkeletonLine className="h-4 w-20" />
+      <SkeletonLine className="h-4 w-16" />
+    </div>}
   </LoadingRegion>
 }
 

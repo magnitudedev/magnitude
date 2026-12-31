@@ -2,7 +2,7 @@
 // This module is substituted only by the test Vite server, never the desktop build.
 export * from "../../../packages/client-common/src/index"
 import { Atom, Registry, Result, useAtomValue } from "@effect-atom/atom-react"
-import { DateTime, Effect, Option, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { InferenceModelsResponseSchema, SessionId } from "@magnitudedev/sdk"
 import { makeSetupModel, servingAllocation, streamingStatus } from "@magnitudedev/client-common/fixtures/model"
 import { hardware as makeHardware } from "../hardware/fixtures"
@@ -27,12 +27,11 @@ const servableModels = Schema.decodeUnknownSync(InferenceModelsResponseSchema)({
   reasoning:index===0?{mandatory:false,default_enabled:true,default_effort:'medium',supported_efforts:['none','low','medium','high']}:null,
  })),
 })
-const chatTime = { created: DateTime.unsafeMake(0), updated: DateTime.unsafeMake(0) }
-const fixtureChats = {
- chats:[
-  {id:SessionId.make('chat-1'),title:'Summarize Q3 notes',time:chatTime,messageCount:4,running:false},
-  {id:SessionId.make('chat-2'),title:'Compare Metal and Vulkan',time:chatTime,messageCount:2,running:false},
-  {id:SessionId.make('chat-3'),title:'Draft release changelog',time:chatTime,messageCount:6,running:false},
+const fixtureSessions = {
+ sessions: [
+  {id:SessionId.make('chat-1'),title:'Summarize Q3 notes',cwd:'/Users/fixture/notes',time:{created:0,updated:0},messageCount:4,running:false},
+  {id:SessionId.make('chat-2'),title:'Compare Metal and Vulkan',cwd:'/Users/fixture/notes',time:{created:0,updated:0},messageCount:2,running:false},
+  {id:SessionId.make('chat-3'),title:'Draft release changelog',cwd:'/Users/fixture/notes',time:{created:0,updated:0},messageCount:6,running:false},
  ],
  hasMore:false,
 }
@@ -62,6 +61,17 @@ const idle = () => Atom.keepAlive(Atom.make(Result.initial()))
 const action = () => Atom.fn(() => Effect.void)
 const errorPhase = params.get('phase')
 const fixtureSettings = <A,>(value: A) => Atom.keepAlive(Atom.make(errorPhase === 'error' ? Result.fail('PRIVATE host diagnostics') : Result.success(value)))
+const setting = <A,>(value: A) => Atom.keepAlive(Atom.make({ result: errorPhase === 'error' ? Result.fail('PRIVATE host diagnostics') : Result.success(value) }))
+const configurationSettings = {
+ modelIdleTimeout: setting({ minutes: 60 }),
+ gpuDevices: setting({ mode: 'automatic', deviceIds: [] }),
+ memoryLimits: setting({}),
+ defaultChatMode: setting('full'),
+ maxToolCallsPerTurn: setting({ maxToolCallsPerTurn: 100 }),
+ chatInstructions: setting({ instructions: Option.none(), hasSystemPromptOverride: false }),
+ chatFontSize: setting({ chatFontSize: 'default' }),
+ onboarding: setting({ onboarding: 'Completed' }),
+}
 const mainPageOf = (value: string) => value === 'chat' || value === 'models' || value === 'connections' ? value : 'models'
 export const service: any = {
  page:Atom.keepAlive(Atom.make(page)),
@@ -80,15 +90,18 @@ const session = Atom.make(Result.success(service))
 const usage = Atom.keepAlive(Atom.make({result:Result.initial()}))
 // Each query reads a writable source, so a refresh recomputes the current fixture value as a refetch would.
 const querySource = () => Atom.keepAlive(Atom.make<any>({result:Result.initial()}))
-const sources = { modelStorage: querySource(), networkAccess: querySource(), machine: querySource(), connections: querySource(), owner: querySource(), health: querySource(), folders: querySource(), servableModels: querySource(), chats: querySource(), chatDefaults: querySource(), huggingFace: querySource() }
+const sources = { modelStorage: querySource(), networkAccess: querySource(), machine: querySource(), connections: querySource(), owner: querySource(), health: querySource(), folders: querySource(), servableModels: querySource(), chatDefaults: querySource(), huggingFace: querySource(), sessions: querySource() }
 const derived = (source: Atom.Writable<any>) => Atom.keepAlive(Atom.make(get => get(source)))
 const queries = Object.fromEntries(Object.entries(sources).map(([key, source]) => [key, derived(source)])) as Record<keyof typeof sources, Atom.Atom<any>>
-const client = {runtime:{atom:()=>session,fn:(f:any)=>Atom.fn((input:any)=>f(input))},Models:{GetServingUsage:()=>usage,ListServableModels:()=>queries.servableModels,ListModelLocations:()=>querySource(),GetRecommendations:()=>querySource()},
- Chat:{ListChats:()=>queries.chats,WatchChat:()=>querySource(),ListChatModelDefaults:()=>queries.chatDefaults,StartChat:action(),SendChatMessage:action(),RetryChatResponse:action(),StopChatResponse:action(),RenameChat:action(),RemoveChat:action(),SaveChatModelDefaults:action(),ClearChatModelDefaults:action()},
- Configuration:{GetModelStorage:()=>queries.modelStorage,GetNetworkAccess:()=>queries.networkAccess,GetServerMachine:()=>queries.machine,BrowseDirectories:()=>queries.folders,SetModelStorage:action(),SetNetworkAccess:action(),RegenerateNetworkApiKey:action()},
- Connections:{WatchHarnessConnections:()=>queries.connections,ConnectHarness:action(),DisconnectHarness:action(),SyncHarnessConnections:action()},
+const client = {runtime:{atom:()=>session,fn:(f:any)=>Atom.fn((input:any)=>f(input))},
+ Models:{GetServingUsage:()=>usage,ListServableModels:()=>queries.servableModels,ListModelLocations:()=>queries.folders,GetRecommendations:()=>querySource(),AddHuggingFaceModel:action(),AddModelFolder:action(),CheckHuggingFaceRepository:()=>querySource(),InspectModelCandidate:()=>querySource(),ListContextRungs:()=>querySource(),ListDrafterCandidates:()=>querySource(),RemoveModelFolder:action(),SearchHuggingFaceModels:()=>querySource(),SetModelLocationEnabled:action(),SyncLocalModel:action()},
+ Session:{ListSessions:()=>queries.sessions,WatchSession:()=>querySource(),SendMessage:action(),SendNow:action(),WithdrawMessage:action(),StopTurn:action(),SetSessionConfig:action(),RenameSession:action(),RemoveSession:action(),ReadToolOutput:()=>querySource(),ReadBlob:()=>querySource(),ListModelDefaults:()=>queries.chatDefaults,SaveModelDefaults:action(),ClearModelDefaults:action()},
+ Configuration:{GetModelStorage:()=>queries.modelStorage,GetNetworkAccess:()=>queries.networkAccess,GetServerMachine:()=>queries.machine,BrowseDirectories:()=>queries.folders,GetModelIdleTimeout:()=>configurationSettings.modelIdleTimeout,SetModelIdleTimeout:action(),GetGpuDevices:()=>configurationSettings.gpuDevices,SetGpuDevices:action(),GetMemoryLimits:()=>configurationSettings.memoryLimits,SetMemoryLimits:action(),GetDefaultChatMode:()=>configurationSettings.defaultChatMode,SetDefaultChatMode:action(),GetMaxToolCallsPerTurn:()=>configurationSettings.maxToolCallsPerTurn,SetMaxToolCallsPerTurn:action(),GetChatInstructions:()=>configurationSettings.chatInstructions,SetChatInstructions:action(),GetChatFontSize:()=>configurationSettings.chatFontSize,SetChatFontSize:action(),GetOnboarding:()=>configurationSettings.onboarding,CompleteOnboarding:action(),SetModelStorage:action(),SetNetworkAccess:action(),RegenerateNetworkApiKey:action()},
+ Connections:{WatchHarnessConnections:()=>queries.connections,ConnectHarness:action(),DisconnectHarness:action(),SyncHarnessConnections:action(),DescribeHarnessSetup:()=>querySource()},
  Application:{WatchApplicationOwner:()=>queries.owner,CheckApplicationUpdate:action(),DownloadApplicationUpdate:action(),DiscardApplicationUpdate:action(),InstallApplicationUpdate:action(),InstallApplicationVersion:action(),SetApplicationAutoDownload:action(),SetApplicationUpdatePin:action(),RefreshApplicationUpdateState:action(),SetLaunchAtLogin:action(),RestartApplication:Atom.fn(()=>Effect.fail('PRIVATE host diagnostics')),QuitApplication:action()},
  HuggingFace:{GetHuggingFaceAccount:()=>queries.huggingFace,StartHuggingFaceSignIn:action(),StartHuggingFaceDeviceSignIn:action(),CancelHuggingFaceSignIn:action(),SignOutOfHuggingFace:action()},
+ Files:{ListDirectory:()=>querySource(),ListFiles:()=>querySource(),OpenPath:action(),ResolvePath:()=>querySource(),RevealPath:action(),SearchMentions:()=>Atom.keepAlive(Atom.make({result:Result.success({candidates:[]})})),WriteFile:action()},
+ Skills:{AddSkillFolder:action(),RemoveSkillFolder:action(),SetSkillFolderEnabled:action(),SetSkillUse:action(),WatchSkills:()=>Atom.keepAlive(Atom.make({result:Result.success({folders:[],skills:[]})}))},
  Connection:{Health:()=>queries.health}}
 export const useAgentClient = () => client
 export const AgentClientProvider = ({children}:any) => children
@@ -119,7 +132,7 @@ export function setPhase(value:string) {
   ?{enabled:true,bind:Option.none(),requireApiKey:true,apiKey:Option.some("mag-fixture-key-0000000000000000"),interfaces:[{name:"en0",address:"192.168.1.20",kind:"lan"}],port:10100,tls:false,reachableAddresses:["192.168.1.20"],pending:false,warning:Option.none()}
   :{enabled:false,bind:Option.none(),requireApiKey:true,apiKey:Option.none(),interfaces:[],port:10100,tls:false,reachableAddresses:[],pending:false,warning:Option.none()})})
  registry.set(sources.servableModels,{result:result(servableModels)})
- registry.set(sources.chats,{result:result(fixtureChats)})
+ registry.set(sources.sessions,{result:result(fixtureSessions)})
  registry.set(sources.chatDefaults,{result:result({})})
  registry.set(sources.huggingFace,{result:result({_tag:'SignedOut',reason:'NotSignedIn'})})
  registry.set(usage,{result:result({_tag:'Available',dailyActivity:Array.from({length:368},(_,index)=>({date:new Date(Date.UTC(2025,8,14+index)).toISOString().slice(0,10),totalTokens:index%5===0?0:Math.round((Math.sin(index*7)+1)*50000)})),requests:2,inputTokens:100,cachedInputTokens:40,outputTokens:20,totalTokens:120,cachedInputRequests:2,tokensPerSecond:80,timeToFirstTokenMs:125,incompleteRequests:0,recordingFailures:0,speedSamples:2,latencySamples:2,models:[],since:null})})
