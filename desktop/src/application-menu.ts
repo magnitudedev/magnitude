@@ -22,7 +22,7 @@ export const buildApplicationMenu = (platform: NodeJS.Platform, actions: {
         { type: "separator" }, quit,
       ] }
       : { label: nativeText(locale, "File"), submenu: [quit] },
-    { label: nativeText(locale, "Edit"), submenu: [{ role: "undo", ...(locale === "ko" ? { label: nativeText(locale, "Undo") } : {}) }, { role: "redo", ...(locale === "ko" ? { label: nativeText(locale, "Redo") } : {}) }, { type: "separator" }, { role: "cut", ...(locale === "ko" ? { label: nativeText(locale, "Cut") } : {}) }, { role: "copy", ...(locale === "ko" ? { label: nativeText(locale, "Copy") } : {}) }, { role: "paste", ...(locale === "ko" ? { label: nativeText(locale, "Paste") } : {}) }, { role: "selectAll", ...(locale === "ko" ? { label: nativeText(locale, "Select All") } : {}) }] },
+    { label: nativeText(locale, "Edit"), submenu: [{ role: "undo", label: nativeText(locale, "Undo") }, { role: "redo", label: nativeText(locale, "Redo") }, { type: "separator" }, { role: "cut", label: nativeText(locale, "Cut") }, { role: "copy", label: nativeText(locale, "Copy") }, { role: "paste", label: nativeText(locale, "Paste") }, { role: "selectAll", label: nativeText(locale, "Select All") }] },
     { label: nativeText(locale, "View"), submenu: [
       { label: nativeText(locale, "Models"), click: () => actions.open("models") },
       { label: nativeText(locale, "Chat"), click: () => actions.open("chat") },
@@ -42,7 +42,7 @@ export const buildApplicationMenu = (platform: NodeJS.Platform, actions: {
         { label: nativeText(locale, "Actual Size"), accelerator: "CmdOrCtrl+num0", visible: false, acceleratorWorksWhenHidden: true, click: actions.zoom.reset },
       ] : []),
     ] },
-    { label: nativeText(locale, "Window"), submenu: [{ role: "minimize", ...(locale === "ko" ? { label: nativeText(locale, "Minimize") } : {}) }, { role: "close", ...(locale === "ko" ? { label: nativeText(locale, "Close") } : {}) }] },
+    { label: nativeText(locale, "Window"), submenu: [{ role: "minimize", label: nativeText(locale, "Minimize") }, { role: "close", label: nativeText(locale, "Close") }] },
   ]
 }
 
@@ -79,19 +79,19 @@ export const buildContextMenu = (params: ContextMenuInput, actions: {
       items.push({ type: "separator" })
     }
     items.push(
-      { role: "undo", ...(locale === "ko" ? { label: nativeText(locale, "Undo") } : {}), enabled: params.editFlags.canUndo },
-      { role: "redo", ...(locale === "ko" ? { label: nativeText(locale, "Redo") } : {}), enabled: params.editFlags.canRedo },
+      { role: "undo", label: nativeText(locale, "Undo"), enabled: params.editFlags.canUndo },
+      { role: "redo", label: nativeText(locale, "Redo"), enabled: params.editFlags.canRedo },
       { type: "separator" },
-      { role: "cut", ...(locale === "ko" ? { label: nativeText(locale, "Cut") } : {}), enabled: params.editFlags.canCut },
-      { role: "copy", ...(locale === "ko" ? { label: nativeText(locale, "Copy") } : {}), enabled: params.editFlags.canCopy },
-      { role: "paste", ...(locale === "ko" ? { label: nativeText(locale, "Paste") } : {}), enabled: params.editFlags.canPaste || Boolean(params.hasClipboardImage) },
+      { role: "cut", label: nativeText(locale, "Cut"), enabled: params.editFlags.canCut },
+      { role: "copy", label: nativeText(locale, "Copy"), enabled: params.editFlags.canCopy },
+      { role: "paste", label: nativeText(locale, "Paste"), enabled: params.editFlags.canPaste || Boolean(params.hasClipboardImage) },
       { type: "separator" },
-      { role: "selectAll", ...(locale === "ko" ? { label: nativeText(locale, "Select All") } : {}), enabled: params.editFlags.canSelectAll },
+      { role: "selectAll", label: nativeText(locale, "Select All"), enabled: params.editFlags.canSelectAll },
     )
     return items
   }
   if (params.selectionText.length > 0 && params.editFlags.canCopy) {
-    items.push({ role: "copy", ...(locale === "ko" ? { label: nativeText(locale, "Copy") } : {}) })
+    items.push({ role: "copy", label: nativeText(locale, "Copy") })
   }
   if (/^(https?:\/\/|mailto:)/i.test(params.linkURL)) {
     items.push({ label: nativeText(locale, "Copy Link"), click: () => actions.copyText(params.linkURL) })

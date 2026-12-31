@@ -38,6 +38,20 @@ describe("native tray menu", () => {
 })
 
 
+it("uses the shared floored percentage for Korean tray progress", () => {
+  const menu = buildTrayMenu({
+    service: "Ready",
+    model: {
+      label: "Bonsai · Loading · 99%",
+      status: Option.some({ model: "Bonsai", phase: "Loading", detail: { _tag: "Progress" as const, fraction: 0.996 } }),
+      canStop: true,
+    },
+    updateReady: false,
+  }, actions(), "ko")
+  const labels = menu.flatMap(item => "label" in item && typeof item.label === "string" ? [item.label] : [])
+  expect(labels).toContain("Bonsai · 불러오는 중 · 99%")
+})
+
 it("localizes Korean tray labels and model phases while preserving model identity and owner actions", () => {
   const callbacks = actions()
   const menu = buildTrayMenu({ service: "Ready", model, updateReady: true }, callbacks, "ko")

@@ -16,6 +16,7 @@ describe("application menu", () => {
     expect(actions.open).not.toHaveBeenCalled()
     const close = items.find(item => item.role === "close")
     expect(close).toBeDefined()
+    expect(close?.label).toBe("Close")
     expect(close?.click).toBeUndefined()
     expect(menu[0]?.label).toBe(platform === "darwin" ? "Magnitude" : "File")
   })
@@ -106,6 +107,9 @@ describe("context menu", () => {
     expect(menu.find(item => item.role === "copy")?.enabled).toBe(true)
     expect(menu.find(item => item.role === "paste")?.enabled).toBe(true)
     expect(menu.find(item => item.role === "selectAll")?.enabled).toBe(true)
+    expect(menu.find(item => item.role === "undo")?.label).toBe("Undo")
+    expect(menu.find(item => item.role === "copy")?.label).toBe("Copy")
+    expect(menu.find(item => item.role === "selectAll")?.label).toBe("Select All")
   })
 
   it("includes spelling suggestions and Add to Dictionary for misspelled words", () => {
