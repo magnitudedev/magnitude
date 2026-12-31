@@ -1178,14 +1178,9 @@ impl Residency {
         if !self.core.extents.tier_copy_dma || !self.core.directory.needs_scratch_dma_reclaim() {
             return false;
         }
+        let freed = self.free_graces();
         let steps = &self.shared.steps;
         let directory = &mut self.core.directory;
-        let mut freed = false;
-        steps.unbegun(|at| {
-            if at.all_scratch() {
-                freed |= directory.retire_graces_immediate();
-            }
-        });
         if !directory.needs_scratch_dma_reclaim() {
             return freed;
         }
@@ -1211,6 +1206,11 @@ impl Residency {
             }
         }
         freed | unmapped | directory.retire_graces(self.prefetch.reached(), steps)
+    }
+
+    pub(super) fn free_graces(&mut self) -> bool {
+        let directory = &mut self.core.directory;
+        self.shared.steps.unbegun(|at| at.all_scratch() && directory.retire_graces_immediate())
     }
 
     /// Take `layer`'s scratch requests published since, in step order,

@@ -524,6 +524,7 @@ pub(super) struct Directory {
     /// measured: no write-back is asked before.
     write_backs: Vec<Option<WriteBack>>,
     back_link_measured: bool,
+    lease_waits: bool,
     /// Per group, whether its bank and its host tier kept every expert
     /// between them ([`Self::group_covered`]) as last settled.
     covered: Vec<bool>,
@@ -1145,6 +1146,7 @@ impl Directory {
             time,
             write_backs: vec![None; layers.len()],
             back_link_measured: false,
+            lease_waits: false,
             covered: vec![false; records.len()],
             backs: HashMap::new(),
             seeding: Vec::new(),
@@ -2360,7 +2362,18 @@ impl Directory {
     }
 
     fn file_lacked(&self, group: usize) -> usize {
-        file_lacked(self.placer, &self.bank, group, &self.host[group])
+        file_lacked(self.placer, &self.bank, group, &self.host[group]) + self.leaving_lent(group)
+    }
+
+    fn leaving_lent(&self, group: usize) -> usize {
+        if !self.lease_waits || !self.bank.leasing() || !self.group_keeps_exits(group) {
+            return 0;
+        }
+        self.bank
+            .lent_held()
+            .into_iter()
+            .filter(|&(of, _, staged)| of == group && self.host[group].located(staged) == Located::Lacked)
+            .count()
     }
 
     /// Whether any group's host tier falls short of its reserve
@@ -2407,18 +2420,18 @@ impl Directory {
     /// victims within a decode step instead of scanning all ~16k host records
     /// on every NVMe landing.
     pub fn refill_victims_cached(&mut self, lending: bool) -> Vec<Vec<(u32, Staged)>> {
+        let file_lacked = (0..self.host.len()).map(|group| self.file_lacked(group)).collect::<Vec<_>>();
         let tier = self.host_tier();
         let reuse = Reuse::of(&self.ranking);
         let prompt_reads = &self.prompt_reads;
         let prompt_layer_total = &self.prompt_layer_total;
         let token_reads = &self.token_reads;
         let last_visits = &self.last_visits;
-        let placer = self.placer;
-        let bank = &self.bank;
         self.host
             .iter_mut()
+            .zip(file_lacked)
             .enumerate()
-            .map(|(group, records)| {
+            .map(|(group, (records, file_lacked))| {
                 let at = records.progress().map(|p| (p.sequence, p.layer));
                 let rank = store_rank(reuse.ranker(group, tier, Reader::Move), prompt_reads, prompt_layer_total, token_reads, last_visits, at);
                 let is_protected = |(layer, _): Staged, read: Option<Step>| {
@@ -2426,7 +2439,6 @@ impl Directory {
                     read.is_some_and(|step| is_future_read(last_visit, step, at) && reuse.lead_of(layer, step).is_some())
                 };
                 let protected = |staged: Staged, read: Option<Step>| (is_protected(staged, read), rank(staged, read));
-                let file_lacked = file_lacked(placer, bank, group, records);
                 records.refill_victims_cached_for_lacked(protected, is_protected, lending, file_lacked)
             })
             .collect()
@@ -3172,6 +3184,10 @@ impl Directory {
 
     pub fn set_back_link_measured(&mut self, measured: bool) {
         self.back_link_measured = measured;
+    }
+
+    pub fn set_lease_waits(&mut self, waits: bool) {
+        self.lease_waits = waits;
     }
 
     /// The promotions every group has asked since the load.
@@ -4550,7 +4566,7 @@ impl Directory {
                 continue;
             }
             let exit = self.exit_now(group, record, staged);
-            if self.drops(group, &exit) {
+            if self.lease_waits && self.drops(group, &exit) {
                 waiting.insert(record);
             } else {
                 exits.push(exit);

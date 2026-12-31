@@ -1402,11 +1402,55 @@ fn an_expert_stays_in_the_bank_until_a_tier_record_can_take_it() {
         assert!(!played().unbegun(|at| directory.evict(&[vec![0, 1]], |_, _| None, |_| at.into(), at)), "a shrink, full: {full}");
         assert_eq!((directory.backs_queued().len(), directory.held_count(0)), if full { (0, 8) } else { (2, 6) }, "a shrink, full: {full}");
 
-        let mut directory = banked(2, 6, full);
-        directory.lease_bank_records(0, scratch, &[true; 2]);
-        assert_eq!((directory.backs_queued().len(), directory.held_count(0)), if full { (0, 8) } else { (2, 6) }, "a lease, full: {full}");
-        assert!(!directory.leased(0));
+        for waits in [false, true] {
+            let mut directory = banked(2, 6, full);
+            directory.set_lease_waits(waits);
+            directory.lease_bank_records(0, scratch, &[true; 2]);
+            let (backs, held) = if full { (0, if waits { 8 } else { 6 }) } else { (2, 6) };
+            assert_eq!((directory.backs_queued().len(), directory.held_count(0)), (backs, held), "a lease, full: {full}, waits: {waits}");
+            assert_eq!(directory.leased(0), full && !waits, "a lease, full: {full}, waits: {waits}");
+        }
     }
+}
+
+#[test]
+fn a_tier_gives_up_the_copies_a_lease_waits_for() {
+    let steps = steps();
+    let bank_maps = vec![StampedMap::new(cpu_words(&[8, magnitude_kernels::constants::MAP_WORDS], 0))];
+    let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[8], -1))];
+    let placement = Placement::Tier { bank_maps, tier_maps, lent: (0, 2), stage_slots: vec![0] };
+    let mut directory = Directory::new(&[8], &[0], &[8], HostTier { records: vec![6], lent: vec![0], reserve: 1, placement });
+    directory.commit_group_home_experts(0, &std::array::from_fn::<_, 8, _>(|expert| ((0, expert), expert)));
+    for expert in 2..8 {
+        let record = directory.land(0, expert, 0).unwrap();
+        directory.landed(0, record, expert, Some(1));
+    }
+    directory.set_back_link_measured(true);
+    directory.set_lease_waits(true);
+    assert_eq!((directory.host(0).ready(), directory.host(0).banked_count()), (0, 6));
+    assert!(!directory.refill_short(), "no lease waits");
+    let prompt = steps.begin_group(1, None);
+    let lease = |directory: &mut Directory| {
+        directory.lease_bank_records(0, crate::experts::watcher::ScratchGroup::at(prompt, 1), &[true; 2]);
+        directory.backs_queued()
+    };
+    for left in [2, 1] {
+        assert!(lease(&mut directory).is_empty(), "no tier record takes an exit, left: {left}");
+        assert!(directory.refill_short(), "left: {left}");
+        let victims = directory.refill_victims_cached(true);
+        assert_eq!((victims[0].len(), &victims), (1, &directory.refill_victims(true)), "left: {left}");
+        assert!(steps.unbegun(|at| directory.refill_with(victims, at, true)));
+        let backs = lease(&mut directory);
+        assert_eq!(backs.len(), 1, "left: {left}");
+        for (_, record, ..) in backs {
+            directory.back_copy(0, record, 7);
+            directory.written_back(0, record, true, &steps);
+        }
+        assert!(directory.drain(at(prompt, 0), &steps));
+    }
+    lease(&mut directory);
+    assert!(directory.leased(0) && !directory.refill_short());
+    assert!((0..8).all(|expert| directory.held(0, expert).is_some() || directory.in_tier(0, expert)));
 }
 
 #[test]

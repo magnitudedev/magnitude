@@ -1710,6 +1710,10 @@ impl BankRecords {
         self.lent().is_none_or(|(group, records)| self.groups[group].lent == records)
     }
 
+    pub fn leasing(&self) -> bool {
+        self.active_lease.is_some()
+    }
+
     /// The prompt group the records were leased to is past (or cancelled
     /// while partially granted): return ONLY the exact records this group
     /// actually acquired into `Record::Lent` back to `Record::Free`, leaving

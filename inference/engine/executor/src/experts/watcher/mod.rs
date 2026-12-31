@@ -1280,6 +1280,7 @@ impl Watcher {
             spans,
         );
         core.directory.bind_whole_layers(telemetry.whole_flags());
+        core.directory.set_lease_waits(core.extents.tier_copy_dma);
         // The load's parks, on one timeline of its device, which each answer
         // of a slot of the exchange settles.
         let parks = {

@@ -416,6 +416,9 @@ impl Requests {
         {
             refilled |= residency.reclaim_for_scratch_dma();
         }
+        if residency.core.extents.tier_copy_dma && residency.scratch.awaiting_lease(&residency.core) {
+            refilled |= residency.free_graces();
+        }
         // The misses waiting for a tier or staging record, or a read
         // ahead's landing.
         let resumed = service.decode.resume(residency.serving());
