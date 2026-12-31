@@ -76,6 +76,8 @@ describe("language preferences", () => {
     expect(document.documentElement.lang).toBe("ko")
   })
 
+  // Cold-loading the real component's dependency graph can take over 5s on busy CI workers.
+  // Keep a separate, bounded budget for this integration test; all assertions still run.
   it("updates a real composer alert in place without changing the raw service message or its action", async () => {
     const { i18n } = await setup(["en-US"])
     const { ComposerAlert } = await import("../components/chat/composer-alert")
@@ -92,7 +94,7 @@ describe("language preferences", () => {
     await act(async () => { i18n.setLanguagePreference("en") })
     expect(root!.root.findByType("button").props["aria-label"]).toBe("Dismiss notice")
     await act(async () => { root!.unmount() })
-  })
+  }, 15_000)
 
 })
 

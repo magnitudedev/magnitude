@@ -70,7 +70,15 @@ describe("Windows installer link registration", () => {
 })
 
 describe("Windows installer stage", () => {
-  const localizedScript = Effect.runSync(renderWindowsInstaller(readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8"), input))
+  const installerTemplate = readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8")
+  // Windows checkouts can use CRLF while the expected installer text uses LF.
+  const normalizeNewlines = (text: string) => text.replace(/\r\n/g, "\n")
+  const renderLocalizedScript = (source: string) => normalizeNewlines(Effect.runSync(renderWindowsInstaller(source, input)))
+  const localizedScript = renderLocalizedScript(installerTemplate)
+  it("keeps localized installer output identical for LF and CRLF template checkouts", () => {
+    const lfTemplate = normalizeNewlines(installerTemplate)
+    expect(renderLocalizedScript(lfTemplate.replace(/\n/g, "\r\n"))).toBe(renderLocalizedScript(lfTemplate))
+  })
   const english = new Map([...localizedScript.matchAll(/^LangString (\w+) \$\{LANG_ENGLISH\} "([^"]*)"$/gm)].map(match => [match[1]!, match[2]!]))
   const korean = new Map([...localizedScript.matchAll(/^LangString (\w+) \$\{LANG_KOREAN\} "([^"]*)"$/gm)].map(match => [match[1]!, match[2]!]))
   // Check the same English branch contents as before localization, not just the catalog declarations.
