@@ -1437,7 +1437,10 @@ fn watch(
         staging: u32::try_from(binding.staging).map_err(|_| "staging records exceed u32")?,
         host,
         carrier,
-        source: ExpertSource::open(&files, &urgent)?,
+        source: match plan.host_covers() {
+            true => ExpertSource::open(&files, &urgent)?.read_by_load(),
+            false => ExpertSource::open(&files, &urgent)?,
+        },
         compute,
         copier,
         steps,

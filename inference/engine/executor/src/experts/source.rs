@@ -572,6 +572,10 @@ impl ExpertSource {
         Ok(Self { files })
     }
 
+    pub fn read_by_load(self) -> Self {
+        Self { files: self.files.into_iter().map(Reader::buffered_per_request).collect() }
+    }
+
     /// The volumes its files lie on, each once, whose counts the scheduler
     /// keeps (`seismic_io::accounting`).
     pub fn volumes(&self) -> Vec<seismic_io::Volume> {

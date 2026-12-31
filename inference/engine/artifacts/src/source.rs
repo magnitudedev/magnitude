@@ -32,7 +32,7 @@ impl FileSource {
     /// links, and a split GGUF finds its shards by that name.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let opened = seismic_io::OpenFile::open(path)?;
-        let reader = seismic_io::Reader::of(&opened, seismic_io::CachePolicy::Uncached)?;
+        let reader = seismic_io::Reader::of(&opened, seismic_io::CachePolicy::Uncached)?.buffered_per_request();
         Ok(Self { opened, reader })
     }
 

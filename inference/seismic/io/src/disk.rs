@@ -146,8 +146,9 @@ pub struct Reader {
     /// Its requests made and not yet ended ([`Self::outstanding`]).
     outstanding: Arc<std::sync::atomic::AtomicUsize>,
     /// Its hold on the engine's read buffers while any clone of it lives
-    /// ([`scheduler::Buffers`]).
-    _buffers: Arc<scheduler::Reading>,
+    /// ([`scheduler::Buffers`]); none where each request holds them
+    /// ([`Self::buffered_per_request`]).
+    buffers: Option<Arc<scheduler::Reading>>,
 }
 
 impl Reader {
@@ -190,8 +191,12 @@ impl Reader {
             need: scheduler::need(&volume),
             volume,
             outstanding: Arc::default(),
-            _buffers: Arc::new(scheduler::reading()),
+            buffers: Some(Arc::new(scheduler::reading())),
         })
+    }
+
+    pub fn buffered_per_request(self) -> Self {
+        Self { buffers: None, ..self }
     }
 
     /// Its requests made and not yet ended, as a handle that reads them
@@ -335,8 +340,12 @@ impl Reader {
     /// Dropping the handle cancels the pieces not yet taken and does not
     /// wait for those in flight.
     pub unsafe fn request(&self, ranges: Vec<Range>, want: Want) -> Result<Handle, Error> {
+        let buffers = match self.buffers {
+            Some(_) => None,
+            None => Some(Arc::new(scheduler::reading())),
+        };
         // SAFETY: the caller's.
-        unsafe { scheduler::request(&self.file, &self.volume, &self.need, &self.outstanding, ranges, want) }
+        unsafe { scheduler::request(&self.file, &self.volume, &self.need, buffers, &self.outstanding, ranges, want) }
     }
 }
 

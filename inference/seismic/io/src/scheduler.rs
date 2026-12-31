@@ -370,6 +370,7 @@ pub(crate) unsafe fn request(
     file: &Arc<SourceFile>,
     volume: &VolumeReads,
     need: &Arc<Need>,
+    buffers: Option<Arc<Reading>>,
     outstanding: &Arc<std::sync::atomic::AtomicUsize>,
     ranges: Vec<Range>,
     want: Want,
@@ -412,7 +413,8 @@ pub(crate) unsafe fn request(
         volume.clone(),
         need.clone(),
         pieces.into(),
-    );
+    )
+    .holding(buffers);
     let (id, woken) = engine.queue().push(queued, want);
     engine.wake(woken);
     Ok(Handle { id, ending: handle::Ending(state), engine })
