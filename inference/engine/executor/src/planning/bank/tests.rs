@@ -2447,8 +2447,13 @@ fn conveyor_alone_includes_draft_pools_and_scales_with_decode_rows() {
 fn a_covering_host_tier_leaves_staging_to_the_load() {
     let paths = BankPaths::Priced { line: LINE, records: magnitude_cost_model::PathRecords { ahead: 103, reserve: 16 } };
     let bank_of = target_and_draft_bank(10, 3, paths);
-    let covering = bank_of.host_saturation_at(bank_of.floor());
+    let bank_of = ExpertBankPlan { planned_slots: bank_of.max_slots() - 8, ..bank_of };
+    let covering = bank_of.host_saturation_at(bank_of.planned_slots);
+    let at_floor = bank_of.host_saturation_at(bank_of.floor());
+    assert!(covering < at_floor);
     let admitted = |host_admitted| ExpertBankPlan { host_admitted, ..bank_of.clone() };
+    let whole = |host_admitted| ExpertBankPlan { planned_slots: bank_of.max_slots(), ..admitted(host_admitted) };
+    assert!(whole(at_floor).host_covers() && !whole(at_floor - 1).host_covers());
     let (covered, short) = (admitted(covering), admitted(covering - 1));
     assert_eq!((covered.demand_records(), short.demand_records()), (1, bank_of.demand_records()));
     assert!(short.demand_records() > 1);

@@ -1185,7 +1185,11 @@ impl ExpertBankPlan {
     }
 
     pub fn host_covers(&self) -> bool {
-        self.tiered() && self.host_admitted >= self.host_saturation_at(self.floor())
+        let lacked = match self.host_saturation_at(self.planned_slots) {
+            0 => self.host_saturation_at(self.floor()),
+            lacked => lacked,
+        };
+        self.tiered() && self.host_admitted >= lacked
     }
 
     /// Records of a staging pool at `paths`: pools belonging exclusively to
