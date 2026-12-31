@@ -278,12 +278,13 @@ pub(super) struct Residency {
 }
 
 /// What each layer holds as residency last published it: the directory's
-/// count of holding changes then, and each layer's experts held and kept
-/// alone, the buffers every publication reuses.
+/// count of holding changes then, and each layer's experts held, kept alone
+/// and leaving, the buffers every publication reuses.
 pub(super) struct Published {
     holdings: Option<u64>,
     held: Vec<usize>,
     alone: Vec<usize>,
+    leaving: Vec<usize>,
     lend: Vec<super::GroupLend>,
     capacities: Vec<usize>,
 }
@@ -292,7 +293,7 @@ impl Published {
     /// None published yet, of `layers` layers, telemetry told each group's
     /// `capacities` at the load (`Directory::capacities`).
     pub(super) fn new(layers: usize, capacities: Vec<usize>) -> Self {
-        Self { holdings: None, held: vec![0; layers], alone: vec![0; layers], lend: Vec::new(), capacities }
+        Self { holdings: None, held: vec![0; layers], alone: vec![0; layers], leaving: vec![0; layers], lend: Vec::new(), capacities }
     }
 }
 
@@ -1243,20 +1244,22 @@ impl Residency {
         took
     }
 
-    /// Publish the experts each layer holds to the size rule, and those its
-    /// group's host tier holds alone, where they changed since last
-    /// published: otherwise it counts nothing and takes no lock.
+    /// Publish the experts each layer holds to the size rule, those its
+    /// group's host tier holds alone and those leaving for it, where they
+    /// changed since last published: otherwise it counts nothing and takes
+    /// no lock.
     pub(super) fn publish_held(&mut self) {
         let first_publish = self.published.holdings.is_none();
         let holdings = self.core.directory.holdings();
         if self.published.holdings != Some(holdings) {
-            let Published { held, alone, .. } = &mut self.published;
+            let Published { held, alone, leaving, .. } = &mut self.published;
             for layer in 0..self.core.layers.len() {
                 let stack = self.core.stack(layer);
                 held[layer] = self.core.directory.held_count(stack);
                 alone[layer] = self.core.directory.alone(stack);
+                leaving[layer] = self.core.directory.leaving(stack);
             }
-            self.shared.telemetry.publish_held(held, alone);
+            self.shared.telemetry.publish_held(held, alone, leaving);
             self.published.holdings = Some(holdings);
         }
         // Each group's lend and capacity, published only as a resize, a

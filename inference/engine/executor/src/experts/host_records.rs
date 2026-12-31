@@ -574,8 +574,8 @@ pub(super) struct HostRecords {
     /// Each layer's landing map, of the group's own layers, whose one
     /// writer these records are; none without a device.
     maps: Vec<Option<LandingMap>>,
-    /// Bumped as any layer's count of experts kept alone changes
-    /// ([`Self::holdings`]).
+    /// Bumped as any layer's count of experts kept alone or writing back
+    /// changes ([`Self::holdings`]).
     holdings: u64,
     /// A demand's victims, first in taking order as last prepared
     /// ([`Self::prepare_demand`]), each with the expert it kept then: a
@@ -819,6 +819,7 @@ impl HostRecords {
             Host::WritingBack { staged } => {
                 self.writing_back.remove(&staged);
                 self.holding[staged.0] -= 1;
+                self.holdings += 1;
             }
             Host::Absent => self.present += 1,
         }
@@ -866,6 +867,7 @@ impl HostRecords {
             Host::WritingBack { staged } => {
                 assert!(self.writing_back.insert(staged, record).is_none(), "{staged:?} writes back twice");
                 self.holding[staged.0] += 1;
+                self.holdings += 1;
             }
             Host::Absent => self.present -= 1,
         }
@@ -1115,8 +1117,8 @@ impl HostRecords {
         self.holding[layer]
     }
 
-    /// The count of changes to what its layers keep alone: equal counts,
-    /// equal counts kept alone.
+    /// The count of changes to what its layers keep alone or write back:
+    /// equal counts, equal counts of both.
     pub fn holdings(&self) -> u64 {
         self.holdings
     }

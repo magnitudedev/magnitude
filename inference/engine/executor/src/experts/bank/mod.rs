@@ -1367,16 +1367,18 @@ impl ExpertBank {
                 charge(identity(store)?, bytes);
             }
         }
-        // Each physical stack's experts the bank holds and those its host tier
+        // Each physical stack's experts the bank holds, those its host tier
         // or pageable `HostOverflow` holds alone (strictly disjoint:
-        // `VRAM ⊥ HostTier ⊥ HostOverflow`): the rest only the file holds.
+        // `VRAM ⊥ HostTier ⊥ HostOverflow`) and those on their way from the
+        // bank to the tier: the rest only the file holds.
         // Count each physical stack once.
-        let (held, alone) = self.watcher.shared().holdings();
+        let (held, alone, leaving) = self.watcher.shared().holdings();
         let mut disk_bytes = 0u64;
         for (stack, &rep) in self.plan.layers().stack_representatives().iter().enumerate() {
             let layer = &self.plan.layers()[rep];
             let resident = (held[rep] as u64)
                 .saturating_add(alone[rep] as u64)
+                .saturating_add(leaving[rep] as u64)
                 .saturating_add(overflow.held_in_layer(stack) as u64);
             disk_bytes += layer.experts.saturating_sub(resident) * self.stored_bytes_of(layer.group)?;
         }

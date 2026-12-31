@@ -1325,6 +1325,29 @@ fn a_bank_and_its_tier_keep_every_expert_between_them_while_a_copy_lands() {
 }
 
 #[test]
+fn an_expert_leaving_for_the_tier_is_counted_until_its_copy_ends() {
+    for copied in [true, false] {
+        let bank_maps = vec![StampedMap::new(cpu_words(&[8, magnitude_kernels::constants::MAP_WORDS], 0))];
+        let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[8], -1))];
+        let placement = Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] };
+        let mut directory = Directory::new(&[8], &[0], &[8], HostTier { records: vec![6], lent: vec![0], reserve: 1, placement });
+        directory.commit_group_home_experts(0, &std::array::from_fn::<_, 8, _>(|expert| ((0, expert), expert)));
+        directory.set_back_link_measured(true);
+        let counts = |directory: &Directory| (directory.held_count(0), directory.alone(0), directory.leaving(0));
+        assert_eq!(counts(&directory), (8, 0, 0));
+        assert!(!played().unbegun(|at| directory.evict(&[vec![6, 7]], |_, _| None, |_| at.into(), at)));
+        assert_eq!(counts(&directory), (6, 0, 2), "neither is only the file's while its copy runs");
+        let leaving = directory.holdings();
+        for (_, record, ..) in directory.backs_queued() {
+            directory.back_copy(0, record, 7);
+            directory.written_back(0, record, copied, &played());
+        }
+        assert_eq!(counts(&directory), (6, if copied { 2 } else { 0 }, 0), "copied: {copied}");
+        assert_ne!(directory.holdings(), leaving, "copied: {copied}, the copies' end is a change to publish");
+    }
+}
+
+#[test]
 fn a_tier_keeps_the_copy_of_what_a_lent_record_holds() {
     let steps = steps();
     let bank_maps = vec![StampedMap::new(cpu_words(&[8, magnitude_kernels::constants::MAP_WORDS], 0))];

@@ -1884,7 +1884,7 @@ impl Directory {
             }
             if tier.covers() {
                 out.extend(tier.lacking_round_robin(need, &skip));
-            } else if self.group_disjoint_covers(group) && tier.can_accept_disjoint_cover() {
+            } else if !self.covered[group] && self.group_disjoint_covers(group) && tier.can_accept_disjoint_cover() {
                 out.extend(tier.lacking_round_robin(need, |staged| {
                     self.in_bank(staged.0, staged.1) || skip(staged)
                 }));
@@ -1939,7 +1939,8 @@ impl Directory {
                     && if tier.covers() {
                         tier.lacking_unskipped(|_| false).next().is_some()
                     } else {
-                        self.group_disjoint_covers(group)
+                        !self.covered[group]
+                            && self.group_disjoint_covers(group)
                             && tier.can_accept_disjoint_cover()
                             && tier
                                 .lacking_unskipped(|staged| self.in_bank(staged.0, staged.1))
@@ -4295,6 +4296,13 @@ impl Directory {
         self.host(self.bank.group(layer)).alone()[layer]
     }
 
+    pub fn leaving(&self, layer: usize) -> usize {
+        self.host(self.bank.group(layer))
+            .writing_back()
+            .filter(|&(of, expert)| of == layer && self.bank.held(layer, expert).is_none())
+            .count()
+    }
+
     /// Back group `group`'s host `records`, holes or past every record:
     /// ready from now, the ranking's pool too where the tier is the one
     /// store.
@@ -4395,9 +4403,9 @@ impl Directory {
         self.bank.resolve(layer, expert, step)
     }
 
-    /// The count of changes to what any layer holds, in the bank or its
-    /// host tier alone ([`Self::held_count`], [`Self::alone`]): equal
-    /// counts, equal holdings.
+    /// The count of changes to what any layer holds, in the bank, its host
+    /// tier alone or between them ([`Self::held_count`], [`Self::alone`],
+    /// [`Self::leaving`]): equal counts, equal holdings.
     pub fn holdings(&self) -> u64 {
         self.bank.holdings() + self.host.iter().map(HostRecords::holdings).sum::<u64>()
     }

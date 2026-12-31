@@ -952,10 +952,11 @@ impl Shared {
         lend.clone_into(&mut self.lend.lock().expect("the lend's publication"));
     }
 
-    /// Per streamed layer, the experts its bank holds and those its group's
-    /// host tier holds alone, as residency last published them, together:
-    /// an expert is in at most one of them.
-    pub fn holdings(&self) -> (Vec<usize>, Vec<usize>) {
+    /// Per streamed layer, the experts its bank holds, those its group's
+    /// host tier holds alone and those leaving the bank for the tier, as
+    /// residency last published them, together: an expert is in at most one
+    /// of them.
+    pub fn holdings(&self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
         self.telemetry.holdings()
     }
 
