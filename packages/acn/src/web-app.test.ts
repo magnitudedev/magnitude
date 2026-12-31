@@ -81,6 +81,10 @@ describe("serving the browser app", () => {
   it("never answers the service's own paths with the app", () => withServer({ _tag: "Directory", root: build() }, origin => Effect.gen(function* () {
     expect((yield* HttpClient.get(`${origin}/inference/api/v1/models`)).status).toBe(404)
     expect((yield* HttpClient.get(`${origin}/health/extra`)).status).toBe(404)
+    expect((yield* HttpClient.get(`${origin}/api`)).status).toBe(404)
+    const apiHealth = yield* HttpClient.get(`${origin}/api/health`)
+    expect(apiHealth.status).toBe(404)
+    expect(yield* apiHealth.text).not.toContain("id=root")
   })))
   it("explains a checkout without a build", () => withServer({ _tag: "Missing" }, origin => Effect.gen(function* () {
     const response = yield* HttpClient.get(`${origin}/`)

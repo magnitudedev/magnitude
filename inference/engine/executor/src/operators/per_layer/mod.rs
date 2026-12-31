@@ -69,13 +69,21 @@ pub(crate) fn binding(
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<crate::ScalableWeight, PlanError>,
     activation: Element,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
 ) -> Result<PerLayerBinding, PlanError> {
+    let gate = scalable(WeightKind::PerLayerGate)?.element;
+    let projection = scalable(WeightKind::PerLayerProjection)?.element;
+    if input_basis.is_some() && (gate.is_trellis() || projection.is_trellis()) {
+        return Err(PlanError::Unsupported(
+            "rotated trellis per-layer weights are unsupported",
+        ));
+    }
     Ok(PerLayerBinding {
         hidden,
         layers: entry.layers,
         width: entry.width,
-        gate: scalable(WeightKind::PerLayerGate)?.element,
-        projection: scalable(WeightKind::PerLayerProjection)?.element,
+        gate,
+        projection,
         activation,
         tail: tail(sublayer.output, &lookup)?,
     })

@@ -1553,49 +1553,49 @@ void prefill_attend_epilogue_prefill_nm(uint W, uint G, uint64_t heads, uint64_t
         const uint64_t _ppk_row = gl_WorkGroupID.x;                           \
         const uint _ppk_paired = gl_WorkGroupID.y * 2u + SEISMIC_SUBGROUP;    \
         bool _ppk_live;                                                       \
-        if (!seismic_steer(_ppk_live, _ppk_paired < _ppk_KV * _ppk_G))        \
-            return;                                                           \
-        const uint _ppk_head = _ppk_live ? _ppk_paired : _ppk_paired - 1u;    \
-        const uint _ppk_kv = _ppk_head / _ppk_G;                              \
-        const uint _ppk_lane = SEISMIC_LANE;                                  \
-        const float _ppk_scale = element_word_f32(SEISMIC_PARAM_SCALE) * ATTENTION_LOG2E; \
-        const uint64_t _ppk_qrow = (uint64_t(_ppk_kv) * _ppk_padded + _ppk_row) * _ppk_G + _ppk_head % _ppk_G; \
-        const uint64_t _ppk_query = _ppk_qrow * _ppk_W + _ppk_lane * _ppk_E;  \
-        const float _ppk_qfac = element_f32_at(_ppk_sp.query_factors + _ppk_qrow * 4ul); \
-        attn_lv _ppk_q = attn_lv_zero();                                      \
-        attn_lv _ppk_acc = attn_lv_zero();                                    \
-        for (uint _ppk_i = 0u; _ppk_i < ATTENTION_E; ++_ppk_i)                \
-            attn_lv_set(_ppk_q, _ppk_i, element_at(ELEMENT_F16, _ppk_sp.queries, _ppk_query + _ppk_i) * _ppk_qfac); \
-        const uint64_t _ppk_hbytes = uint64_t(_ppk_W) * ELEMENT_BYTES(ACTIVATION_A); \
-        float _ppk_max = -ATTENTION_INF;                                      \
-        float _ppk_den = 0.0;                                                 \
-        const uint _ppk_picks = (PICKS_ARG);                                  \
-        for (uint _ppk_p = 0u; _ppk_p < _ppk_picks; ++_ppk_p) {               \
-            const int _ppk_idx = element_i32_at((SELECTED_ROWS) + (_ppk_row * _ppk_picks + _ppk_p) * 4ul); \
-            if (_ppk_idx < 0)                                                 \
-                continue;                                                     \
-            const uint64_t _ppk_vec = history_address((SELECTED_ARG), uint64_t(_ppk_idx), (SELECTED_SLAB_ROWS), \
-                uint64_t(_ppk_KV) * _ppk_hbytes, _ppk_hbytes, _ppk_kv);       \
-            const attn_lv _ppk_x = attn_lv_load_ptr(_ppk_vec, uint64_t(_ppk_lane) * _ppk_E); \
-            float _ppk_dot_s;                                                 \
-            REDUCE_SUBGROUP_SUM_F32_INLINE(attn_lv_dot(_ppk_q, _ppk_x), _ppk_dot_s); \
-            const float _ppk_score = _ppk_dot_s * _ppk_scale;                 \
-            const float _ppk_next = max(_ppk_max, _ppk_score);                \
-            const float _ppk_carry = exp2(_ppk_max - _ppk_next);              \
-            const float _ppk_w = exp2(_ppk_score - _ppk_next);                \
-            _ppk_den = seismic_fma_rn(_ppk_den, _ppk_carry, _ppk_w);          \
-            attn_lv_scale(_ppk_acc, _ppk_carry);                              \
-            attn_lv_fma(_ppk_acc, _ppk_w, _ppk_x);                            \
-            _ppk_max = _ppk_next;                                             \
-        }                                                                     \
-        if (!_ppk_live)                                                       \
-            return;                                                           \
-        const uint64_t _ppk_st = _ppk_row * _ppk_KV * _ppk_G + _ppk_head;     \
-        for (uint _ppk_i = 0u; _ppk_i < ATTENTION_E; ++_ppk_i)                \
-            element_f32_put(_ppk_pk.partials + (_ppk_st * _ppk_W + _ppk_lane * _ppk_E + _ppk_i) * 4ul, attn_lv_get(_ppk_acc, _ppk_i)); \
-        if (_ppk_lane == 0u) {                                                \
-            element_f32_put(_ppk_pk.statistics + _ppk_st * 8ul, _ppk_max);    \
-            element_f32_put(_ppk_pk.statistics + _ppk_st * 8ul + 4ul, _ppk_den); \
+        if (seismic_steer(_ppk_live, _ppk_paired < _ppk_KV * _ppk_G)) {       \
+            const uint _ppk_head = _ppk_live ? _ppk_paired : _ppk_paired - 1u; \
+            const uint _ppk_kv = _ppk_head / _ppk_G;                          \
+            const uint _ppk_lane = SEISMIC_LANE;                              \
+            const float _ppk_scale = element_word_f32(SEISMIC_PARAM_SCALE) * ATTENTION_LOG2E; \
+            const uint64_t _ppk_qrow = (uint64_t(_ppk_kv) * _ppk_padded + _ppk_row) * _ppk_G + _ppk_head % _ppk_G; \
+            const uint64_t _ppk_query = _ppk_qrow * _ppk_W + _ppk_lane * _ppk_E; \
+            const float _ppk_qfac = element_f32_at(_ppk_sp.query_factors + _ppk_qrow * 4ul); \
+            attn_lv _ppk_q = attn_lv_zero();                                  \
+            attn_lv _ppk_acc = attn_lv_zero();                                \
+            for (uint _ppk_i = 0u; _ppk_i < ATTENTION_E; ++_ppk_i)            \
+                attn_lv_set(_ppk_q, _ppk_i, element_at(ELEMENT_F16, _ppk_sp.queries, _ppk_query + _ppk_i) * _ppk_qfac); \
+            const uint64_t _ppk_hbytes = uint64_t(_ppk_W) * ELEMENT_BYTES(ACTIVATION_A); \
+            float _ppk_max = -ATTENTION_INF;                                  \
+            float _ppk_den = 0.0;                                             \
+            const uint _ppk_picks = (PICKS_ARG);                              \
+            for (uint _ppk_p = 0u; _ppk_p < _ppk_picks; ++_ppk_p) {           \
+                const int _ppk_idx = element_i32_at((SELECTED_ROWS) + (_ppk_row * _ppk_picks + _ppk_p) * 4ul); \
+                if (_ppk_idx < 0)                                             \
+                    continue;                                                 \
+                const uint64_t _ppk_vec = history_address((SELECTED_ARG), uint64_t(_ppk_idx), (SELECTED_SLAB_ROWS), \
+                    uint64_t(_ppk_KV) * _ppk_hbytes, _ppk_hbytes, _ppk_kv);   \
+                const attn_lv _ppk_x = attn_lv_load_ptr(_ppk_vec, uint64_t(_ppk_lane) * _ppk_E); \
+                float _ppk_dot_s;                                             \
+                REDUCE_SUBGROUP_SUM_F32_INLINE(attn_lv_dot(_ppk_q, _ppk_x), _ppk_dot_s); \
+                const float _ppk_score = _ppk_dot_s * _ppk_scale;             \
+                const float _ppk_next = max(_ppk_max, _ppk_score);            \
+                const float _ppk_carry = exp2(_ppk_max - _ppk_next);          \
+                const float _ppk_w = exp2(_ppk_score - _ppk_next);            \
+                _ppk_den = seismic_fma_rn(_ppk_den, _ppk_carry, _ppk_w);      \
+                attn_lv_scale(_ppk_acc, _ppk_carry);                          \
+                attn_lv_fma(_ppk_acc, _ppk_w, _ppk_x);                        \
+                _ppk_max = _ppk_next;                                         \
+            }                                                                 \
+            if (_ppk_live) {                                                  \
+                const uint64_t _ppk_st = _ppk_row * _ppk_KV * _ppk_G + _ppk_head; \
+                for (uint _ppk_i = 0u; _ppk_i < ATTENTION_E; ++_ppk_i)        \
+                    element_f32_put(_ppk_pk.partials + (_ppk_st * _ppk_W + _ppk_lane * _ppk_E + _ppk_i) * 4ul, attn_lv_get(_ppk_acc, _ppk_i)); \
+                if (_ppk_lane == 0u) {                                        \
+                    element_f32_put(_ppk_pk.statistics + _ppk_st * 8ul, _ppk_max); \
+                    element_f32_put(_ppk_pk.statistics + _ppk_st * 8ul + 4ul, _ppk_den); \
+                }                                                             \
+            }                                                                 \
         }                                                                     \
     } while (false)
 

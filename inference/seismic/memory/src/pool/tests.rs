@@ -170,7 +170,7 @@ fn block_sizing_rounds_the_least_allocation_to_granules() {
     let at = |least, granularity| {
         block_bytes(BlockSizing {
             granule,
-            allocations: NativeAllocations { least, granularity, max_allocation: u64::MAX },
+            allocations: NativeAllocations { least, granularity, max_allocation: u64::MAX, target_pool_objects: 0 },
         })
     };
     let exact = |granules: u64, absent: u64| BlockSize { bytes: granules * granule, held: granules * granule, absent };
@@ -185,7 +185,7 @@ fn block_sizing_rounds_the_least_allocation_to_granules() {
     // A Qwen expert record under CUDA's 2 MiB granularity: 32 records fill
     // 27 granularity units exactly.
     let record = 1_769_472u64;
-    let cuda = NativeAllocations { least: 0, granularity: 2 << 20, max_allocation: u64::MAX };
+    let cuda = NativeAllocations { least: 0, granularity: 2 << 20, max_allocation: u64::MAX, target_pool_objects: 0 };
     let block = block_bytes(BlockSizing { granule: record, allocations: cuda }).unwrap();
     assert_eq!(block, BlockSize { bytes: 32 * record, held: 27 * (2 << 20), absent: 2 << 20 });
     assert_eq!(block.charge(record, 33), Some(2 * block.held), "granules cost whole blocks");
@@ -205,7 +205,7 @@ fn block_sizing_rounds_the_least_allocation_to_granules() {
     // and rounded up to `granularity`, matching what the backend allocates.
     let rounded = block_bytes(BlockSizing {
         granule: 1_413_120,
-        allocations: NativeAllocations { least: 12_695_313, granularity: 4096, max_allocation: u64::MAX },
+        allocations: NativeAllocations { least: 12_695_313, granularity: 4096, max_allocation: u64::MAX, target_pool_objects: 0 },
     })
     .unwrap();
     assert_eq!(rounded.absent, 12_695_313u64.next_multiple_of(4096));
@@ -724,7 +724,7 @@ fn block_bytes_small_granule_coprime_to_large_granularity() {
     // 1. Exact multiple within span: granule = 3, granularity = 1 MiB.
     let exact = block_bytes(BlockSizing {
         granule: 3,
-        allocations: NativeAllocations { least: 0, granularity: 1 << 20, max_allocation: u64::MAX },
+        allocations: NativeAllocations { least: 0, granularity: 1 << 20, max_allocation: u64::MAX, target_pool_objects: 0 },
     })
     .unwrap();
     assert_eq!(exact, BlockSize { bytes: 3 * (1 << 20), held: 3 * (1 << 20), absent: 1 << 20 });
@@ -733,7 +733,7 @@ fn block_bytes_small_granule_coprime_to_large_granularity() {
     //    `most = 64 * 1 GiB / 257 ≈ 267_386_880`, which previously looped ~267M times.
     let huge = block_bytes(BlockSizing {
         granule: 257,
-        allocations: NativeAllocations { least: 0, granularity: 1 << 30, max_allocation: u64::MAX },
+        allocations: NativeAllocations { least: 0, granularity: 1 << 30, max_allocation: u64::MAX, target_pool_objects: 0 },
     })
     .unwrap();
     assert_eq!(huge.held % (1 << 30), 0);
@@ -776,7 +776,7 @@ fn block_bytes_small_granule_coprime_to_large_granularity() {
     ] {
         let sizing = BlockSizing {
             granule,
-            allocations: NativeAllocations { least, granularity, max_allocation: u64::MAX },
+            allocations: NativeAllocations { least, granularity, max_allocation: u64::MAX, target_pool_objects: 0 },
         };
         assert_eq!(block_bytes(sizing).unwrap(), brute(sizing), "mismatch for {sizing:?}");
     }
@@ -803,6 +803,7 @@ fn block_bytes_bounds_blocks_by_max_allocation_and_rejects_oversized_granule() {
             least: 64 * MIB,
             granularity: 64 * MIB,
             max_allocation: RADV_MAX,
+            target_pool_objects: 0,
         },
     })
     .expect("RADV 4 GiB - 4 cap sizes cleanly");
@@ -817,6 +818,7 @@ fn block_bytes_bounds_blocks_by_max_allocation_and_rejects_oversized_granule() {
             least: 64 * MIB,
             granularity: 64 * MIB,
             max_allocation: WIN_AMD_MAX,
+            target_pool_objects: 0,
         },
     })
     .expect("Windows AMD 2 GiB cap sizes cleanly");
@@ -828,7 +830,7 @@ fn block_bytes_bounds_blocks_by_max_allocation_and_rejects_oversized_granule() {
     assert_eq!(
         block_bytes(BlockSizing {
             granule: 3 * GIB,
-            allocations: NativeAllocations { least: 0, granularity: 4096, max_allocation: WIN_AMD_MAX },
+            allocations: NativeAllocations { least: 0, granularity: 4096, max_allocation: WIN_AMD_MAX, target_pool_objects: 0 },
         }),
         Err(SizingError::ExceedsMaxAllocation)
     );
@@ -837,7 +839,7 @@ fn block_bytes_bounds_blocks_by_max_allocation_and_rejects_oversized_granule() {
     assert_eq!(
         block_bytes(BlockSizing {
             granule: RADV_MAX,
-            allocations: NativeAllocations { least: 0, granularity: 4096, max_allocation: RADV_MAX },
+            allocations: NativeAllocations { least: 0, granularity: 4096, max_allocation: RADV_MAX, target_pool_objects: 0 },
         }),
         Err(SizingError::ExceedsMaxAllocation)
     );
@@ -846,7 +848,7 @@ fn block_bytes_bounds_blocks_by_max_allocation_and_rejects_oversized_granule() {
     assert_eq!(
         block_bytes(BlockSizing {
             granule: 1200 * MIB,
-            allocations: NativeAllocations { least: 1500 * MIB, granularity: 1, max_allocation: WIN_AMD_MAX },
+            allocations: NativeAllocations { least: 1500 * MIB, granularity: 1, max_allocation: WIN_AMD_MAX, target_pool_objects: 0 },
         }),
         Err(SizingError::ExceedsMaxAllocation)
     );
@@ -860,7 +862,7 @@ fn block_bytes_bounds_blocks_by_max_allocation_and_rejects_oversized_granule() {
 #[test]
 fn block_bytes_for_capacity_reduces_mixed_quant_tail_waste() {
     const MIB: u64 = 1 << 20;
-    let cuda = NativeAllocations { least: 0, granularity: 2 * MIB, max_allocation: u64::MAX };
+    let cuda = NativeAllocations { least: 0, granularity: 2 * MIB, max_allocation: u64::MAX, target_pool_objects: 0 };
     // Representative GSQ-RCO mixed-quant granules (bytes/record, layer_count)
     let pools: &[(u64, u64)] = &[
         (330 * 4096, 14),
@@ -951,4 +953,33 @@ fn can_return_freed_distinguishes_pinned_vs_empty_and_vacatable_blocks() {
     assert!(!p2.can_return_freed(), "unowed half-full blocks have nothing to return");
     p2.owe(2 * GRANULE);
     assert!(p2.can_return_freed(), "owed half-full blocks can vacate one into the other");
+}
+
+/// Regression for #901, #961, and #954: `NativeAllocations::target_pool_objects`
+/// packs large finite-capacity expert banks under WDDM's BDA object budget
+/// without inflating `absent` granules or unbounded/small KV & state pools.
+#[test]
+fn wddm_target_pool_objects_packs_large_banks_without_inflating_small_pools_or_absent() {
+    const MIB: u64 = 1 << 20;
+    let granule = 1_294_336u64;
+    let allocs = NativeAllocations {
+        least: 5 * MIB,
+        granularity: 1,
+        max_allocation: u64::MAX,
+        target_pool_objects: seismic_topology::WDDM_TARGET_POOL_OBJECTS,
+    };
+
+    // Unbounded KV/state pools and small finite pools stay near `least` (5 MiB).
+    let kv = block_bytes(BlockSizing { granule, allocations: allocs }).unwrap();
+    assert_eq!(kv.absent, 5 * MIB);
+    assert!(kv.bytes < 7 * MIB, "KV pool must stay tight near least, got {}", kv.bytes);
+    let small = block_bytes_for_capacity(BlockSizing { granule, allocations: allocs }, Some(64)).unwrap();
+    assert_eq!(small.bytes, kv.bytes);
+    assert_eq!(small.absent, 5 * MIB);
+
+    // Large expert bank (#901: 7,640 granules) packs under 300 blocks while keeping absent = 5 MiB.
+    let bank = block_bytes_for_capacity(BlockSizing { granule, allocations: allocs }, Some(7_640)).unwrap();
+    assert_eq!(bank.absent, 5 * MIB);
+    assert!(7_640u64.div_ceil(bank.granules(granule)) < 300);
+    assert!(bank.bytes <= 64 * MIB);
 }

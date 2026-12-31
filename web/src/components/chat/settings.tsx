@@ -1,7 +1,7 @@
 import { formatStopSequences, parseStopSequences } from "./stop-sequences"
 import { useId, useState, type ReactNode } from "react"
 import { Option, ParseResult, Schema } from "effect"
-import { RequestedTurnSettings } from "@magnitudedev/sdk"
+import { ENGINE_SAMPLING_DEFAULTS, RequestedTurnSettings } from "@magnitudedev/sdk"
 import type { ChatDefaultsKey, SessionRequestSettings } from "@magnitudedev/client-common"
 import { CaretDownIcon, CaretRightIcon, WarningCircleIcon } from "@phosphor-icons/react"
 import { ActionTooltip } from "../ui/tooltip"
@@ -20,18 +20,16 @@ export function invalidChatFields(settings: SessionRequestSettings): ReadonlySet
 
 export const standardNumbers = (maxOutput?: number) => ({
   maxOutputTokens: maxOutput,
-  temperature: 1,
-  topP: 0.95,
-  topK: 20,
-  minP: 0,
-  repetitionPenalty: 1,
-  presencePenalty: 0,
-  frequencyPenalty: 0,
+  ...ENGINE_SAMPLING_DEFAULTS,
   seed: undefined,
 })
 
 export function CustomLabel() {
   return <span className="text-xs font-normal text-slate-500 dark:text-slate-400">Custom</span>
+}
+
+function ScopeNote({ text }: { text: string }) {
+  return <span className="text-[11px] font-normal text-slate-400 dark:text-slate-500">{text}</span>
 }
 
 function Setting({
@@ -40,18 +38,21 @@ function Setting({
   value: numberValue,
   error,
   changed,
+  chatOnly,
 }: {
   title: string
   children: ReactNode
   value?: ReactNode
   error?: { id: string; message: string }
   changed?: boolean
+  chatOnly?: boolean
 }) {
   return (
     <div className="mt-5 first:mt-0">
       <div className="mb-3 flex items-center justify-between gap-3">
         <span className="inline-flex items-center gap-1.5 text-[13px] font-medium">
           {title}
+          {chatOnly && <ScopeNote text="Chat only" />}
           {error ? (
             <>
               <ActionTooltip defaultOpen label={error.message} trigger={
@@ -127,7 +128,8 @@ export function ChatSettingsFields({
       | "seed",
     min: number,
     max: number,
-    step = 1
+    step = 1,
+    chatOnly = false
   ) => {
     const error = invalid.has(key) ? {
       id: prefix + "-" + key,
@@ -136,7 +138,7 @@ export function ChatSettingsFields({
         : `Enter ${step === 1 ? "a whole number" : "a value"} from ${number(min)} to ${number(max)}.`,
     } : undefined
     return (
-      <Setting title={label} changed={changed(key)} error={error}>
+      <Setting title={label} changed={changed(key)} error={error} chatOnly={chatOnly}>
         <Input
           aria-label={label}
           aria-invalid={error ? true : undefined}
@@ -179,7 +181,7 @@ export function ChatSettingsFields({
             <span>Creative</span>
           </div>
         </Setting>
-        {numeric("Max output tokens", "maxOutputTokens", 1, 2_000_000)}
+        {numeric("Max output tokens", "maxOutputTokens", 1, 2_000_000, 1, true)}
       </div>
       <button
         type="button"
@@ -226,8 +228,8 @@ export function ChatSettingsFields({
           )}
           {numeric("Presence penalty", "presencePenalty", -2, 2, 0.1)}
           {numeric("Frequency penalty", "frequencyPenalty", -2, 2, 0.1)}
-          {numeric("Seed", "seed", 0, 0xffffffff)}
-          <Setting title="Stop sequences" changed={changed("stop")} error={stopError}>
+          {numeric("Seed", "seed", 0, 0xffffffff, 1, true)}
+          <Setting title="Stop sequences" changed={changed("stop")} error={stopError} chatOnly>
             <textarea
               aria-label="Stop sequences"
               aria-invalid={stopError ? true : undefined}

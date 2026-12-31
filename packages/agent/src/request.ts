@@ -3,7 +3,7 @@ import { FileSystem } from "@effect/platform/FileSystem"
 import { Path } from "@effect/platform/Path"
 import { Effect, Option, type ParseResult, Schema } from "effect"
 import * as Native from "@magnitudedev/icn-protocol/schemas"
-import { MAX_TEXT_FILE_UPLOAD_BYTES } from "@magnitudedev/acn-protocol/schemas/attachments"
+import { MAX_IMAGE_FILE_UPLOAD_BYTES, MAX_TEXT_FILE_UPLOAD_BYTES } from "@magnitudedev/acn-protocol/schemas/attachments"
 import type {
   ContentBlock,
   GenerationParams,
@@ -18,17 +18,19 @@ import type { AgentModelCapabilities } from "./capabilities"
 import {
   estimatedPreparedImageBytes,
   exceedsDecodedImageCapacity,
-  imageDimensions,
+  exceedsImageDimensions,
+  isViewableImageMediaType,
   MAX_REQUEST_PREPARED_IMAGE_BYTES,
   UNKNOWN_IMAGE_PREPARED_BYTES,
+  viewableImageInfo,
 } from "./images"
 import {
+  buildSystemPrompt,
+  EMPTY_AGENT_PROMPT_SETTINGS,
   environmentMessage,
   type HostContext,
-  PLAIN_SYSTEM_PROMPT,
   skillsNote,
   SUMMARY_PREAMBLE,
-  SYSTEM_PROMPT,
 } from "./prompt"
 import { modeAtCompactionCut, visibleEntries, type WindowEntry, type WindowState } from "./projections/window"
 import type { EphemeralSkillsState } from "./services"
@@ -49,6 +51,7 @@ const offeredTools = (rendered: string) =>
 export interface RequestInput {
   readonly host: HostContext
   readonly toolsJson: string
+  readonly systemPrompt?: string
   readonly model: ServingModelId
   readonly capabilities: AgentModelCapabilities
   readonly params: GenerationParams
@@ -78,27 +81,38 @@ const preparedBytesOf = (image: StoredFile): number =>
     : UNKNOWN_IMAGE_PREPARED_BYTES
 
 const undecodableImage = (image: StoredFile): boolean =>
-  Option.isSome(image.width) && Option.isSome(image.height)
-    && exceedsDecodedImageCapacity(image.width.value, image.height.value)
+  image.bytes <= 0
+  || image.bytes > MAX_IMAGE_FILE_UPLOAD_BYTES
+  || (Option.isSome(image.width) && Option.isSome(image.height)
+    && (exceedsImageDimensions(image.width.value, image.height.value)
+      || exceedsDecodedImageCapacity(image.width.value, image.height.value)))
 
 /**
- * Selects the oldest images to omit by count (`MAX_IMAGES`), total raw byte budget (`MAX_REQUEST_IMAGE_BYTES`),
- * and total prepared pixel tensor budget (`MAX_REQUEST_PREPARED_IMAGE_BYTES`), while dropping any image whose
- * decoded pixels alone exceed engine capacity so a chat can never wedge on `"prepared image pixels exceed capacity"`.
- * Always preserves at least the newest decodable image when it fits the per-image limits.
+ * Selects images to omit: filters out ineligible images first (exceeding per-image limits or failing
+ * header validation), then applies count (`MAX_IMAGES`), raw byte (`MAX_REQUEST_IMAGE_BYTES`), and
+ * prepared pixel tensor (`MAX_REQUEST_PREPARED_IMAGE_BYTES`) budgets only to the remaining eligible
+ * images so invalid attachments never evict valid ones. Always preserves at least the newest eligible
+ * image when it fits per-image limits.
  */
-export const droppedImageIds = (images: ReadonlyArray<StoredFile>): ReadonlySet<StoredFile["id"]> => {
-  let dropCount = droppedImages(images.length)
+export const droppedImageIds = (
+  images: ReadonlyArray<StoredFile>,
+  ineligibleIds?: ReadonlySet<StoredFile["id"]>,
+): ReadonlySet<StoredFile["id"]> => {
   const dropped = new Set<StoredFile["id"]>()
+  const eligible: Array<StoredFile> = []
+  for (const image of images) {
+    if (undecodableImage(image) || ineligibleIds?.has(image.id)) {
+      dropped.add(image.id)
+    } else {
+      eligible.push(image)
+    }
+  }
+  let dropCount = droppedImages(eligible.length)
   let totalBytes = 0
   let totalPreparedBytes = 0
   let keptCount = 0
-  for (let i = images.length - 1; i >= dropCount; i -= 1) {
-    const next = images[i]!
-    if (undecodableImage(next)) {
-      dropped.add(next.id)
-      continue
-    }
+  for (let i = eligible.length - 1; i >= dropCount; i -= 1) {
+    const next = eligible[i]!
     const preparedBytes = preparedBytesOf(next)
     const exceedsRaw = totalBytes + next.bytes > MAX_REQUEST_IMAGE_BYTES
     const exceedsPrepared = totalPreparedBytes + preparedBytes > MAX_REQUEST_PREPARED_IMAGE_BYTES
@@ -111,7 +125,7 @@ export const droppedImageIds = (images: ReadonlyArray<StoredFile>): ReadonlySet<
     keptCount += 1
   }
   for (let i = 0; i < dropCount; i += 1) {
-    dropped.add(images[i]!.id)
+    dropped.add(eligible[i]!.id)
   }
   return dropped
 }
@@ -127,7 +141,7 @@ const modeReminder = (mode: "full" | "read_only", transition = true) => reminder
 
 const reminder = (text: string) => `<system-reminder>\n${text}\n</system-reminder>`
 
-const isImageFile = (file: StoredFile) => file.mediaType.startsWith("image/")
+const isImageFile = (file: StoredFile) => isViewableImageMediaType(file.mediaType)
 
 const imagesFromBlocks = (blocks: ReadonlyArray<ContentBlock>): ReadonlyArray<StoredFile> =>
   blocks.flatMap((block) => (block._tag === "file" && isImageFile(block.file) ? [block.file] : []))
@@ -159,6 +173,13 @@ const collapseParts = (parts: ReadonlyArray<Part>): string | ReadonlyArray<Part>
     return parts.map((part) => (part as Extract<Part, { type: "text" }>).text).join("\n")
   }
   return parts
+}
+
+const formatCommandTimeout = (ms: number): string => {
+  const roundedMs = Math.round(Math.max(0, ms))
+  if (roundedMs < 1000) return `${roundedMs} ms`
+  const seconds = roundedMs / 1000
+  return Number.isInteger(seconds) ? `${seconds} s` : `${Number(seconds.toFixed(1))} s`
 }
 
 const renderToolDetailsFraming = (
@@ -252,7 +273,10 @@ const renderToolDetailsFraming = (
     case "command": {
       const took = `Took ${(details.durationMs / 1000).toFixed(1)} s.`
       const status = details.timedOut
-        ? `[Stopped: the command timed out. ${took}]`
+        ? Option.match(details.timeoutMs, {
+            onNone: () => `[Stopped: the command timed out. ${took}]`,
+            onSome: (limitMs) => `[Stopped: timed out after ${formatCommandTimeout(limitMs)} limit. ${took}]`,
+          })
         : Option.isSome(details.exitCode)
         ? `[Exit code ${details.exitCode.value}. ${took}]`
         : Option.isSome(details.signal)
@@ -273,6 +297,7 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
   })
   const images = [...summaryImages, ...entries.flatMap(imagesOfEntry)]
   const prefetchedBlobs = new Map<StoredFile["id"], Uint8Array>()
+  const invalidImageIds = new Set<StoredFile["id"]>()
   const resolvedImages: ReadonlyArray<StoredFile> = input.capabilities.vision
     ? yield* Effect.forEach(images, (file) => {
         if (Option.isSome(file.width) && Option.isSome(file.height)) {
@@ -283,11 +308,17 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
           Effect.option,
           Effect.map((maybeBytes) => {
             if (Option.isNone(maybeBytes)) return file
-            prefetchedBlobs.set(file.id, maybeBytes.value)
-            return Option.match(imageDimensions(maybeBytes.value), {
-              onNone: () => file,
-              onSome: ({ width, height }) => ({
+            const data = maybeBytes.value
+            prefetchedBlobs.set(file.id, data)
+            return Option.match(viewableImageInfo(data), {
+              onNone: () => {
+                invalidImageIds.add(file.id)
+                return { ...file, bytes: data.byteLength }
+              },
+              onSome: ({ mediaType, width, height }) => ({
                 ...file,
+                mediaType,
+                bytes: data.byteLength,
                 width: Option.some(width),
                 height: Option.some(height),
               }),
@@ -296,22 +327,29 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
         )
       })
     : images
-  const dropped = droppedImageIds(resolvedImages)
+  const resolvedById = new Map(resolvedImages.map((file) => [file.id, file]))
+  const dropped = droppedImageIds(resolvedImages, invalidImageIds)
 
   const renderFile = (file: StoredFile): Effect.Effect<ReadonlyArray<Part>> => Effect.gen(function* () {
     const absPath = blobFilePath(path, input.sessionDirectory, file.id)
     const label = Option.getOrElse(file.name, () => file.id)
 
     if (isImageFile(file)) {
-      const dims = Option.isSome(file.width) && Option.isSome(file.height)
-        ? `, ${file.width.value}x${file.height.value}`
+      const resolved = resolvedById.get(file.id) ?? file
+      const dims = Option.isSome(resolved.width) && Option.isSome(resolved.height)
+        ? `, ${resolved.width.value}x${resolved.height.value}`
         : ""
       const anchor = `[Image: ${label}, saved at ${absPath}${dims}]`
       if (!input.capabilities.vision) {
         return [{ type: "text", text: `${anchor}\n[This model cannot view images.]` }]
       }
       if (dropped.has(file.id)) {
-        return [{ type: "text", text: `${anchor}\n[Older image left out to save space; read the file to see it again.]` }]
+        const reason = invalidImageIds.has(file.id)
+          ? "[Image left out because the file is not a valid viewable image (PNG, JPEG, or WebP).]"
+          : undecodableImage(resolved)
+          ? "[Image left out because it exceeds the model's image limits.]"
+          : "[Older image left out to save space; read the file to see it again.]"
+        return [{ type: "text", text: `${anchor}\n${reason}` }]
       }
       const cached = prefetchedBlobs.get(file.id)
       const bytes = cached !== undefined
@@ -319,10 +357,25 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
         : yield* fs.readFile(absPath).pipe(Effect.option)
       return Option.match(bytes, {
         onNone: (): ReadonlyArray<Part> => [{ type: "text", text: `${anchor}\n[The image file is missing.]` }],
-        onSome: (data): ReadonlyArray<Part> => [
-          { type: "text", text: anchor },
-          { type: "image_url", image_url: { url: `data:${file.mediaType};base64,${Buffer.from(data).toString("base64")}` } },
-        ],
+        onSome: (data): ReadonlyArray<Part> => {
+          if (data.byteLength === 0 || data.byteLength > MAX_IMAGE_FILE_UPLOAD_BYTES) {
+            return [{ type: "text", text: `${anchor}\n[Image left out because it exceeds the model's image limits.]` }]
+          }
+          const header = viewableImageInfo(data)
+          if (Option.isNone(header)) {
+            return [{ type: "text", text: `${anchor}\n[Image left out because the file is not a valid viewable image (PNG, JPEG, or WebP).]` }]
+          }
+          if (
+            exceedsImageDimensions(header.value.width, header.value.height)
+            || exceedsDecodedImageCapacity(header.value.width, header.value.height)
+          ) {
+            return [{ type: "text", text: `${anchor}\n[Image left out because it exceeds the model's image limits.]` }]
+          }
+          return [
+            { type: "text", text: anchor },
+            { type: "image_url", image_url: { url: `data:${header.value.mediaType};base64,${Buffer.from(data).toString("base64")}` } },
+          ]
+        },
       })
     }
 
@@ -548,7 +601,13 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
     stream: true,
     timings_per_token: true,
     messages: wellFormed([
-      { role: "system", content: input.capabilities.tools ? SYSTEM_PROMPT : PLAIN_SYSTEM_PROMPT },
+      {
+        role: "system",
+        content: input.systemPrompt ?? buildSystemPrompt({
+          tools: input.capabilities.tools,
+          ...EMPTY_AGENT_PROMPT_SETTINGS,
+        }),
+      },
       { role: "user", content: environmentMessage(input.host) },
       ...summaryMessages,
       ...(input.capabilities.tools && Option.isSome(input.window.summary) && modeAtCompactionCut(input.window) === "read_only"

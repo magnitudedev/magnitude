@@ -19,6 +19,7 @@ import {
   type WithdrawnMessage,
 } from "@magnitudedev/sdk"
 import {
+  chatSendSettings,
   chatStartingSettings,
   draftSendable,
   emptyDraft,
@@ -190,7 +191,8 @@ function ChatView({
     const modelId = rawModelId ? resolveModelId(rawModelId) : undefined
     const model = models.find((m) => m.id === modelId)
     const base = model ? chatStartingSettings(model, saved) : sessionRequestSettings(none())
-    const { model: _, reasoningEffort: defaultEffort, ...settings } = base
+    const defaultEffort = base.reasoningEffort
+    const settings = model ? chatSendSettings(model, saved) : (() => { const { model: _, reasoningEffort: __, ...rest } = base; return rest })()
     const selected = Option.orElse(prefs.reasoningEffort, () => defaultEffort)
     const reasoningEffort = reasoningEffortFor(model, selected)
     const settingsValid = Schema.is(Schema.typeSchema(RequestedTurnSettings))(settings)
@@ -283,11 +285,16 @@ function ChatView({
     return () => observer.disconnect()
   }, [])
 
+  const activeLocal = model ? localFor(model.id) : undefined
+  const visionDisabledForModel = activeLocal?.visionChoice._tag === "Disabled"
   const visionBlocked = model !== undefined && !model.architecture.input_modalities.includes("image") && hasPendingImageUpload(draft.uploads)
+  const visionBlockedMessage = visionDisabledForModel
+    ? "Vision is turned off for this model. Turn vision on in Models, choose another vision model, or remove the attached image."
+    : "This model cannot view images. Choose a vision model or remove the attached image."
   const canSend = draftSendable(draft) && request !== null && !visionBlocked && !submitting && !sendState.waiting && (!id || !!view)
   const submit = async () => {
     if (visionBlocked) {
-      setNotice("This model cannot view images. Choose a vision model or remove the attached image.")
+      setNotice(visionBlockedMessage)
       return
     }
     if (!canSend || !request) return
@@ -486,7 +493,7 @@ function ChatView({
               </div>
             )}
             {visionBlocked && (
-              <p role="alert" className="mb-3 text-xs text-orange-700 dark:text-orange-400">This model cannot view images. Choose a vision model or remove the attached image.</p>
+              <p role="alert" className="mb-3 text-xs text-orange-700 dark:text-orange-400">{visionBlockedMessage}</p>
             )}
             {!settingsValid && <p role="alert" className="mb-3 text-xs text-red-600 dark:text-red-400">Check this model’s values in Settings → Chat before sending.</p>}
             {overflows && <p className="mb-2 text-xs text-slate-500">The conversation will be compacted to fit this model.</p>}

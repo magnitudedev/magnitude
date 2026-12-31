@@ -15,4 +15,7 @@ describe("desktop packaging", () => {
     expect(options("win32", "x64")).toMatchObject({ arch: "x64", buildVersion: "1.2.3.7", executableName: "Magnitude" })
     expect(options("win32", "arm64")).toMatchObject({ arch: "arm64", buildVersion: "1.2.3.7", executableName: "Magnitude" })
   })
+  it("starts macOS as a menu bar app before Electron receives the launch intent", () => {
+    expect(options("darwin").extendInfo).toMatchObject({ LSUIElement: true })
+  })
 })

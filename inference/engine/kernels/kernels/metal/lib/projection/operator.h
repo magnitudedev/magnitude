@@ -23,7 +23,8 @@
     } else if (TILED == 1 && projection::gemv_tile_row_serves(w0) &&                                            \
         (!(PAIRED) || projection::gemv_tile_row_serves(w1))) {                                                  \
         PROJECTION_FOR_##COUNT##_ROWS(rows,                                                                     \
-            projection::gemv_tile_row<W0, W1, PAIRED, ROWS, MAXM, LANES, projection::gemv_stage_packet_rows, true>( \
+            projection::gemv_tile_row<W0, W1, PAIRED, ROWS, MAXM, LANES, projection::gemv_stage_packet_rows,    \
+                true, (STAGE == 1)>(                                                                            \
                 x, out, w0, w1, rows, n, k, tile, shared, simdgroups, sg, lane));                               \
     } else {                                                                                                    \
         PROJECTION_FOR_##COUNT##_ROWS(rows,                                                                     \

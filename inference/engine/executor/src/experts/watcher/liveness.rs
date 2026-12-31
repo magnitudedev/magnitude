@@ -173,6 +173,13 @@ pub(super) fn watch(
                 || shared.transport.decode_reactor_active()
         })
     };
+    // GPU prefill compute before the next layer's arrival (e.g. long-context
+    // attention or leading dense layers) is not priced by `Answers::longest`'s
+    // host I/O bound alone. Floor production bounds at `UNPRICED_PROGRESS`
+    // (60 s) for both `tier_copy_dma` (`prefill_wait_progress`) and in-kernel
+    // (`prefill_step_progress`) prefill probes so slow legitimate layers never
+    // false-positive while genuine GPU/queue deadlocks still trip promptly.
+    let prefill_min_limit = prefill_progress_floor(custom_bounds);
     let mut probes: Vec<Probe> = vec![
         Box::new({
             let shared = shared.clone();
@@ -222,20 +229,12 @@ pub(super) fn watch(
                 if shared.life.ended().is_some() {
                     return None;
                 }
-                let (token, summary) = shared.transport.prefill_wait_progress()?;
-                Some(Progress { token, summary, min_limit: None })
+                prefill_wait_progress(&shared.transport, prefill_min_limit)
             }
         }),
     ];
     if !tier_copy_dma {
         let shared = shared.clone();
-        // GPU prefill compute between Layer L's last answered round and Layer
-        // L+1's arrival (e.g. long-context attention or leading dense layers)
-        // is not priced by `Answers::longest`'s host I/O bound alone. Floor
-        // production bounds at `UNPRICED_PROGRESS` (60 s) so slow legitimate
-        // layers never false-positive while genuine GPU/queue deadlocks still
-        // trip promptly instead of hanging indefinitely.
-        let prefill_min_limit = (!custom_bounds).then_some(UNPRICED_PROGRESS);
         probes.push(Box::new(move || {
             if shared.life.ended().is_some() {
                 return None;
@@ -382,6 +381,25 @@ impl Shared {
         let CompletionError { layer, error } = error;
         self.end_serving(format!("streamed layer {layer}'s sampled block stamps: {error}"));
     }
+}
+
+/// Minimum stall bound for prefill probes whose GPU compute before the next
+/// layer's arrival (e.g. long-context attention or leading dense layers) is
+/// not priced by [`Answers::longest`]'s host I/O bound alone. Production runs
+/// floor at [`UNPRICED_PROGRESS`] (60 s); tests that inject custom bounds keep
+/// their explicit bound unfloored.
+fn prefill_progress_floor(custom_bounds: bool) -> Option<Duration> {
+    (!custom_bounds).then_some(UNPRICED_PROGRESS)
+}
+
+/// Non-blocking liveness progress snapshot for a `tier_copy_dma` thread
+/// awaiting prefill DMA readiness (`ExpertTransport::prefill_wait_progress`).
+fn prefill_wait_progress(
+    transport: &crate::experts::transport::ExpertTransport,
+    min_limit: Option<Duration>,
+) -> Option<Progress> {
+    let (token, summary) = transport.prefill_wait_progress()?;
+    Some(Progress { token, summary, min_limit })
 }
 
 /// Lock-free liveness progress snapshot for an in-kernel (`!tier_copy_dma`)
@@ -576,5 +594,105 @@ mod tests {
         assert_ne!(p3.token, p4.token, "ending a step must advance progress token");
         steps.end_played(first + 1);
         assert!(prefill_step_progress(&steps, &tables, None).is_none());
+    }
+
+    /// Issue #972: `tier_copy_dma` prefill sync waits (`prefill_wait_progress`)
+    /// span unpriced GPU prefill compute (e.g. >145K-context attention) before
+    /// the next layer arrives. Production runs must floor the probe at
+    /// `UNPRICED_PROGRESS` (60 s) so an `Answers::longest` host I/O bound of
+    /// ~9.43 s does not false-positive and abort the worker, while genuine
+    /// stalls past 60 s are still caught.
+    #[test]
+    fn prefill_wait_progress_floors_production_bound_at_unpriced_progress() {
+        use crate::experts::exchange::Watch;
+        use crate::experts::transport::{ExpertTransport, ScratchGenId};
+        use std::time::Instant;
+
+        let transport = ExpertTransport::new_registry_only();
+        assert!(prefill_wait_progress(&transport, prefill_progress_floor(false)).is_none());
+
+        let waiter_transport = transport.clone();
+        let waiter = std::thread::spawn(move || {
+            waiter_transport.take_prefill_sync_while(
+                1,
+                7,
+                0,
+                Duration::from_millis(2),
+                || Ok::<(), String>(()),
+                |e| e,
+            )
+        });
+
+        // Wait briefly for the waiter thread to register in `waiting_sync`.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while transport.prefill_wait_progress().is_none() {
+            assert!(Instant::now() < wait_deadline, "waiter thread never entered waiting_sync");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let prod_floor = prefill_progress_floor(false);
+        assert_eq!(prod_floor, Some(UNPRICED_PROGRESS));
+        assert_eq!(prefill_progress_floor(true), None);
+
+        let snap = prefill_wait_progress(&transport, prod_floor).expect("active waiter reports progress");
+        assert_eq!(snap.min_limit, Some(UNPRICED_PROGRESS));
+        assert!(snap.summary.contains("prefill sync wait"), "{}", snap.summary);
+
+        let lane_limit = Duration::from_millis(9_430);
+        let bounds = Bounds {
+            lane: Bound { limit: lane_limit, derivation: "Answers::longest 9.43s".into() },
+            volumes: VolumeBound(None),
+        };
+        let began = Instant::now();
+        let probe_transport = transport.clone();
+        let mut watch = Watch::new(
+            Vec::new(),
+            Box::new(|| Park::Clear),
+            Box::new(|_| false),
+            vec![Box::new(move || prefill_wait_progress(&probe_transport, prod_floor))],
+            Arc::default(),
+            Box::new(|| Reads {
+                outstanding: false,
+                engine: EngineWork { ended: 0, reading: Vec::new(), last_ended: HashMap::new() },
+            }),
+            vec![Witness { name: "transport", report: Arc::new(|| "ok".into()) }],
+            began,
+        );
+
+        let period = lane_limit / 10;
+        let mut now = began;
+        // Advance past `lane_limit` (9.43 s) up to 59 s (< 60 s floor): must not trip.
+        while now.duration_since(began) + period < UNPRICED_PROGRESS {
+            now += period;
+            assert!(
+                watch.look(now, &bounds).is_none(),
+                "prefill_wait_progress false-positived at {:?} (lane bound {lane_limit:?}, floor {UNPRICED_PROGRESS:?})",
+                now.duration_since(began),
+            );
+        }
+        assert!(
+            now.duration_since(began) > lane_limit * 5,
+            "test must verify well past 9.43s lane bound (reached {:?})",
+            now.duration_since(began),
+        );
+
+        // Once `UNPRICED_PROGRESS` (60 s) elapses without progress, a real stall must trip.
+        let mut report = None;
+        for _ in 0..5 {
+            now += period;
+            if let Some(tripped) = watch.look(now, &bounds) {
+                report = Some(tripped);
+                break;
+            }
+        }
+        let report = report.expect("stalled prefill_wait_progress must still trip past UNPRICED_PROGRESS (60s)");
+        assert!(report.contains("prefill sync wait"), "{report}");
+        assert!(report.contains(&format!("{UNPRICED_PROGRESS:?}")), "{report}");
+
+        // Release the waiter cleanly and confirm probe returns to idle.
+        transport.publish_prefill_sync(1, 7, 0, ScratchGenId(1), Vec::new());
+        let ready = waiter.join().expect("waiter thread panicked").expect("expected PrefillReady");
+        assert_eq!(ready.generation, ScratchGenId(1));
+        assert!(prefill_wait_progress(&transport, prod_floor).is_none());
     }
 }

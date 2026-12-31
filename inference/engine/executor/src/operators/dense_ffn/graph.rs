@@ -33,7 +33,9 @@ pub(crate) struct DenseRhtEntries<'a, G: GraphDraft + 'a> {
     pub basis: InputBasis,
     pub rht_up: bool,
     pub rht_down: bool,
-    pub rht: G::Binding<'a, block_fwht_256::Entry>,
+    pub fused_up: u64,
+    pub fused_down: u64,
+    pub rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
     pub pre_norm: Option<G::Binding<'a, readout_features_rows::Entry>>,
     pub gated_up: Option<(
         G::Ranged<'a, project_segments::Entry>,
@@ -69,7 +71,9 @@ impl<'a> From<&'a DenseKernels> for DenseGraphEntries<'a, NativeGraph> {
                 basis: rht.basis,
                 rht_up: rht.rht_up,
                 rht_down: rht.rht_down,
-                rht: &rht.rht,
+                fused_up: rht.fused_up,
+                fused_down: rht.fused_down,
+                rht: rht.rht.as_ref(),
                 pre_norm: rht.pre_norm.as_ref(),
                 gated_up: rht.gated_up.as_ref().map(|(p, g)| (p, g)),
             }),
@@ -82,7 +86,9 @@ struct CheckedDenseRht {
     basis: InputBasis,
     rht_up: bool,
     rht_down: bool,
-    rht: [(&'static str, Element); 1],
+    fused_up: u64,
+    fused_down: u64,
+    rht: Option<[(&'static str, Element); 1]>,
     pre_norm: Option<[(&'static str, Element); 2]>,
     gated_up: Option<([(&'static str, Element); 6], [(&'static str, Element); 1])>,
 }
@@ -103,16 +109,22 @@ impl CheckedDenseEntries {
         let rht = binding.input_basis.filter(|_| binding.uses_rht()).map(|basis| {
             let rht_up = binding.rht_up();
             let rht_down = binding.rht_down();
+            let fused_up = binding.fused_rht_up();
+            let fused_down = binding.fused_rht_down();
+            let ext_up = binding.needs_external_rht_up();
+            let ext_down = binding.needs_external_rht_down();
             CheckedDenseRht {
                 basis,
                 rht_up,
                 rht_down,
-                rht: [("A", binding.activation)],
-                pre_norm: rht_up.then_some([
+                fused_up,
+                fused_down,
+                rht: (ext_up || ext_down).then_some([("A", binding.activation)]),
+                pre_norm: ext_up.then_some([
                     ("NW", if binding.plain_input { Element::f32() } else { binding.norm }),
                     ("A", binding.activation),
                 ]),
-                gated_up: (rht_up && binding.gate.is_some()).then_some((
+                gated_up: (ext_up && binding.gate.is_some()).then_some((
                     [
                         ("A", binding.activation),
                         ("W0", gate),
@@ -158,7 +170,9 @@ impl CheckedDenseEntries {
                 basis: rht.basis,
                 rht_up: rht.rht_up,
                 rht_down: rht.rht_down,
-                rht: G::bind(&rht.rht[..]),
+                fused_up: rht.fused_up,
+                fused_down: rht.fused_down,
+                rht: rht.rht.as_ref().map(|els| G::bind(&els[..])),
                 pre_norm: rht.pre_norm.as_ref().map(|els| G::bind(&els[..])),
                 gated_up: rht
                     .gated_up
@@ -251,7 +265,12 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
     };
     let out_rows = GraphConstant::row_identity(graph, rows, rows_class)?;
     let activation = scalar(&numbers.activation, "a dense activation code")?;
-    let product = if let Some(rht_cfg) = kernels.rht.filter(|r| r.rht_up) {
+    let fused_up = kernels.rht.map_or(0u64, |r| r.fused_up);
+    let fused_down = kernels.rht.map_or(0u64, |r| r.fused_down);
+    let product = if let Some(rht_cfg) = kernels.rht.filter(|r| r.rht_up && r.fused_up == 0) {
+        let rht_entry = rht_cfg
+            .rht
+            .ok_or("dense_ffn external rht_up missing block_fwht_256 entry")?;
         let (seg_entry, glu_entry) = rht_cfg
             .gated_up
             .ok_or("dense_ffn rht_up requires gated expansion")?;
@@ -285,7 +304,7 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
         let (seed, layer, role) = rht_cfg.basis.dense_fwht_args();
         let normed_rot = crate::operators::routed::graph::apply_rht_2d(
             graph,
-            rht_cfg.rht,
+            rht_entry,
             &normed,
             rows,
             &numbers.hidden,
@@ -357,6 +376,7 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
                         ("GB", gate.operands.bound.extent.clone()),
                         ("UB", up.operands.bound.extent.clone()),
                         ("LB", Dim::from(crate::operators::glu_limit_word(expansion.limit))),
+                        ("RHT", Dim::from(fused_up)),
                     ],
                 ]
                 .concat();
@@ -377,6 +397,7 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
                             gate_bound: (&gate.operands.bound.tensor).into(),
                             up_bound: (&up.operands.bound.tensor).into(),
                             glu_limit: (&crate::operators::glu_limit(out_rows.port().tensor(), expansion.limit)).into(),
+                            rht: (&crate::operators::rht_mode(out_rows.port().tensor(), fused_up)).into(),
                         },
                     )?
                     .value
@@ -404,11 +425,14 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
             _ => return Err("dense expansion entries disagree with its form".into()),
         }
     };
-    let product = if let Some(rht_cfg) = kernels.rht.filter(|r| r.rht_down) {
+    let product = if let Some(rht_cfg) = kernels.rht.filter(|r| r.rht_down && r.fused_down == 0) {
+        let rht_entry = rht_cfg
+            .rht
+            .ok_or("dense_ffn external rht_down missing block_fwht_256 entry")?;
         let (seed, layer, role) = rht_cfg.basis.dense_fwht_args();
         crate::operators::routed::graph::apply_rht_2d(
             graph,
-            rht_cfg.rht,
+            rht_entry,
             &product,
             rows,
             &numbers.features,
@@ -463,6 +487,7 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
                 },
                 epsilon.f32(),
                 scale.f32(),
+                fused_down,
             )?
         }
         (TailEntries::GatedPostNorm(entries), Some(PostNorm::Gated { epsilon })) => {
@@ -484,21 +509,27 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
                     outputs: numbers.hidden.clone(),
                 },
                 epsilon.f32(),
+                fused_down,
             )?
         }
         (
             TailEntries::PostNorm(PostNormEntries { project, .. })
             | TailEntries::GatedPostNorm(GatedPostNormEntries { project, .. }),
             Some(PostNorm::ProjectOnly),
-        ) => project_output_rows(
-            graph,
-            project,
-            (&product).into(),
-            &down,
-            rows,
-            &numbers.features,
-            &numbers.hidden,
-        )?,
+        ) => {
+            let rht_tag = crate::operators::rht_mode(out_rows.port().tensor(), fused_down);
+            project_output_rows(
+                graph,
+                project,
+                (&product).into(),
+                &down,
+                rows,
+                &numbers.features,
+                &numbers.hidden,
+                fused_down,
+                (&rht_tag).into(),
+            )?
+        }
         _ => return Err("dense output entries disagree with its post-norm tail".into()),
     };
     constants.push(out_rows);

@@ -3546,6 +3546,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
                     recurrent,
                     records: Some(records.clone()),
                     host: Some(records),
+                    sharded_growing_state: false,
                 }
             }
             None => crate::LoadPools::open(&device, &ledgers, &execution).unwrap(),
@@ -3959,7 +3960,7 @@ fn qwen4exp_unified_v3_rht256_el6_iq4_nl_full_forward_parity() {
             for &ext in t.shape.iter().rev() {
                 hdr.extend_from_slice(&ext.to_le_bytes());
             }
-            hdr.extend_from_slice(&(t.encoding as u32).to_le_bytes());
+            hdr.extend_from_slice(&t.encoding.ggml_id().to_le_bytes());
             hdr.extend_from_slice(&(offset as u64).to_le_bytes());
             offset += t.bytes.len();
         }
@@ -3986,7 +3987,12 @@ fn qwen4exp_unified_v3_rht256_el6_iq4_nl_full_forward_parity() {
             Encoding::Elastic2 => "gguf_elastic_2",
             Encoding::Elastic3 => "gguf_elastic_3",
             Encoding::Elastic4 => "gguf_elastic_4",
+            Encoding::Elastic5 => "gguf_elastic_5",
             Encoding::Elastic6 => "gguf_elastic_6",
+            Encoding::Elastic7 => "gguf_elastic_7",
+            Encoding::Elastic8 => "gguf_elastic_8",
+            Encoding::Elastic6Legacy => "gguf_elastic_6_legacy",
+            Encoding::Elastic8Legacy => "gguf_elastic_8_legacy",
             other => panic!("unexpected elastic encoding {other:?}"),
         };
         let src_id = registry::representation(gguf_name).unwrap();
@@ -4015,10 +4021,20 @@ fn qwen4exp_unified_v3_rht256_el6_iq4_nl_full_forward_parity() {
                 *b = (rng.next_u64() & 0xff) as u8;
             }
             pkt[0] = scale_byte;
-            if encoding == Encoding::Elastic6 {
-                // Canonical 197 B layout: byte 68 is UE4M3 S_lo_rel (~1.0 = 0x38).
-                assert_eq!(pb, 197);
-                pkt[68] = 0x38;
+            match encoding {
+                Encoding::Elastic5
+                | Encoding::Elastic6
+                | Encoding::Elastic7
+                | Encoding::Elastic8
+                | Encoding::Elastic8Legacy => {
+                    // Bank-1 relative UE4M3 scale at byte 134 (~1.0 = 0x38).
+                    pkt[134] = 0x38;
+                }
+                Encoding::Elastic6Legacy => {
+                    assert_eq!(pb, 197);
+                    pkt[68] = 0x38;
+                }
+                _ => {}
             }
         }
         bytes
@@ -4622,7 +4638,7 @@ fn qwen4exp_unified_v3_rht256_mtp_mxfp4_head_parity() {
             for &ext in t.shape.iter().rev() {
                 hdr.extend_from_slice(&ext.to_le_bytes());
             }
-            hdr.extend_from_slice(&(t.encoding as u32).to_le_bytes());
+            hdr.extend_from_slice(&t.encoding.ggml_id().to_le_bytes());
             hdr.extend_from_slice(&(offset as u64).to_le_bytes());
             offset += t.bytes.len();
         }
@@ -4649,7 +4665,12 @@ fn qwen4exp_unified_v3_rht256_mtp_mxfp4_head_parity() {
             Encoding::Elastic2 => "gguf_elastic_2",
             Encoding::Elastic3 => "gguf_elastic_3",
             Encoding::Elastic4 => "gguf_elastic_4",
+            Encoding::Elastic5 => "gguf_elastic_5",
             Encoding::Elastic6 => "gguf_elastic_6",
+            Encoding::Elastic7 => "gguf_elastic_7",
+            Encoding::Elastic8 => "gguf_elastic_8",
+            Encoding::Elastic6Legacy => "gguf_elastic_6_legacy",
+            Encoding::Elastic8Legacy => "gguf_elastic_8_legacy",
             other => panic!("unexpected elastic encoding {other:?}"),
         };
         let src_id = registry::representation(gguf_name).unwrap();
@@ -4693,9 +4714,19 @@ fn qwen4exp_unified_v3_rht256_mtp_mxfp4_head_parity() {
                 *b = (rng.next_u64() & 0xff) as u8;
             }
             pkt[0] = scale_byte;
-            if encoding == Encoding::Elastic6 {
-                assert_eq!(pb, 197);
-                pkt[68] = 0x38;
+            match encoding {
+                Encoding::Elastic5
+                | Encoding::Elastic6
+                | Encoding::Elastic7
+                | Encoding::Elastic8
+                | Encoding::Elastic8Legacy => {
+                    pkt[134] = 0x38;
+                }
+                Encoding::Elastic6Legacy => {
+                    assert_eq!(pb, 197);
+                    pkt[68] = 0x38;
+                }
+                _ => {}
             }
         }
         bytes
@@ -5259,6 +5290,500 @@ fn qwen4exp_unified_v3_rht256_mtp_mxfp4_head_parity() {
         assert!(
             max_conf_diff < 5e-3,
             "{backend:?}: MTP head confidences diverged from F32 reference (ref={ref_conf:?}, v3={v3_conf:?}, max_diff={max_conf_diff:.4e})"
+        );
+    }
+
+    std::fs::remove_dir_all(&directory).ok();
+}
+
+/// End-to-end 100% Pure Elastic (Dual-Bank `ELASTIC_4..8` + `RHT256` + `.scale` +
+/// `.row_scale`, ZERO `IQ4_NL`/`Q8_0` fallback) parity test on Muse-Glimmer
+/// (unweighted RMS entry norm + sandwich post-norms + windowed rotary attention
+/// with `PermuteRows` + `.row_scale` + full attention + gated attention + dense
+/// SwiGLU FFN + softcapped readout) against an exact unrotated F32 reference
+/// GGUF across CPU and Metal.
+#[test]
+fn pure_elastic_muse_glimmer_embedding_end_to_end_parity() {
+    use crate::ModelLoadPlan;
+    use magnitude_artifacts::gguf::Encoding;
+    use magnitude_family_contracts::{InputBasis, WeightKind, WeightRole, WeightScope};
+    use seismic_lang::registry;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    const RHT_SEED: u64 = 0x5248_5432;
+    const RHT_MASK: [u32; 8] = magnitude_ggml::RHT256_NEG_MASK;
+    const VOCAB: u64 = 128;
+    const HIDDEN: u64 = 512;
+    const FFN: u64 = 512;
+    const HEADS: u64 = 4;
+    const KV_HEADS: u64 = 2;
+    const HEAD_DIM: u64 = 128;
+    const Q_ROWS: u64 = HEADS * HEAD_DIM;
+    const KV_ROWS: u64 = KV_HEADS * HEAD_DIM;
+    const CONTEXT: u64 = 64;
+
+    struct XorShift(u64);
+    impl XorShift {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    fn inv_rht256_rows(rows: &mut [f32], cols: usize) {
+        assert_eq!(cols % 256, 0);
+        for row in rows.chunks_exact_mut(cols) {
+            for blk in row.chunks_exact_mut(256) {
+                let mut step = 1usize;
+                while step < 256 {
+                    let stride = step * 2;
+                    for base in (0..256).step_by(stride) {
+                        for j in 0..step {
+                            let a = blk[base + j];
+                            let b = blk[base + j + step];
+                            blk[base + j] = a + b;
+                            blk[base + j + step] = a - b;
+                        }
+                    }
+                    step = stride;
+                }
+                for (lane, val) in blk.iter_mut().enumerate() {
+                    let s = if ((RHT_MASK[lane >> 5] >> (lane & 31)) & 1) != 0 { -1.0f32 } else { 1.0f32 };
+                    *val = (*val * (1.0f32 / 16.0f32)) * s;
+                }
+            }
+        }
+    }
+
+    fn make_elastic_packets(rng: &mut XorShift, shape: &[u64], encoding: Encoding, s_hi: u8) -> Vec<u8> {
+        let total: usize = shape.iter().product::<u64>() as usize;
+        assert_eq!(total % 256, 0);
+        let n_sb = total / 256;
+        let sb_bytes = encoding.block_bytes() as usize;
+        let mut out = vec![0u8; n_sb * sb_bytes];
+        for sb in 0..n_sb {
+            let base = sb * sb_bytes;
+            for b in 1..sb_bytes {
+                out[base + b] = (rng.next_u64() & 0xff) as u8;
+            }
+            out[base] = s_hi;
+            if matches!(
+                encoding,
+                Encoding::Elastic5 | Encoding::Elastic6 | Encoding::Elastic7 | Encoding::Elastic8
+            ) {
+                out[base + 134] = 0x38;
+            }
+        }
+        out
+    }
+
+    fn decode_elastic(shape: &[u64], encoding: Encoding, raw: &[u8]) -> Vec<f32> {
+        let (gguf_name, res_name) = match encoding {
+            Encoding::Elastic1 => ("gguf_elastic_1", "el4p1"),
+            Encoding::Elastic2 => ("gguf_elastic_2", "el4p2"),
+            Encoding::Elastic3 => ("gguf_elastic_3", "el4p3"),
+            Encoding::Elastic4 => ("gguf_elastic_4", "el4p4"),
+            Encoding::Elastic5 => ("gguf_elastic_5", "el5"),
+            Encoding::Elastic6 => ("gguf_elastic_6", "el6"),
+            Encoding::Elastic7 => ("gguf_elastic_7", "el7"),
+            Encoding::Elastic8 => ("gguf_elastic_8", "el8"),
+            other => panic!("unexpected elastic encoding {other:?}"),
+        };
+        let src_id = registry::representation(gguf_name).unwrap();
+        let dst_id = registry::storage(res_name, registry::Layout::Packet).unwrap();
+        let conv = registry::representation_conversion(src_id, dst_id).unwrap();
+        let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+        let converted = seismic_lang::interp::repack(conv.id, &dims, raw).unwrap();
+        seismic_lang::interp::TensorData::encoded(dst_id, dims, converted)
+            .unwrap()
+            .values()
+            .unwrap()
+            .into_iter()
+            .map(|v| v as f32)
+            .collect()
+    }
+
+    fn half_value(bits: u16) -> f32 {
+        let sign = ((bits >> 15) as u32) << 31;
+        let exp = ((bits >> 10) & 0x1f) as i32;
+        let frac = (bits & 0x3ff) as u32;
+        if exp == 0 {
+            if frac == 0 {
+                f32::from_bits(sign)
+            } else {
+                let val = (frac as f32) * (2.0f32).powi(-24);
+                if sign != 0 { -val } else { val }
+            }
+        } else if exp == 31 {
+            f32::from_bits(sign | 0x7f80_0000 | (frac << 13))
+        } else {
+            f32::from_bits(sign | (((exp + 112) as u32) << 23) | (frac << 13))
+        }
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127;
+        let mant = bits & 0x007f_ffff;
+        if exp < -14 {
+            sign
+        } else if exp > 15 {
+            sign | 0x7c00
+        } else {
+            sign | (((exp + 15) as u16) << 10) | ((mant >> 13) as u16)
+        }
+    }
+
+    #[derive(Clone)]
+    struct TensorEntry {
+        name: String,
+        shape: Vec<u64>,
+        encoding: Encoding,
+        bytes: Vec<u8>,
+    }
+
+    enum MetaVal {
+        U32(u32),
+        U64(u64),
+        F32(f32),
+        Str(String),
+    }
+
+    fn write_gguf(path: &PathBuf, metadata: &[(&str, MetaVal)], tensors: &[TensorEntry]) {
+        let mut hdr = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+        for (k, v) in metadata {
+            push_str(&mut hdr, k);
+            match v {
+                MetaVal::U32(x) => {
+                    hdr.extend_from_slice(&4u32.to_le_bytes());
+                    hdr.extend_from_slice(&x.to_le_bytes());
+                }
+                MetaVal::U64(x) => {
+                    hdr.extend_from_slice(&10u32.to_le_bytes());
+                    hdr.extend_from_slice(&x.to_le_bytes());
+                }
+                MetaVal::F32(x) => {
+                    hdr.extend_from_slice(&6u32.to_le_bytes());
+                    hdr.extend_from_slice(&x.to_le_bytes());
+                }
+                MetaVal::Str(s) => {
+                    hdr.extend_from_slice(&8u32.to_le_bytes());
+                    push_str(&mut hdr, s);
+                }
+            }
+        }
+        let mut offset = 0usize;
+        for t in tensors {
+            offset = offset.div_ceil(32) * 32;
+            push_str(&mut hdr, &t.name);
+            hdr.extend_from_slice(&(t.shape.len() as u32).to_le_bytes());
+            for &ext in t.shape.iter().rev() {
+                hdr.extend_from_slice(&ext.to_le_bytes());
+            }
+            hdr.extend_from_slice(&t.encoding.ggml_id().to_le_bytes());
+            hdr.extend_from_slice(&(offset as u64).to_le_bytes());
+            offset += t.bytes.len();
+        }
+        hdr.resize(hdr.len().div_ceil(32) * 32, 0);
+        let file = std::fs::File::create(path).unwrap();
+        let mut w = std::io::BufWriter::new(file);
+        w.write_all(&hdr).unwrap();
+        let mut written = 0usize;
+        for t in tensors {
+            let pad = written.div_ceil(32) * 32 - written;
+            if pad > 0 {
+                w.write_all(&[0u8; 32][..pad]).unwrap();
+                written += pad;
+            }
+            w.write_all(&t.bytes).unwrap();
+            written += t.bytes.len();
+        }
+        w.flush().unwrap();
+    }
+
+    let mut rng = XorShift(0xE1A5_71C0_CAFE_BABE);
+    let mut el_tensors: Vec<TensorEntry> = Vec::new();
+    let mut ref_tensors: Vec<TensorEntry> = Vec::new();
+
+    let push_f32_both = |el: &mut Vec<TensorEntry>, rf: &mut Vec<TensorEntry>, name: &str, shape: &[u64], vals: &[f32]| {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        el.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes: bytes.clone() });
+        rf.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes });
+    };
+
+    let push_elastic = |el: &mut Vec<TensorEntry>,
+                        rf: &mut Vec<TensorEntry>,
+                        rng: &mut XorShift,
+                        name: &str,
+                        shape: &[u64],
+                        encoding: Encoding,
+                        tscale_amp: f32| {
+        let bytes = make_elastic_packets(rng, shape, encoding, 0x08);
+        let mut decoded = decode_elastic(shape, encoding, &bytes);
+        let rows = shape[0] as usize;
+        let cols = shape[1] as usize;
+        let stem = name.strip_suffix(".weight").unwrap();
+        let ts = tscale_amp;
+        let mut rscale_bytes = Vec::with_capacity(rows * 2);
+        for r in 0..rows {
+            let rs_raw = 0.65 + 0.7 * (((r * 19 + 5) % 31) as f32 / 30.0);
+            let rs_bits = f32_to_f16_bits(rs_raw);
+            let rs = half_value(rs_bits);
+            rscale_bytes.extend_from_slice(&rs_bits.to_le_bytes());
+            let eff = ts * rs;
+            for v in &mut decoded[r * cols..(r + 1) * cols] {
+                *v *= eff;
+            }
+        }
+        inv_rht256_rows(&mut decoded, cols);
+        let mut ref_bytes = Vec::with_capacity(decoded.len() * 4);
+        for &v in &decoded {
+            ref_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        el.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding, bytes });
+        el.push(TensorEntry {
+            name: format!("{stem}.scale"),
+            shape: vec![1],
+            encoding: Encoding::F32,
+            bytes: ts.to_le_bytes().to_vec(),
+        });
+        el.push(TensorEntry {
+            name: format!("{stem}.row_scale"),
+            shape: vec![rows as u64],
+            encoding: Encoding::F16,
+            bytes: rscale_bytes,
+        });
+        rf.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes: ref_bytes });
+    };
+
+    // 100% Pure Elastic: Dual-Bank EQ6 token_embd.weight, Dual-Bank EQ8 output.weight,
+    // and mixed Dual-Bank EQ4..EQ8 block projections + RHT256!
+    push_elastic(&mut el_tensors, &mut ref_tensors, &mut rng, "token_embd.weight", &[VOCAB, HIDDEN], Encoding::Elastic6, 0.08);
+    push_elastic(&mut el_tensors, &mut ref_tensors, &mut rng, "output.weight", &[VOCAB, HIDDEN], Encoding::Elastic8, 0.05);
+    let norm_h: Vec<f32> = (0..HIDDEN as usize).map(|i| 0.9 + 0.2 * ((i % 7) as f32 / 6.0)).collect();
+    let norm_w: Vec<f32> = (0..HEAD_DIM as usize).map(|i| 0.9 + 0.2 * ((i % 5) as f32 / 4.0)).collect();
+    push_f32_both(&mut el_tensors, &mut ref_tensors, "output_norm.weight", &[HIDDEN], &norm_h);
+
+    // Layer 0 (windowed rotary -> exercises PermuteRows + .row_scale on attn_q/attn_k)
+    // and Layer 1 (full attention).
+    for layer in 0..2usize {
+        let p = format!("blk.{layer}.");
+        push_f32_both(&mut el_tensors, &mut ref_tensors, &format!("{p}attn_norm.weight"), &[HIDDEN], &norm_h);
+        push_f32_both(&mut el_tensors, &mut ref_tensors, &format!("{p}post_attention_norm.weight"), &[HIDDEN], &norm_h);
+        push_f32_both(&mut el_tensors, &mut ref_tensors, &format!("{p}ffn_norm.weight"), &[HIDDEN], &norm_h);
+        push_f32_both(&mut el_tensors, &mut ref_tensors, &format!("{p}post_ffw_norm.weight"), &[HIDDEN], &norm_h);
+        push_f32_both(&mut el_tensors, &mut ref_tensors, &format!("{p}attn_q_norm.weight"), &[HEAD_DIM], &norm_w);
+        push_f32_both(&mut el_tensors, &mut ref_tensors, &format!("{p}attn_k_norm.weight"), &[HEAD_DIM], &norm_w);
+        push_elastic(&mut el_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_q.weight"), &[Q_ROWS, HIDDEN], Encoding::Elastic4, 0.05);
+        push_elastic(&mut el_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_k.weight"), &[KV_ROWS, HIDDEN], Encoding::Elastic6, 0.05);
+        push_elastic(&mut el_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_v.weight"), &[KV_ROWS, HIDDEN], Encoding::Elastic8, 0.05);
+        push_elastic(&mut el_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_gate.weight"), &[Q_ROWS, HIDDEN], Encoding::Elastic5, 0.05);
+        push_elastic(&mut el_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_output.weight"), &[HIDDEN, Q_ROWS], Encoding::Elastic7, 0.05);
+        push_elastic(&mut el_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_gate.weight"), &[FFN, HIDDEN], Encoding::Elastic4, 0.05);
+        push_elastic(&mut el_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_up.weight"), &[FFN, HIDDEN], Encoding::Elastic5, 0.05);
+        push_elastic(&mut el_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_down.weight"), &[HIDDEN, FFN], Encoding::Elastic7, 0.05);
+    }
+
+    let base_meta = || -> Vec<(&str, MetaVal)> {
+        vec![
+            ("general.architecture", MetaVal::Str("muse-glimmer".into())),
+            ("muse-glimmer.block_count", MetaVal::U32(2)),
+            ("muse-glimmer.context_length", MetaVal::U32(CONTEXT as u32)),
+            ("muse-glimmer.embedding_length", MetaVal::U32(HIDDEN as u32)),
+            ("muse-glimmer.feed_forward_length", MetaVal::U32(FFN as u32)),
+            ("muse-glimmer.attention.head_count", MetaVal::U32(HEADS as u32)),
+            ("muse-glimmer.attention.head_count_kv", MetaVal::U32(KV_HEADS as u32)),
+            ("muse-glimmer.attention.key_length", MetaVal::U32(HEAD_DIM as u32)),
+            ("muse-glimmer.attention.value_length", MetaVal::U32(HEAD_DIM as u32)),
+            ("muse-glimmer.attention.layer_norm_rms_epsilon", MetaVal::F32(1e-6)),
+            ("muse-glimmer.attention.sliding_window", MetaVal::U32(32)),
+            // Period = 2 => layer 0 is windowed rotary (PermuteRows), layer 1 is full attention.
+            ("muse-glimmer.attention.sliding_window_pattern", MetaVal::U32(2)),
+            ("muse-glimmer.rope.freq_base", MetaVal::F32(10000.0)),
+            ("muse-glimmer.logit_scale", MetaVal::F32(1.0)),
+            ("muse-glimmer.final_logit_softcapping", MetaVal::F32(30.0)),
+        ]
+    };
+    let mut el_meta = base_meta();
+    el_meta.push(("magnitude.input_basis.version", MetaVal::U32(1)));
+    el_meta.push(("magnitude.input_basis.kind", MetaVal::Str("rht256".into())));
+    el_meta.push(("magnitude.input_basis.seed", MetaVal::U64(RHT_SEED)));
+    let ref_meta = base_meta();
+
+    let directory = std::env::temp_dir().join(format!(
+        "magnitude-pure-elastic-muse-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let el_path = directory.join("muse_pure_elastic.gguf");
+    let ref_path = directory.join("muse_f32_ref.gguf");
+    write_gguf(&el_path, &el_meta, &el_tensors);
+    write_gguf(&ref_path, &ref_meta, &ref_tensors);
+
+    let el_pkg = Arc::new(Package::open(&el_path).expect("open pure elastic muse"));
+    let ref_pkg = Arc::new(Package::open(&ref_path).expect("open f32 ref muse"));
+    let muse = magnitude_family_registry::FAMILIES
+        .iter()
+        .copied()
+        .find(|f| f.recognizes(el_pkg.target().directory()))
+        .expect("muse-glimmer family registered");
+    let el_def = Rc::new(
+        muse.inspect(el_pkg.target().directory(), None, el_pkg.identity())
+            .expect("inspect pure elastic muse"),
+    );
+    let ref_def = Rc::new(
+        muse.inspect(ref_pkg.target().directory(), None, ref_pkg.identity())
+            .expect("inspect f32 ref muse"),
+    );
+
+    assert_eq!(el_def.decoder.input_basis, Some(InputBasis::Rht256 { seed: RHT_SEED }));
+    assert_eq!(ref_def.decoder.input_basis, None);
+
+    let test_limits = ResourceLimits { max_selected_rows: 4, ..limits(4, false, 1, 4) };
+    let selection = ComponentSelection { head: false, vision: false };
+    let el_manifest = el_pkg.manifest();
+    let el_load = ModelLoadPlan::derive(
+        &el_manifest,
+        &el_def,
+        selection,
+        seismic::Layout::Rows32,
+        PlannedMethod::Plain,
+        test_limits,
+    )
+    .expect("plan pure elastic muse");
+    let el_emb_plan = el_load
+        .weight_by_role(WeightRole { scope: WeightScope::Target, kind: WeightKind::Embedding })
+        .expect("embedding weight plan");
+    assert_eq!(el_emb_plan.holding, crate::Holding::Whole);
+    assert_eq!(el_emb_plan.scale_extent(), VOCAB);
+    let el_prog = el_load
+        .program_plan(&el_def, KvCodec::Dense)
+        .expect("program pure elastic muse");
+    assert_eq!(el_prog.target().embedding().table_scale, 2);
+    assert_eq!(el_prog.target().embedding().rht_mode(), 1);
+
+    let kl_of = |a: &[f32], b: &[f32]| -> f64 {
+        let softmax = |xs: &[f32]| -> Vec<f64> {
+            let max = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let exps: Vec<f64> = xs.iter().map(|&x| (x as f64 - max).exp()).collect();
+            let sum: f64 = exps.iter().sum();
+            exps.into_iter().map(|e| e / sum).collect()
+        };
+        let p = softmax(a);
+        let q = softmax(b);
+        p.iter()
+            .zip(&q)
+            .map(|(&pi, &qi)| if pi > 1e-12 { pi * (pi / qi.max(1e-30)).ln() } else { 0.0 })
+            .sum()
+    };
+
+    let run_model = |catalog: &seismic::Devices,
+                     definition: &Rc<ModelDefinition>,
+                     package: &Arc<Package>,
+                     backend: seismic::BackendName|
+     -> (Vec<f32>, Vec<f32>) {
+        let (mut domain, mut bindings, _, _) = load_read(&LoadRequest {
+            catalog,
+            definition,
+            package,
+            backend,
+            limits: test_limits,
+            banked: Banked::Resident,
+            method: PlannedMethod::Plain,
+            codec: KvCodec::Dense,
+            machine: Machine::Live,
+            pass: None,
+        });
+        let req = RequestId(1);
+        domain.install_input(req, PreparedModelInput::continuation_only()).unwrap();
+        domain.open_served(&mut bindings, req, None).unwrap();
+
+        let make_op = |kind: WorkKind, toks: &[u32], pos: usize| Operation::Forward {
+            request: req,
+            kind,
+            tokens: toks.iter().map(|&t| TokenId(t)).collect(),
+            position: pos,
+            conditioning: None,
+            demand: crate::batching::Demand::SELECT | crate::batching::Demand::LOGITS,
+            select: vec![SelectSpec {
+                sampling: Sampling::Greedy,
+                seed: 0,
+                position: pos + toks.len() - 1,
+                domain: 0,
+                mask: None,
+                shaping: Shaping::default(),
+                history: None,
+            }],
+            committed: toks.len(),
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let (pre_out, returned) = run(&mut domain, bindings, make_op(WorkKind::Prefill, &[5, 19, 42, 97], 0), false, backend);
+        let Outcome::Forward { rows: pre_rows, .. } = pre_out else { panic!("prefill outcome") };
+        let pre_logits: Vec<f32> = pre_rows
+            .last()
+            .and_then(|r| r.logits.as_ref())
+            .expect("prefill logits")
+            .read_to_host()
+            .unwrap();
+        let (dec_out, _returned) = run(&mut domain, returned, make_op(WorkKind::Decode, &[73], 4), false, backend);
+        let Outcome::Forward { rows: dec_rows, .. } = dec_out else { panic!("decode outcome") };
+        let dec_logits: Vec<f32> = dec_rows
+            .last()
+            .and_then(|r| r.logits.as_ref())
+            .expect("decode logits")
+            .read_to_host()
+            .unwrap();
+        (pre_logits, dec_logits)
+    };
+
+    let _placement = crate::test_support::process_placement();
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let (ref_pre, ref_dec) = run_model(&catalog, &ref_def, &ref_pkg, seismic::BackendName::Cpu);
+    assert!(ref_pre.iter().all(|v| v.is_finite()) && ref_dec.iter().all(|v| v.is_finite()));
+
+    for backend in [
+        seismic::BackendName::Cpu,
+        seismic::BackendName::Metal,
+        seismic::BackendName::Cuda,
+        seismic::BackendName::Vulkan,
+    ]
+    .into_iter()
+    .filter(|&b| available(&catalog, b))
+    {
+        let (el_pre, el_dec) = run_model(&catalog, &el_def, &el_pkg, backend);
+        let kl_pre = kl_of(&ref_pre, &el_pre);
+        let kl_dec = kl_of(&ref_dec, &el_dec);
+        let max_pre = ref_pre.iter().zip(&el_pre).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_dec = ref_dec.iter().zip(&el_dec).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!(
+            "pure_elastic_muse_glimmer_embedding backend={backend:?}: prefill KL={kl_pre:.3e} max_diff={max_pre:.4e} | decode KL={kl_dec:.3e} max_diff={max_dec:.4e}"
+        );
+        assert!(
+            kl_pre < 1e-3 && kl_dec < 1e-3,
+            "{backend:?}: Pure Elastic Muse-Glimmer parity failed: prefill KL={kl_pre:.3e} (max={max_pre:.4e}), decode KL={kl_dec:.3e} (max={max_dec:.4e})"
         );
     }
 

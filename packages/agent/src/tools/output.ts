@@ -47,7 +47,7 @@ export const cutText = (text: string, limitBytes: number, keep: "head" | "tail")
         const piece = partOfLine(line, room, keep)
         if (piece.length > 0) {
           shown.push(piece)
-          partial = true
+          partial = piece !== line
         }
       }
       break
@@ -72,6 +72,8 @@ export interface BoundOptions {
  *   spilled atomically to `sessions/<sessionId>/blobs/<id>` (unless `block.saved` already exists).
  * - If a non-empty `text` block receives zero remaining budget, it is preserved in exact position as
  *   `{ _tag: "text", text: "", saved?, truncated: Some(true) }`.
+ *
+ * `wholeLines` is how many lines of text the bounded blocks still hold in full.
  */
 export const boundToolOutput = (
   blocks: ReadonlyArray<ContentBlock>,
@@ -81,6 +83,7 @@ export const boundToolOutput = (
     let remaining = Math.max(0, options.limitBytes)
     const keep = options.keep ?? "head"
     const bounded: ContentBlock[] = []
+    let wholeLines = 0
 
     for (const block of blocks) {
       if (block._tag === "file") {
@@ -93,6 +96,7 @@ export const boundToolOutput = (
       if (rawBytes.length <= remaining && lineCount <= OUTPUT_LINE_LIMIT) {
         remaining = Math.max(0, remaining - rawBytes.length)
         bounded.push(block)
+        wholeLines += lineCount
         continue
       }
 
@@ -121,6 +125,7 @@ export const boundToolOutput = (
         ? cut.text
         : decoder.decode(encoder.encode(cut.text).subarray(0, remaining)).replace(/\uFFFD+$/, "")
       remaining = Math.max(0, remaining - encoder.encode(finalText).length)
+      wholeLines += cut.partial ? cut.shownLines - 1 : cut.shownLines
       bounded.push({
         _tag: "text",
         text: finalText,
@@ -129,5 +134,5 @@ export const boundToolOutput = (
       })
     }
 
-    return bounded as ReadonlyArray<ContentBlock>
+    return { content: bounded as ReadonlyArray<ContentBlock>, wholeLines }
   })

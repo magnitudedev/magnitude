@@ -65,10 +65,10 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn source_snapshot(&self) -> std::collections::HashMap<LocalId, super::ir::SourceValue> {
+    fn source_snapshot(&self) -> std::collections::BTreeMap<LocalId, super::ir::SourceValue> {
         self.source_values.clone()
     }
-    fn restore_source_snapshot(&mut self, values: &std::collections::HashMap<LocalId, super::ir::SourceValue>) {
+    fn restore_source_snapshot(&mut self, values: &std::collections::BTreeMap<LocalId, super::ir::SourceValue>) {
         self.source_values = values.clone();
     }
 

@@ -51,7 +51,7 @@ import { CopyCommand } from "./components/copy-command"
 import { useEffect, useMemo, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
 import { Atom, Result, useAtomValue, useAtomSet, useAtomMount } from "@effect-atom/atom-react"
 import { Cause, Effect, Option } from "effect"
-import { type LocalModelsState, type ProviderModelId } from "@magnitudedev/sdk"
+import { DEFAULT_CHAT_FONT_SIZE, type ChatFontSize, type LocalModelsState, type ProviderModelId } from "@magnitudedev/sdk"
 import type { AppearancePreference } from "@magnitudedev/sdk/desktop-host"
 import { ServerSettingsFailed, type ModelStorageSettings, type NetworkAccessChange, type NetworkAccessSettings, type NetworkBind } from "@magnitudedev/sdk"
 import { FolderPicker, choosePath, useNativeOpenPath } from "./components/folder-picker"
@@ -84,6 +84,7 @@ import { OtherApps } from "./components/other-apps"
 import { ModelLocationsRow, ModelLocationsView } from "./components/model-locations"
 import { HuggingFaceRow } from "./components/hugging-face"
 import { ModelIdleTimeoutRow } from "./components/model-idle-timeout"
+import { ChatFontSizeRow, UiZoomRow } from "./components/display-settings"
 import { HostNotices } from "./components/host-notices"
 import { ModelsScreen } from "./components/models/models-screen"
 import { MachineCard, MachineStrip } from "./components/models/parts"
@@ -707,7 +708,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
   const [locations, setLocations] = useState(false)
   const refreshUpdateState = useAtomSet(client.Application.RefreshApplicationUpdateState)
   useEffect(() => { if (!remote) refreshUpdateState({}) }, [client, remote])
-  useAtomMount(useMemo(() => Atom.make(Effect.all([Atom.refresh(client.Configuration.GetModelStorage({})), Atom.refresh(client.Configuration.GetModelIdleTimeout({})), Atom.refresh(client.Configuration.GetMaxToolCallsPerTurn({})), Atom.refresh(client.Configuration.GetNetworkAccess({})), Atom.refresh(client.Models.ListModelLocations({}))], { discard: true })), [client]))
+  useAtomMount(useMemo(() => Atom.make(Effect.all([Atom.refresh(client.Configuration.GetModelStorage({})), Atom.refresh(client.Configuration.GetModelIdleTimeout({})), Atom.refresh(client.Configuration.GetMaxToolCallsPerTurn({})), Atom.refresh(client.Configuration.GetChatInstructions({})), Atom.refresh(client.Configuration.GetChatFontSize({})), Atom.refresh(client.Configuration.GetNetworkAccess({})), Atom.refresh(client.Models.ListModelLocations({}))], { discard: true })), [client]))
   const choose = (next: SettingsTab) => { setLocations(false); setTab(next) }
   return <AppModal title="Settings" onClose={onClose}>
     <div className={narrow ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1"}>
@@ -749,7 +750,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             actionLabel="Try again"
           >
             {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /><ModelIdleTimeoutRow /></SettingsGroup></>}
-            {tab === "appearance" && <><SettingsGroup label="Theme"><ThemeRow /></SettingsGroup><SettingsGroup label="Layout"><ChatWidthRow /><ResetLayoutRow /></SettingsGroup></>}
+            {tab === "appearance" && <><SettingsGroup label="Theme"><ThemeRow /></SettingsGroup><SettingsGroup label="Display"><UiZoomRow /><ChatFontSizeRow /></SettingsGroup><SettingsGroup label="Layout"><ChatWidthRow /><ResetLayoutRow /></SettingsGroup></>}
             {tab === "chat" && <ChatModelSettings initialModel={shortcut ?? undefined} onOpenModels={() => { onClose(); navigate("models") }} />}
             {tab === "skills" && <SkillsSettings onOpenChat={() => navigate("chat")} />}
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
@@ -763,8 +764,11 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
   </AppModal>
 }
 export function App() {
+  const client = useAgentClient()
   const session = useSession()
   const observation = useServiceObservation()
+  const chatFontSizeResult = useAtomValue(client.Configuration.GetChatFontSize({})).result
+  const chatFontSize = Result.isSuccess(chatFontSizeResult) ? chatFontSizeResult.value.chatFontSize : DEFAULT_CHAT_FONT_SIZE
   const page = useAtomValue(session.page)
   const main = useAtomValue(session.mainPage)
   const visit = useAtomValue(session.visit)
@@ -777,7 +781,7 @@ export function App() {
     : (service === null && !Result.isFailure(observation.service)) || service?._tag === "Starting" ? "starting"
     : "unavailable"
   const platform = Option.getOrUndefined(Option.map(session.clientWindow, window => window.platform))
-  return <><HostNotices /><QuitFailureDialog />{service?._tag === "Ready" && (onboarding || main !== "models") && <PopularModelsPreloader />}{onboarding && <OnboardingScreen />}<SidebarUpdateProvider><AppShell page={main} covered={onboarding || page !== main} navigate={navigate} platform={platform} serviceState={sidebarServiceState} footer={<RestartRequiredBar />}>
+  return <><HostNotices /><QuitFailureDialog />{service?._tag === "Ready" && (onboarding || main !== "models") && <PopularModelsPreloader />}{onboarding && <OnboardingScreen />}<SidebarUpdateProvider><AppShell page={main} chatFontSize={chatFontSize} covered={onboarding || page !== main} navigate={navigate} platform={platform} serviceState={sidebarServiceState} footer={<RestartRequiredBar />}>
       {service?._tag === "Unreachable" ? <CannotReachMagnitude />
       : service?._tag === "Reconnecting" ? <ReconnectingToMagnitude />
       : service?._tag === "Failed" || service?._tag === "CleanupFailed" ? <MagnitudeCouldNotStart service={service} canRetry={observation.canRetry} onOpenStatus={() => navigate("settings")} />
@@ -915,7 +919,7 @@ function SidebarResizeHandle({
   )
 }
 
-export function AppShell({ page, navigate, platform, serviceState, footer, children, covered = false }: { page: MainPage; covered?: boolean; navigate?: (page: ApplicationPage) => void; platform: string | undefined; serviceState?: SidebarServiceState; footer?: ReactNode; children: ReactNode }) {
+export function AppShell({ page, chatFontSize = DEFAULT_CHAT_FONT_SIZE, navigate, platform, serviceState, footer, children, covered = false }: { page: MainPage; chatFontSize?: ChatFontSize; covered?: boolean; navigate?: (page: ApplicationPage) => void; platform: string | undefined; serviceState?: SidebarServiceState; footer?: ReactNode; children: ReactNode }) {
   const [panel] = usePanel()
   const width = useSyncExternalStore(subscribeResize, () => window.innerWidth, () => 1120)
   const narrow = width < 720 || (page === "chat" && panel.open && width < (platform === "win32" ? 980 : 925))
@@ -941,6 +945,7 @@ export function AppShell({ page, navigate, platform, serviceState, footer, child
   return <div
     className="relative flex h-screen overflow-hidden font-sans"
     data-resizing-sidebar={resizingSidebar || undefined}
+    data-chat-font-size={chatFontSize}
     style={{ "--sidebar": `${effectiveSidebar}px`, "--chat-max-width": CHAT_WIDTH_CSS[chatWidth] } as CSSProperties}
     onKeyDown={event => {
       if (drawer && event.key === "Escape" && !composingKey(event.nativeEvent.isComposing, event.keyCode)) setDrawer(false)

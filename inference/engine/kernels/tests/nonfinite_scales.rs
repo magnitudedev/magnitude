@@ -192,20 +192,25 @@ fn gather(device: &Device, case: &Case, layout: Layout) {
         .unwrap()
         .statics
         .clone();
-    let fixed = statics.iter().fold(NativeSpecialization::new(), |fixed, name| {
-        assert_eq!(name, "D", "the gather's only static is its width");
-        fixed.with_static(name.clone(), K as u64)
+    let fixed = statics.iter().fold(NativeSpecialization::new(), |fixed, name| match name.as_str() {
+        "D" => fixed.with_static(name.clone(), K as u64),
+        "RHT" => fixed.with_static(name.clone(), 0),
+        other => panic!("unexpected embedding_rows static {other}"),
     });
     let specialization = embedding_rows::native_entry_with(elements())
         .default_specialization(device, &fixed)
         .unwrap()
         .unwrap();
+    let empty_scale = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+    let zero_rht = i32_tensor(device, &[0, 0], &[]);
     let out = declared::prepared(device, &embedding_rows::native_entry_with(elements()), &specialization)
         .unwrap()
         .call(&charges, embedding_rows::Args {
             table: &Tensor::from_host(&charges, element, &shape, &resident).unwrap(),
             tokens: &i32_tensor(device, &[rows as u64, 2], &tokens),
             directory: &i32_tensor(device, &[0, 1], &[]),
+            table_scale: &empty_scale,
+            rht: &zero_rht,
             scale: 1.0,
             normalize: 0,
             epsilon: 0.0,

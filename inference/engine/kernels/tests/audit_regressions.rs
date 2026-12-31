@@ -252,7 +252,8 @@ fn metal_gemm_4byte_offset_subviews_match_scalar_reference() {
                 .with_static("K", k as u64)
                 .with_static("N", n as u64)
                 .with_static("WS", 0)
-                .with_static("WB", 0);
+                .with_static("WB", 0)
+                .with_static("RHT", 0);
             let mut proj_spec = proj_on.default_specialization(&proj_statics).unwrap();
             proj_spec = proj_spec.with_param("TALL", tall).with_param("PACK", 0);
             if proj_on.validate(&proj_spec).is_ok() {
@@ -270,6 +271,7 @@ fn metal_gemm_4byte_offset_subviews_match_scalar_reference() {
                                 weight: &w_tensor,
                                 weight_scale: &empty_f32,
                                 weight_bound: &empty_f32,
+                                rht: &empty_glu,
                             },
                             project_rows::OutputArgs {
                                 value: &mut out_view,
@@ -358,7 +360,8 @@ fn metal_gemm_4byte_offset_subviews_match_scalar_reference() {
                 .with_static("US", 0)
                 .with_static("GB", 0)
                 .with_static("UB", 0)
-                .with_static("LB", 0);
+                .with_static("LB", 0)
+                .with_static("RHT", 0);
             let mut exp_spec = exp_on.default_specialization(&exp_statics).unwrap();
             exp_spec = exp_spec.with_param("TALL", tall).with_param("PACK", 0);
             if exp_on.validate(&exp_spec).is_ok() {
@@ -384,6 +387,7 @@ fn metal_gemm_4byte_offset_subviews_match_scalar_reference() {
                                 gate_bound: &empty_f32,
                                 up_bound: &empty_f32,
                                 glu_limit: &empty_glu,
+                                rht: &empty_glu,
                             },
                             dense_expand::OutputArgs {
                                 value: &mut out_view,
@@ -1054,7 +1058,7 @@ fn vulkan_operand_recipes_form_across_targets() {
         let mut statics_map: std::collections::BTreeMap<String, u64> =
             statics.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect();
         let defaults: &[&str] = match entry {
-            "attention_output" | "attention_project" | "readout_head_rows" => &["RHT"],
+            "attention_output" | "attention_project" | "dense_expand" | "project_rows" | "readout_head_rows" => &["RHT"],
             "routed_experts" => &["GR", "UR", "DS", "DR", "RHT"],
             "routed_experts_up" => &["UR", "DS", "DR", "RHT"],
             "routed_expand" => &["GR", "UR", "SGS", "SUS", "RHT", "SRHT"],

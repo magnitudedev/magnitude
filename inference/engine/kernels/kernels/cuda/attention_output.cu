@@ -71,13 +71,19 @@ using Scaling = projection::scaling<(SEISMIC_DIM_OS != 0), (SEISMIC_DIM_OS > 1),
 template <unsigned INT8, unsigned OPERAND>
 __global__ void attention_output_rht_stage(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
+    const projection::u64 lo = (projection::u64)blockIdx.y * 2048ull;
+    const projection::u64 hi = lo + 2048ull < PROJECTION_K ? lo + 2048ull : PROJECTION_K;
     if (PROJECTION_M > projection::GEMV_ROWS) {
         using Storage = typename projection::op::OperandsOf<OPERAND, PROJECTION_WEIGHT_TYPES>::type::Storage;
         projection::form_row<Storage>(
-            PROJECTION_ROWS(0u), blockIdx.x, PROJECTION_K, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED));
+            PROJECTION_ROWS(0u), blockIdx.x, PROJECTION_K,
+            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED) + lo * (projection::u64)Storage::bytes, nullptr, 1, lo, hi,
+            PROJECTION_K);
     } else {
-        projection::form_row(PROJECTION_ROWS(0u), blockIdx.x, PROJECTION_K,
-                             SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED));
+        projection::form_row(
+            PROJECTION_ROWS(0u), blockIdx.x, PROJECTION_K,
+            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED) + lo * (projection::u64)projection::Act::bytes, nullptr, 1,
+            lo, hi, PROJECTION_K);
     }
 }
 #endif

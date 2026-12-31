@@ -1,8 +1,8 @@
 import * as FileSystem from "@effect/platform/FileSystem";
 import * as Path from "@effect/platform/Path";
 import { SystemError, type PlatformError } from "@effect/platform/Error";
-import { randomUUID } from "node:crypto";
 import { Effect, Schema, SynchronizedRef } from "effect";
+import { writeTextFileAtomic } from "./structured-file";
 
 // =============================================================================
 // Error types
@@ -335,25 +335,8 @@ export function makeStorageIo(): Effect.Effect<
         if (options?.appendNewline !== false && !content.endsWith("\n"))
           content += "\n";
 
-        yield* ensureParentDir(filePath);
-        const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-        yield* Effect.acquireUseRelease(
-          Effect.succeed(tmpPath),
-          (temporaryPath) =>
-            Effect.gen(function* () {
-              yield* fs.writeFileString(
-                temporaryPath,
-                content,
-                options?.mode == null ? undefined : { mode: options.mode }
-              );
-              if (options?.mode !== undefined)
-                yield* fs.chmod(temporaryPath, options.mode);
-              yield* fs.rename(temporaryPath, filePath);
-            }),
-          (temporaryPath) =>
-            fs
-              .remove(temporaryPath, { force: true })
-              .pipe(Effect.catchAll(() => Effect.void))
+        yield* writeTextFileAtomic(filePath, content, { mode: options?.mode }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs)
         );
       });
 

@@ -626,6 +626,7 @@ fn render_source_with(
                 + format!("#define REPACK_TILE_ROWS_INT {}\n", conversion::TILE_ROWS).as_str()
         }
     };
+    prefix.reserve(asset.text.len().saturating_add(16_384));
     // Universal GPU device properties propagated from the same
     // `DeviceProperties` that `.seismic` evaluates.
     for (name, value) in dialect.device().macros() {
@@ -2865,7 +2866,17 @@ mod tests {
         assert!(!source.contains("seismic_shared_u8"));
         assert!(!source.contains("SEISMIC_BUFFER_WORDS"));
         assert!(!source.contains("GL_KHR_cooperative_matrix"));
+        assert!(!source.contains("GL_EXT_shader_atomic_int64"));
         assert!(source.ends_with("\n// asset\n\nvoid main() {\n    SEISMIC_KERNEL();\n}\n"));
+        let shared_i64 = render(
+            Dialect::Vulkan(vulkan::VulkanFeatures {
+                shared_int64_atomics: true,
+                ..VULKAN_FEATURES
+            }),
+            "f32",
+        );
+        assert!(shared_i64.contains("#extension GL_EXT_shader_atomic_int64 : require\n"));
+        assert!(shared_i64.contains("#define SEISMIC_HAS_SHARED_INT64_ATOMICS 1\n"));
         let rows = render_with(
             Dialect::Vulkan(VULKAN_FEATURES),
             "q5k@rows16",
@@ -2952,7 +2963,7 @@ void probe() {
                 subgroup_uniform_control_flow: true,
                 maximal_reconvergence: true,
                 merge_maximal_reconvergence_returns: false,
-                inline_calls: false,
+                inline_calls: seismic_vulkan::InlineCalls::None,
             };
             let module = seismic_vulkan::formation::compile(&source, "probe", environment)
                 .unwrap_or_else(|error| panic!("{representation}: {error:?}"));
@@ -3008,7 +3019,7 @@ void probe() {{
                 subgroup_uniform_control_flow: true,
                 maximal_reconvergence: true,
                 merge_maximal_reconvergence_returns: false,
-                inline_calls: false,
+                inline_calls: seismic_vulkan::InlineCalls::None,
             };
             seismic_vulkan::formation::compile(&source, "probe", environment).unwrap_or_else(
                 |error| {

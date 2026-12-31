@@ -1,5 +1,5 @@
 import * as FileSystem from "@effect/platform/FileSystem";
-import type { PlatformError } from "@effect/platform/Error";
+import { SystemError, type PlatformError } from "@effect/platform/Error";
 import * as NodePath from "node:path";
 import { randomUUID } from "node:crypto";
 import { Effect, Either, ParseResult, Schema, SchemaAST } from "effect";
@@ -288,6 +288,62 @@ export interface StructuredFileWriteOptions {
   readonly parseOptions?: SchemaAST.ParseOptions;
 }
 
+const MAX_SYMLINK_HOPS = 40;
+
+const isNotASymlinkReadLinkError = (error: PlatformError): boolean =>
+  error._tag === "SystemError" &&
+  (error.reason === "NotFound" ||
+    error.reason === "InvalidData" ||
+    (isObject(error.cause) && error.cause.code === "EINVAL"));
+
+const canonicalizeParent = (
+  fs: FileSystem.FileSystem,
+  path: string
+): Effect.Effect<string, PlatformError> =>
+  fs.realPath(NodePath.dirname(path)).pipe(
+    Effect.map((realParent) => NodePath.join(realParent, NodePath.basename(path))),
+    Effect.catchTag("SystemError", (error) =>
+      error.reason === "NotFound" ? Effect.succeed(path) : Effect.fail(error)
+    )
+  );
+
+const resolveWriteTarget = (
+  fs: FileSystem.FileSystem,
+  path: string
+): Effect.Effect<string, PlatformError> =>
+  fs.realPath(path).pipe(
+    Effect.catchTag("SystemError", (error) => {
+      if (error.reason !== "NotFound") return Effect.fail(error);
+      return Effect.gen(function* () {
+        let current = path;
+        for (let hop = 0; hop < MAX_SYMLINK_HOPS; hop++) {
+          const linkTarget = yield* fs.readLink(current).pipe(
+            Effect.catchIf(isNotASymlinkReadLinkError, () => Effect.succeed(null))
+          );
+          if (linkTarget === null) {
+            return yield* canonicalizeParent(fs, current);
+          }
+          const parent = yield* fs.realPath(NodePath.dirname(current)).pipe(
+            Effect.catchTag("SystemError", (parentError) =>
+              parentError.reason === "NotFound"
+                ? Effect.succeed(NodePath.dirname(current))
+                : Effect.fail(parentError)
+            )
+          );
+          current = NodePath.resolve(parent, linkTarget);
+        }
+        return yield* new SystemError({
+          reason: "BadResource",
+          module: "FileSystem",
+          method: "readLink",
+          pathOrDescriptor: current,
+          description: "Too many levels of symbolic links",
+        });
+      });
+    })
+  );
+
+/** Replace a file with one same-directory rename. A link (including a dangling link) is written through to the file it points at. */
 export const writeTextFileAtomic = (
   path: string,
   content: string,
@@ -295,10 +351,11 @@ export const writeTextFileAtomic = (
 ): Effect.Effect<void, PlatformError, FileSystem.FileSystem> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const directory = NodePath.dirname(path);
+    const target = yield* resolveWriteTarget(fs, path);
+    const directory = NodePath.dirname(target);
     const temporaryPath = NodePath.join(
       directory,
-      `.${NodePath.basename(path)}.${process.pid}.${randomUUID()}.tmp`
+      `.${NodePath.basename(target)}.${process.pid}.${randomUUID()}.tmp`
     );
     yield* fs.makeDirectory(directory, { recursive: true });
     yield* Effect.acquireUseRelease(
@@ -311,7 +368,7 @@ export const writeTextFileAtomic = (
             options?.mode === undefined ? undefined : { mode: options.mode }
           );
           if (options?.mode !== undefined) yield* fs.chmod(tmpPath, options.mode);
-          yield* fs.rename(tmpPath, path);
+          yield* fs.rename(tmpPath, target);
         }),
       (tmpPath) => fs.remove(tmpPath, { force: true }).pipe(Effect.catchAll(() => Effect.void))
     );

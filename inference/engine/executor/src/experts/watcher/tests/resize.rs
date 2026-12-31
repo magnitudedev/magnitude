@@ -1457,3 +1457,198 @@ fn begin_rehome_wakes_sleeping_residency_without_deadlock() {
         .expect("begin_rehome succeeds at idle");
     handle.join().expect("begin_rehome thread joined");
 }
+
+/// Regression test for the `BankTier::Host` shrink hole panic
+/// (`source.rs:193: record X of Y is a hole`): shrinking `Evicting::Landed`
+/// while a decode step is still in flight must:
+/// 1. Report `Evicted::release_at > shared.frontier()` so `ExpertBank` keeps
+///    evicted pooled slabs backed until every step `< release_at` has ended;
+/// 2. Defer fixed `Records` view stripping (`deferred_tier_views`) until
+///    `frontier() >= release_at` so concurrent CPU-site `Records::hold` calls
+///    never observe an evicted record as a hole while the step still runs.
+#[test]
+fn host_shrink_during_running_step_preserves_evicted_records_until_frontier_passes() {
+    use crate::experts::source::RecordStore;
+
+    struct PooledStore {
+        store: Arc<seismic::SlabTensor>,
+        region: usize,
+    }
+
+    impl RecordStore for PooledStore {
+        fn view(&self, record: u64) -> Option<seismic::Tensor> {
+            self.store.slab_region(record as usize, self.region).unwrap()
+        }
+
+        fn holds(&self, record: u64) -> bool {
+            self.store.is_backed(record as usize)
+        }
+
+        fn count(&self) -> u64 {
+            self.store.capacity() as u64
+        }
+    }
+
+    // Part A: Fixed `Records` (harness default) — `address_tier` hole removal
+    // must defer until the running step ends (`frontier() >= release_at`).
+    {
+        let harness = lending("host-shrink-running-fixed", EXPERTS, 4, 1, 3, DECODE, 7, Placer::Tier, false);
+        for expert in 0..3 {
+            harness.request(&[expert]).complete().unwrap();
+        }
+        harness.tier_ready();
+        let shared = Arc::clone(harness.watcher.shared());
+
+        let running = harness.step();
+        let step_seq = running.sequence();
+        assert_eq!(shared.frontier(), step_seq);
+
+        let candidates = Candidates { shallowest: 5, deepest: 4, records: Box::new(|slots| vec![slots]) };
+        let evicted = shared
+            .shrink(Evicting::Landed, candidates, None)
+            .expect("host shrink succeeds")
+            .expect("host shrink evicts records");
+        assert!(
+            !evicted.records[0].is_empty(),
+            "expected at least one evicted host record"
+        );
+        assert!(
+            evicted.release_at > step_seq,
+            "release_at ({}) must lie past the running step ({step_seq})",
+            evicted.release_at
+        );
+        assert!(
+            shared.frontier() < evicted.release_at,
+            "frontier ({}) must trail release_at ({}) while step {step_seq} still runs",
+            shared.frontier(),
+            evicted.release_at
+        );
+
+        // Every evicted record must still be holdable on the tier `Records`
+        // (matching `SiteRecords::weights` -> `Records::hold`) while `running`
+        // is still in flight.
+        let tier_records: Vec<crate::experts::source::Records> = {
+            let state = residency::lock(&harness.watcher.state);
+            assert!(
+                !state.deferred_tier_views.is_empty(),
+                "fixed tier view hole removal must be deferred while step runs"
+            );
+            state.core.groups[0]
+                .tier
+                .as_ref()
+                .expect("Placer::Tier has tier tensors")
+                .iter()
+                .map(|t| t.records.clone())
+                .collect()
+        };
+        for &rec in &evicted.records[0] {
+            for records in &tier_records {
+                let held = records.hold(u64::from(rec));
+                assert!(!held.as_ptr().is_null());
+            }
+        }
+
+        // Complete the running step: frontier advances past `release_at` and
+        // `Residency::retire` drains `deferred_tier_views`.
+        drop(harness.route_at(&running, 0, &[]));
+        running.complete().unwrap();
+        assert!(
+            shared.frontier() >= evicted.release_at,
+            "frontier ({}) must reach release_at ({}) once step completes",
+            shared.frontier(),
+            evicted.release_at
+        );
+        eventually("deferred_tier_views did not drain after step ended", || {
+            let mut state = residency::lock(&harness.watcher.state);
+            state.retire();
+            state.deferred_tier_views.is_empty()
+        });
+        let updated_records = {
+            let state = residency::lock(&harness.watcher.state);
+            state.core.groups[0].tier.as_ref().unwrap()[0].records.clone()
+        };
+        for &rec in &evicted.records[0] {
+            assert!(
+                !updated_records.holds(u64::from(rec)),
+                "evicted record {rec} becomes a hole only after frontier >= release_at"
+            );
+        }
+    }
+
+    // Part B: Pooled `Records` over a real `SlabTensor` (the exact production
+    // `BankTier::Host` -> `source.rs:193` CPU-site path) — `release_at` gates
+    // `free_slabs` until `frontier() >= release_at`, so `Records::hold` stays
+    // valid throughout the in-flight step and only frees afterward.
+    {
+        const TIER_SLOTS: usize = 7;
+        let harness = lending("host-shrink-running-pooled", EXPERTS, 4, 1, 3, DECODE, TIER_SLOTS as u32, Placer::Tier, false);
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let tier_count = {
+            let state = residency::lock(&harness.watcher.state);
+            state.core.groups[0].tier.as_ref().expect("Placer::Tier has tier").len()
+        };
+        let record_i32s = RECORD / 4;
+        let regions: Vec<seismic::SlabRegion> = (0..tier_count)
+            .map(|_| seismic::SlabRegion { element: seismic::Element::i32(), row_shape: vec![record_i32s] })
+            .collect();
+        let layout = seismic::SlabLayout::for_regions(1, TIER_SLOTS as u64, &regions).unwrap();
+        let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+        let pool = seismic::Pool::open(&seismic::PoolCharges::one(&charges), seismic::Contract::Shared, granule, TIER_SLOTS as u64 * granule).unwrap();
+        let store = Arc::new(seismic::SlabTensor::in_pool(&charges, &pool, 1, TIER_SLOTS as u64, &regions).unwrap());
+        assert_eq!(store.add_slabs(TIER_SLOTS, seismic::SlabFill::Zeroed).unwrap(), (0..TIER_SLOTS).collect::<Vec<_>>());
+
+        let pooled_records: Vec<crate::experts::source::Records> = (0..tier_count)
+            .map(|region| {
+                crate::experts::source::Records::pooled(
+                    Arc::new(PooledStore { store: Arc::clone(&store), region }),
+                    RECORD,
+                )
+            })
+            .collect();
+        {
+            let mut state = residency::lock(&harness.watcher.state);
+            let pooled_tier: Vec<TierTensor> = pooled_records
+                .iter()
+                .map(|records| TierTensor::new(records.clone(), seismic::Element::i32(), seismic::Element::i32(), [1, record_i32s], RECORD).unwrap())
+                .collect();
+            state.core.groups[0].tier = Some(pooled_tier);
+        }
+
+        for expert in 0..3 {
+            harness.request(&[expert]).complete().unwrap();
+        }
+        harness.tier_ready();
+        let shared = Arc::clone(harness.watcher.shared());
+
+        let running = harness.step();
+        let candidates = Candidates { shallowest: 5, deepest: 4, records: Box::new(|slots| vec![slots]) };
+        let evicted = shared
+            .shrink(Evicting::Landed, candidates, None)
+            .expect("host shrink succeeds")
+            .expect("host shrink evicts records");
+        let evicted_slots: Vec<usize> = evicted.records[0].iter().map(|&r| r as usize).collect();
+        assert!(!evicted_slots.is_empty());
+
+        // Frontier has not reached `release_at`: bank defers `free_slabs`, so
+        // `Records::hold` on every evicted record succeeds without hitting
+        // `source.rs:193: record X is a hole`.
+        assert!(shared.frontier() < evicted.release_at);
+        for &slot in &evicted_slots {
+            for records in &pooled_records {
+                let held = records.hold(slot as u64);
+                assert!(!held.as_ptr().is_null());
+            }
+        }
+
+        // Once the in-flight step completes, `frontier() >= release_at` and
+        // releasing the slabs via `free_slabs` is safe.
+        drop(harness.route_at(&running, 0, &[]));
+        running.complete().unwrap();
+        assert!(shared.frontier() >= evicted.release_at);
+        assert_eq!(store.free_slabs(&evicted_slots).unwrap(), evicted_slots.len());
+        for &slot in &evicted_slots {
+            assert!(!pooled_records[0].holds(slot as u64));
+        }
+    }
+}

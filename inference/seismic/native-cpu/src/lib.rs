@@ -231,8 +231,8 @@ impl WeightOperand {
         let storage = registry::representation_info(registry::storage_of(element));
         let kernels = components::resolve(tier, storage.id)?;
         let coarse_kernels = match info.representation {
-            "el6" => Some("el4p2"),
-            "el8" => Some("el4p4"),
+            "el5" | "el6" | "el7" | "el8" | "el8_legacy" => Some("el4p4"),
+            "el6_legacy" => Some("el4p2"),
             _ => None,
         }
         .map(|base_repr| {

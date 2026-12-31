@@ -43,6 +43,7 @@ import {
   type DrafterCandidate,
   type DrafterChoice,
   type DrafterTarget,
+  type VisionChoice,
   type HuggingFaceFormModelId,
   type HuggingFaceRecommendedVersion,
   type HuggingFaceSearchResult,
@@ -708,6 +709,7 @@ const addHuggingFaceModel = (
   drafter: DrafterArgument,
   context: Option.Option<ContextChoice>,
   force: boolean,
+  vision: Option.Option<VisionChoice> = Option.none(),
 ): Effect.Effect<PullResult, unknown> => Effect.gen(function* () {
   const versionRequested = Option.isSome(reference.version) || Option.isSome(reference.file)
   if (Option.isNone(reference.file) && drafter._tag !== "Lookup") {
@@ -717,6 +719,7 @@ const addHuggingFaceModel = (
       version: reference.version,
       drafter: drafterChoice(drafter),
       context,
+      vision,
       force,
     })
     return { _tag: "HuggingFace" as const, repository: reference.repository, versionRequested, added }
@@ -733,12 +736,17 @@ const addHuggingFaceModel = (
     })),
     onSome: Effect.succeed,
   })
+  const candidateTarget = candidateDrafterTarget(inspection, version, context)
+  const targetForDrafter = Option.exists(vision, (choice) => choice._tag === "Disabled") && candidateTarget._tag === "Candidate"
+    ? (({ projector: _projector, ...rest }) => rest)(candidateTarget)
+    : candidateTarget
   const added = yield* client.models.addHuggingFaceModel({
     repository: inspection.source.repository,
     revision: Option.some(inspection.source.commit),
     version: Option.some(version.label),
-    drafter: yield* resolveDrafterChoice(client, candidateDrafterTarget(inspection, version, context), drafter),
+    drafter: yield* resolveDrafterChoice(client, targetForDrafter, drafter),
     context,
+    vision,
     force,
   })
   return { _tag: "HuggingFace" as const, repository: inspection.source.repository, versionRequested, added }
@@ -754,15 +762,16 @@ export const pull = (
   drafter: DrafterArgument,
   force = false,
   context: Option.Option<ContextChoice> = Option.none(),
+  vision: Option.Option<VisionChoice> = Option.none(),
 ): Effect.Effect<PullResult, unknown> => {
   switch (reference._tag) {
     case "Legacy":
       return resolveModelId(client, reference.alias).pipe(
-        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force, context)),
+        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force, context, vision)),
       )
     case "ExploreGroup":
       return resolveExploreGroupModelId(client, reference.groupId).pipe(
-        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force, context)),
+        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force, context, vision)),
       )
     case "Model": {
       const { modelId } = reference
@@ -773,10 +782,14 @@ export const pull = (
           const [owner, repository, ...path] = hubFile.value.split("/")
           return yield* Option.match(parseHuggingFaceReference(`${owner}/${repository}`), {
             onNone: () => Effect.fail(new ModelCommandError({ message: `Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: ${input}` })),
-            onSome: (hub) => addHuggingFaceModel(client, hubFile.value, { ...hub, file: Option.some(path.join("/")) }, drafter, context, force),
+            onSome: (hub) => addHuggingFaceModel(client, hubFile.value, { ...hub, file: Option.some(path.join("/")) }, drafter, context, force, vision),
           })
         }
-        const { outcome } = yield* client.models.syncLocalModel({ modelId, context }).pipe(Effect.catchIf(
+        const { outcome } = yield* client.models.syncLocalModel({
+          modelId,
+          context,
+          vision,
+        }).pipe(Effect.catchIf(
           (error): error is ModelVersionNotRunnable =>
             error instanceof ModelVersionNotRunnable && error.verdict._tag === "DoesNotFit" && Option.isSome(error.verdict.tightFitContextTokens),
           (error) => Effect.fail(versionRefusal(error)),
@@ -784,7 +797,7 @@ export const pull = (
         return { _tag: "Model" as const, modelId, outcome }
       })
     }
-    case "HuggingFace": return addHuggingFaceModel(client, input, reference.reference, drafter, context, force)
+    case "HuggingFace": return addHuggingFaceModel(client, input, reference.reference, drafter, context, force, vision)
   }
 }
 
@@ -807,14 +820,17 @@ export const pullPart = (
 
 export const pullModel = (
   modelInput: string,
-  options: JsonOption & { readonly drafter?: string; readonly context?: string; readonly force?: boolean; readonly only?: string } = {},
+  options: JsonOption & { readonly drafter?: string; readonly context?: string; readonly vision?: boolean; readonly force?: boolean; readonly only?: string } = {},
 ) => commandEffect({
   effect: Effect.gen(function* () {
     const reference = yield* parsePullReference(modelInput.trim())
+    const vision: Option.Option<VisionChoice> = options.vision === false
+      ? Option.some({ _tag: "Disabled" as const })
+      : Option.none()
     if (options.only !== undefined) {
       const part = yield* parseModelPart(options.only)
-      if (reference._tag === "HuggingFace" || options.drafter !== undefined || options.context !== undefined || options.force === true) {
-        return yield* new ModelCommandError({ message: "--only applies only to a model ID, without --drafter, --context, or --force." })
+      if (reference._tag === "HuggingFace" || options.drafter !== undefined || options.context !== undefined || options.vision === false || options.force === true) {
+        return yield* new ModelCommandError({ message: "--only applies only to a model ID, without --drafter, --context, --no-vision, or --force." })
       }
       return yield* withClient((client) => (
         reference._tag === "ExploreGroup"
@@ -839,7 +855,7 @@ export const pullModel = (
     if (reference._tag !== "HuggingFace" && options.force === true) {
       return yield* new ModelCommandError({ message: "--force applies only to models from Hugging Face." })
     }
-    return yield* withClient((client) => pull(client, modelInput.trim(), reference, drafter, options.force === true, context))
+    return yield* withClient((client) => pull(client, modelInput.trim(), reference, drafter, options.force === true, context, vision))
   }),
   render: renderPull,
   json: asJson(options, pullJson),

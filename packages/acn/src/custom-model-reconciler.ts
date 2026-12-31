@@ -3,11 +3,11 @@ import {
   LocalModelMutationFailed,
   ModelIdSchema,
   Models,
-  sameModelId,
+  Session,
   type ModelId,
 } from "@magnitudedev/acn-protocol"
 import { IcnLocalModels } from "@magnitudedev/icn"
-import type { CustomModelsConfig } from "@magnitudedev/storage"
+import { CustomModelsConfigSchema, type CustomModelsConfig } from "@magnitudedev/storage"
 import { AcnChanges } from "./changes"
 import { CustomModels, isHidden, localModelsConfiguration } from "./custom-models"
 import { ModelLocations } from "./model-locations"
@@ -58,10 +58,14 @@ export const CustomModelReconcilerLive: Layer.Layer<
   }))
 
   const previous = yield* Ref.make(yield* customModels.get)
+  const sameSampling = Schema.equivalence(CustomModelsConfigSchema.pick("sampling"))
   const reconcile = (next: CustomModelsConfig) => Effect.gen(function* () {
-    yield* Ref.set(previous, next)
+    const prev = yield* Ref.getAndSet(previous, next)
     yield* push
     yield* changes.publish({ operation: Models.listModelLocations._tag })
+    if (!sameSampling({ sampling: prev.sampling }, { sampling: next.sampling })) {
+      yield* changes.publish({ operation: Session.listModelDefaults._tag })
+    }
   }).pipe(Effect.catchAllCause((cause) => Effect.logError("Unable to reconcile custom models").pipe(
     Effect.annotateLogs({ cause: Cause.pretty(cause).slice(0, 2_000) }),
   )))

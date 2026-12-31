@@ -6,6 +6,9 @@
 #define KERNEL_W1 SEISMIC_UP_WEIGHT
 // The projection's decoding launches stage their weights' tables (`packets.glsl`).
 #define PACKETS_CONFIG_STAGED_TABLES 1
+#if SEISMIC_STATIC_RHT != 0
+#define PROJECTION_HAS_STATIC_RHT 1
+#endif
 // The expansion's limit as its F32 bits LB (0: none), which the Glu epilogue
 // clamps at.
 #if SEISMIC_STATIC_LB != 0
@@ -37,11 +40,11 @@
 #define PROJECTION_STAGED SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
 
 projection_prologue projected_input(uint g) {
-    return projection_operands(projection_input(DENSE_ACT, SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL), SEISMIC_RESIDUAL_STRIDE_0,
-        SEISMIC_RESIDUAL_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_NORM_STRIDE_0, DENSE_NORM,
-        element_word_f32(SEISMIC_PARAM_EPS), uint(SEISMIC_DIM_H), SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS),
-        uint(SEISMIC_DIM_NM), uint(SEISMIC_DIM_PT)),
-        DENSE_OPERANDS);
+    return projection_rht(projection_operands(projection_input(DENSE_ACT, SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL),
+        SEISMIC_RESIDUAL_STRIDE_0, SEISMIC_RESIDUAL_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_NORM),
+        SEISMIC_NORM_STRIDE_0, DENSE_NORM, element_word_f32(SEISMIC_PARAM_EPS), uint(SEISMIC_DIM_H),
+        SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS), uint(SEISMIC_DIM_NM), uint(SEISMIC_DIM_PT)),
+        DENSE_OPERANDS), SEISMIC_STATIC_RHT);
 }
 
 // The normalized rows the stage launch formed.

@@ -16,12 +16,33 @@ use seismic::{
 };
 use std::ops::Range;
 
+type ImplementationCacheKey = (&'static str, Vec<(&'static str, seismic::Element)>);
+type AdmittedStaticsKey = (
+    &'static str,
+    Vec<(&'static str, seismic::Element)>,
+    NativeSpecialization,
+);
+
 pub(super) struct Specializer<'a> {
     backend: BackendName,
     /// Whether the device forms Metal tensor operations
     /// (`Device::forms_tensor_operations`).
     tensor_operations: bool,
     mode: Mode<'a>,
+    /// Per-walk cache of device-bound implementations so repeated layers never
+    /// re-clone and re-evaluate `native_implementation_at(...).at_device(...)`.
+    implementations: std::cell::RefCell<
+        std::collections::HashMap<ImplementationCacheKey, std::rc::Rc<seismic::OnDevice>>,
+    >,
+    /// Per-walk cache of already-verified `(entry, elements, specialization)`
+    /// domain admissions so `domain_statics` does not repeat `walk_admissible`
+    /// on identical layer/range statics.
+    admitted_statics: std::cell::RefCell<std::collections::HashSet<AdmittedStaticsKey>>,
+    /// Per-walk cache of prepared `NativeKernel<E>` (`Arc`-backed) in
+    /// `Mode::Prepare` so layers sharing an identical `(entry, elements,
+    /// specialization)` reuse one prepared kernel without re-running
+    /// `module.entry`, `InvocationContract`, or Metal/CUDA source rendering.
+    prepared: std::collections::HashMap<AdmittedStaticsKey, Box<dyn std::any::Any>>,
 }
 
 enum Mode<'a> {
@@ -390,12 +411,13 @@ fn failure(entry: &'static str, bindings: &str, outcome: String) -> CatalogFailu
 /// backend. `values` supplies this model's value of every dimension the call
 /// site can fix; each dimension the implementation declares static must be
 /// among them, and a declared parameter among them is fixed at its value.
-fn domain_statics(
+fn domain_statics_with_cache(
     implementation: &seismic::OnDevice,
     entry: &'static str,
-    elements: &[(&str, seismic::Element)],
+    elements: &[(&'static str, seismic::Element)],
     bindings: &str,
     values: &[(&str, u64)],
+    admitted: Option<&std::cell::RefCell<std::collections::HashSet<AdmittedStaticsKey>>>,
 ) -> Result<NativeSpecialization, CatalogFailure> {
     let mut specialization = NativeSpecialization::new();
     for name in &implementation.statics {
@@ -421,6 +443,33 @@ fn domain_statics(
             specialization = specialization.with_param(*name, *value);
         }
     }
+    if let Some(cache) = admitted {
+        let key = (entry, elements.to_vec(), specialization.clone());
+        if cache.borrow().contains(&key) {
+            return Ok(specialization);
+        }
+        match implementation.admits(&specialization) {
+            Ok(()) => {
+                cache.borrow_mut().insert(key);
+                return Ok(specialization);
+            }
+            Err(NativeSpecializationError::Inadmissible) => {
+                return Err(CatalogFailure::KernelDomain {
+                    entry,
+                    elements: elements
+                        .iter()
+                        .map(|(name, element)| ((*name).to_owned(), element.name().to_owned()))
+                        .collect(),
+                    statics: specialization
+                        .statics()
+                        .iter()
+                        .map(|(name, value)| (name.clone(), *value))
+                        .collect(),
+                });
+            }
+            Err(error) => return Err(failure(entry, bindings, error.to_string())),
+        }
+    }
     match implementation.admits(&specialization) {
         Ok(()) => Ok(specialization),
         Err(NativeSpecializationError::Inadmissible) => Err(CatalogFailure::KernelDomain {
@@ -437,6 +486,16 @@ fn domain_statics(
         }),
         Err(error) => Err(failure(entry, bindings, error.to_string())),
     }
+}
+
+fn domain_statics(
+    implementation: &seismic::OnDevice,
+    entry: &'static str,
+    elements: &[(&'static str, seismic::Element)],
+    bindings: &str,
+    values: &[(&str, u64)],
+) -> Result<NativeSpecialization, CatalogFailure> {
+    domain_statics_with_cache(implementation, entry, elements, bindings, values, None)
 }
 
 /// [`domain_statics`] of `entry` on `backend`, at the element bindings it
@@ -457,22 +516,33 @@ pub(crate) fn entry_statics<E: Entry>(
 }
 
 impl<'a> Specializer<'a> {
-    pub fn new(device: &'a Device) -> Self {
+    fn with_mode(backend: BackendName, tensor_operations: bool, mode: Mode<'a>) -> Self {
         Self {
-            backend: device.backend(),
-            tensor_operations: device.forms_tensor_operations(),
-            mode: Mode::Prepare(device),
+            backend,
+            tensor_operations,
+            mode,
+            implementations: std::cell::RefCell::new(std::collections::HashMap::new()),
+            admitted_statics: std::cell::RefCell::new(std::collections::HashSet::new()),
+            prepared: std::collections::HashMap::new(),
         }
+    }
+
+    pub fn new(device: &'a Device) -> Self {
+        Self::with_mode(
+            device.backend(),
+            device.forms_tensor_operations(),
+            Mode::Prepare(device),
+        )
     }
 
     /// A specializer for a tuning count or census of `device`'s programs,
     /// which forms nothing.
     pub fn count(device: &Device) -> Self {
-        Self {
-            backend: device.backend(),
-            tensor_operations: device.forms_tensor_operations(),
-            mode: Mode::Count(*device.properties()),
-        }
+        Self::with_mode(
+            device.backend(),
+            device.forms_tensor_operations(),
+            Mode::Count(*device.properties()),
+        )
     }
 
     /// A counting specializer against explicit device properties and tensor-op
@@ -482,11 +552,11 @@ impl<'a> Specializer<'a> {
         properties: seismic::device::DeviceProperties,
         tensor_operations: bool,
     ) -> Self {
-        Self {
-            backend: properties.backend(),
+        Self::with_mode(
+            properties.backend(),
             tensor_operations,
-            mode: Mode::Count(properties),
-        }
+            Mode::Count(properties),
+        )
     }
 
     /// A specializer for a search's count of `device`'s programs: it forms
@@ -497,17 +567,17 @@ impl<'a> Specializer<'a> {
         device: &'a Device,
         formed: std::collections::HashSet<KernelRequest>,
     ) -> Self {
-        Self {
-            backend: device.backend(),
-            tensor_operations: device.forms_tensor_operations(),
-            mode: Mode::CountUntuned(
+        Self::with_mode(
+            device.backend(),
+            device.forms_tensor_operations(),
+            Mode::CountUntuned(
                 device,
                 UntunedEntries {
                     requests: formed,
                     formations: Vec::new(),
                 },
             ),
-        }
+        )
     }
 
     /// The entries without tuning parameters a search's count collected.
@@ -524,11 +594,11 @@ impl<'a> Specializer<'a> {
     /// device: those of a device with every optional form, so the listing
     /// covers any device of the backend.
     pub fn list(backend: BackendName) -> Self {
-        Self {
+        Self::with_mode(
             backend,
-            tensor_operations: backend == BackendName::Metal,
-            mode: Mode::List(Vec::new()),
-        }
+            backend == BackendName::Metal,
+            Mode::List(Vec::new()),
+        )
     }
 
     pub fn backend(&self) -> BackendName {
@@ -556,7 +626,11 @@ impl<'a> Specializer<'a> {
         &self,
         entry: &BoundEntry<E>,
         bindings: &str,
-    ) -> Result<seismic::OnDevice, CatalogFailure> {
+    ) -> Result<std::rc::Rc<seismic::OnDevice>, CatalogFailure> {
+        let key = (E::NAME, entry.elements().to_vec());
+        if let Some(cached) = self.implementations.borrow().get(&key) {
+            return Ok(std::rc::Rc::clone(cached));
+        }
         let implementation =
             seismic::generated::native_implementation_at::<E>(self.backend, entry.elements())
                 .map_err(|error| failure(E::NAME, bindings, error.to_string()))?
@@ -567,14 +641,37 @@ impl<'a> Specializer<'a> {
                         self.backend.as_str()
                     )
                 });
-        Ok(match &self.mode {
+        let bound = std::rc::Rc::new(match &self.mode {
             Mode::Prepare(device) | Mode::CountUntuned(device, _) => {
                 implementation.at_device(device.properties())
             }
             Mode::Count(properties) => implementation.at_device(properties),
             Mode::List(_) => implementation
                 .at_device(&seismic::device::BackendFloor(self.backend)),
-        })
+        });
+        self.implementations
+            .borrow_mut()
+            .insert(key, std::rc::Rc::clone(&bound));
+        Ok(bound)
+    }
+
+    /// Validate and build `domain_statics` using this specializer's per-walk
+    /// admission cache.
+    pub(super) fn fixed_specialization<E: seismic::Untuned>(
+        &self,
+        bindings: &str,
+        values: &[(&str, u64)],
+        entry: &BoundEntry<E>,
+    ) -> Result<NativeSpecialization, CatalogFailure> {
+        let implementation = self.implementation(entry, bindings)?;
+        domain_statics_with_cache(
+            &implementation,
+            E::NAME,
+            entry.elements(),
+            bindings,
+            values,
+            Some(&self.admitted_statics),
+        )
     }
 
     /// Prepare `entry` at `specialization`, record it for a search's count
@@ -587,9 +684,19 @@ impl<'a> Specializer<'a> {
         tuned: bool,
     ) -> Result<Option<NativeKernel<E>>, CatalogFailure> {
         match &mut self.mode {
-            Mode::Prepare(device) => prepare_program(device, entry, specialization)
-                .map(Some)
-                .map_err(|error| failure(E::NAME, bindings, error.to_string())),
+            Mode::Prepare(device) => {
+                let key = (E::NAME, entry.elements().to_vec(), specialization.clone());
+                if let Some(cached) = self.prepared.get(&key) {
+                    let kernel = cached
+                        .downcast_ref::<NativeKernel<E>>()
+                        .expect("prepared kernel cache entry matches entry type");
+                    return Ok(Some(kernel.clone()));
+                }
+                let kernel = prepare_program(device, entry, specialization)
+                    .map_err(|error| failure(E::NAME, bindings, error.to_string()))?;
+                self.prepared.insert(key, Box::new(kernel.clone()));
+                Ok(Some(kernel))
+            }
             Mode::Count(_) => Ok(None),
             Mode::CountUntuned(device, untuned) => {
                 if !tuned {
@@ -612,9 +719,7 @@ impl<'a> Specializer<'a> {
         values: &[(&str, u64)],
         entry: BoundEntry<E>,
     ) -> Result<Option<NativeKernel<E>>, CatalogFailure> {
-        let implementation = self.implementation(&entry, bindings)?;
-        let specialization =
-            domain_statics(&implementation, E::NAME, entry.elements(), bindings, values)?;
+        let specialization = self.fixed_specialization(bindings, values, &entry)?;
         self.form(entry, bindings, &specialization, false)
     }
 
@@ -628,7 +733,14 @@ impl<'a> Specializer<'a> {
         entry: BoundEntry<E>,
     ) -> Result<Option<NativeKernel<E>>, CatalogFailure> {
         let implementation = self.implementation(&entry, bindings)?;
-        let statics = domain_statics(&implementation, E::NAME, entry.elements(), bindings, values)?;
+        let statics = domain_statics_with_cache(
+            &implementation,
+            E::NAME,
+            entry.elements(),
+            bindings,
+            values,
+            Some(&self.admitted_statics),
+        )?;
         let specialization = match &self.mode {
             Mode::Prepare(_) | Mode::CountUntuned(..) => implementation
                 .default_specialization(&statics)
@@ -660,7 +772,7 @@ impl<'a> Specializer<'a> {
     ) -> Result<(NativeSpecialization, bool), CatalogFailure> {
         let implementation = self.implementation(&case.entry(), &case.bindings())?;
         let has_params = implementation.implementation().has_tuning_parameters();
-        let fixed = case_statics(&tuning.model(), case, &implementation)?;
+        let fixed = self.case_statics(&tuning.model(), case, &implementation)?;
         let specialization = self.chosen(tuning, case, implementation.implementation(), fixed)?;
         Ok((specialization, has_params))
     }
@@ -676,7 +788,7 @@ impl<'a> Specializer<'a> {
         if !implementation.implementation().has_tuning_parameters() {
             return Ok(());
         }
-        let statics = case_statics(model, case, &implementation)?;
+        let statics = self.case_statics(model, case, &implementation)?;
         let base_key = (
             <T::Entry as Entry>::NAME,
             case.bindings(),
@@ -761,7 +873,7 @@ impl<'a> Specializer<'a> {
             return Ok(vec![served]);
         }
         let model = tuning.model();
-        let statics = case_statics(&model, case, &implementation)?;
+        let statics = self.case_statics(&model, case, &implementation)?;
         let base_key = (
             <T::Entry as Entry>::NAME,
             case.bindings(),
@@ -851,7 +963,7 @@ impl<'a> Specializer<'a> {
         if !implementation.implementation().has_tuning_parameters() {
             return self.specialization(tuning, case);
         }
-        let fixed = case_statics(&tuning.model(), case, &implementation)?;
+        let fixed = self.case_statics(&tuning.model(), case, &implementation)?;
         let fixed = tuning.following(
             prerequisite,
             (<T::Entry as Entry>::NAME, &bindings),
@@ -888,6 +1000,26 @@ impl<'a> Specializer<'a> {
             }
             Tuning::Tuner(_) | Tuning::Listing(_) | Tuning::ServedRanges { .. } => fixed,
         })
+    }
+    fn case_statics<T: EntryTuning>(
+        &self,
+        model: &ModelInputs<'_>,
+        case: &T,
+        implementation: &seismic::OnDevice,
+    ) -> Result<NativeSpecialization, CatalogFailure> {
+        let entry = <T::Entry as Entry>::NAME;
+        let bindings = case.bindings();
+        let values = case
+            .statics(model)
+            .map_err(|outcome| failure(entry, &bindings, outcome))?;
+        domain_statics_with_cache(
+            implementation,
+            entry,
+            case.entry().elements(),
+            &bindings,
+            &values,
+            Some(&self.admitted_statics),
+        )
     }
 }
 

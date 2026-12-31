@@ -195,12 +195,12 @@ inline void gemv_step_weights(thread const typename W::packet &k, uint step, thr
         W::values(k, step, even, odd);
 }
 
-// Threadgroup-LUT overload for multi-plane Trellis decoders (`PLANES >= 2`):
-// explicit `threadgroup const uint *` parameter (no null default possible).
+// Threadgroup-LUT overload for Trellis decoders (`PLANES >= 1`): explicit
+// `threadgroup const uint *` parameter (no null default possible).
 template <typename W>
 inline void gemv_step_weights_tgem(thread const typename W::packet &k, uint step, threadgroup const uint *lut,
     thread float4 &even, thread float4 &odd) {
-    if constexpr (packets::trellis_planes<W>::value >= 2u)
+    if constexpr (packets::trellis_planes<W>::value >= 1u)
         packets::TrellisDecoder<W>::codes_tgem(k, step, lut, even, odd);
     else
         gemv_step_weights<W>(k, step, even, odd);
@@ -407,16 +407,19 @@ inline void gemv_body(thread const In &in, thread const Out &out, thread const W
     if (gemv_emit<COLUMNS>::template ahead<PAIRED, R, MAXM, LANES>() && active && sub < R * MAXM
         && sub % MAXM < m_rows && first_row + sub / MAXM < rows)
         loaded = early<Out>::load(out, sub % MAXM, first_row + sub / MAXM);
-    static_assert(LANES * MAXM <= STAGE_ROWS / (F32 ? 2u : 1u),
+    constexpr bool USE_TGEM_LUT = TGEM_LUT_SHARED && (MAXM <= 4u || STAGE_ROWS <= 256u)
+        && ((packets::trellis_planes<W>::value >= 1u) || (PAIRED && packets::trellis_planes<U>::value >= 1u));
+    constexpr uint EFFECTIVE_STAGE_ROWS =
+        (USE_TGEM_LUT && STAGE_ROWS > gemv_stage_packet_rows - 64u) ? (gemv_stage_packet_rows - 64u) : STAGE_ROWS;
+    constexpr bool STAGE_F32 = F32 && (LANES * MAXM <= EFFECTIVE_STAGE_ROWS / 2u);
+    static_assert(LANES * MAXM <= EFFECTIVE_STAGE_ROWS / (STAGE_F32 ? 2u : 1u),
         "a chunk holds a packet per lane of every staged row");
     constexpr uint CHUNK_ALIGN = (rht_mode_of<In>::value != 0u && LANES < 8u) ? 8u : LANES;
-    uint chunk = min(packets, (STAGE_ROWS / (F32 ? 2u : 1u) / MAXM) / CHUNK_ALIGN * CHUNK_ALIGN);
-    constexpr bool USE_TGEM_LUT = TGEM_LUT_SHARED && (MAXM <= 4u || STAGE_ROWS <= 256u)
-        && ((packets::trellis_planes<W>::value >= 2u) || (PAIRED && packets::trellis_planes<U>::value >= 2u));
+    uint chunk = min(packets, (EFFECTIVE_STAGE_ROWS / (STAGE_F32 ? 2u : 1u) / MAXM) / CHUNK_ALIGN * CHUNK_ALIGN);
     threadgroup uint *tgem_lut = reinterpret_cast<threadgroup uint *>(shared);
     threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared + (USE_TGEM_LUT ? 4096u : 0u));
     if constexpr (USE_TGEM_LUT) {
-        if constexpr (packets::trellis_planes<W>::value >= 2u)
+        if constexpr (packets::trellis_planes<W>::value >= 1u)
             packets::trellis_stage_lut<W>(tgem_lut, sg * 32u + lane, simdgroups * 32u);
         else
             packets::trellis_stage_lut<U>(tgem_lut, sg * 32u + lane, simdgroups * 32u);
@@ -431,7 +434,7 @@ inline void gemv_body(thread const In &in, thread const Out &out, thread const W
         // call's reads of the threadgroup memory finish before this one
         // writes it.
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        gemv_stage<MAXM, In, F32>(in, m_rows, first, count, words, sg * 32u + lane, simdgroups * 32u);
+        gemv_stage<MAXM, In, STAGE_F32>(in, m_rows, first, count, words, sg * 32u + lane, simdgroups * 32u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (active) {
             for (uint local = sub; local < count; local += LANES) {
@@ -440,19 +443,19 @@ inline void gemv_body(thread const In &in, thread const Out &out, thread const W
                     if (first + local + LANES < packets)
                         next.load_simd(w, u, at, first_packet + first + local + LANES, sub);
                     if constexpr (USE_TGEM_LUT)
-                        gemv_accumulate_tgem<W, U, PAIRED, R, MAXM, A, F32>(
+                        gemv_accumulate_tgem<W, U, PAIRED, R, MAXM, A, STAGE_F32>(
                             acc, acc2, current, local, count, words, tgem_lut);
                     else
-                        gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(
+                        gemv_accumulate<W, U, PAIRED, R, MAXM, A, STAGE_F32>(
                             acc, acc2, current, local, count, words);
                     current = next;
                 } else {
                     current.load_simd(w, u, at, first_packet + first + local, sub);
                     if constexpr (USE_TGEM_LUT)
-                        gemv_accumulate_tgem<W, U, PAIRED, R, MAXM, A, F32>(
+                        gemv_accumulate_tgem<W, U, PAIRED, R, MAXM, A, STAGE_F32>(
                             acc, acc2, current, local, count, words, tgem_lut);
                     else
-                        gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(
+                        gemv_accumulate<W, U, PAIRED, R, MAXM, A, STAGE_F32>(
                             acc, acc2, current, local, count, words);
                 }
             }
@@ -477,7 +480,7 @@ inline void gemv_runtime(thread const In &in, thread const Out &out, thread cons
 }
 
 template <typename W, typename U, bool PAIRED, uint R, uint MAXM, uint LANES,
-    uint STAGE_ROWS = gemv_stage_packet_rows, bool TGEM_LUT_SHARED = false, typename In, typename Out>
+    uint STAGE_ROWS = gemv_stage_packet_rows, bool TGEM_LUT_SHARED = false, bool F32 = false, typename In, typename Out>
 inline void gemv_tile_row(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
     uint simdgroups, uint sg, uint lane);
@@ -812,8 +815,9 @@ inline gemv_chunk gemv_chunk_at(gemv_split split, uint offset, uint window) {
 }
 
 // Stage a chunk of MAXM activation rows as `gemv_stage` does, slot q of the
-// chunk at words[gemv_word(q, s, m, chunk.slots())].
-template <uint MAXM, typename In>
+// chunk at words[gemv_word(q, s, m, chunk.slots())] (or, under F32, even
+// floats at `floats[w]` and odd floats at `floats[w + 4 * MAXM * count]`).
+template <uint MAXM, typename In, bool F32 = false>
 inline void gemv_stage_chunk(thread const In &in, uint m_rows, gemv_chunk chunk, threadgroup uint4 *words,
     uint thread_index, uint threads) {
     typedef typename In::activation A;
@@ -852,7 +856,16 @@ inline void gemv_stage_chunk(thread const In &in, uint m_rows, gemv_chunk chunk,
             }
             if (in_chunk) {
                 const uint slot = chunk.slot(range) + (at - chunk.offset);
-                words[gemv_word(slot, step, m, count)] = A::pack8(even, odd);
+                if constexpr (F32) {
+                    threadgroup float4 *floats = reinterpret_cast<threadgroup float4 *>(words);
+                    float4 e, o;
+                    A::split8(A::pack8(even, odd), e, o);
+                    const uint widx = gemv_word(slot, step, m, count);
+                    floats[widx] = e;
+                    floats[widx + 4u * MAXM * count] = o;
+                } else {
+                    words[gemv_word(slot, step, m, count)] = A::pack8(even, odd);
+                }
             }
         }
         return;
@@ -863,7 +876,16 @@ inline void gemv_stage_chunk(thread const In &in, uint m_rows, gemv_chunk chunk,
         float4 even = float4(0.0f), odd = float4(0.0f);
         if (m < m_rows)
             in.load8(m, 32u * chunk.packet(slot) + 8u * step, 0.0f, even, odd);
-        words[gemv_word(slot, step, m, count)] = A::pack8(even, odd);
+        if constexpr (F32) {
+            threadgroup float4 *floats = reinterpret_cast<threadgroup float4 *>(words);
+            float4 e, o;
+            A::split8(A::pack8(even, odd), e, o);
+            const uint widx = gemv_word(slot, step, m, count);
+            floats[widx] = e;
+            floats[widx + 4u * MAXM * count] = o;
+        } else {
+            words[gemv_word(slot, step, m, count)] = A::pack8(even, odd);
+        }
     }
 }
 
@@ -880,36 +902,70 @@ inline float gemv_pair_sum(thread float (&v)[COUNT]) {
 }
 
 // One contiguous range of a row's packets, walked in order: the packet being
-// accumulated, the one loaded ahead of it, and the row's coefficient run.
-template <typename W>
+// accumulated, optionally the one loaded ahead of it (`PREFETCH`), and the
+// row's coefficient run. Heavy Trellis formats (`PLANES >= 3` or residual
+// banks) disable `PREFETCH` so the walk does not hold two 36–72 B decoded
+// packets live simultaneously across the 4-step LUT decode loop (eliminating
+// Apple GPU register spills).
+template <typename W, bool PREFETCH = true>
 struct gemv_walk {
     uint next;   // the packet loaded ahead
     uint end;
     typename W::packet current, ahead;
     typename packets::Block<W>::state run;
 };
+template <typename W>
+struct gemv_walk<W, false> {
+    uint next;
+    uint end;
+    typename W::packet current;
+    typename packets::Block<W>::state run;
+};
 
 // Load the walk's next packet ahead (none past the range's end) and step.
-template <typename W>
-inline void gemv_walk_load(thread gemv_walk<W> &walk, thread const Weights<W> &w,
+template <typename W, bool PREFETCH>
+inline void gemv_walk_load(thread gemv_walk<W, PREFETCH> &walk, thread const Weights<W> &w,
     thread const typename Weights<W>::located &at, bool first) {
-    if (walk.next < walk.end) {
+    if constexpr (PREFETCH) {
+        if (walk.next < walk.end) {
+            if (first || walk.next % packets::Block<W>::packets == 0u)
+                walk.run = w.run(at, walk.next);
+            walk.ahead = w.packet(at, walk.next, walk.run);
+        }
+        walk.next += 1u;
+    }
+}
+
+// Advance `walk.current` to the next packet (shifting from `ahead` when
+// `PREFETCH`, or loading directly from `w` when `!PREFETCH`).
+template <typename W, bool PREFETCH>
+inline void gemv_walk_step(thread gemv_walk<W, PREFETCH> &walk, thread const Weights<W> &w,
+    thread const typename Weights<W>::located &at, bool first) {
+    if constexpr (PREFETCH) {
+        walk.current = walk.ahead;
+        gemv_walk_load(walk, w, at, false);
+    } else {
         if (first || walk.next % packets::Block<W>::packets == 0u)
             walk.run = w.run(at, walk.next);
-        walk.ahead = w.packet(at, walk.next, walk.run);
+        walk.current = w.packet(at, walk.next, walk.run);
+        walk.next += 1u;
     }
-    walk.next += 1u;
 }
 
 template <typename W, typename U, bool PAIRED, uint R, uint MAXM, uint LANES, uint STAGE_ROWS,
-    bool TGEM_LUT_SHARED, typename In, typename Out>
+    bool TGEM_LUT_SHARED, bool F32, typename In, typename Out>
 inline void gemv_tile_row(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
     uint simdgroups, uint sg, uint lane) {
     static_assert(LANES == 32 || LANES == 16 || LANES == 8, "a GEMV row has 8, 16 or 32 packet ranges");
     static_assert(LANES % R == 0, "a thread owns a whole share of its row's ranges");
-    constexpr uint EFFECTIVE_STAGE_ROWS = STAGE_ROWS;
-    static_assert(EFFECTIVE_STAGE_ROWS / MAXM >= LANES, "a chunk stages a packet of every range");
+    constexpr bool USE_TGEM_LUT = TGEM_LUT_SHARED && (MAXM <= 4u || STAGE_ROWS <= 256u)
+        && ((packets::trellis_planes<W>::value >= 1u) || (PAIRED && packets::trellis_planes<U>::value >= 1u));
+    constexpr uint EFFECTIVE_STAGE_ROWS =
+        (USE_TGEM_LUT && STAGE_ROWS > gemv_stage_packet_rows - 64u) ? (gemv_stage_packet_rows - 64u) : STAGE_ROWS;
+    constexpr bool STAGE_F32 = F32 && (EFFECTIVE_STAGE_ROWS / 2u / MAXM >= LANES);
+    constexpr uint STAGE_CAP_ROWS = STAGE_F32 ? (EFFECTIVE_STAGE_ROWS / 2u) : EFFECTIVE_STAGE_ROWS;
+    static_assert(STAGE_CAP_ROWS / MAXM >= LANES, "a chunk stages a packet of every range");
     typedef typename In::activation A;
     constexpr uint sharers = LANES / R;
     uint threads = simdgroups * 32u, thread_index = sg * 32u + lane;
@@ -920,13 +976,11 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
     uint n = min(tile * span + within, rows - 1u);
     uint packets = (k + 31u) / 32u;
     gemv_split split{LANES, packets / LANES, packets % LANES};
-    constexpr uint window = (EFFECTIVE_STAGE_ROWS / MAXM) / LANES;
-    constexpr bool USE_TGEM_LUT = TGEM_LUT_SHARED && (MAXM <= 4u || STAGE_ROWS <= 256u)
-        && ((packets::trellis_planes<W>::value >= 2u) || (PAIRED && packets::trellis_planes<U>::value >= 2u));
+    constexpr uint window = (STAGE_CAP_ROWS / MAXM) / LANES;
     threadgroup uint *tgem_lut = reinterpret_cast<threadgroup uint *>(shared);
     threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared + (USE_TGEM_LUT ? 4096u : 0u));
     if constexpr (USE_TGEM_LUT) {
-        if constexpr (packets::trellis_planes<W>::value >= 2u)
+        if constexpr (packets::trellis_planes<W>::value >= 1u)
             packets::trellis_stage_lut<W>(tgem_lut, thread_index, threads);
         else
             packets::trellis_stage_lut<U>(tgem_lut, thread_index, threads);
@@ -938,6 +992,8 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
         for (uint m = 0; m < MAXM; ++m)
             acc[j][m] = acc2[j][m] = 0.0f;
     }
+    constexpr bool PREFETCH_W = (packets::trellis_planes<W>::value < 3u) && (packets::trellis_res_bits<W>::value == 0u);
+    constexpr bool PREFETCH_U = (packets::trellis_planes<U>::value < 3u) && (packets::trellis_res_bits<U>::value == 0u);
     constexpr bool SEQ_PAIRED_TRELLIS = PAIRED && (MAXM == 1u)
         && (packets::trellis_grid<W>::value != 0u || packets::trellis_grid<U>::value != 0u);
     bool ran_seq_paired = false;
@@ -946,13 +1002,13 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
             ran_seq_paired = true;
             gemv_chunk chunk = gemv_chunk_at(split, 0u, window);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            gemv_stage_chunk<1u>(in, m_rows, chunk, words, thread_index, threads);
+            gemv_stage_chunk<1u, In, STAGE_F32>(in, m_rows, chunk, words, thread_index, threads);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint slots = chunk.slots();
             const uint iters = (split.extra == 0u ? chunk.shorter : chunk.longer);
             {
                 typename Weights<W>::located a_at = w.locate(n);
-                gemv_walk<W> a[R];
+                gemv_walk<W, PREFETCH_W> a[R];
                 PROJECTION_UNROLL
                 for (uint j = 0; j < R; ++j) {
                     const uint range = share * R + j;
@@ -965,8 +1021,7 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
                     for (uint j = 0; j < R; ++j) {
                         const uint range = share * R + j;
                         if (at < chunk.count(range)) {
-                            a[j].current = a[j].ahead;
-                            gemv_walk_load(a[j], w, a_at, false);
+                            gemv_walk_step(a[j], w, a_at, at == 0u);
                             PROJECTION_UNROLL
                             for (uint step = 0; step < 4; ++step) {
                                 float4 ae, ao, xe, xo;
@@ -974,7 +1029,14 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
                                     gemv_step_weights_tgem<W>(a[j].current, step, tgem_lut, ae, ao);
                                 else
                                     gemv_step_weights<W>(a[j].current, step, ae, ao);
-                                A::split8(words[gemv_word(chunk.slot(range) + at, step, 0u, slots)], xe, xo);
+                                const uint widx = gemv_word(chunk.slot(range) + at, step, 0u, slots);
+                                if constexpr (STAGE_F32) {
+                                    threadgroup const float4 *floats = reinterpret_cast<threadgroup const float4 *>(words);
+                                    xe = floats[widx];
+                                    xo = floats[widx + 4u * slots];
+                                } else {
+                                    A::split8(words[widx], xe, xo);
+                                }
                                 acc[j][0] = gemv_step_add<W>(acc[j][0], a[j].current, step, ae, ao, xe, xo);
                             }
                         }
@@ -983,7 +1045,7 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
             }
             {
                 typename Weights<U>::located b_at = u.locate(n);
-                gemv_walk<U> b[R];
+                gemv_walk<U, PREFETCH_U> b[R];
                 PROJECTION_UNROLL
                 for (uint j = 0; j < R; ++j) {
                     const uint range = share * R + j;
@@ -996,8 +1058,7 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
                     for (uint j = 0; j < R; ++j) {
                         const uint range = share * R + j;
                         if (at < chunk.count(range)) {
-                            b[j].current = b[j].ahead;
-                            gemv_walk_load(b[j], u, b_at, false);
+                            gemv_walk_step(b[j], u, b_at, at == 0u);
                             PROJECTION_UNROLL
                             for (uint step = 0; step < 4; ++step) {
                                 float4 be, bo, xe, xo;
@@ -1005,7 +1066,14 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
                                     gemv_step_weights_tgem<U>(b[j].current, step, tgem_lut, be, bo);
                                 else
                                     gemv_step_weights<U>(b[j].current, step, be, bo);
-                                A::split8(words[gemv_word(chunk.slot(range) + at, step, 0u, slots)], xe, xo);
+                                const uint widx = gemv_word(chunk.slot(range) + at, step, 0u, slots);
+                                if constexpr (STAGE_F32) {
+                                    threadgroup const float4 *floats = reinterpret_cast<threadgroup const float4 *>(words);
+                                    xe = floats[widx];
+                                    xo = floats[widx + 4u * slots];
+                                } else {
+                                    A::split8(words[widx], xe, xo);
+                                }
                                 acc2[j][0] = gemv_step_add<U>(acc2[j][0], b[j].current, step, be, bo, xe, xo);
                             }
                         }
@@ -1017,8 +1085,8 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
     if (!ran_seq_paired) {
     typename Weights<W>::located a_at = w.locate(n);
     typename Weights<U>::located b_at = u.locate(n);
-    gemv_walk<W> a[R];
-    gemv_walk<U> b[R];
+    gemv_walk<W, PREFETCH_W> a[R];
+    gemv_walk<U, PREFETCH_U> b[R];
     PROJECTION_UNROLL
     for (uint j = 0; j < R; ++j) {
         uint range = share * R + j;
@@ -1026,7 +1094,7 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
         a[j].end = a[j].next + split.length(range);
         gemv_walk_load(a[j], w, a_at, true);
         if (PAIRED) {
-            b[j].next = a[j].next - 1u;
+            b[j].next = split.start(range);
             b[j].end = a[j].end;
             gemv_walk_load(b[j], u, b_at, true);
         }
@@ -1037,7 +1105,7 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
         // call's reads of the threadgroup memory finish before this one
         // writes it.
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        gemv_stage_chunk<MAXM>(in, m_rows, chunk, words, thread_index, threads);
+        gemv_stage_chunk<MAXM, In, STAGE_F32>(in, m_rows, chunk, words, thread_index, threads);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint slots = chunk.slots();
         for (uint at = 0; at < (split.extra == 0u ? chunk.shorter : chunk.longer); ++at) {
@@ -1045,12 +1113,10 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
             for (uint j = 0; j < R; ++j) {
                 uint range = share * R + j;
                 if (at < chunk.count(range)) {
-                    a[j].current = a[j].ahead;
-                    gemv_walk_load(a[j], w, a_at, false);
-                    if (PAIRED) {
-                        b[j].current = b[j].ahead;
-                        gemv_walk_load(b[j], u, b_at, false);
-                    }
+                    const bool is_first = (offset == 0u && at == 0u);
+                    gemv_walk_step(a[j], w, a_at, is_first);
+                    if (PAIRED)
+                        gemv_walk_step(b[j], u, b_at, is_first);
                     PROJECTION_UNROLL
                     for (uint step = 0; step < 4; ++step) {
                         float4 ae, ao, be, bo;
@@ -1066,7 +1132,14 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
                         PROJECTION_UNROLL
                         for (uint m = 0; m < MAXM; ++m) {
                             float4 xe, xo;
-                            A::split8(words[gemv_word(chunk.slot(range) + at, step, m, slots)], xe, xo);
+                            const uint widx = gemv_word(chunk.slot(range) + at, step, m, slots);
+                            if constexpr (STAGE_F32) {
+                                threadgroup const float4 *floats = reinterpret_cast<threadgroup const float4 *>(words);
+                                xe = floats[widx];
+                                xo = floats[widx + 4u * MAXM * slots];
+                            } else {
+                                A::split8(words[widx], xe, xo);
+                            }
                             acc[j][m] = gemv_step_add<W>(acc[j][m], a[j].current, step, ae, ao, xe, xo);
                             if (PAIRED)
                                 acc2[j][m] = gemv_step_add<U>(acc2[j][m], b[j].current, step, be, bo, xe, xo);
@@ -1218,11 +1291,11 @@ inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, t
     if (gemv_emit<false>::template ahead<PAIRED, R, 1u, LANES>() && active && sub < R && first_row + sub < rows)
         loaded = early<Out>::load(out, 0u, first_row + sub);
     constexpr bool USE_TGEM_LUT = TGEM_LUT_SHARED
-        && ((packets::trellis_planes<W>::value >= 2u) || (PAIRED && packets::trellis_planes<U>::value >= 2u));
+        && ((packets::trellis_planes<W>::value >= 1u) || (PAIRED && packets::trellis_planes<U>::value >= 1u));
     threadgroup uint *tgem_lut = reinterpret_cast<threadgroup uint *>(shared);
     threadgroup uchar *stage_buf = shared + (USE_TGEM_LUT ? 4096u : 0u);
     if constexpr (USE_TGEM_LUT) {
-        if constexpr (packets::trellis_planes<W>::value >= 2u)
+        if constexpr (packets::trellis_planes<W>::value >= 1u)
             packets::trellis_stage_lut<W>(tgem_lut, sg * 32u + lane, SIMDGROUPS * 32u);
         else
             packets::trellis_stage_lut<U>(tgem_lut, sg * 32u + lane, SIMDGROUPS * 32u);

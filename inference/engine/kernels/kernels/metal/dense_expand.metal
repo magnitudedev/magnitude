@@ -70,7 +70,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 #define PROJECTION_GEMV_INPUT(x)                                                        \
     PROJECTION_SQUARES_SHARED(squares, decltype(raw)::parts);                           \
     projection::threadgroup_squares_runtime(raw, m, squares, simdgroups, sg, lane);     \
-    const auto x = projection::shared_norm(raw, squares)
+    const auto x = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(projection::shared_norm(raw, squares))
 #define PROJECTION_FRAGMENTS normalized
 #define PROJECTION_FACTORS_0 gate_factors
 #define PROJECTION_SCALES_0 gate_scales
@@ -86,7 +86,8 @@ kernel void dense_expand_normalize(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(norms);
     PROJECTION_OPERANDS;
-    Operands::normalize<256>(raw, item, normalized, k, norms, thread_index);
+    Operands::normalize<256>(projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms,
+        thread_index);
 }
 #endif
 
@@ -96,7 +97,8 @@ kernel void dense_expand_normalize_tall(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(norms);
     PROJECTION_OPERANDS;
-    Operands::normalize<256, projection::TallOrder<activation_element>>(raw, item, normalized, k, norms, thread_index);
+    Operands::normalize<256, projection::TallOrder<activation_element>>(
+        projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms, thread_index);
 }
 #endif
 

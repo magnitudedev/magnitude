@@ -44,12 +44,12 @@
 #define ROUTED_OUTPUT_BODY                                                                                       \
     constexpr uint TILE = routed::output_tile<ROWS, LANES>();                                                    \
     constexpr uint REGION = routed::output_region<ROWS, LANES>();                                                \
-    constexpr bool USE_TGEM_LUT = (packets::trellis_planes<packets::W0>::value >= 2u)                            \
-        || (packets::trellis_planes<packets::W1>::value >= 2u);                                                  \
+    constexpr bool USE_TGEM_LUT = (packets::trellis_planes<packets::W0>::value >= 1u)                            \
+        || (packets::trellis_planes<packets::W1>::value >= 1u);                                                  \
     threadgroup float projected[uint(SEISMIC_DIM_K) + 1][REGION];                                                \
     threadgroup uint tgem_lut[USE_TGEM_LUT ? 1024u : 1u];                                                        \
     if constexpr (USE_TGEM_LUT) {                                                                                \
-        if constexpr (packets::trellis_planes<packets::W0>::value >= 2u)                                         \
+        if constexpr (packets::trellis_planes<packets::W0>::value >= 1u)                                         \
             packets::trellis_stage_lut<packets::W0>(tgem_lut, tid, (uint(SEISMIC_DIM_K) + 1u) * 32u);            \
         else                                                                                                     \
             packets::trellis_stage_lut<packets::W1>(tgem_lut, tid, (uint(SEISMIC_DIM_K) + 1u) * 32u);            \
@@ -105,8 +105,8 @@
     constexpr uint H = uint(SEISMIC_DIM_H);                                                                      \
     constexpr uint ONE_PKTS = ((uint(SEISMIC_DIM_F) + 31u) / 32u) < 64u                                          \
         ? (((uint(SEISMIC_DIM_F) + 31u) / 32u) < LANES ? LANES : ((uint(SEISMIC_DIM_F) + 31u) / 32u)) : 64u;     \
-    constexpr bool USE_TGEM_LUT = !MATRIX && ((packets::trellis_planes<packets::W0>::value >= 2u)                \
-        || (packets::trellis_planes<packets::W1>::value >= 2u));                                                 \
+    constexpr bool USE_TGEM_LUT = !MATRIX && ((packets::trellis_planes<packets::W0>::value >= 1u)                \
+        || (packets::trellis_planes<packets::W1>::value >= 1u));                                                 \
     threadgroup routed::GatheredSummedShared<LANES, ONE, MATRIX, USE_TGEM_LUT, ONE_PKTS> tg;                     \
     threadgroup uint last;                                                                                       \
     const uint first = group.x * GROUP_TILE;                                                                     \

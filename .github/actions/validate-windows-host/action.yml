@@ -1,0 +1,43 @@
+name: Validate Windows release host
+description: Validate and test-install one Windows release host artifact
+inputs:
+  host_id:
+    required: true
+  version:
+    required: true
+  bun_version:
+    required: true
+  windows_distribution:
+    required: true
+  windows_signing_publisher:
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+    - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: ${{ inputs.bun_version }}
+    - name: Cache Bun packages
+      uses: actions/cache@v4
+      with:
+        path: ~/.bun/install/cache
+        key: bun-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+        restore-keys: |
+          bun-cache-${{ runner.os }}-${{ runner.arch }}-
+    - shell: pwsh
+      run: bun install --frozen-lockfile
+    - uses: actions/download-artifact@v4
+      with:
+        name: host-${{ inputs.host_id }}
+        path: release/${{ inputs.host_id }}
+    - shell: pwsh
+      run: bun run packages/release/scripts/validate-host.ts "${{ inputs.host_id }}" "release/${{ inputs.host_id }}"
+    - name: Install and remove the accepted Windows application
+      shell: pwsh
+      run: ./packages/release/scripts/test-windows-installed.ps1 -HostId "${{ inputs.host_id }}" -Directory "release/${{ inputs.host_id }}" -Version '${{ inputs.version }}' -RequireSignature:([bool]::Parse('${{ inputs.windows_distribution }}'))
+      env:
+        MAGNITUDE_WINDOWS_PUBLISHER: ${{ inputs.windows_signing_publisher }}

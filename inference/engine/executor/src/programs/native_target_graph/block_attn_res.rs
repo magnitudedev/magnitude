@@ -1507,13 +1507,17 @@ impl PreparedBlockAttnRes {
             }),
             &[],
         )?;
+        let emb_rht_mode = crate::programs::native_target_graph::entry::embedding_rht_mode(
+            decoder,
+            emb_elem,
+        );
         let embedding = prepare_kernel(
             device,
             embedding_rows::native_entry_with(embedding_rows::Elements {
                 EW: emb_elem,
                 A: activation,
             }),
-            &[("D", hidden)],
+            &[("D", hidden), ("RHT", emb_rht_mode)],
         )?;
         let norm_rows = prepare_kernel(
             device,
@@ -1585,6 +1589,7 @@ impl PreparedBlockAttnRes {
                                 ("N", w.n),
                                 ("WS", w.scale_extent),
                                 ("WB", w.bound_extent),
+                                ("RHT", 0),
                             ],
                         )?,
                     )]),
@@ -2028,6 +2033,8 @@ impl PreparedBlockAttnRes {
             let kernel = ranged.for_static_rows(source.extents()[0]);
             let empty_scale = f32_tensor(charges, &[0], &[])?;
             let empty_bound = f32_tensor(charges, &[0], &[])?;
+            let empty_rht = Tensor::from_host(charges, Element::i32(), &[0, 0], &[])
+                .map_err(|e| format!("project_rows rht: {e}"))?;
             let scale_t = weight.scale.as_ref().unwrap_or(&empty_scale);
             let bound_t = weight.bound.as_ref().unwrap_or(&empty_bound);
             return Ok(kernel
@@ -2038,6 +2045,7 @@ impl PreparedBlockAttnRes {
                         weight: &weight.tensor,
                         weight_scale: scale_t,
                         weight_bound: bound_t,
+                        rht: &empty_rht,
                     },
                 )
                 .map_err(|e| format!("project_rows: {e}"))?
@@ -2426,6 +2434,13 @@ impl BoundBlockAttnRes {
             magnitude_family_contracts::EmbeddingScale::Unit => 1.0f32,
             magnitude_family_contracts::EmbeddingScale::SqrtHidden => (decoder.hidden as f32).sqrt(),
         };
+        let empty_scale = f32_tensor(&self.charges, &[0], &[])?;
+        let emb_table_scale = emb_w.scale.as_ref().unwrap_or(&empty_scale);
+        let emb_rht_mode = crate::programs::native_target_graph::entry::embedding_rht_mode(
+            decoder,
+            emb_w.tensor.element(),
+        );
+        let rht_t = i32_tensor(&self.charges, &[0, emb_rht_mode], &[])?;
         let emb_out = self
             .prepared
             .embedding
@@ -2435,6 +2450,8 @@ impl BoundBlockAttnRes {
                     table: &emb_w.tensor,
                     tokens: &tok_t,
                     directory: &dir_t,
+                    table_scale: emb_table_scale,
+                    rht: &rht_t,
                     scale: emb_scale,
                     normalize: 0,
                     epsilon: 1e-6,
@@ -5459,7 +5476,7 @@ mod tests {
                     W: q6k_res,
                     Y: Element::f32(),
                 }),
-                &[("G", 3), ("K", k_dim), ("N", n_dim), ("WS", 0), ("WB", 0)],
+                &[("G", 3), ("K", k_dim), ("N", n_dim), ("WS", 0), ("WB", 0), ("RHT", 0)],
             )
             .expect("Vulkan G=3 Q6_K project_rows prepares");
             let k_g1 = prepare_kernel(
@@ -5469,10 +5486,11 @@ mod tests {
                     W: q6k_res,
                     Y: Element::f32(),
                 }),
-                &[("G", 1), ("K", k_dim), ("N", n_dim), ("WS", 0), ("WB", 0)],
+                &[("G", 1), ("K", k_dim), ("N", n_dim), ("WS", 0), ("WB", 0), ("RHT", 0)],
             )
             .expect("Vulkan G=1 Q6_K project_rows prepares");
             let empty_f32 = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+            let empty_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
             for m in [1u64, 4, 8] {
                 let src_vals = pattern((m * 3 * k_dim) as usize, 500 + m as u32, 0.4);
                 let src = bf16_tensor(&charges, &[m, 3 * k_dim], &src_vals);
@@ -5484,6 +5502,7 @@ mod tests {
                             weight: &fused_w,
                             weight_scale: &empty_f32,
                             weight_bound: &empty_f32,
+                            rht: &empty_rht,
                         },
                     )
                     .expect("Vulkan G=3 Q6_K call")
@@ -5504,6 +5523,7 @@ mod tests {
                                 weight: &parts[g],
                                 weight_scale: &empty_f32,
                                 weight_bound: &empty_f32,
+                                rht: &empty_rht,
                             },
                         )
                         .expect("Vulkan G=1 Q6_K call")

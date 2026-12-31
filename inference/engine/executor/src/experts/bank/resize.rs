@@ -198,6 +198,37 @@ impl Stores {
             .expect("invariant violated: bank record charge overflows")
     }
 
+    /// Exact physical bytes of brand-new pool blocks required to grow each
+    /// group `g` from `self.present(g)` to `records(g)`, using each distinct
+    /// pool's own `free_granules()` so non-fungible spare granules in pool A
+    /// are never credited toward new physical blocks required by pool B.
+    pub(super) fn new_block_bytes(&self, records: impl Fn(usize) -> u64) -> u64 {
+        let mut need_per_pool = vec![0u64; self.pools.len()];
+        for group in 0..self.groups.len() {
+            let have = self.present(group);
+            let want = records(group);
+            if want > have {
+                need_per_pool[self.group_pool[group]] =
+                    need_per_pool[self.group_pool[group]].saturating_add(want - have);
+            }
+        }
+        self.pools
+            .iter()
+            .zip(need_per_pool)
+            .map(|((pool, block), need)| {
+                let extra = need.saturating_sub(pool.free_granules() as u64);
+                if extra == 0 {
+                    0
+                } else {
+                    block
+                        .charge(pool.granule(), extra)
+                        .expect("invariant violated: bank new-block charge overflows")
+                }
+            })
+            .try_fold(0u64, u64::checked_add)
+            .expect("invariant violated: bank new-block charge overflows")
+    }
+
     /// The tensor kernels bind as group `group`'s region `region`: its
     /// store's view, its record table, which every record held now or
     /// later is reached through.
@@ -665,6 +696,14 @@ impl TierResize {
         }
     }
 
+    fn take_retiring_if(&mut self, ready: impl FnOnce(&Retiring) -> bool) -> Option<Retiring> {
+        if matches!(self, Self::RetiringInFlight(retiring) if ready(retiring)) {
+            self.take_retiring()
+        } else {
+            None
+        }
+    }
+
     fn take_completed(&mut self) -> Option<BankResized> {
         match std::mem::replace(self, Self::Idle) {
             Self::Completed(resized) => Some(resized),
@@ -750,6 +789,12 @@ pub(super) struct Retiring {
     evicted: Vec<Vec<u32>>,
     last: u64,
     after: Option<usize>,
+    /// Minimum `Steps::frontier()` required before calling `store.free_slabs`
+    /// on `evicted`: `0` for `InFlightChain` (governed by `after`), else
+    /// `Evicted::release_at` so no running step's CPU-site request
+    /// (`SiteLayer::prepare` -> `Records::hold`) or boundary-parked GPU batch
+    /// ever sees an evicted slot turned into a hole.
+    release_at: crate::experts::watcher::Step,
     begun: Begun,
 }
 
@@ -1062,6 +1107,18 @@ impl ExpertBank {
         self.host().map_or(0, |tier| tier.stores.charged())
     }
 
+    /// Exact physical bytes of brand-new pool blocks required to grow `tier`
+    /// to `to` slots (counting each pool's own `free_granules()` separately).
+    pub(super) fn new_block_bytes(&self, tier: BankTier, to: u64) -> u64 {
+        let counts = &self.counts;
+        match tier {
+            BankTier::Bank => self.stores.new_block_bytes(|g| counts.records_at(g, to)),
+            BankTier::Host => self.host().map_or(0, |host| {
+                host.stores.new_block_bytes(|g| counts.host_records(g, to))
+            }),
+        }
+    }
+
     /// What `tier`'s records commit by slots.
     fn tier_counts(&self, tier: BankTier) -> RecordsAt {
         let counts = self.counts.clone();
@@ -1168,7 +1225,17 @@ impl ExpertBank {
             return Ok(from);
         }
         let bytes = charge(target).saturating_sub(charge(from));
-        let Ok(claim) = ledger.change(|keeping| ledger.backing(&keeping.claims(), ledger.records_class(), bytes)) else {
+        let mut exact_alloc = self.new_block_bytes(BankTier::Bank, target);
+        if exact_alloc > 0
+            && self.pool_releasing(BankTier::Bank).is_none()
+            && ledger.estimate().bank_spare() > 0
+            && self.return_free_blocks(BankTier::Bank, exact_alloc)? > 0
+        {
+            exact_alloc = self.new_block_bytes(BankTier::Bank, target);
+        }
+        let Ok(claim) = ledger.change(|keeping| {
+            ledger.backing_exact(&keeping.claims(), ledger.records_class(), bytes, exact_alloc)
+        }) else {
             return Ok(from);
         };
         self.cache.grow(BankHolding::Experts, claim);
@@ -1367,22 +1434,31 @@ impl ExpertBank {
                 let deepest = want.min(shallowest);
                 let step = self.shrink(tier, (shallowest, deepest), Instant::now(), Duration::ZERO)?;
                 if matches!(step, BankStep::Begun(_)) {
-                    match tier {
+                    let completed = match tier {
                         BankTier::Bank => {
-                            let _ = self.advance()?;
-                            let landed = self.slots();
-                            self.cache
-                                .fit(BankHolding::Experts, self.above_floor(BankTier::Bank, landed));
+                            let done = self.advance()?.is_some();
+                            if done {
+                                let landed = self.slots();
+                                self.cache
+                                    .fit(BankHolding::Experts, self.above_floor(BankTier::Bank, landed));
+                            }
+                            done
                         }
                         BankTier::Host => {
-                            let _ = self.advance_host()?;
-                            let landed = self.host_slots();
-                            self.cache
-                                .fit(BankHolding::Host, self.above_floor(BankTier::Host, landed));
+                            let done = self.advance_host()?.is_some();
+                            if done {
+                                let landed = self.host_slots();
+                                self.cache
+                                    .fit(BankHolding::Host, self.above_floor(BankTier::Host, landed));
+                            }
+                            done
                         }
+                    };
+                    if completed {
+                        make_wake().complete();
+                        return Ok(LiveBankStep::Changed);
                     }
-                    make_wake().complete();
-                    return Ok(LiveBankStep::Changed);
+                    return Ok(LiveBankStep::Running);
                 }
                 if matches!(step, BankStep::Running) {
                     return Ok(LiveBankStep::Running);
@@ -1411,11 +1487,24 @@ impl ExpertBank {
                         continue;
                     }
                     let ledger = ledgers.of(tier);
+                    let mut exact_alloc = self.new_block_bytes(tier, want);
+                    if exact_alloc > 0
+                        && self.pool_releasing(tier).is_none()
+                        && ledger.estimate().bank_spare() > 0
+                        && self.return_free_blocks(tier, exact_alloc)? > 0
+                    {
+                        exact_alloc = self.new_block_bytes(tier, want);
+                    }
                     let Ok(claim) = ledger.change(|keeping| match tier {
-                        BankTier::Host => ledger.backing_pinned(&keeping.claims(), bytes),
-                        BankTier::Bank => {
-                            ledger.backing(&keeping.claims(), ledger.records_class(), bytes)
+                        BankTier::Host => {
+                            ledger.backing_pinned_exact(&keeping.claims(), bytes, exact_alloc)
                         }
+                        BankTier::Bank => ledger.backing_exact(
+                            &keeping.claims(),
+                            ledger.records_class(),
+                            bytes,
+                            exact_alloc,
+                        ),
                     }) else {
                         continue;
                     };
@@ -1825,6 +1914,7 @@ impl ExpertBank {
                         .map_or(host_headroom, |room| host_headroom.min(room));
                     let obs = HostGuardSample {
                         headroom,
+                        free_beyond_target: sample.supply.free_beyond_target,
                         pressure: sample.pressure,
                         psi_stall_us: sample.psi_stall_us,
                         at: sample.at,
@@ -1976,6 +2066,7 @@ impl ExpertBank {
                         };
                         let obs = HostGuardSample {
                             headroom,
+                            free_beyond_target: sample.supply.free_beyond_target,
                             pressure: sample.pressure,
                             psi_stall_us: sample.psi_stall_us,
                             at: sample.at,
@@ -2254,6 +2345,19 @@ impl ExpertBank {
             return Ok(None);
         };
         let tier = &mut *tier;
+        if let Some(retiring) = tier
+            .commitment
+            .resize
+            .take_retiring_if(|r| self.watcher.shared().frontier() >= r.release_at)
+        {
+            match self.retired_tier(BankTier::Host, &tier.stores, retiring) {
+                Ok(shrunk) => tier.commitment.resize = TierResize::Completed(shrunk),
+                Err(error) => {
+                    tier.commitment.resize = TierResize::Broken(error.to_string());
+                    return Err(error);
+                }
+            }
+        }
         if let Some(mut resized) = tier.commitment.resize.take_completed() {
             let drained = self.drain_owed(&tier.stores, "host tier")?;
             if let BankResized::Shrunk { returned, .. } = &mut resized {
@@ -2389,7 +2493,10 @@ impl ExpertBank {
     /// once its resize thread ended it.
     pub(super) fn advance(&self) -> Result<Option<BankResized>, DomainError> {
         let mut commitment = self.commitment();
-        if let Some(retiring) = commitment.resize.take_retiring() {
+        if let Some(retiring) = commitment
+            .resize
+            .take_retiring_if(|r| self.watcher.shared().frontier() >= r.release_at)
+        {
             match self.retired(retiring) {
                 Ok(shrunk) => commitment.resize = TierResize::Completed(shrunk),
                 Err(error) => {
@@ -2428,8 +2535,12 @@ impl ExpertBank {
 
     /// `retiring`'s records returned to the pool: its shrink, done.
     fn retired(&self, retiring: Retiring) -> Result<BankResized, DomainError> {
+        self.retired_tier(BankTier::Bank, &self.stores, retiring)
+    }
+
+    fn retired_tier(&self, tier: BankTier, stores: &Stores, retiring: Retiring) -> Result<BankResized, DomainError> {
         let Retiring { from, to, charged, evicted, begun, .. } = retiring;
-        self.release(&self.stores, BankTier::Bank, (from, to), charged, &evicted, begun)
+        self.release(stores, tier, (from, to), charged, &evicted, begun)
     }
 
     /// Whether a resize of the bank's records runs, until its advance
@@ -2595,7 +2706,7 @@ impl ExpertBank {
                     commitment.rehome_headroom_block = None;
                     commitment.rehome_deferred_disk = None;
                     let (from, charged) = (commitment.slots.load(Ordering::Acquire), stores.charged());
-                    let Some(Evicted { slots, records, trip, .. }) =
+                    let Some(Evicted { slots, records, release_at, trip, .. }) =
                         self.watcher.shared().shrink(evicting, candidates, None).map_err(DomainError::invariant)?
                     else {
                         tracing::debug!(?holding, from, "a shrink waits a boundary: the watcher evicts nothing now");
@@ -2604,7 +2715,25 @@ impl ExpertBank {
                     let to = slots as u64;
                     commitment.slots.store(to, Ordering::Release);
                     let begun = Begun { decided, queued, planned: decided.elapsed().saturating_sub(queued), trip };
-                    commitment.resize = TierResize::Completed(self.release(stores, tier, (from, to), charged, &records, begun)?);
+                    if self.watcher.shared().frontier() >= release_at {
+                        commitment.resize = TierResize::Completed(self.release(stores, tier, (from, to), charged, &records, begun)?);
+                    } else {
+                        // Steps `< release_at` may still hold or resolve these
+                        // evicted records (including CPU-site `Records::hold`
+                        // reads on `BankTier::Host` and later boundary-parked
+                        // GPU batches). Keep their backing slabs alive until
+                        // `frontier() >= release_at` in `advance` / `advance_host`.
+                        commitment.resize = TierResize::RetiringInFlight(Retiring {
+                            from,
+                            to,
+                            charged,
+                            evicted: records,
+                            last: 0,
+                            after: None,
+                            release_at,
+                            begun,
+                        });
+                    }
                     Ok(BankStep::Begun(tier))
                 };
                 let step = match tier {
@@ -2647,7 +2776,7 @@ impl ExpertBank {
                         };
                         let charged = self.charged();
                         match self.watcher.shared().shrink(self.evicting(BankTier::Bank), candidates, Some(chain)) {
-                            Ok(Some(Evicted { slots, records, decided: layer, trip })) => {
+                            Ok(Some(Evicted { slots, records, decided: layer, trip, .. })) => {
                                 tracing::info!(from, shallowest, deepest, short = bytes, "the expert bank is shrunk beside a running chain");
                                 let to = slots as u64;
                                 commitment.slots.store(to, Ordering::Release);
@@ -2666,6 +2795,7 @@ impl ExpertBank {
                                     evicted: records,
                                     last: chain.last(),
                                     after,
+                                    release_at: 0,
                                     begun,
                                 });
                             }
@@ -2680,6 +2810,9 @@ impl ExpertBank {
                 let TierResize::RetiringInFlight(retiring) = &commitment.resize else {
                     return Ok(ShrinkOutcome::InFlight(None));
                 };
+                if self.watcher.shared().frontier() < retiring.release_at {
+                    return Ok(ShrinkOutcome::InFlight(None));
+                }
                 // Due once every pass of the decided block is submitted, or at once
                 // beside a later chain, whose steps resolve none of them.
                 let awaits = (retiring.last == chain.last())
@@ -2819,14 +2952,30 @@ impl ExpertBank {
                     }
                 }
 
-                // 2. Flush any pending `RetiringInFlight` shrink on Bank,
-                //    recording its report so `advance()` pairs cleanly.
+                // 2. Flush any pending `RetiringInFlight` shrink on `tier`
+                //    (safe here because `steps_idle()` holds above, so
+                //    `frontier() >= retiring.release_at`), recording its report
+                //    so `advance()` / `advance_host()` pairs cleanly.
                 if let Some(retiring) = retiring {
-                    match self.retired(retiring) {
-                        Ok(shrunk) => self.commitment().resize.set_reclaim_report(shrunk),
+                    match self.retired_tier(tier, &stores, retiring) {
+                        Ok(shrunk) => match tier {
+                            BankTier::Bank => self.commitment().resize.set_reclaim_report(shrunk),
+                            BankTier::Host => {
+                                if let Some(mut host) = self.host() {
+                                    host.commitment.resize.set_reclaim_report(shrunk);
+                                }
+                            }
+                        },
                         Err(error) => {
                             let reason = error.to_string();
-                            self.commitment().resize = TierResize::Broken(reason.clone());
+                            match tier {
+                                BankTier::Bank => self.commitment().resize = TierResize::Broken(reason.clone()),
+                                BankTier::Host => {
+                                    if let Some(mut host) = self.host() {
+                                        host.commitment.resize = TierResize::Broken(reason.clone());
+                                    }
+                                }
+                            }
                             return Err(ShrinkError::Reclaim(ReclaimError::Invariant(reason)));
                         }
                     }
@@ -3109,6 +3258,7 @@ const HOST_STALL_QUIET_PROBE: Duration = Duration::from_millis(25);
 #[derive(Clone, Copy, Debug)]
 struct HostGuardSample {
     headroom: u64,
+    free_beyond_target: i64,
     pressure: Option<seismic::PressureLevel>,
     psi_stall_us: Option<seismic::PsiStallUs>,
     at: Instant,
@@ -3148,10 +3298,13 @@ enum HostGuardDecision {
 ///   with zero quiet-probe delay in both `Startup` and `Serving`.
 /// - When `pressure == Critical` on Linux PSI (`psi_stall_us.is_some()`):
 ///   - In `GrowthMode::Startup` (one-time load settlement with zero user requests
-///     active), `headroom >= delta` already guarantees non-scarce immediate supply
-///     above the OS working-set/compaction reserve + `unit` + `planned_prefill` +
-///     `newly_evicted`; transient Linux high-order compaction bursts on fragmented
-///     hosts must not abort startup with tens of GiB free, so admit while capacity holds.
+///     active), when `free_beyond_target >= delta` (genuinely free non-cache RAM
+///     covers the next block), transient Linux high-order compaction bursts on
+///     fragmented hosts must not abort startup with tens of GiB free, so admit
+///     immediately. When `free_beyond_target < delta` (the next block relies on
+///     file-cache or ZFS ARC eviction), run the quiet probe below so slow
+///     reclaimers (`kswapd` / `arc_reap_zthr`) can drain and sustained stalls
+///     retreat cleanly instead of driving straight into OOM.
 ///   - In `GrowthMode::Serving`, pause with ZERO allocation in flight for
 ///     `HOST_STALL_QUIET_PROBE` (25 ms) and re-sample both capacity and raw
 ///     `PsiStallUs`: any capacity drop stops immediately (`CapacityRefused`), a
@@ -3187,7 +3340,9 @@ fn check_host_stall_guard<T>(
             last_ctx,
         );
     }
-    if mode == GrowthMode::Startup {
+    if mode == GrowthMode::Startup
+        && prev_obs.free_beyond_target >= i64::try_from(delta).unwrap_or(i64::MAX)
+    {
         return (HostGuardDecision::Admit, last_ctx);
     }
     if !wait_quiet(HOST_STALL_QUIET_PROBE) {
@@ -3665,6 +3820,7 @@ mod rise_gate_tests {
         let t0 = Instant::now();
         let obs = |headroom: u64, pressure: Option<PressureLevel>| HostGuardSample {
             headroom,
+            free_beyond_target: AMPLE as i64,
             pressure,
             psi_stall_us: None,
             at: t0,
@@ -3686,6 +3842,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: stall,
                         at: t0,
@@ -3695,6 +3852,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Normal),
                         psi_stall_us: stall,
                         at: t0 + HOST_STALL_QUIET_PROBE,
@@ -3730,6 +3888,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: stall,
                         at: t0,
@@ -3739,6 +3898,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: stall,
                         at: t0 + HOST_STALL_QUIET_PROBE,
@@ -3774,6 +3934,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: Some(PsiStallUs {
                             machine_full_us: Some(10_000),
@@ -3786,6 +3947,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Normal), // raw delta overrides stale pressure!
                         psi_stall_us: Some(PsiStallUs {
                             machine_full_us: Some(10_250), // +250 us over 25_000 us = 1.0% >= 0.5%
@@ -3820,9 +3982,10 @@ mod rise_gate_tests {
         }
         {
             // Startup on Linux PSI (`bench-5c8525` fragmented-GB10 regression):
-            // high-order compaction PSI bursts with ample non-scarce headroom
-            // (`headroom >= delta`) MUST NOT abort startup growth (avoiding
-            // leaving 130 slots empty and pushing compaction onto live requests).
+            // high-order compaction PSI bursts with ample non-scarce free RAM
+            // (`free_beyond_target >= delta` and `headroom >= delta`) MUST NOT
+            // abort startup growth (avoiding leaving 130 slots empty and pushing
+            // compaction onto live requests).
             let mut waits = Vec::new();
             let (decision, _) = check_host_stall_guard(
                 DELTA,
@@ -3831,6 +3994,7 @@ mod rise_gate_tests {
                     (
                         HostGuardSample {
                             headroom: AMPLE,
+                            free_beyond_target: AMPLE as i64,
                             pressure: Some(PressureLevel::Critical),
                             psi_stall_us: Some(PsiStallUs {
                                 machine_full_us: Some(10_000),
@@ -3848,6 +4012,104 @@ mod rise_gate_tests {
             );
             assert_eq!(decision, HostGuardDecision::Admit);
             assert!(waits.is_empty());
+        }
+        {
+            // Startup on Linux PSI when relying on cache/ARC reclaim
+            // (`free_beyond_target < delta`): must run the quiet probe rather than
+            // blindly fast-admitting into a slow/wedged shrinker (e.g. OpenZFS 2.1).
+            let mut samples = VecDeque::from([
+                (
+                    HostGuardSample {
+                        headroom: AMPLE,
+                        free_beyond_target: (DELTA / 2) as i64,
+                        pressure: Some(PressureLevel::Critical),
+                        psi_stall_us: Some(PsiStallUs {
+                            machine_full_us: Some(10_000),
+                            cgroup_full_us: None,
+                        }),
+                        at: t0,
+                    },
+                    "startup_reclaim_before",
+                ),
+                (
+                    HostGuardSample {
+                        headroom: AMPLE,
+                        free_beyond_target: (DELTA / 2) as i64,
+                        pressure: Some(PressureLevel::Critical),
+                        psi_stall_us: Some(PsiStallUs {
+                            machine_full_us: Some(10_300), // 1.2% >= 0.5%
+                            cgroup_full_us: None,
+                        }),
+                        at: t0 + HOST_STALL_QUIET_PROBE,
+                    },
+                    "startup_reclaim_sustained",
+                ),
+            ]);
+            let mut waits = Vec::new();
+            let (decision, tag) = check_host_stall_guard(
+                DELTA,
+                GrowthMode::Startup,
+                || samples.pop_front().expect("scripted sample"),
+                |d| {
+                    waits.push(d);
+                    true
+                },
+            );
+            assert_eq!(
+                decision,
+                HostGuardDecision::SustainedStall {
+                    quiet_elapsed: HOST_STALL_QUIET_PROBE,
+                    headroom: AMPLE,
+                    delta_full_us: Some(300),
+                    quiet_full_pct: Some(1.2),
+                },
+                "Startup must retreat when cache/ARC reclaim stall persists with free_beyond_target < delta"
+            );
+            assert_eq!(tag, "startup_reclaim_sustained");
+            assert_eq!(waits, vec![HOST_STALL_QUIET_PROBE]);
+
+            // And if the shrinker drains cleanly during the quiet probe, Startup admits.
+            let mut drained = VecDeque::from([
+                (
+                    HostGuardSample {
+                        headroom: AMPLE,
+                        free_beyond_target: 0,
+                        pressure: Some(PressureLevel::Critical),
+                        psi_stall_us: Some(PsiStallUs {
+                            machine_full_us: Some(10_000),
+                            cgroup_full_us: None,
+                        }),
+                        at: t0,
+                    },
+                    "before",
+                ),
+                (
+                    HostGuardSample {
+                        headroom: AMPLE,
+                        free_beyond_target: DELTA as i64,
+                        pressure: Some(PressureLevel::Normal),
+                        psi_stall_us: Some(PsiStallUs {
+                            machine_full_us: Some(10_000),
+                            cgroup_full_us: None,
+                        }),
+                        at: t0 + HOST_STALL_QUIET_PROBE,
+                    },
+                    "drained",
+                ),
+            ]);
+            let mut drained_waits = Vec::new();
+            let (decision, tag) = check_host_stall_guard(
+                DELTA,
+                GrowthMode::Startup,
+                || drained.pop_front().expect("scripted sample"),
+                |d| {
+                    drained_waits.push(d);
+                    true
+                },
+            );
+            assert_eq!(decision, HostGuardDecision::Admit);
+            assert_eq!(tag, "drained");
+            assert_eq!(drained_waits, vec![HOST_STALL_QUIET_PROBE]);
         }
 
         // 4. Non-PSI platforms (e.g. Windows unwired UMA where `psi_stall_us` is
@@ -3884,6 +4146,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: Some(PsiStallUs {
                             machine_full_us: Some(10_000),
@@ -3896,6 +4159,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Normal),
                         psi_stall_us: Some(PsiStallUs {
                             machine_full_us: Some(10_000),
@@ -3930,6 +4194,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: AMPLE,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Critical),
                         psi_stall_us: Some(PsiStallUs { machine_full_us: Some(10_000), cgroup_full_us: None }),
                         at: t0,
@@ -3939,6 +4204,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom: DELTA - 1,
+                        free_beyond_target: AMPLE as i64,
                         pressure: Some(PressureLevel::Normal),
                         psi_stall_us: Some(PsiStallUs { machine_full_us: Some(10_000), cgroup_full_us: None }),
                         at: t0 + HOST_STALL_QUIET_PROBE,
@@ -3966,6 +4232,7 @@ mod rise_gate_tests {
         let mut samples = VecDeque::from([(
             HostGuardSample {
                 headroom: AMPLE,
+                free_beyond_target: AMPLE as i64,
                 pressure: Some(PressureLevel::Critical),
                 psi_stall_us: Some(PsiStallUs { machine_full_us: Some(10_000), cgroup_full_us: None }),
                 at: t0,
@@ -4118,6 +4385,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom,
+                        free_beyond_target: sample.supply.free_beyond_target,
                         pressure: sample.pressure,
                         psi_stall_us: sample.psi_stall_us,
                         at: sample.at,
@@ -4149,6 +4417,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom,
+                        free_beyond_target: s_initial.supply.free_beyond_target,
                         pressure: s_initial.pressure,
                         psi_stall_us: s_initial.psi_stall_us,
                         at: s_initial.at,
@@ -4263,6 +4532,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom,
+                        free_beyond_target: s.supply.free_beyond_target,
                         pressure: s.pressure,
                         psi_stall_us: s.psi_stall_us,
                         at: s.at,
@@ -4299,6 +4569,7 @@ mod rise_gate_tests {
                     (
                         HostGuardSample {
                             headroom,
+                            free_beyond_target: s.supply.free_beyond_target,
                             pressure: s.pressure,
                             psi_stall_us: s.psi_stall_us,
                             at: s.at,
@@ -4341,6 +4612,7 @@ mod rise_gate_tests {
                 (
                     HostGuardSample {
                         headroom,
+                        free_beyond_target: s_swap.supply.free_beyond_target,
                         pressure: s_swap.pressure,
                         psi_stall_us: s_swap.psi_stall_us,
                         at: s_swap.at,
@@ -4547,5 +4819,55 @@ mod rise_gate_tests {
                 .freed(&committed.entry().change(), 16 * MIB, seismic::memory::Wiring::Pageable)
         });
         drop((bank_cache, committed));
+    }
+
+    /// Regression for the `BankTier::Host` shrink race: `TierResize::take_retiring_if`
+    /// keeps a `RetiringInFlight` shrink parked while `frontier < release_at`,
+    /// releases it once `frontier >= release_at`, and `enter_reclaiming()` still
+    /// preempts it cleanly at idle.
+    #[test]
+    fn tier_resize_retiring_in_flight_waits_for_release_frontier() {
+        use super::{Begun, Retiring, TierResize};
+        use crate::domain::Trip;
+        use std::time::{Duration, Instant};
+
+        let make_retiring = |release_at: u64| Retiring {
+            from: 75,
+            to: 68,
+            charged: 75 * 1024,
+            evicted: vec![vec![1818]],
+            last: 0,
+            after: None,
+            release_at,
+            begun: Begun {
+                decided: Instant::now(),
+                queued: Duration::ZERO,
+                planned: Duration::ZERO,
+                trip: Trip { picked: Duration::ZERO, served: Duration::ZERO },
+            },
+        };
+
+        let mut state = TierResize::RetiringInFlight(make_retiring(43));
+        assert!(
+            state.take_retiring_if(|r| 42 >= r.release_at).is_none(),
+            "must not free evicted slabs while frontier (42) < release_at (43)"
+        );
+        assert!(
+            matches!(state, TierResize::RetiringInFlight(_)),
+            "state stays RetiringInFlight until frontier reaches release_at"
+        );
+        let taken = state
+            .take_retiring_if(|r| 43 >= r.release_at)
+            .expect("takes retiring shrink once frontier (43) >= release_at (43)");
+        assert_eq!(taken.evicted, vec![vec![1818]]);
+        assert!(matches!(state, TierResize::Idle));
+
+        // Synchronous reclaim at idle preempts `RetiringInFlight` cleanly.
+        let mut host_state = TierResize::RetiringInFlight(make_retiring(43));
+        let preempt = host_state.enter_reclaiming().expect("retiring enters reclaiming");
+        assert!(preempt.retiring.is_some());
+        assert!(matches!(host_state, TierResize::Reclaiming { pending_report: None }));
+        host_state.finish_reclaiming();
+        assert!(matches!(host_state, TierResize::Idle));
     }
 }

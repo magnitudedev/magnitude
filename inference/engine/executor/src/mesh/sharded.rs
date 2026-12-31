@@ -3115,9 +3115,10 @@ struct ShardedOverlayGraph {
 /// features (`[output_rows, H]`) are read back to host once per image and
 /// broadcast as [`ConditioningOverlay`] slices to all `P` ranks.
 pub struct ShardedVisionRuntime {
-    loader: crate::ComponentLoader<crate::ResidentVision>,
     program: Option<Box<crate::programs::native_vision::NativeVisionProgram>>,
     pool: crate::VisionGraphPool,
+    binding_claims: Vec<crate::memory::ledger::Claim>,
+    loader: crate::ComponentLoader<crate::ResidentVision>,
     domain: crate::ResourceDomainId,
     max_image_cells: usize,
     grid_layout: magnitude_family_contracts::VisionGridLayout,
@@ -3140,9 +3141,10 @@ impl ShardedVisionRuntime {
             .ok_or("sharded vision runtime requires prepared vision graphs")?;
         let pool = crate::VisionGraphPool::new(domain.clone(), graphs.class_families());
         Ok(Self {
-            loader,
             program: None,
             pool,
+            binding_claims: Vec::new(),
+            loader,
             domain,
             max_image_cells,
             grid_layout: vision.grid_layout(),
@@ -3163,20 +3165,91 @@ impl ShardedVisionRuntime {
 
     pub(crate) fn ensure_program_bound(
         &mut self,
-        charges: &Charges,
         attested: &AttestedPrograms,
         definition: &ModelDefinition,
     ) -> Result<(), String> {
         if self.program.is_some() {
             return Ok(());
         }
-        let resident = self
-            .loader
-            .load(charges)
-            .map_err(|e| format!("sharded vision weight import failed: {e}"))?;
-        let program = attested
-            .bind_vision(charges, resident, definition)
+        use crate::memory::{ClaimDemand, ledger::CommittedKind};
+        let ledgers = self.loader.ledgers();
+        let device = self.loader.device();
+        let execution = self.loader.execution_plan();
+        let resident = match self.loader.resident() {
+            Some(resident) => resident,
+            None => {
+                let resident_demand = execution
+                    .load()
+                    .weight_demands()
+                    .map_err(|e| format!("sharded vision weight demands: {e}"))?[2];
+                let upload_peak = execution.load().vision_upload_peak_bytes();
+                let upload_demand = ClaimDemand {
+                    device: upload_peak,
+                    staged: upload_peak,
+                    ..ClaimDemand::default()
+                };
+                let (held, upload) = ledgers.changes().back(|claiming| {
+                    let held = ledgers
+                        .claim(&claiming, &device, CommittedKind::Component, resident_demand)
+                        .map_err(|short| {
+                            format!(
+                                "sharded vision weight claim failed: allocation requires {} bytes; {} bytes available",
+                                short.required,
+                                short.required.saturating_sub(short.over)
+                            )
+                        })?;
+                    let upload = ledgers
+                        .claim(&claiming, &device, CommittedKind::Upload, upload_demand)
+                        .map_err(|short| {
+                            format!(
+                                "sharded vision upload claim failed: allocation requires {} bytes; {} bytes available",
+                                short.required,
+                                short.required.saturating_sub(short.over)
+                            )
+                        })?;
+                    Ok::<_, String>((held, upload))
+                })?;
+                self.loader
+                    .import(held, upload)
+                    .map_err(|e| format!("sharded vision weight import failed: {e}"))?
+            }
+        };
+        let const_allocs = self.loader.binding_constant_allocations()?;
+        let const_bytes = crate::planning::device_claim_bytes_for_allocations(
+            device.backend(),
+            const_allocs,
+            None,
+        )
+        .map_err(|e| format!("sharded vision binding constant demand: {e}"))?;
+        let mut binding = ledgers.changes().back(|claiming| {
+            ledgers
+                .claim(
+                    &claiming,
+                    &device,
+                    CommittedKind::Component,
+                    ClaimDemand {
+                        device: const_bytes,
+                        ..ClaimDemand::default()
+                    },
+                )
+                .map_err(|short| {
+                    format!(
+                        "sharded vision bind claim failed: allocation requires {} bytes; {} bytes available",
+                        short.required,
+                        short.required.saturating_sub(short.over)
+                    )
+                })
+        })?;
+        let program = binding
+            .allocate(&device, |bind_charges| {
+                attested.bind_vision(bind_charges, resident, definition)
+            })
             .map_err(|e| format!("sharded vision bind failed: {e}"))?;
+        let mut bind_claims = binding.into_claims();
+        bind_claims
+            .iter_mut()
+            .for_each(crate::memory::ledger::Claim::fit_allocated);
+        self.binding_claims = bind_claims;
         self.program = Some(Box::new(program));
         Ok(())
     }
@@ -3188,7 +3261,7 @@ impl ShardedVisionRuntime {
         definition: &ModelDefinition,
         prepared: &magnitude_family_contracts::PreparedVisionInput,
     ) -> Result<Vec<u8>, String> {
-        self.ensure_program_bound(charges, attested, definition)?;
+        self.ensure_program_bound(attested, definition)?;
 
         let cell = usize::try_from(self.grid_layout.cell_rows())
             .map_err(|_| "vision merge area exceeds host domain".to_owned())?;
@@ -3291,12 +3364,13 @@ impl ShardedVisionRuntime {
 /// Drafter weights are imported and bound lazily on the first `step` call so
 /// plain requests pay zero drafter VRAM or startup cost.
 pub struct ShardedDrafterRuntime {
-    loader: crate::ComponentLoader<crate::ResidentHead>,
-    charges: Charges,
     program: Option<crate::programs::native_drafter::NativeDrafterProgram>,
     pool: crate::NativeGraphPool,
-    head_bindings: magnitude_state::StoreBindings,
     head_store: Rc<StateStore>,
+    head_bindings: magnitude_state::StoreBindings,
+    binding_claims: Vec<crate::memory::ledger::Claim>,
+    loader: crate::ComponentLoader<crate::ResidentHead>,
+    charges: Charges,
     domain: crate::ResourceDomainId,
     method: PlannedMethod,
     limits: ResourceLimits,
@@ -3325,8 +3399,17 @@ impl ShardedDrafterRuntime {
                     .into(),
             );
         }
-        let charges = Charges::tally(device);
-        let head_bindings = build_state_store_from_plan(device, head_state_plan)?;
+        let ledgers = loader.ledgers();
+        let charges =
+            ledgers.growing_charges(device, crate::memory::ledger::CommittedKind::Arena);
+        let shared_history = loader.sharded_state_pools().map(|pools| pools.history);
+        let head_bindings = build_state_store_from_plan_with_pools(
+            device,
+            &ledgers,
+            head_state_plan,
+            shared_history,
+            None,
+        )?;
         let head_store = Rc::clone(&head_bindings);
         let pool = crate::NativeGraphPool::single_tallied(
             domain.clone(),
@@ -3337,12 +3420,13 @@ impl ShardedDrafterRuntime {
         .map_err(|e| format!("allocate sharded drafter graph pool: {e}"))?;
         let conditioning_bytes = crate::domain::head::head_conditioning_bytes_for(definition);
         Ok(Self {
-            loader,
-            charges,
             program: None,
             pool,
-            head_bindings,
             head_store,
+            head_bindings,
+            binding_claims: Vec::new(),
+            loader,
+            charges,
             domain,
             method,
             limits,
@@ -3411,6 +3495,10 @@ impl ShardedDrafterRuntime {
         self.program.is_some()
     }
 
+    pub(crate) fn head_occupied_bytes(&self) -> u64 {
+        self.head_store.occupied_bytes()
+    }
+
     pub(crate) fn changes(&self) -> std::sync::Arc<crate::memory::ledger::Changes> {
         self.loader.changes()
     }
@@ -3429,12 +3517,79 @@ impl ShardedDrafterRuntime {
         if self.program.is_some() {
             return Ok(());
         }
-        let resident = self
-            .loader
-            .load(&self.charges)
-            .map_err(|e| format!("sharded drafter weight import failed: {e}"))?;
-        let program = attested
-            .bind_head(&self.charges, resident, bank, definition)
+        use crate::memory::{ClaimDemand, ledger::CommittedKind};
+        let ledgers = self.loader.ledgers();
+        let device = self.loader.device();
+        let execution = self.loader.execution_plan();
+        let resident = match self.loader.resident() {
+            Some(resident) => resident,
+            None => {
+                let resident_demand = execution
+                    .load()
+                    .weight_demands()
+                    .map_err(|e| format!("sharded drafter weight demands: {e}"))?[1];
+                let upload_peak = execution.load().head_upload_peak_bytes();
+                let upload_demand = ClaimDemand {
+                    device: upload_peak,
+                    staged: upload_peak,
+                    ..ClaimDemand::default()
+                };
+                let (held, upload) = ledgers.changes().back(|claiming| {
+                    let held = ledgers
+                        .claim(&claiming, &device, CommittedKind::Component, resident_demand)
+                        .map_err(|short| {
+                            format!(
+                                "sharded drafter weight claim failed: allocation requires {} bytes; {} bytes available",
+                                short.required,
+                                short.required.saturating_sub(short.over)
+                            )
+                        })?;
+                    let upload = ledgers
+                        .claim(&claiming, &device, CommittedKind::Upload, upload_demand)
+                        .map_err(|short| {
+                            format!(
+                                "sharded drafter upload claim failed: allocation requires {} bytes; {} bytes available",
+                                short.required,
+                                short.required.saturating_sub(short.over)
+                            )
+                        })?;
+                    Ok::<_, String>((held, upload))
+                })?;
+                self.loader
+                    .import(held, upload)
+                    .map_err(|e| format!("sharded drafter weight import failed: {e}"))?
+            }
+        };
+        let const_allocs = self.loader.binding_constant_allocations()?;
+        let const_bytes = crate::planning::device_claim_bytes_for_allocations(
+            device.backend(),
+            const_allocs,
+            None,
+        )
+        .map_err(|e| format!("sharded drafter binding constant demand: {e}"))?;
+        let mut binding = ledgers.changes().back(|claiming| {
+            ledgers
+                .claim(
+                    &claiming,
+                    &device,
+                    CommittedKind::Component,
+                    ClaimDemand {
+                        device: const_bytes,
+                        ..ClaimDemand::default()
+                    },
+                )
+                .map_err(|short| {
+                    format!(
+                        "sharded drafter bind claim failed: allocation requires {} bytes; {} bytes available",
+                        short.required,
+                        short.required.saturating_sub(short.over)
+                    )
+                })
+        })?;
+        let program = binding
+            .allocate(&device, |bind_charges| {
+                attested.bind_head(bind_charges, resident, bank, definition)
+            })
             .map_err(|e| format!("sharded drafter bind failed: {e}"))?;
         if matches!(
             program,
@@ -3442,6 +3597,11 @@ impl ShardedDrafterRuntime {
         ) {
             return Err("NativeSharedHeadProgram is not admitted on P >= 2".into());
         }
+        let mut bind_claims = binding.into_claims();
+        bind_claims
+            .iter_mut()
+            .for_each(crate::memory::ledger::Claim::fit_allocated);
+        self.binding_claims = bind_claims;
         self.program = Some(program);
         Ok(())
     }
@@ -3926,7 +4086,7 @@ struct ChainStepState<'a> {
     place_pre: &'a mut Vec<Vec<Option<Tensor>>>,
     pending: Vec<Option<NativeGraphSequence>>,
     pending_ngram_indices: Vec<Vec<usize>>,
-    queued_ngram_reads: QueuedNGramReads,
+    queued_ngram_reads: &'a mut QueuedNGramReads,
     partial_ptrs: Vec<u64>,
     partial_tensors: Vec<Option<Tensor>>,
     step_kept_tensors: Vec<Tensor>,
@@ -4794,7 +4954,21 @@ impl QueuedNGramReads {
 
     /// Finalize every tracked `StoredTable` read after GPU drain and before
     /// consuming outputs or committing sequence state.
-    fn finish(mut self, gpu_quiesced: bool, abort_reason: &str) -> Result<(), String> {
+    fn finish(self, gpu_quiesced: bool, abort_reason: &str) -> Result<(), String> {
+        self.finish_after_step(gpu_quiesced, false, abort_reason)
+    }
+
+    /// Finalize every tracked `StoredTable` read after GPU drain. When
+    /// `gpu_quiesced && step_failed`, `Issued` entries are also idempotently
+    /// abandoned so any read whose submission was transiently refused before
+    /// executing (e.g. Vulkan `transient_refusals`) advances its `read`
+    /// timeline without poisoning `StoredTable`.
+    fn finish_after_step(
+        mut self,
+        gpu_quiesced: bool,
+        step_failed: bool,
+        abort_reason: &str,
+    ) -> Result<(), String> {
         let entries = std::mem::take(&mut self.entries);
         if entries.is_empty() {
             return Ok(());
@@ -4833,6 +5007,20 @@ impl QueuedNGramReads {
                             "stored table step {} failed: {}",
                             entry.value, failure.error
                         ));
+                    }
+                }
+                if step_failed {
+                    if let Err(e) = entry.table.abandon(entry.value) {
+                        entry
+                            .table
+                            .abort(format!("abandon step {} failed: {e}", entry.value));
+                        aborted_tables.push(Arc::as_ptr(&entry.table));
+                        if first_err.is_none() {
+                            first_err = Some(format!(
+                                "stored table abandon step {} failed: {e}",
+                                entry.value
+                            ));
+                        }
                     }
                 }
             }
@@ -5005,28 +5193,79 @@ fn bind_weight_port(resident: &ResidentTarget, port: &WeightPort) -> Result<Tens
     resident.bound(port.role, port.part).cloned()
 }
 
+#[cfg(test)]
+fn test_state_store_ledgers(device: &Device) -> crate::memory::ledger::DeviceLedgers {
+    let scope = crate::memory::ledger::Ledgers::new();
+    let sample = crate::memory::ledger::Sample::scripted(
+        scope.changes(),
+        seismic::HostSample {
+            at: std::time::Instant::now(),
+            page_bytes: 4096,
+            total: 64 << 30,
+            supply: seismic::Supply {
+                free_beyond_target: 32i64 << 30,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted {
+                at: std::time::Instant::now(),
+                lag: std::time::Duration::ZERO,
+            },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: None,
+            psi_stall_us: None,
+            lag: seismic::Lag {
+                release: std::time::Duration::ZERO,
+                growth: std::time::Duration::ZERO,
+            },
+            applied_floor: 0,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        },
+    );
+    let unread = crate::memory::ledger::DeviceLedgers::open_in(
+        &scope,
+        device,
+        Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }),
+    );
+    let (ledgers, _) = unread.read_granted(&sample, crate::memory::ledger::DeviceGrant::Host);
+    ledgers
+}
+
+#[cfg(test)]
 fn build_state_store_from_plan(
     device: &Device,
     store_plan: &crate::StateStorePlan,
 ) -> Result<magnitude_state::StoreBindings, String> {
-    build_state_store_from_plan_with_history_pool(device, store_plan, None)
+    let ledgers = test_state_store_ledgers(device);
+    build_state_store_from_plan_with_pools(device, &ledgers, store_plan, None, None)
 }
 
-fn build_state_store_from_plan_with_history_pool(
+fn build_state_store_from_plan_with_pools(
     device: &Device,
+    ledgers: &crate::memory::ledger::DeviceLedgers,
     store_plan: &crate::StateStorePlan,
     shared_history_pool: Option<Pool>,
+    shared_recurrent_pool: Option<Pool>,
 ) -> Result<magnitude_state::StoreBindings, String> {
-    let charges = Charges::tally(device);
+    let charges =
+        ledgers.growing_charges(device, crate::memory::ledger::CommittedKind::StateTables);
     let pool_charges = PoolCharges::one(&charges);
     let allocations = device.native_allocations();
     // Single-owner materialization of `store_plan`: open each pool at the
-    // planned granule and the device's native block size (matching `P = 1`
-    // `DeviceLedgers::open_state_pools_at`), or reuse Rank 0's already-opened
-    // drafter history pool when granules match so `target_state` and
-    // `head_state` share one history pool block and one absent granule, then
-    // delegate `StateStore::new` and full allocation-trace verification to
-    // `StateStorePlan::allocate`.
+    // planned granule and the device's native block size charged to the rank's
+    // ledger (`CommittedKind::StateTables`), or reuse Rank 0's already-opened
+    // drafter/sharded history & recurrent pools when granules match so
+    // `target_state` and `head_state` share one history pool block and one
+    // absent granule, then delegate `StateStore::new` and full allocation-trace
+    // verification to `StateStorePlan::allocate`.
     // Because `store_plan` owns `context_rows`, `max_advance`, `history`
     // (including `Shared` at 0 logical rows), `domains`, and `granule`,
     // `page_bytes <= granule`, `slab_rows`, and `history.rows` match by
@@ -5045,17 +5284,20 @@ fn build_state_store_from_plan_with_history_pool(
         }
     };
     let recurrent_pool = match store_plan.recurrent_granule {
-        Some(rec_granule) => {
-            let rec_block = seismic::block_bytes(seismic::BlockSizing {
-                granule: rec_granule,
-                allocations,
-            })
-            .map_err(|e| format!("size recurrent pool block: {e:?}"))?;
-            Some(
-                Pool::open(&pool_charges, Contract::DeviceOnly, rec_granule, rec_block.bytes)
-                    .map_err(|e| format!("open recurrent pool: {e}"))?,
-            )
-        }
+        Some(rec_granule) => match shared_recurrent_pool {
+            Some(pool) if pool.granule() == rec_granule => Some(pool),
+            _ => {
+                let rec_block = seismic::block_bytes(seismic::BlockSizing {
+                    granule: rec_granule,
+                    allocations,
+                })
+                .map_err(|e| format!("size recurrent pool block: {e:?}"))?;
+                Some(
+                    Pool::open(&pool_charges, Contract::DeviceOnly, rec_granule, rec_block.bytes)
+                        .map_err(|e| format!("open recurrent pool: {e}"))?,
+                )
+            }
+        },
         None => None,
     };
     let pools = StatePools {
@@ -5186,16 +5428,30 @@ fn clamp_sharded_rank_history_rows(rank_inits: &mut [ShardedRankInit]) -> Result
     clamp_state_plan_history_rows(plans)
 }
 
+fn build_state_store_for_rank_with_pools(
+    device: &Device,
+    ledgers: &crate::memory::ledger::DeviceLedgers,
+    state_plan: &StateResourcePlan,
+    shared_history_pool: Option<Pool>,
+    shared_recurrent_pool: Option<Pool>,
+) -> Result<magnitude_state::StoreBindings, String> {
+    build_state_store_from_plan_with_pools(
+        device,
+        ledgers,
+        state_plan.target_state(),
+        shared_history_pool,
+        shared_recurrent_pool,
+    )
+}
+
+#[cfg(test)]
 fn build_state_store_for_rank_with_history_pool(
     device: &Device,
     state_plan: &StateResourcePlan,
     shared_history_pool: Option<Pool>,
 ) -> Result<magnitude_state::StoreBindings, String> {
-    build_state_store_from_plan_with_history_pool(
-        device,
-        state_plan.target_state(),
-        shared_history_pool,
-    )
+    let ledgers = test_state_store_ledgers(device);
+    build_state_store_for_rank_with_pools(device, &ledgers, state_plan, shared_history_pool, None)
 }
 
 #[cfg(test)]
@@ -5614,7 +5870,9 @@ impl ShardedRank {
         let load_plan = Box::new(load_plan);
         let state_plan = Box::new(state_plan);
         let resident = Box::new(resident);
-        let charges = Charges::tally(&device);
+        let charges = resident
+            .ledgers
+            .growing_charges(&device, crate::memory::ledger::CommittedKind::Arena);
         let resident_weight_bytes: u64 = load_plan
             .weight_demands()
             .map_err(|e| format!("compute sharded weight demands: {e}"))?[0]
@@ -6634,8 +6892,16 @@ impl ShardedRank {
             combine_submission
         };
 
-        let chain_charges = Rc::new(Charges::tally(&self.device));
-        let front_charges = Rc::new(Charges::tally(&self.device));
+        let chain_charges = Rc::new(
+            self.resident
+                .ledgers
+                .growing_charges(&self.device, crate::memory::ledger::CommittedKind::Arena),
+        );
+        let front_charges = Rc::new(
+            self.resident
+                .ledgers
+                .growing_charges(&self.device, crate::memory::ledger::CommittedKind::Arena),
+        );
         let family_constants = FamilyConstants::default();
         let mut const_cache = ConstantTensors::new(&chain_charges);
         let mut retained_consts: Vec<Tensor> = Vec::new();
@@ -6907,7 +7173,11 @@ impl ShardedRank {
             layer.front_slots.clear();
             layer.front_outputs.clear();
         }
-        group.front_charges = Rc::new(Charges::tally(&self.device));
+        group.front_charges = Rc::new(
+            self.resident
+                .ledgers
+                .growing_charges(&self.device, crate::memory::ledger::CommittedKind::Arena),
+        );
 
         let full_graphs = self
             .graphs
@@ -9100,7 +9370,10 @@ impl ShardedRank {
         let decoder: &Decoder = &self.definition.decoder;
         let hidden = decoder.hidden;
         let planned: &dyn PlannedWeights = &*self.load_plan;
-        let graph_charges = Charges::tally(&self.device);
+        let graph_charges = self
+            .resident
+            .ledgers
+            .growing_charges(&self.device, crate::memory::ledger::CommittedKind::Arena);
         let family_constants = FamilyConstants::default();
         let mut const_cache = ConstantTensors::new(&graph_charges);
         let mut all_constants: Vec<Tensor> = Vec::new();
@@ -9305,6 +9578,15 @@ impl ShardedRank {
             (&prepared_entry.table, emb_tensor),
             (&prepared_entry.directory, dir_tensor),
         ];
+        if let Some(scale_port) = &prepared_entry.table_scale {
+            let scale_t = self
+                .resident
+                .embedding
+                .scale()
+                .ok_or("embedding table missing second-level scale tensor")?
+                .clone();
+            entry_fixed.push((scale_port, scale_t));
+        }
         let mut kept_tokens_rows_buf: Option<Tensor> = None;
         let mut kept_tokens_port: Option<NativePort> = None;
         if let Some(kt) = &prepared_entry.kept_tokens {
@@ -12706,7 +12988,10 @@ impl ShardedRank {
             return Err(format!("capture_tap_copy expects 2D tensor, got {shape:?}"));
         }
         self.ensure_f32_copy_kernel()?;
-        let tmp_charges = Charges::tally(&self.device);
+        let tmp_charges = self
+            .resident
+            .ledgers
+            .growing_charges(&self.device, crate::memory::ledger::CommittedKind::Arena);
         let dst = Tensor::zeros(&tmp_charges, Element::f32(), shape)
             .map_err(|e| format!("alloc tap capture tensor: {e}"))?;
         enqueue_f32_copy_with(
@@ -12793,7 +13078,10 @@ impl ShardedRank {
                         .map_err(|e| format!("build SoftmaxMix FeatureRows: {e}"));
                 }
                 magnitude_family_contracts::DraftFusion::Linear { .. } => {
-                    let tmp_charges = Charges::tally(&self.device);
+                    let tmp_charges = self
+                        .resident
+                        .ledgers
+                        .growing_charges(&self.device, crate::memory::ledger::CommittedKind::Arena);
                     let fusion_plan = self
                         .load_plan
                         .draft_fusion()
@@ -12869,7 +13157,11 @@ impl ShardedRank {
                         ("N", hidden_dim),
                         ("WS", scale_extent),
                         ("WB", bound_extent),
+                        ("RHT", Dim::from(0u64)),
                     ];
+                    let rht_port = g
+                        .port(Element::i32(), &[0, 0])
+                        .map_err(|e| format!("linear draft fusion rht port: {e}"))?;
                     let fused = GraphDraft::enqueue(
                         &mut g,
                         fusion_entry,
@@ -12879,6 +13171,7 @@ impl ShardedRank {
                             weight: w_port.tensor().into(),
                             weight_scale: s_port.tensor().into(),
                             weight_bound: b_port.tensor().into(),
+                            rht: rht_port.tensor().into(),
                         },
                     )
                     .map_err(|e| format!("enqueue linear draft fusion: {e}"))?
@@ -12890,6 +13183,8 @@ impl ShardedRank {
                         .map_err(|e| e.to_string())?;
                     let empty_b = Tensor::zeros(&tmp_charges, Element::f32(), &[0])
                         .map_err(|e| e.to_string())?;
+                    let empty_rht = Tensor::zeros(&tmp_charges, Element::i32(), &[0, 0])
+                        .map_err(|e| e.to_string())?;
                     let s_ref = fusion_weight.scale().unwrap_or(&empty_s);
                     let b_ref = fusion_weight.bound().unwrap_or(&empty_b);
                     let bound = plan
@@ -12900,6 +13195,7 @@ impl ShardedRank {
                                 (&w_port, fusion_weight.tensor()),
                                 (&s_port, s_ref),
                                 (&b_port, b_ref),
+                                (&rht_port, &empty_rht),
                             ],
                         )
                         .map_err(|e| format!("bind linear draft fusion: {e}"))?;
@@ -12960,7 +13256,10 @@ impl ShardedRank {
                         .map_err(|e| e.to_string())?
                 }
             };
-            let tmp_charges = Charges::tally(&self.device);
+            let tmp_charges = self
+                .resident
+                .ledgers
+                .growing_charges(&self.device, crate::memory::ledger::CommittedKind::Arena);
             let mut out_rows_t = Tensor::zeros(&tmp_charges, Element::i32(), &[rows])
                 .map_err(|e| format!("alloc features out_rows: {e}"))?;
             let out_rows_bytes: Vec<u8> = (0..rows as i32).flat_map(i32::to_le_bytes).collect();
@@ -13898,11 +14197,27 @@ fn load_sharded_ranks(
     for init in rank_inits {
         let init = Box::new(init);
         let readout_vocab = init.readout_vocab;
-        let shared_history_pool = init.drafter.as_ref().map(ShardedDrafterRuntime::history_pool);
-        let bindings = build_state_store_for_rank_with_history_pool(
+        let shared_history_pool = init
+            .drafter
+            .as_ref()
+            .map(ShardedDrafterRuntime::history_pool)
+            .or_else(|| {
+                init.resident
+                    .sharded_state_pools
+                    .as_ref()
+                    .map(|pools| pools.history.clone())
+            });
+        let shared_recurrent_pool = init
+            .resident
+            .sharded_state_pools
+            .as_ref()
+            .and_then(|pools| pools.recurrent.clone());
+        let bindings = build_state_store_for_rank_with_pools(
             &init.device,
+            &init.resident.ledgers,
             &init.state_plan,
             shared_history_pool,
+            shared_recurrent_pool,
         )?;
         store_bindings.push(bindings);
         ranks.push(ShardedRank::load(init, shard_plan, readout_vocab, target_method)?);
@@ -16760,9 +17075,10 @@ impl ShardedMeshExecutor {
         // Always retain at least one startup KV slab cushion (up to 256 MiB)
         // against blocked-tail relocation / new-slab growth while streamed.
         let tail_cushion = startup_state.min(256 << 20);
-        // On rank 0 with a speculative drafter, also reserve a slab cushion for
-        // `head_bindings.provision` (allocated lazily on `Charges::tally` once
-        // the drafter is bound).
+        // On rank 0 with a speculative drafter, reserve the unallocated startup
+        // portion of `head_bindings` (with a bounded 32 MiB slab cushion once
+        // allocated) so `head_bindings` slabs already charged to `ledgers` are
+        // never double-counted against elastic bank growth.
         let head_state_cushion = if rank.drafter.is_some() {
             let head_slab = rank
                 .state_plan
@@ -16773,13 +17089,48 @@ impl ShardedMeshExecutor {
                         .saturating_add(h.startup_bank_slab_bytes().unwrap_or(0))
                 })
                 .unwrap_or(0);
-            head_slab.clamp(32 << 20, 128 << 20)
+            let head_occupied = rank
+                .drafter
+                .as_deref()
+                .map_or(0, ShardedDrafterRuntime::head_occupied_bytes);
+            let unallocated_head = head_slab.saturating_sub(head_occupied);
+            let min_head_cushion = head_slab.min(32 << 20);
+            unallocated_head.max(min_head_cushion)
+        } else {
+            0
+        };
+        // Reserve headroom for lazily allocated ping-pong CUDA prefill
+        // collective receive buffers (`2 * (P - 1) * align_up(chunk_rows * hidden * 4, 4096)`)
+        // while `stream_prefill` slots are not yet allocated, capped cleanly so
+        // small GPUs aren't starved (zero-VRAM `HostMapped` fallback is guaranteed).
+        let prefill_staging_reserve = if self.ranks.len() >= 2
+            && self.device_group.collectives().as_cuda().is_some()
+        {
+            let unallocated_slots = 2usize
+                .saturating_sub(self.device_group.collectives().allocated_stream_prefill_slots())
+                as u64;
+            let chunk_bytes = (self.chunk_rows as u64)
+                .saturating_mul(self.hidden)
+                .saturating_mul(4);
+            if unallocated_slots == 0
+                || chunk_bytes <= seismic_collectives::LOW_LATENCY_THRESHOLD_BYTES as u64
+            {
+                0
+            } else {
+                let aligned = chunk_bytes.saturating_add(4095) & !4095u64;
+                let peers = (self.ranks.len() - 1) as u64;
+                unallocated_slots
+                    .saturating_mul(peers)
+                    .saturating_mul(aligned)
+                    .min(128 << 20)
+            }
         } else {
             0
         };
         reserve
             .saturating_add(unallocated_startup.max(tail_cushion))
             .saturating_add(head_state_cushion)
+            .saturating_add(prefill_staging_reserve)
     }
 
     #[cfg(test)]
@@ -16880,11 +17231,14 @@ impl ShardedMeshExecutor {
             if !bank.has_planned_host_tier() {
                 continue;
             }
-            let reclaimed = rank
-                .resident
-                .ledgers
-                .host()
-                .reclaim(need_bytes, crate::memory::ledger::ReliefBoundary::Idle);
+            let reclaimed = crate::domain::reclaim_host_for_aperture(
+                rank.resident.ledgers.host(),
+                rank.resident.ledgers.has_separate_host(),
+                rank.device.host_tier_headroom(),
+                need_bytes,
+                need_bytes,
+                crate::memory::ledger::ReliefBoundary::Idle,
+            );
             if reclaimed > 0 {
                 let backoff_until = std::time::Instant::now() + std::time::Duration::from_secs(8);
                 if let Some(slot) = self.rank_growth_backoff.get_mut(rank_idx) {
@@ -16945,6 +17299,13 @@ impl ShardedMeshExecutor {
                 }
             }
         }
+        if rank_scope.is_none() {
+            freed = freed.saturating_add(
+                self.device_group
+                    .collectives_mut()
+                    .reclaim_quiescent_prefill_staging(),
+            );
+        }
         freed.saturating_add(self.reclaim_state_pools())
     }
 
@@ -16978,7 +17339,21 @@ impl ShardedMeshExecutor {
                 None => self.reclaim_streamed_banks_for(need),
             }
         } else {
-            (0, false)
+            let mut reclaimed = 0u64;
+            let range = match scope.rank {
+                Some(r) if r < self.ranks.len() => r..r + 1,
+                Some(_) => 0..0,
+                None => 0..self.ranks.len(),
+            };
+            for rank in &self.ranks[range] {
+                reclaimed = reclaimed.saturating_add(
+                    rank.resident
+                        .ledgers
+                        .device()
+                        .reclaim(need, crate::memory::ledger::ReliefBoundary::Idle),
+                );
+            }
+            (reclaimed, false)
         };
         let freed_vram = freed_idle.saturating_add(freed_bank);
         if freed_vram > 0 {
@@ -17057,18 +17432,33 @@ impl ShardedMeshExecutor {
     /// `DeviceLedgers::reclaim`, and poll streamed banks with growth disabled
     /// so pressure relief never triggers bank expansion.
     pub fn reclaim_under_pressure(&mut self) -> u64 {
+        self.reclaim_under_pressure_with_standing(&|| crate::CompletionWake::new(|| {}))
+            .0
+    }
+
+    /// Like [`Self::reclaim_under_pressure`], forwarding `make_wake` into the
+    /// no-growth streamed-bank poll (`poll_streamed_banks_inner(..., false)`)
+    /// and returning `(reclaimed_bytes, standing)` so the worker can update
+    /// `bank_standing` and wake immediately while async bank shrinks finish.
+    pub fn reclaim_under_pressure_with_standing(
+        &mut self,
+        make_wake: &dyn Fn() -> crate::CompletionWake,
+    ) -> (u64, crate::MemoryStanding) {
         if self.quarantined {
-            return 0;
+            return (0, crate::MemoryStanding::Settled);
         }
         let mut returned = self.reclaim_idle_caches_in_scope(None, None);
-        if self.has_any_streamed_bank {
+        let standing = if self.has_any_streamed_bank {
             returned = returned.saturating_add(self.reclaim_streamed_banks_for(256 << 20).0);
             if returned == 0 {
-                returned = returned.saturating_add(self.reclaim_streamed_host_tiers_for(256 << 20));
+                returned =
+                    returned.saturating_add(self.reclaim_streamed_host_tiers_for(256 << 20));
             }
-            let _ = self.poll_streamed_banks_inner(&|| crate::CompletionWake::new(|| {}), false);
-        }
-        returned
+            self.poll_streamed_banks_inner(make_wake, false)
+        } else {
+            crate::MemoryStanding::Settled
+        };
+        (returned, standing)
     }
 
     /// Reclaim idle VRAM on rank 0 only (for rank-0-resident drafter and vision
@@ -17907,7 +18297,7 @@ impl ShardedMeshExecutor {
                 .vision
                 .as_mut()
                 .ok_or("sharded mesh executor has no vision encoder loaded")?;
-            vision.ensure_program_bound(&rank0.charges, &rank0.attested, &rank0.definition)
+            vision.ensure_program_bound(&rank0.attested, &rank0.definition)
         })
     }
 
@@ -19570,7 +19960,7 @@ impl ShardedMeshExecutor {
                     let mut ok = true;
                     let mut drained_ranks = vec![false; p];
                     for (r_idx, comp) in launched {
-                        if comp.wait().is_ok() {
+                        if comp.wait_outcome().is_drained() {
                             drained_ranks[r_idx] = true;
                         } else {
                             ok = false;
@@ -19591,8 +19981,11 @@ impl ShardedMeshExecutor {
                         .device_group
                         .collectives_mut()
                         .finish_whole_step(whole_gate, ok);
-                    let _ = queued_ngram_reads
-                        .finish(ok, "mesh partial whole-step aborted");
+                    let _ = queued_ngram_reads.finish_after_step(
+                        ok,
+                        true,
+                        "mesh partial whole-step aborted",
+                    );
                     if ok {
                         drop(fallback_seqs);
                         drop(fallback_logits);
@@ -19639,19 +20032,32 @@ impl ShardedMeshExecutor {
             let t2 = Instant::now();
 
             let mut wait_err: Option<String> = None;
+            let mut all_drained_ok = true;
             for (_, comp) in completions {
-                if let Err(e) = comp.wait() {
-                    if wait_err.is_none() {
-                        wait_err = Some(format!("GPU completion failed: {e}"));
+                match comp.wait_outcome() {
+                    seismic::CompletionOutcome::Completed => {}
+                    seismic::CompletionOutcome::DrainedWithError(e) => {
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("GPU completion failed: {e}"));
+                        }
+                    }
+                    seismic::CompletionOutcome::Undrained(e) => {
+                        all_drained_ok = false;
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("GPU completion failed: {e}"));
+                        }
                     }
                 }
             }
-            let all_drained_ok = wait_err.is_none();
             let _ = self
                 .device_group
                 .collectives_mut()
                 .finish_whole_step(whole_gate, all_drained_ok);
-            if let Err(e) = queued_ngram_reads.finish(all_drained_ok, "mesh whole-step unfenced") {
+            if let Err(e) = queued_ngram_reads.finish_after_step(
+                all_drained_ok,
+                wait_err.is_some(),
+                "mesh whole-step unfenced",
+            ) {
                 if wait_err.is_none() {
                     wait_err = Some(e);
                 }
@@ -19659,9 +20065,15 @@ impl ShardedMeshExecutor {
             let t3 = Instant::now();
 
             if let Some(e) = wait_err {
-                self.quarantine_row_class(class_key);
-                std::mem::forget(fallback_logits);
-                std::mem::forget(residual_tensors);
+                if all_drained_ok {
+                    drop(fallback_logits);
+                    drop(residual_tensors);
+                    let _ = self.recycle_or_discard_quiescent_row_class(class_key);
+                } else {
+                    self.quarantine_row_class(class_key);
+                    std::mem::forget(fallback_logits);
+                    std::mem::forget(residual_tensors);
+                }
                 let seq_back = self.mesh_state.abort(advance);
                 return Err((seq_back, e));
             }
@@ -20166,12 +20578,14 @@ impl ShardedMeshExecutor {
                             .collectives_mut()
                             .pipelined_all_reduce_drain(cuda_streams)
                     } {
+                        any_unfenced = true;
                         if wait_err.is_none() {
                             wait_err = Some(format!("copy-engine AllReduce drain failed: {e}"));
                         }
                     }
                 }
             }
+            let mut completions_drained = true;
             if !any_unfenced {
                 if argmax_enqueued {
                     if let Err(e) = self
@@ -20179,13 +20593,23 @@ impl ShardedMeshExecutor {
                         .collectives()
                         .wait_argmax_f32(&argmax_participated)
                     {
+                        completions_drained = false;
                         wait_err = Some(format!("device argmax wait failed: {e}"));
                     }
                 }
                 for comp in completions {
-                    if let Err(e) = comp.wait() {
-                        if wait_err.is_none() {
-                            wait_err = Some(format!("GPU completion failed: {e}"));
+                    match comp.wait_outcome() {
+                        seismic::CompletionOutcome::Completed => {}
+                        seismic::CompletionOutcome::DrainedWithError(e) => {
+                            if wait_err.is_none() {
+                                wait_err = Some(format!("GPU completion failed: {e}"));
+                            }
+                        }
+                        seismic::CompletionOutcome::Undrained(e) => {
+                            completions_drained = false;
+                            if wait_err.is_none() {
+                                wait_err = Some(format!("GPU completion failed: {e}"));
+                            }
                         }
                     }
                 }
@@ -20203,8 +20627,12 @@ impl ShardedMeshExecutor {
                     );
                 }
             }
-            let gpu_quiesced = !any_unfenced && wait_err.is_none();
-            if let Err(e) = queued_ngram_reads.finish(gpu_quiesced, "mesh step unfenced") {
+            let gpu_quiesced = !any_unfenced && completions_drained;
+            if let Err(e) = queued_ngram_reads.finish_after_step(
+                gpu_quiesced,
+                step_result.is_err() || wait_err.is_some(),
+                "mesh step unfenced",
+            ) {
                 if step_result.is_ok() {
                     step_result = Err(e);
                 }
@@ -20240,8 +20668,8 @@ impl ShardedMeshExecutor {
             }
             let t3 = Instant::now();
 
-            let logit_tensors = match (step_result, wait_err, any_unfenced) {
-                (Ok(tensors), None, false) => {
+            let logit_tensors = match (step_result, wait_err, gpu_quiesced) {
+                (Ok(tensors), None, true) => {
                     if !pending_router_captures.is_empty() {
                         match finalize_router_captures(rows, self.hidden, pending_router_captures) {
                             Ok(captured) => self.last_router_captures = captured,
@@ -20258,7 +20686,10 @@ impl ShardedMeshExecutor {
                     drop(probe_retained_tensors);
                     tensors
                 }
-                (Err(e), None, false) => {
+                (step_res, wait_res, true) => {
+                    let e = wait_res
+                        .or_else(|| step_res.err())
+                        .unwrap_or_else(|| "mesh step failed".into());
                     drop(pending_router_captures);
                     drop(probe_retained_tensors);
                     drop(residual_tensors);
@@ -20266,7 +20697,7 @@ impl ShardedMeshExecutor {
                     let seq_back = self.mesh_state.abort(advance);
                     return Err((seq_back, e));
                 }
-                (step_res, wait_res, _) => {
+                (step_res, wait_res, false) => {
                     let e = wait_res
                         .or_else(|| step_res.err())
                         .unwrap_or_else(|| "mesh step did not prove GPU quiescence".into());
@@ -22520,11 +22951,21 @@ impl ShardedMeshExecutor {
         let t2 = Instant::now();
         let mut wait_err: Option<String> = None;
         let mut drain_ok = false;
+        let mut completions_drained = true;
         if !any_unfenced {
             for comp in completions.drain(..) {
-                if let Err(e) = comp.wait() {
-                    if wait_err.is_none() {
-                        wait_err = Some(format!("GPU completion failed: {e}"));
+                match comp.wait_outcome() {
+                    seismic::CompletionOutcome::Completed => {}
+                    seismic::CompletionOutcome::DrainedWithError(e) => {
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("GPU completion failed: {e}"));
+                        }
+                    }
+                    seismic::CompletionOutcome::Undrained(e) => {
+                        completions_drained = false;
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("GPU completion failed: {e}"));
+                        }
                     }
                 }
             }
@@ -22534,6 +22975,7 @@ impl ShardedMeshExecutor {
                     .collectives()
                     .wait_argmax_f32(&argmax_participated)
                 {
+                    completions_drained = false;
                     if wait_err.is_none() {
                         wait_err = Some(format!("wait argmax failed: {e}"));
                     }
@@ -22565,26 +23007,30 @@ impl ShardedMeshExecutor {
             }
         }
         let t3 = Instant::now();
-        let gpu_quiesced = !any_unfenced && drain_ok && wait_err.is_none();
-        if let Err(e) = queued_ngram_reads.finish(gpu_quiesced, "pipelined prefill unfenced") {
+        let gpu_quiesced = !any_unfenced && drain_ok && completions_drained;
+        if let Err(e) = queued_ngram_reads.finish_after_step(
+            gpu_quiesced,
+            step_result.is_err() || wait_err.is_some(),
+            "pipelined prefill unfenced",
+        ) {
             if step_result.is_ok() {
                 step_result = Err(e);
             }
         }
 
         let logit_tensors = match (step_result, wait_err) {
-            (Ok(v), None) if drain_ok && !any_unfenced => v,
+            (Ok(v), None) if gpu_quiesced => v,
             (step_res, wait_res) => {
                 let err_msg = match (step_res, wait_res) {
                     (Err(e), _) => e,
                     (Ok(logits), Some(e)) => {
-                        if any_unfenced || !drain_ok {
+                        if !gpu_quiesced {
                             std::mem::forget(logits);
                         }
                         e
                     }
                     (Ok(logits), None) => {
-                        if any_unfenced || !drain_ok {
+                        if !gpu_quiesced {
                             std::mem::forget(logits);
                         }
                         "pipelined prefill did not prove GPU quiescence".into()
@@ -23129,6 +23575,7 @@ impl ShardedMeshExecutor {
         if !self.has_any_streamed_bank
             || self.ranks.iter().any(|r| r.bar.is_some())
             || self.ngram_max_context > 0
+            || self.supports_drafter()
         {
             return std::num::NonZeroUsize::MIN;
         }
@@ -23165,6 +23612,7 @@ impl ShardedMeshExecutor {
         if !self.has_any_streamed_bank
             || self.ranks.iter().any(|r| r.bar.is_some())
             || self.ngram_max_context > 0
+            || self.supports_drafter()
         {
             return std::num::NonZeroUsize::MIN;
         }
@@ -23192,6 +23640,12 @@ impl ShardedMeshExecutor {
                     let _ = bank.hold_places(crate::experts::Places::floor());
                 }
             }
+        }
+        if !self.quarantined {
+            let _ = self
+                .device_group
+                .collectives_mut()
+                .reclaim_quiescent_prefill_staging();
         }
     }
 
@@ -24070,7 +24524,8 @@ impl ShardedMeshExecutor {
             bank_group_reads: &bank_group_reads,
         };
 
-        let step_result = (|| -> Result<(Vec<Option<Tensor>>, Vec<Tensor>), String> {
+        let mut queued_ngram_reads = QueuedNGramReads::new();
+        let mut step_result = (|| -> Result<(Vec<Option<Tensor>>, Vec<Tensor>), String> {
             let pending: Vec<Option<NativeGraphSequence>> = self
                 .ranks
                 .iter()
@@ -24090,7 +24545,7 @@ impl ShardedMeshExecutor {
                 place_pre: &mut place_pre,
                 pending,
                 pending_ngram_indices: vec![Vec::new(); p],
-                queued_ngram_reads: QueuedNGramReads::new(),
+                queued_ngram_reads: &mut queued_ngram_reads,
                 partial_ptrs: vec![0; p],
                 partial_tensors: vec![None; p],
                 step_kept_tensors: Vec::new(),
@@ -24160,7 +24615,6 @@ impl ShardedMeshExecutor {
 
             // 5c. Exit (optional `hc_collapse` + `readout`) ONLY on the last place.
             let logit_tensors = self.run_chain_exit_phase(&plan, &mut state)?;
-            let _ = state.queued_ngram_reads.finish(true, "chain");
             Ok((logit_tensors, state.step_kept_tensors))
         })();
         let t2 = Instant::now();
@@ -24179,10 +24633,12 @@ impl ShardedMeshExecutor {
                         .collectives_mut()
                         .pipelined_all_reduce_drain(cuda_streams)
                 } {
+                    any_unfenced = true;
                     wait_err = Some(format!("chain copy-engine AllReduce drain failed: {e}"));
                 }
             }
         }
+        let mut completions_drained = true;
         if !any_unfenced {
             if argmax_enqueued {
                 if let Err(e) = self
@@ -24190,15 +24646,25 @@ impl ShardedMeshExecutor {
                     .collectives()
                     .wait_argmax_f32(&argmax_participated)
                 {
+                    completions_drained = false;
                     if wait_err.is_none() {
                         wait_err = Some(format!("chain device argmax wait failed: {e}"));
                     }
                 }
             }
             for comp in completions {
-                if let Err(e) = comp.wait() {
-                    if wait_err.is_none() {
-                        wait_err = Some(format!("chain GPU completion failed: {e}"));
+                match comp.wait_outcome() {
+                    seismic::CompletionOutcome::Completed => {}
+                    seismic::CompletionOutcome::DrainedWithError(e) => {
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("chain GPU completion failed: {e}"));
+                        }
+                    }
+                    seismic::CompletionOutcome::Undrained(e) => {
+                        completions_drained = false;
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("chain GPU completion failed: {e}"));
+                        }
                     }
                 }
             }
@@ -24215,7 +24681,16 @@ impl ShardedMeshExecutor {
                 );
             }
         }
-        let gpu_quiesced = !any_unfenced && wait_err.is_none();
+        let gpu_quiesced = !any_unfenced && completions_drained;
+        if let Err(e) = queued_ngram_reads.finish_after_step(
+            gpu_quiesced,
+            step_result.is_err() || wait_err.is_some(),
+            "chain step unfenced",
+        ) {
+            if step_result.is_ok() {
+                step_result = Err(e);
+            }
+        }
         {
             let mut drain_errs = Vec::new();
             for rank in self.ranks.iter() {
@@ -24250,9 +24725,13 @@ impl ShardedMeshExecutor {
         }
         let t3 = Instant::now();
 
-        let (logit_tensors, step_kept_tensors) = match (step_result, wait_err, any_unfenced) {
-            (Ok(res), None, false) => res,
-            (Err(e), None, false) => {
+        let (logit_tensors, step_kept_tensors) = match (step_result, wait_err, gpu_quiesced) {
+            (Ok(res), None, true) => res,
+            (step_res, wait_res, true) => {
+                let e = wait_res
+                    .or_else(|| step_res.as_ref().err().cloned())
+                    .unwrap_or_else(|| "chain step failed".into());
+                drop(step_res);
                 drop(conditioning_outputs);
                 drop(conditioning_staging);
                 drop(place_pre);
@@ -24265,7 +24744,7 @@ impl ShardedMeshExecutor {
                 let seq_back = self.mesh_state.abort_chain(chain_advance);
                 return Err((seq_back, e));
             }
-            (step_res, wait_res, _) => {
+            (step_res, wait_res, false) => {
                 let e = wait_res
                     .or_else(|| step_res.as_ref().err().cloned())
                     .unwrap_or_else(|| "chain step did not prove GPU quiescence".into());
@@ -24960,9 +25439,14 @@ impl ShardedMeshExecutor {
                         && bank.parks().prefill_front_visible(rank_layer_idx[r_idx]) < last_seq;
                     Ok(Some((comp, has_issue_failure, needs_visibility)))
                 },
-                |comp| {
-                    comp.wait()
-                        .map_err(|e| (classify_launch_error(&e), e.to_string()))
+                |comp| match comp.wait_outcome() {
+                    seismic::CompletionOutcome::Completed => Ok(()),
+                    seismic::CompletionOutcome::DrainedWithError(e) => {
+                        Err((FailedRankDisposition::NotSubmitted, e.to_string()))
+                    }
+                    seismic::CompletionOutcome::Undrained(e) => {
+                        Err((FailedRankDisposition::Uncertain, e.to_string()))
+                    }
                 },
                 |event| match event {
                     GroupedFrontEvent::Issued(r_idx) => {
@@ -26321,19 +26805,57 @@ fn escalated_vram_reclaim_need(err: &str, min_reclaim_bytes: u64, attempt: usize
     Some(base.saturating_mul(1u64 << attempt.min(2)))
 }
 
-/// Extract the exact byte demand from a device allocation refusal or capacity
-/// error message (`"the driver refused an allocation of <N> bytes"` or
-/// `"allocation requires <N> bytes"`), or `None` when the error carries none.
+/// Extract the exact byte demand from a device allocation refusal, ledger
+/// admission refusal, or capacity error message
+/// (`"the driver refused an allocation of <N> bytes"`,
+/// `"the ledger admits <avail> of <N> bytes"`,
+/// `"allocation requires <N> bytes"`, or
+/// `"state capacity requires <N> bytes"`), or `None` when the error carries none.
 pub fn extract_refused_allocation_bytes(err: &str) -> Option<u64> {
     for marker in [
         "the driver refused an allocation of ",
         "allocation requires ",
+        "state capacity requires ",
     ] {
         if let Some((_, after)) = err.split_once(marker) {
             let digits_end = after
                 .find(|c: char| !c.is_ascii_digit())
                 .unwrap_or(after.len());
             if let Ok(bytes) = after[..digits_end].parse::<u64>() {
+                return Some(bytes);
+            }
+        }
+    }
+    if let Some((_, after_admits)) = err.split_once("the ledger admits ") {
+        if let Some((_, after_of)) = after_admits.split_once(" of ") {
+            let digits_end = after_of
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(after_of.len());
+            if let Ok(bytes) = after_of[..digits_end].parse::<u64>() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+/// Extract the reported available byte headroom from a device allocation
+/// refusal, ledger admission refusal, or state capacity error message
+/// (`"the device has <avail> of"`, `"the ledger admits <avail> of"`, or
+/// `" bytes but <avail> bytes are available"`), or `None` when absent.
+pub fn extract_refused_allocation_available_bytes(err: &str) -> Option<u64> {
+    for marker in ["the device has ", "the ledger admits "] {
+        if let Some((_, after)) = err.split_once(marker) {
+            if let Some((before_of, _)) = after.split_once(" of") {
+                if let Ok(bytes) = before_of.trim().parse::<u64>() {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    if let Some((_, after_but)) = err.split_once(" bytes but ") {
+        if let Some((before_avail, _)) = after_but.split_once(" bytes are available") {
+            if let Ok(bytes) = before_avail.trim().parse::<u64>() {
                 return Some(bytes);
             }
         }
@@ -26353,6 +26875,7 @@ pub fn streamed_reclaim_need_for_error(err: &str) -> Option<u64> {
         return Some(required.saturating_add(MARGIN_BYTES).max(MIN_RECLAIM_BYTES));
     }
     if err.contains("the driver refused an allocation")
+        || err.contains("the ledger admits ")
         || err.contains("allocation failed:")
         || err.contains("out of memory")
         || err.contains("allocate grouped split")
@@ -27923,9 +28446,14 @@ fn run_grouped_rank_windows_and_combine(work: &mut GroupedRankWork<'_>) -> Resul
                     GroupedPassAction::CloseEmpty => tracked.close_empty(),
                     GroupedPassAction::Quarantine => tracked.quarantine(),
                 },
-                |comp| {
-                    comp.wait()
-                        .map_err(|e| (classify_launch_error(&e), e.to_string()))
+                |comp| match comp.wait_outcome() {
+                    seismic::CompletionOutcome::Completed => Ok(()),
+                    seismic::CompletionOutcome::DrainedWithError(e) => {
+                        Err((FailedRankDisposition::NotSubmitted, e.to_string()))
+                    }
+                    seismic::CompletionOutcome::Undrained(e) => {
+                        Err((FailedRankDisposition::Uncertain, e.to_string()))
+                    }
                 },
             )?;
         }
@@ -28185,9 +28713,14 @@ fn queue_grouped_streamed_ffn_layer(
                     && bank.parks().prefill_front_visible(rank_layer_idx[r_idx]) < step_seq;
                 Ok(Some((comp, has_issue_failure, needs_visibility)))
             },
-            |comp| {
-                comp.wait()
-                    .map_err(|e| (classify_launch_error(&e), e.to_string()))
+            |comp| match comp.wait_outcome() {
+                seismic::CompletionOutcome::Completed => Ok(()),
+                seismic::CompletionOutcome::DrainedWithError(e) => {
+                    Err((FailedRankDisposition::NotSubmitted, e.to_string()))
+                }
+                seismic::CompletionOutcome::Undrained(e) => {
+                    Err((FailedRankDisposition::Uncertain, e.to_string()))
+                }
             },
             |event| match event {
                 GroupedFrontEvent::Issued(r_idx) => {
@@ -29376,6 +29909,44 @@ mod tests {
                 table.queue(StepRows::Known(vec![vec![3]])).is_err(),
                 "uncertain failure must abort the StoredTable"
             );
+            drop(table);
+            let _ = std::fs::remove_file(path);
+        }
+
+        // 4. Drained transient refusal on an already-issued read (e.g. Vulkan
+        //    `transient_refusals` where `Device::ended` drained prior work and
+        //    the issued submission never ran) -> `finish_after_step(true, true, ...)`
+        //    advances the read timeline without poisoning `StoredTable` so retry
+        //    succeeds immediately.
+        {
+            let (path, table) = make_table("issued-transient-refusal", 4);
+            let mut guard = QueuedNGramReads::new();
+            let (step1, idx1) = guard
+                .queue(&table, StepRows::Known(vec![vec![1, 2, 3, 4]]))
+                .unwrap();
+            guard.mark_issued(&[idx1]);
+            // Note: `step1.read` was NOT reached by the GPU (submission was
+            // transiently refused after draining prior work).
+            guard
+                .finish_after_step(true, true, "transient refusal after drain")
+                .unwrap();
+            assert!(
+                step1.read.reached(step1.value).unwrap(),
+                "transiently refused issued read must advance read timeline"
+            );
+
+            let mut retry_guard = QueuedNGramReads::new();
+            let (step2, idx2) = retry_guard
+                .queue(&table, StepRows::Known(vec![vec![5, 6, 7, 8]]))
+                .expect("StoredTable must remain healthy after drained transient refusal");
+            retry_guard.mark_issued(&[idx2]);
+            assert!(
+                step2.gate.wait_signalled(step2.value, Duration::from_secs(5)).unwrap(),
+                "retry step gate must open without wedging"
+            );
+            step2.read.reach(step2.value).unwrap();
+            retry_guard.finish(true, "unused").unwrap();
+
             drop(table);
             let _ = std::fs::remove_file(path);
         }
@@ -36644,6 +37215,7 @@ mod tests {
             least: 2 << 20,
             granularity: 2 << 20,
             max_allocation: 1 << 30,
+            target_pool_objects: 0,
         };
         let plan_exact = plan_sharded_state_with_method(
             &def_r0,
@@ -38159,7 +38731,25 @@ mod tests {
         assert_eq!(escalated_vram_reclaim_need("unrelated error", 256 << 20, 0), None);
 
         assert_eq!(extract_refused_allocation_bytes("unrelated error"), None);
+        assert_eq!(extract_refused_allocation_available_bytes("unrelated error"), None);
         assert_eq!(streamed_reclaim_need_for_error("unrelated error"), None);
+
+        assert_eq!(extract_refused_allocation_available_bytes(tail_err), Some(35_323_904));
+        assert_eq!(extract_refused_allocation_available_bytes(split_err), Some(1_769_472));
+        assert_eq!(extract_refused_allocation_available_bytes(output_slot_err), Some(12_713_984));
+        assert_eq!(extract_refused_allocation_available_bytes(drafter_err), Some(10_616_832));
+
+        let peer_err = "CUDA driver error: CUDA peer device allocation: the driver refused an allocation of 41943040 bytes on cuda:1: the device has 12582912 of its 25769803776 bytes free (out of memory) (2)";
+        assert_eq!(extract_refused_allocation_bytes(peer_err), Some(41_943_040));
+        assert_eq!(extract_refused_allocation_available_bytes(peer_err), Some(12_582_912));
+
+        let ledger_err = "create mesh sequence: the ledger admits 1048576 of 134217728 bytes";
+        assert_eq!(extract_refused_allocation_bytes(ledger_err), Some(134_217_728));
+        assert_eq!(extract_refused_allocation_available_bytes(ledger_err), Some(1_048_576));
+
+        let state_err = "mesh KV provision: state capacity requires 67108864 bytes but 8388608 bytes are available";
+        assert_eq!(extract_refused_allocation_bytes(state_err), Some(67_108_864));
+        assert_eq!(extract_refused_allocation_available_bytes(state_err), Some(8_388_608));
     }
 
     #[test]
@@ -39059,7 +39649,7 @@ mod tests {
                 for extent in tensor.shape.iter().rev() {
                     header.extend_from_slice(&extent.to_le_bytes());
                 }
-                header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
                 header.extend_from_slice(&(payload_len as u64).to_le_bytes());
                 payload_len += usize::try_from(tensor.nbytes).unwrap();
             }
@@ -39286,5 +39876,860 @@ mod tests {
             limits,
             "ShardedMeshExecutor::cached_catalog() must preserve opened device MemoryLimits"
         );
+    }
+
+    #[test]
+    fn sharded_drafter_bind_charges_rank0_ledger_and_reclaims_bank_under_vram_max() {
+        use crate::domain::fixtures::tiny_definition;
+        use crate::memory::ledger::{
+            CacheKind, CacheReclaimer, CommittedKind, DeviceLedgers, Ledgers, LoadShape,
+            LocalReclaimer, PoolClass, Reclaim, ReclaimOutcome,
+        };
+        use crate::memory::ClaimDemand;
+        use crate::planning::fixtures::{fixture_manifest, with_mtp_head};
+        use crate::{
+            ComponentLoader, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
+            LoadPools, MachineReading, NumericalProfile, ResidencyStore, ResourceDomainId,
+            ResourcePlanner, TuningContext, TuningSettings, UnpreparedUnits, UnreportedTuning,
+        };
+        use magnitude_cost_model::{
+            solve_placement, DeviceCapability, InterconnectKind, LinkCurve, ModelGeometry,
+            PlacementInput, WorkloadPrior,
+        };
+        use std::cell::{Cell, RefCell};
+        use std::num::NonZeroU64;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let catalog = Rc::new(seismic::Devices::discover(&[]).expect("discover"));
+        let cpu_id = catalog
+            .resolve(seismic::ExecutorSelector::HostCpu)
+            .expect("resolve cpu");
+        let scope = Ledgers::new();
+        // Open both devices EMBEDDED in `scope` so any stray `Charges::tally`
+        // bypass panics immediately by construction!
+        let dev0 = catalog
+            .open_in(
+                cpu_id,
+                seismic::DeviceOptions::default(),
+                scope.stores(catalog.reached_stores(cpu_id)),
+            )
+            .expect("open embedded cpu 0");
+        let dev1 = catalog
+            .open_in(
+                cpu_id,
+                seismic::DeviceOptions::default(),
+                scope.stores(catalog.reached_stores(cpu_id)),
+            )
+            .expect("open embedded cpu 1");
+
+        let mut def = with_mtp_head(tiny_definition());
+        let raw_manifest = fixture_manifest(&def);
+        let gguf_path = std::env::temp_dir().join(format!(
+            "magnitude-sharded-drafter-ledger-{}.gguf",
+            std::process::id()
+        ));
+        {
+            let mut header = Vec::new();
+            header.extend_from_slice(b"GGUF");
+            header.extend_from_slice(&3u32.to_le_bytes());
+            header.extend_from_slice(&(raw_manifest.target.tensors.len() as u64).to_le_bytes());
+            header.extend_from_slice(&0u64.to_le_bytes());
+            let mut payload_len = 0usize;
+            for tensor in &raw_manifest.target.tensors {
+                payload_len = payload_len.div_ceil(32) * 32;
+                header.extend_from_slice(&(tensor.name.len() as u64).to_le_bytes());
+                header.extend_from_slice(tensor.name.as_bytes());
+                header.extend_from_slice(&(tensor.shape.len() as u32).to_le_bytes());
+                for extent in tensor.shape.iter().rev() {
+                    header.extend_from_slice(&extent.to_le_bytes());
+                }
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
+                header.extend_from_slice(&(payload_len as u64).to_le_bytes());
+                payload_len += usize::try_from(tensor.nbytes).unwrap();
+            }
+            header.resize(header.len().div_ceil(32) * 32 + payload_len, 0);
+            std::fs::write(&gguf_path, header).unwrap();
+        }
+        let package = Arc::new(
+            magnitude_artifacts::Package::open_without_projector(&gguf_path).expect("open gguf"),
+        );
+        def.artifact_identity = package.manifest().identity;
+        let manifest = package.manifest().clone();
+
+        let cap = DeviceCapability::measured(100e9, 10e12, 8 * GIB, 10e-6);
+        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 1e-6, 100e9, 0.0);
+        let geom = ModelGeometry::dense(
+            def.decoder.hidden,
+            128,
+            1,
+            2,
+            def.decoder.blocks.len() as u64,
+            def.decoder.vocabulary,
+            2.0,
+            1,
+        );
+        let mut placement = solve_placement(&PlacementInput::two_device(
+            [cap.clone(), cap],
+            link,
+            geom,
+            16 << 20,
+            WorkloadPrior::default(),
+        ))
+        .expect("placement");
+        placement.active_devices = vec![0, 1];
+        placement.decode_active_devices = vec![0, 1];
+        placement.prefill_active_devices = vec![0, 1];
+        placement.full_model_overlap_funded = false;
+
+        let mut shard_plan =
+            crate::mesh::MeshShardPlan::from_definition_with_k_align(&def, &placement, 1, 1, 1)
+                .expect("shard_plan");
+        let max_rows = 32u64;
+        let method = PlannedMethod::Mtp {
+            greedy_proposals: 2,
+            sampled_proposals: 2,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let limits_res = crate::mesh::default_sharded_limits_for_method(max_rows, method);
+        let numerical_profile = NumericalProfile::standard().resolve().unwrap();
+        let selected = crate::platform::select_device(
+            &catalog,
+            ExecutionPath::Native,
+            crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            &crate::platform::ReleaseRate::of_machine(None),
+        )
+        .expect("select cpu");
+        let base_draft = ExecutionPlanner::prepare(
+            &selected,
+            &manifest,
+            &def,
+            ComponentSelection { head: true, vision: false },
+            ExecutionPath::Native,
+            method,
+            KvCodec::Dense,
+            limits_res,
+        )
+        .expect("prepare");
+        let target_artifact = package.target();
+        let resolve_encoding = |w: &crate::WeightPlan| -> Result<
+            (magnitude_artifacts::gguf::Encoding, Option<seismic::Grid>),
+            crate::PlanError,
+        > {
+            let info = target_artifact
+                .tensor(&w.descriptor.name)
+                .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+            Ok((info.encoding, None))
+        };
+        let mut sharded_loads = Vec::new();
+        for rank in 0..2 {
+            sharded_loads.push(
+                base_draft
+                    .load()
+                    .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+                    .expect("slice"),
+            );
+        }
+        let output_role = magnitude_family_contracts::WeightRole {
+            scope: magnitude_family_contracts::WeightScope::Target,
+            kind: magnitude_family_contracts::WeightKind::Output,
+        };
+        let output_refs: Vec<&crate::WeightPlan> = sharded_loads
+            .iter()
+            .map(|l| l.weights().find(|w| w.role == output_role).unwrap())
+            .collect();
+        let (_, readout_vocabs) =
+            crate::resolve_readout_vocab(&mut shard_plan, &output_refs, |r, s, e| {
+                output_refs[r]
+                    .resident
+                    .can_slice_leading(&output_refs[r].shape, s, e)
+            })
+            .expect("readout_vocab");
+
+        let devices = vec![dev0.clone(), dev1.clone()];
+        let device_group = crate::mesh::DeviceGroup::from_devices(devices.clone()).expect("group");
+        let mut rank_inits = Vec::new();
+        for (rank, ((device, sharded_load), readout_vocab)) in devices
+            .into_iter()
+            .zip(sharded_loads)
+            .zip(readout_vocabs)
+            .enumerate()
+        {
+            let sharded_def =
+                crate::mesh::shard_model_definition(&def, &shard_plan, rank).expect("shard_def");
+            let state_plan = crate::mesh::plan_sharded_state_with_method(
+                &sharded_def,
+                &sharded_load,
+                method,
+                KvCodec::Dense,
+                max_rows,
+                16 << 20,
+            )
+            .expect("state_plan");
+            let load_for_prepare = sharded_load
+                .clone()
+                .with_target_readout_vocabulary(readout_vocab.vocab_len);
+            let draft = base_draft
+                .clone()
+                .with_sharded_load(&sharded_def, load_for_prepare)
+                .expect("with_sharded_load");
+            let reader = DeviceReader::open(
+                Rc::new(MachineReading::new(Rc::clone(&catalog))),
+                crate::platform::ReleaseRate::of_machine(None),
+                Rc::new(device.clone()),
+            )
+            .expect("DeviceReader");
+            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
+                &scope,
+                &device,
+                Arc::new(LoadShape { stores: Vec::new() }),
+                rank as u32,
+            ));
+            let prep_charges = ledgers.growing_charges(&device, CommittedKind::Arena);
+            let mut attested = AttestedPrograms::prepare_draft(
+                &draft,
+                &prep_charges,
+                TuningContext {
+                    definition: &sharded_def,
+                    weights: package.as_ref(),
+                    observer: &UnreportedTuning,
+                    cache: None,
+                    numerical_profile: &numerical_profile,
+                    settings: TuningSettings::STANDARD,
+                },
+                UnpreparedUnits::ServeDefaults,
+            )
+            .expect("prepare_draft");
+            drop(prep_charges);
+            if rank == 0 {
+                attested
+                    .prepare_drafter_graphs(
+                        &device,
+                        draft.load(),
+                        &sharded_def,
+                        draft.programs(),
+                        &state_plan,
+                        draft.policy().limits(),
+                        method,
+                    )
+                    .expect("prepare_drafter_graphs");
+            }
+            let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+            let execution_plan = draft.admit(resources).expect("admit");
+            let attested_rc = Rc::new(attested);
+            let _owner = ledgers.changes().own();
+            let pools = LoadPools::open_sharded_at(&device, &ledgers, Some(&reading), &execution_plan)
+                .expect("open_sharded_at");
+            let domain_id = ResourceDomainId::new(format!("drafter-ledger-rank-{rank}")).unwrap();
+            let host_tables = ledgers
+                .changes()
+                .back(|claiming| {
+                    ledgers.claim_at(
+                        &claiming,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        ClaimDemand::default(),
+                    )
+                })
+                .expect("host_tables");
+            let weight_demand = execution_plan.load().weight_demands().unwrap()[0];
+            let mut weights = ledgers
+                .changes()
+                .back(|claiming| {
+                    ledgers.claim_at(
+                        &claiming,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        weight_demand,
+                    )
+                })
+                .expect("claim weights");
+            let mut store = ResidencyStore::for_target_without_bank(
+                Rc::new(device.clone()),
+                Rc::clone(&attested_rc),
+                execution_plan.clone(),
+                domain_id.clone(),
+                &ledgers,
+                pools,
+            )
+            .expect("ResidencyStore");
+            let resident = weights
+                .allocate(&device, |weight_charges| {
+                    store.load_target_without_bank_for_owned_experts(
+                        weight_charges,
+                        &sharded_def,
+                        package.as_ref(),
+                        &host_tables,
+                        Box::new(|_, _| {}),
+                        None,
+                    )
+                })
+                .expect("load_target");
+            let drafter = if rank == 0 {
+                let head_state = state_plan.head_state().expect("head_state");
+                let loader = ComponentLoader::head(
+                    store,
+                    Rc::new(sharded_def.clone()),
+                    Arc::clone(&package),
+                )
+                .expect("ComponentLoader::head");
+                Some(
+                    ShardedDrafterRuntime::new(
+                        loader,
+                        &device,
+                        head_state,
+                        &attested_rc,
+                        &sharded_def,
+                        domain_id,
+                        method,
+                        execution_plan.policy().limits(),
+                        max_rows as usize,
+                    )
+                    .expect("ShardedDrafterRuntime::new"),
+                )
+            } else {
+                None
+            };
+            rank_inits.push(ShardedRankInit {
+                rank,
+                device,
+                definition: sharded_def,
+                load_plan: sharded_load,
+                resident,
+                attested: attested_rc,
+                state_plan,
+                readout_vocab,
+                vision: None,
+                drafter,
+            });
+        }
+        let mut exec =
+            ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, max_rows as usize)
+                .expect("ShardedMeshExecutor::load");
+        let _ = std::fs::remove_file(&gguf_path);
+
+        let rank0_ledger = exec.ranks[0].resident.ledgers.device().clone();
+        let before_alloc = rank0_ledger.estimate().allocated();
+        let before_committed = rank0_ledger.estimate().committed();
+        let (drafter_res, _, drafter_upload) =
+            ShardedMeshExecutor::rank_unbound_optional_component_bytes(&exec.ranks[0]);
+        assert!(drafter_res > 0, "unbound drafter must have non-zero resident demand");
+
+        // Register a backed `CacheKind::Bank` entry on rank 0's ledger and set a
+        // tight `user_cap` (`--vram-max`) leaving room for the drafter ONLY once
+        // the backed bank is synchronously reclaimed!
+        let bank_bytes = (drafter_res + drafter_upload + 8 * MIB).max(32 * MIB);
+        let records_pool = rank0_ledger
+            .pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(4 * MIB).unwrap())
+            .blocks;
+        let reclaimed_bank = Rc::new(Cell::new(0u64));
+        let bank_holder: Rc<RefCell<Option<crate::memory::ledger::Cached>>> =
+            Rc::new(RefCell::new(None));
+        let reclaimer = {
+            let reclaimed = Rc::clone(&reclaimed_bank);
+            let holder = Rc::clone(&bank_holder);
+            let pool = records_pool.clone();
+            LocalReclaimer::new(move |need, _boundary| {
+                let mut guard = holder.borrow_mut();
+                let Some(cached) = guard.as_mut() else {
+                    return Ok(ReclaimOutcome::AtFloor);
+                };
+                let avail = cached.bytes();
+                if avail == 0 {
+                    return Ok(ReclaimOutcome::AtFloor);
+                }
+                let drop_bytes = need.min(avail);
+                let chg = pool.change();
+                pool.freed(&chg, drop_bytes, seismic::memory::Wiring::Pageable);
+                cached.shrink_to(avail - drop_bytes);
+                reclaimed.set(reclaimed.get() + drop_bytes);
+                Ok(ReclaimOutcome::Reclaimed(drop_bytes))
+            })
+        };
+        let bank = rank0_ledger
+            .cache(
+                CacheKind::Bank,
+                bank_bytes,
+                Reclaim::Backed(Arc::downgrade(&reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+            )
+            .expect("bank fits before tight cap");
+        rank0_ledger
+            .change(|_| {
+                records_pool.take(
+                    &records_pool.change(),
+                    bank_bytes,
+                    seismic::memory::Wiring::Pageable,
+                )
+            })
+            .expect("back bank");
+        *bank_holder.borrow_mut() = Some(bank);
+
+        let tight_cap = before_committed
+            .max(before_alloc)
+            .saturating_add(bank_bytes);
+        let now = std::time::Instant::now();
+        let cap_sample = seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: 64 * GIB,
+            supply: seismic::Supply {
+                free_beyond_target: (32 * GIB) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted {
+                at: now,
+                lag: std::time::Duration::ZERO,
+            },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: None,
+            psi_stall_us: None,
+            lag: seismic::Lag {
+                release: std::time::Duration::ZERO,
+                growth: std::time::Duration::ZERO,
+            },
+            applied_floor: 0,
+            user_reserve: 0,
+            user_cap: Some(tight_cap),
+            commit_headroom: None,
+        };
+        rank0_ledger.read(
+            rank0_ledger.sampled(now),
+            crate::memory::supply::Reading::host(&cap_sample),
+        );
+
+        exec.ensure_drafter_bound()
+            .expect("drafter bind must reclaim backed bank and succeed under tight cap");
+        assert!(
+            reclaimed_bank.get() > 0,
+            "drafter bind must synchronously reclaim backed CacheKind::Bank under tight cap"
+        );
+        // Clean up any leftover synthetic bank bytes and verify ledger recorded drafter bytes.
+        let leftover_bank = bank_holder.borrow().as_ref().map_or(0, |b| b.bytes());
+        if leftover_bank > 0 {
+            rank0_ledger.change(|_| {
+                records_pool.freed(
+                    &records_pool.change(),
+                    leftover_bank,
+                    seismic::memory::Wiring::Pageable,
+                );
+            });
+        }
+        *bank_holder.borrow_mut() = None;
+        let after_alloc = rank0_ledger.estimate().allocated();
+        let after_committed = rank0_ledger.estimate().committed();
+        assert!(
+            after_alloc > before_alloc,
+            "bound drafter must charge rank 0 ledger allocated ({after_alloc} > {before_alloc})"
+        );
+        assert!(
+            after_committed > before_committed,
+            "bound drafter must charge rank 0 ledger committed ({after_committed} > {before_committed})"
+        );
+        assert_eq!(
+            exec.rank_unbound_optional_reserve_bytes(0),
+            (0, 0, 0),
+            "bound drafter must drop unbound reserve to 0 (no double-counting)"
+        );
+    }
+
+    #[test]
+    fn sharded_state_store_and_graphs_charge_rank_ledgers_and_trigger_reclaim() {
+        use crate::domain::fixtures::{tiny_definition, tiny_manifest};
+        use crate::memory::ledger::{CommittedKind, DeviceLedgers, Ledgers, LoadShape};
+        use crate::memory::ClaimDemand;
+        use crate::{
+            ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner, LoadPools,
+            MachineReading, NumericalProfile, ResidencyStore, ResourceDomainId, ResourcePlanner,
+            TuningContext, TuningSettings, UnpreparedUnits, UnreportedTuning,
+        };
+        use magnitude_cost_model::{
+            solve_placement, DeviceCapability, InterconnectKind, LinkCurve, ModelGeometry,
+            PlacementInput, WorkloadPrior,
+        };
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // 1. Ledger refusal messages (`seismic::memory::Refused`) must be parsed
+        //    identically to driver OOM by `extract_refused_allocation_bytes` and
+        //    `streamed_reclaim_need_for_error`.
+        assert_eq!(
+            extract_refused_allocation_bytes("the ledger admits 0 of 134217728 bytes"),
+            Some(134_217_728)
+        );
+        assert_eq!(
+            extract_refused_allocation_bytes(
+                "create StateStore: allocation failed: the ledger admits 4096 of 67108864 bytes"
+            ),
+            Some(67_108_864)
+        );
+        assert_eq!(
+            streamed_reclaim_need_for_error("the ledger admits 0 of 134217728 bytes"),
+            Some(134_217_728 + 64 * MIB)
+        );
+
+        // 2. Open both CPU ranks EMBEDDED in `scope` (`open_in`) so any stray
+        //    `Charges::tally` call panics immediately by construction, then
+        //    verify `MeshStateStore` KV slabs and `ShardedRowClassGraphs` both
+        //    charge rank ledgers and respect tight `user_cap` refusals.
+        let catalog = Rc::new(seismic::Devices::discover(&[]).expect("discover"));
+        let cpu_id = catalog
+            .resolve(seismic::ExecutorSelector::HostCpu)
+            .expect("resolve cpu");
+        let scope = Ledgers::new();
+        let dev0 = catalog
+            .open_in(
+                cpu_id,
+                seismic::DeviceOptions::default(),
+                scope.stores(catalog.reached_stores(cpu_id)),
+            )
+            .expect("embedded cpu 0");
+        let dev1 = catalog
+            .open_in(
+                cpu_id,
+                seismic::DeviceOptions::default(),
+                scope.stores(catalog.reached_stores(cpu_id)),
+            )
+            .expect("embedded cpu 1");
+
+        let mut def = tiny_definition();
+        let raw_manifest = tiny_manifest(&def);
+        let gguf_path = std::env::temp_dir().join(format!(
+            "magnitude-sharded-state-graphs-ledger-{}.gguf",
+            std::process::id()
+        ));
+        {
+            let mut header = Vec::new();
+            header.extend_from_slice(b"GGUF");
+            header.extend_from_slice(&3u32.to_le_bytes());
+            header.extend_from_slice(&(raw_manifest.target.tensors.len() as u64).to_le_bytes());
+            header.extend_from_slice(&0u64.to_le_bytes());
+            let mut payload_len = 0usize;
+            for tensor in &raw_manifest.target.tensors {
+                payload_len = payload_len.div_ceil(32) * 32;
+                header.extend_from_slice(&(tensor.name.len() as u64).to_le_bytes());
+                header.extend_from_slice(tensor.name.as_bytes());
+                header.extend_from_slice(&(tensor.shape.len() as u32).to_le_bytes());
+                for extent in tensor.shape.iter().rev() {
+                    header.extend_from_slice(&extent.to_le_bytes());
+                }
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
+                header.extend_from_slice(&(payload_len as u64).to_le_bytes());
+                payload_len += usize::try_from(tensor.nbytes).unwrap();
+            }
+            header.resize(header.len().div_ceil(32) * 32 + payload_len, 0);
+            std::fs::write(&gguf_path, header).unwrap();
+        }
+        let package = Arc::new(
+            magnitude_artifacts::Package::open_without_projector(&gguf_path).expect("open gguf"),
+        );
+        def.artifact_identity = package.manifest().identity;
+        let manifest = package.manifest().clone();
+
+        let cap = DeviceCapability::measured(100e9, 10e12, 8 * GIB, 10e-6);
+        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 1e-6, 100e9, 0.0);
+        let geom = ModelGeometry::dense(
+            def.decoder.hidden,
+            128,
+            1,
+            2,
+            def.decoder.blocks.len() as u64,
+            def.decoder.vocabulary,
+            2.0,
+            1,
+        );
+        let mut placement = solve_placement(&PlacementInput::two_device(
+            [cap.clone(), cap],
+            link,
+            geom,
+            16 << 20,
+            WorkloadPrior::default(),
+        ))
+        .expect("placement");
+        placement.active_devices = vec![0, 1];
+        placement.decode_active_devices = vec![0, 1];
+        placement.prefill_active_devices = vec![0, 1];
+        placement.full_model_overlap_funded = false;
+
+        let mut shard_plan =
+            crate::mesh::MeshShardPlan::from_definition_with_k_align(&def, &placement, 1, 1, 1)
+                .expect("shard_plan");
+        let max_rows = 32u64;
+        let limits_res =
+            crate::mesh::default_sharded_limits_for_method(max_rows, PlannedMethod::Plain);
+        let numerical_profile = NumericalProfile::standard().resolve().unwrap();
+        let selected = crate::platform::select_device(
+            &catalog,
+            ExecutionPath::Native,
+            crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            &crate::platform::ReleaseRate::of_machine(None),
+        )
+        .expect("select cpu");
+        let base_draft = ExecutionPlanner::prepare(
+            &selected,
+            &manifest,
+            &def,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits_res,
+        )
+        .expect("prepare");
+        let target_artifact = package.target();
+        let resolve_encoding = |w: &crate::WeightPlan| -> Result<
+            (magnitude_artifacts::gguf::Encoding, Option<seismic::Grid>),
+            crate::PlanError,
+        > {
+            let info = target_artifact
+                .tensor(&w.descriptor.name)
+                .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+            Ok((info.encoding, None))
+        };
+        let mut sharded_loads = Vec::new();
+        for rank in 0..2 {
+            sharded_loads.push(
+                base_draft
+                    .load()
+                    .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+                    .expect("slice"),
+            );
+        }
+        let output_role = magnitude_family_contracts::WeightRole {
+            scope: magnitude_family_contracts::WeightScope::Target,
+            kind: magnitude_family_contracts::WeightKind::Output,
+        };
+        let output_refs: Vec<&crate::WeightPlan> = sharded_loads
+            .iter()
+            .map(|l| l.weights().find(|w| w.role == output_role).unwrap())
+            .collect();
+        let (_, readout_vocabs) =
+            crate::resolve_readout_vocab(&mut shard_plan, &output_refs, |r, s, e| {
+                output_refs[r]
+                    .resident
+                    .can_slice_leading(&output_refs[r].shape, s, e)
+            })
+            .expect("readout_vocab");
+
+        let devices = vec![dev0.clone(), dev1.clone()];
+        let device_group = crate::mesh::DeviceGroup::from_devices(devices.clone()).expect("group");
+        let mut rank_inits = Vec::new();
+        for (rank, ((device, sharded_load), readout_vocab)) in devices
+            .into_iter()
+            .zip(sharded_loads)
+            .zip(readout_vocabs)
+            .enumerate()
+        {
+            let sharded_def =
+                crate::mesh::shard_model_definition(&def, &shard_plan, rank).expect("shard_def");
+            let state_plan = crate::mesh::plan_sharded_state_with_method(
+                &sharded_def,
+                &sharded_load,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                max_rows,
+                16 << 20,
+            )
+            .expect("state_plan");
+            let load_for_prepare = sharded_load
+                .clone()
+                .with_target_readout_vocabulary(readout_vocab.vocab_len);
+            let draft = base_draft
+                .clone()
+                .with_sharded_load(&sharded_def, load_for_prepare)
+                .expect("with_sharded_load");
+            let reader = DeviceReader::open(
+                Rc::new(MachineReading::new(Rc::clone(&catalog))),
+                crate::platform::ReleaseRate::of_machine(None),
+                Rc::new(device.clone()),
+            )
+            .expect("DeviceReader");
+            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
+                &scope,
+                &device,
+                Arc::new(LoadShape { stores: Vec::new() }),
+                rank as u32,
+            ));
+            let prep_charges = ledgers.growing_charges(&device, CommittedKind::Arena);
+            let attested = AttestedPrograms::prepare_draft(
+                &draft,
+                &prep_charges,
+                TuningContext {
+                    definition: &sharded_def,
+                    weights: package.as_ref(),
+                    observer: &UnreportedTuning,
+                    cache: None,
+                    numerical_profile: &numerical_profile,
+                    settings: TuningSettings::STANDARD,
+                },
+                UnpreparedUnits::ServeDefaults,
+            )
+            .expect("prepare_draft");
+            drop(prep_charges);
+            let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+            let execution_plan = draft.admit(resources).expect("admit");
+            let attested_rc = Rc::new(attested);
+            let _owner = ledgers.changes().own();
+            let pools = LoadPools::open_sharded_at(&device, &ledgers, Some(&reading), &execution_plan)
+                .expect("open_sharded_at");
+            let domain_id = ResourceDomainId::new(format!("state-graphs-rank-{rank}")).unwrap();
+            let host_tables = ledgers
+                .changes()
+                .back(|claiming| {
+                    ledgers.claim_at(
+                        &claiming,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        ClaimDemand::default(),
+                    )
+                })
+                .expect("host_tables");
+            let weight_demand = execution_plan.load().weight_demands().unwrap()[0];
+            let mut weights = ledgers
+                .changes()
+                .back(|claiming| {
+                    ledgers.claim_at(
+                        &claiming,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        weight_demand,
+                    )
+                })
+                .expect("claim weights");
+            let mut store = ResidencyStore::for_target_without_bank(
+                Rc::new(device.clone()),
+                Rc::clone(&attested_rc),
+                execution_plan,
+                domain_id,
+                &ledgers,
+                pools,
+            )
+            .expect("ResidencyStore");
+            let resident = weights
+                .allocate(&device, |weight_charges| {
+                    store.load_target_without_bank_for_owned_experts(
+                        weight_charges,
+                        &sharded_def,
+                        package.as_ref(),
+                        &host_tables,
+                        Box::new(|_, _| {}),
+                        None,
+                    )
+                })
+                .expect("load_target");
+            rank_inits.push(ShardedRankInit {
+                rank,
+                device,
+                definition: sharded_def,
+                load_plan: sharded_load,
+                resident,
+                attested: attested_rc,
+                state_plan,
+                readout_vocab,
+                vision: None,
+                drafter: None,
+            });
+        }
+        let mut exec =
+            ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, max_rows as usize)
+                .expect("ShardedMeshExecutor::load");
+        let _ = std::fs::remove_file(&gguf_path);
+
+        let rank0_ledger = exec.ranks[0].resident.ledgers.device().clone();
+        let classes_before = rank0_ledger.charge_classes();
+        assert!(
+            classes_before.context > 0,
+            "MeshStateStore pools opened via LoadPools::open_sharded_at must charge context class on rank ledger"
+        );
+        let alloc_before_step = rank0_ledger.estimate().allocated();
+
+        let seq = exec.create_sequence().expect("create_sequence");
+        let (seq, _out) = exec
+            .step_tokens(seq, &[0, 1], false)
+            .expect("step_tokens on embedded ranks must succeed without Charges::tally");
+        let classes_after = rank0_ledger.charge_classes();
+        let alloc_after_step = rank0_ledger.estimate().allocated();
+        assert!(
+            classes_after.compute > classes_before.compute,
+            "ShardedRowClassGraphs must charge compute class on rank ledger ({} > {})",
+            classes_after.compute,
+            classes_before.compute
+        );
+        assert!(
+            alloc_after_step > alloc_before_step,
+            "KV slabs + row-class graphs must raise rank ledger allocated ({alloc_after_step} > {alloc_before_step})"
+        );
+
+        // 3. Tighten `user_cap` to `alloc_after_step` (0 allocatable bytes left)
+        //    so building a brand-new row class (`rows = 4`) is refused by the
+        //    ledger with `"the ledger admits ..."` and triggers reclaim of the
+        //    idle `rows = 2` non-decode row class!
+        let now = std::time::Instant::now();
+        let tight_sample = seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: 64 * GIB,
+            supply: seismic::Supply {
+                free_beyond_target: (32 * GIB) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted {
+                at: now,
+                lag: std::time::Duration::ZERO,
+            },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: None,
+            psi_stall_us: None,
+            lag: seismic::Lag {
+                release: std::time::Duration::ZERO,
+                growth: std::time::Duration::ZERO,
+            },
+            applied_floor: 0,
+            user_reserve: 0,
+            user_cap: Some(alloc_after_step),
+            commit_headroom: None,
+        };
+        rank0_ledger.read(
+            rank0_ledger.sampled(now),
+            crate::memory::supply::Reading::host(&tight_sample),
+        );
+        // Directly building a new row class (`rows = 8`) with 0 allocatable room
+        // must fail with `"the ledger admits ..."` so `extract_refused_allocation_bytes`
+        // and `streamed_reclaim_need_for_error` classify it for VRAM reclaim.
+        let build_err = exec.ranks[0]
+            .build_graphs(8, 1, false, SubmissionMode::Direct)
+            .err()
+            .expect("building new row class with 0 allocatable room under user_cap must refuse");
+        assert!(
+            build_err.contains("the ledger admits ") || build_err.contains("allocation requires "),
+            "expected ledger/allocation refusal error, got: {build_err}"
+        );
+        assert!(
+            extract_refused_allocation_bytes(&build_err).is_some_and(|b| b > 0),
+            "extract_refused_allocation_bytes must parse ledger refusal: {build_err}"
+        );
+        assert!(
+            streamed_reclaim_need_for_error(&build_err).is_some(),
+            "streamed_reclaim_need_for_error must trigger reclaim on ledger refusal: {build_err}"
+        );
+        drop(seq);
     }
 }

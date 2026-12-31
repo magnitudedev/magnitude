@@ -26,7 +26,7 @@ use magnitude_executor::{ExecutionPath, WeightBound, TuningSettings};
 use magnitude_serving::engine::{EngineHost, EngineInvocation};
 use magnitude_serving::{
     BoundInvocation, HostChat, LoadProgress, ModelInvocation, ModelLookup, ModelUnavailable,
-    ServedModels, Serving, ServingError,
+    SamplingDefaults, ServedModels, Serving, ServingError,
 };
 use magnitude_state::KvCodec;
 use serde_json::json;
@@ -253,6 +253,7 @@ impl ServedModels for Standalone {
                 model: self.engine.name().to_owned(),
                 invocation: Box::new(EngineInvocation::new(invocation, self.limits))
                     as Box<dyn ModelInvocation>,
+                sampling_defaults: SamplingDefaults::default(),
             })
         })
     }

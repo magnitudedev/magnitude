@@ -294,141 +294,59 @@ jobs:
         if: always() && inputs.apple_distribution
         run: bash packages/release/scripts/apple/cleanup-credentials.sh
 
-  host-windows:
+  host-windows-x64:
     permissions:
       contents: read
       id-token: write
     environment: ${{ inputs.windows_distribution && 'windows-signing' || 'release-validation' }}
     needs: [matrix, catalog]
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.matrix.outputs.windowsBuildHosts) }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: blacksmith-16vcpu-windows-2025
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_commit }}
-      - name: Exclude build directories from Windows Defender
-        shell: pwsh
-        run: |
-          try {
-            Add-MpPreference -ExclusionPath @(
-              $env:GITHUB_WORKSPACE,
-              $env:RUNNER_TEMP,
-              "$env:USERPROFILE\.cargo",
-              "$env:USERPROFILE\.bun"
-            ) -ErrorAction SilentlyContinue
-          } catch {}
-      - uses: actions/setup-node@v4
+      - uses: ./.github/actions/build-windows-host
         with:
-          node-version: 24
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          targets: ${{ matrix.rustTarget }}
-      - uses: ./.github/actions/build-cache
-        with:
-          scope: ${{ matrix.id }}
+          host_id: windows-x64-msvc
+          rust_target: x86_64-pc-windows-msvc
           source_commit: ${{ inputs.source_commit }}
-      - name: Cache NVRTC redistributable
-        uses: actions/cache@v4
+          bun_version: ${{ env.BUN_VERSION }}
+          rust_version: ${{ env.RUST_VERSION }}
+          windows_distribution: ${{ inputs.windows_distribution }}
+          windows_signing_publisher: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+          azure_client_id: ${{ vars.AZURE_CLIENT_ID }}
+          azure_tenant_id: ${{ vars.AZURE_TENANT_ID }}
+          azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          azure_signing_endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          azure_signing_account: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          azure_signing_certificate_profile: ${{ vars.AZURE_SIGNING_CERTIFICATE_PROFILE }}
+
+  host-windows-arm64:
+    permissions:
+      contents: read
+      id-token: write
+    environment: ${{ inputs.windows_distribution && 'windows-signing' || 'release-validation' }}
+    needs: [matrix, catalog]
+    runs-on: blacksmith-16vcpu-windows-2025
+    steps:
+      - uses: actions/checkout@v4
         with:
-          path: inference/target/nvrtc
-          key: nvrtc-${{ matrix.id }}-${{ hashFiles('packages/release/src/targets.ts') }}
-      - name: Install Windows native build components
-        shell: pwsh
-        env:
-          HOST_ID: ${{ matrix.id }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $installerRoot = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
-          $installation = & (Join-Path $installerRoot 'vswhere.exe') -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (!$installation) { throw 'Visual Studio C++ Build Tools are required.' }
-          function Find-VsArm64Compiler([string]$Root) {
-            Get-ChildItem -Path (Join-Path $Root 'VC\Tools\MSVC\*\bin\Host*\arm64\cl.exe') -ErrorAction SilentlyContinue | Select-Object -First 1
-          }
-          function Find-VsLlvmBin([string]$Root) {
-            foreach ($dir in @((Join-Path $Root 'VC\Tools\Llvm\x64\bin'), (Join-Path $Root 'VC\Tools\Llvm\bin'))) {
-              if ((Test-Path (Join-Path $dir 'clang-cl.exe')) -and (Test-Path (Join-Path $dir 'clang.exe'))) {
-                return $dir
-              }
-            }
-            return $null
-          }
-          $cmake = Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-          $ninja = Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
-          $missing = [Collections.Generic.List[string]]::new()
-          if (!(Test-Path $cmake) -or !(Test-Path $ninja)) {
-            $missing.Add('Microsoft.VisualStudio.Component.VC.CMake.Project')
-          }
-          $isArm64 = $env:HOST_ID -eq 'windows-arm64-msvc'
-          if ($isArm64) {
-            if (!(Find-VsArm64Compiler $installation)) {
-              $missing.Add('Microsoft.VisualStudio.Component.VC.Tools.ARM64')
-            }
-            if (!(Find-VsLlvmBin $installation)) {
-              $missing.Add('Microsoft.VisualStudio.Component.VC.Llvm.Clang')
-            }
-          }
-          if ($missing.Count -gt 0) {
-            $arguments = [Collections.Generic.List[string]]@('modify', '--installPath', "`"$installation`"")
-            foreach ($component in $missing) {
-              $arguments.Add('--add')
-              $arguments.Add($component)
-            }
-            $arguments.Add('--quiet')
-            $arguments.Add('--norestart')
-            $setup = Start-Process -FilePath (Join-Path $installerRoot 'setup.exe') -ArgumentList $arguments.ToArray() -Wait -PassThru
-            if ($setup.ExitCode -notin @(0, 3010)) { throw "Visual Studio component installation failed ($($setup.ExitCode))." }
-          }
-          if (!(Test-Path $cmake) -or !(Test-Path $ninja)) { throw 'Visual Studio CMake installation is incomplete.' }
-          if ($isArm64) {
-            if (!(Find-VsArm64Compiler $installation)) { throw 'Visual Studio ARM64 C++ toolchain installation is incomplete.' }
-            $llvmBin = Find-VsLlvmBin $installation
-            if (!$llvmBin) { throw 'Visual Studio LLVM Clang installation is incomplete.' }
-            if (!(Get-Command clang-cl.exe -ErrorAction SilentlyContinue) -or !(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
-              Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
-            }
-          }
-      - name: Install Windows installer tools
-        shell: pwsh
-        run: |
-          choco install nsis --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
-      - run: bun install --frozen-lockfile
-      - uses: actions/download-artifact@v4
+          ref: ${{ inputs.source_commit }}
+      - uses: ./.github/actions/build-windows-host
         with:
-          name: catalog-inputs
-          path: catalog-inputs
-      - name: Install Windows signing runtime
-        if: inputs.windows_distribution
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
-        with:
-          dotnet-version: '8.0.x'
-      - name: Authenticate Windows Artifact Signing
-        if: inputs.windows_distribution
-        uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Build Windows host
-        shell: pwsh
-        run: ./packages/release/scripts/build/windows.ps1 -HostId "${{ matrix.id }}" -CatalogDirectory catalog-inputs -OutputDirectory "release/${{ matrix.id }}"
-        env:
-          MAGNITUDE_WINDOWS_DISTRIBUTION: ${{ inputs.windows_distribution && 'artifact-signing' || 'unsigned' }}
-          MAGNITUDE_WINDOWS_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
-          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-          AZURE_SIGNING_CERTIFICATE_PROFILE: ${{ vars.AZURE_SIGNING_CERTIFICATE_PROFILE }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: host-${{ matrix.id }}
-          path: release/${{ matrix.id }}/
-          if-no-files-found: error
+          host_id: windows-arm64-msvc
+          rust_target: aarch64-pc-windows-msvc
+          source_commit: ${{ inputs.source_commit }}
+          bun_version: ${{ env.BUN_VERSION }}
+          rust_version: ${{ env.RUST_VERSION }}
+          windows_distribution: ${{ inputs.windows_distribution }}
+          windows_signing_publisher: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+          azure_client_id: ${{ vars.AZURE_CLIENT_ID }}
+          azure_tenant_id: ${{ vars.AZURE_TENANT_ID }}
+          azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          azure_signing_endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          azure_signing_account: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          azure_signing_certificate_profile: ${{ vars.AZURE_SIGNING_CERTIFICATE_PROFILE }}
 
   linux-consumer:
     needs: [matrix, host-linux]
@@ -576,46 +494,39 @@ jobs:
           path: release/${{ matrix.id }}/apple-consumer.receipt.json
           if-no-files-found: error
 
-  windows-consumer:
-    needs: [matrix, host-windows]
+  windows-consumer-x64:
+    needs: [matrix, host-windows-x64]
     environment: ${{ inputs.windows_distribution && 'windows-signing' || 'release-validation' }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.matrix.outputs.windowsHosts) }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: blacksmith-8vcpu-windows-2025
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_commit }}
-      - name: Exclude build directories from Windows Defender
-        shell: pwsh
-        run: |
-          try {
-            Add-MpPreference -ExclusionPath @(
-              $env:GITHUB_WORKSPACE,
-              $env:RUNNER_TEMP,
-              "$env:USERPROFILE\.cargo",
-              "$env:USERPROFILE\.bun"
-            ) -ErrorAction SilentlyContinue
-          } catch {}
-      - uses: actions/setup-node@v4
+      - uses: ./.github/actions/validate-windows-host
         with:
-          node-version: 24
-      - uses: oven-sh/setup-bun@v2
+          host_id: windows-x64-msvc
+          version: ${{ needs.matrix.outputs.version }}
+          bun_version: ${{ env.BUN_VERSION }}
+          windows_distribution: ${{ inputs.windows_distribution }}
+          windows_signing_publisher: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+
+  windows-consumer-arm64:
+    needs: [matrix, host-windows-arm64]
+    environment: ${{ inputs.windows_distribution && 'windows-signing' || 'release-validation' }}
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
         with:
-          bun-version: ${{ env.BUN_VERSION }}
-      - run: bun install --frozen-lockfile
-      - uses: actions/download-artifact@v4
+          ref: ${{ inputs.source_commit }}
+      - uses: ./.github/actions/validate-windows-host
         with:
-          name: host-${{ matrix.id }}
-          path: release/${{ matrix.id }}
-      - run: bun run packages/release/scripts/validate-host.ts "${{ matrix.id }}" "release/${{ matrix.id }}"
-      - name: Install and remove the accepted Windows application
-        timeout-minutes: 10
-        shell: pwsh
-        run: ./packages/release/scripts/test-windows-installed.ps1 -HostId "${{ matrix.id }}" -Directory "release/${{ matrix.id }}" -Version '${{ needs.matrix.outputs.version }}' -RequireSignature:([bool]::Parse('${{ inputs.windows_distribution }}'))
-        env:
-          MAGNITUDE_WINDOWS_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+          host_id: windows-arm64-msvc
+          version: ${{ needs.matrix.outputs.version }}
+          bun_version: ${{ env.BUN_VERSION }}
+          windows_distribution: ${{ inputs.windows_distribution }}
+          windows_signing_publisher: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
 
   docker:
     needs: [matrix, host-linux]
@@ -632,7 +543,7 @@ jobs:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   candidate:
-    needs: [matrix, host-linux, host-apple, host-windows, linux-consumer, apple-consumer, windows-consumer]
+    needs: [matrix, host-linux, host-apple, host-windows-x64, host-windows-arm64, linux-consumer, apple-consumer, windows-consumer-x64, windows-consumer-arm64]
     if: inputs.validate_candidate
     runs-on: blacksmith-4vcpu-ubuntu-2204
     steps:

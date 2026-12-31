@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BunContext } from "@effect/platform-bun"
@@ -13,6 +13,7 @@ import { BunSqliteDriverLayer } from "@magnitudedev/storage/sqlite/bun"
 import { applyDecodedPatch, compilePatchMap } from "@magnitudedev/utils/patch"
 import { SessionView as SessionViewSchema } from "@magnitudedev/acn-protocol/schemas/transcript"
 import { AgentInference, AgentSkills, InferenceObserver, SessionListObserver, Sessions, SessionsLive } from "../src"
+import { answer, callTool, converse, type Message, textOf } from "./fixtures/session"
 
 const model = ServingModelId.make("test-model")
 
@@ -106,5 +107,52 @@ describe("agent loop", () => {
     expect(all).toHaveLength(2)
     const toolMessage = (all[1]!.messages as ReadonlyArray<{ role: string; content: unknown }>).find((message) => message.role === "tool")
     expect(String(toolMessage?.content)).toContain("2: beta")
+  })
+
+  it("leads a model through every line of a file too long for one result once, past a line that is itself too long", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-agent-"))
+    const file = join(root, "journal.txt")
+    const lines = Array.from({ length: 400 }, (_, index) => index === 199 ? `giant ${"x".repeat(20_000)}` : `entry ${index + 1} ${"y".repeat(index % 120)}`)
+    await writeFile(file, `${lines.join("\n")}\n`)
+    const results = (request: Native.ChatCompletionRequest) => (request.messages as ReadonlyArray<Message>).filter((message) => message.role === "tool").map(textOf)
+    const requests = await converse({
+      root,
+      turns: [{ text: "Read all of journal.txt.", requests: 6 }],
+      scripts: [
+        callTool("read-1", "read", { path: file }),
+        (request) => {
+          const next = /Continue reading with offset: (\d+)\]$/.exec(results(request).at(-1) ?? "")
+          return next === null ? answer("Done.") : callTool(`read-${next[1]}`, "read", { path: file, offset: Number(next[1]) })
+        },
+      ],
+    })
+    const shown = results(requests.at(-1)!)
+    // The lines each result shows whole, and the ones its header says it shows.
+    const whole = shown.map((result) => result.split("\n").flatMap((line) => {
+      const number = Number(/^(\d+): /.exec(line)?.[1])
+      return line === `${number}: ${lines[number - 1]}` ? [number] : []
+    }))
+    const stated = shown.map((result) => /\(lines (\d+)-(\d+) of 400\)/.exec(result)!.slice(1).map(Number))
+    const giant = stated.findIndex(([start]) => start === 200)
+    expect(whole.flat()).toEqual(lines.flatMap((_, index) => index === 199 ? [] : [index + 1]))
+    expect(shown[giant]).toContain("\n200: giant xxx")
+    expect(stated).toEqual(whole.map((numbers, index) => index === giant ? [200, 200] : [numbers[0], numbers.at(-1)]))
+  }, 10_000)
+
+  it("counts the entries of a folder listing that was cut among those left out", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-agent-"))
+    const folder = join(root, "photos")
+    await mkdir(folder)
+    for (let index = 0; index < 120; index++) await writeFile(join(folder, `${String(index).padStart(3, "0")}-${"n".repeat(150)}.jpg`), "")
+    const requests = await converse({
+      root,
+      turns: [{ text: "What is in photos?", requests: 2 }],
+      scripts: [callTool("read-1", "read", { path: folder }), answer("Photos.")],
+    })
+    const listing = textOf((requests[1]!.messages as ReadonlyArray<Message>).find((message) => message.role === "tool")!)
+    const whole = listing.split("\n").filter((line) => /^\d{3}-n+\.jpg$/.test(line)).length
+    const more = Number(/\[(\d+) more entries;/.exec(listing)?.[1])
+    expect(whole).toBeLessThan(100)
+    expect(more).toBe(120 - whole)
   })
 })

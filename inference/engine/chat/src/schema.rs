@@ -384,6 +384,22 @@ fn copy_class_atom(pattern: &str, i: usize, out: &mut String) -> usize {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeStart {
+    None,
+    Single,
+    ClassEscape,
+}
+
+fn is_class_shorthand_escape(pattern: &str, i: usize) -> bool {
+    let bytes = pattern.as_bytes();
+    bytes.get(i) == Some(&b'\\')
+        && matches!(
+            bytes.get(i + 1),
+            Some(b'd' | b'D' | b'w' | b'W' | b's' | b'S')
+        )
+}
+
 fn copy_ecma_class(pattern: &str, start: usize, out: &mut String) -> usize {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -401,7 +417,7 @@ fn copy_ecma_class(pattern: &str, start: usize, out: &mut String) -> usize {
         out.push('^');
         i += 1;
     }
-    let mut can_start_range = false;
+    let mut range_start = RangeStart::None;
     while i < len {
         match bytes[i] {
             b']' => {
@@ -409,41 +425,55 @@ fn copy_ecma_class(pattern: &str, start: usize, out: &mut String) -> usize {
                 return i + 1;
             }
             b'\\' => {
+                let is_shorthand = is_class_shorthand_escape(pattern, i);
                 i = copy_ecma_escape(pattern, i, true, out);
-                can_start_range = true;
+                range_start = if is_shorthand {
+                    RangeStart::ClassEscape
+                } else {
+                    RangeStart::Single
+                };
             }
             b'-' => {
-                if can_start_range && i + 1 < len && bytes[i + 1] != b']' {
-                    out.push('-');
+                if range_start != RangeStart::None && i + 1 < len && bytes[i + 1] != b']' {
+                    // ECMA-262 Annex B CharacterRangeOrUnion: when either operand of
+                    // `ClassAtom - ClassAtom` is a character class escape, the `-` is a literal
+                    // hyphen in the union rather than a range, while still consuming both atoms.
+                    if range_start == RangeStart::ClassEscape
+                        || is_class_shorthand_escape(pattern, i + 1)
+                    {
+                        out.push_str(r"\-");
+                    } else {
+                        out.push('-');
+                    }
                     i += 1;
                     i = copy_class_atom(pattern, i, out);
-                    can_start_range = false;
+                    range_start = RangeStart::None;
                 } else {
                     out.push_str(r"\-");
                     i += 1;
-                    can_start_range = true;
+                    range_start = RangeStart::Single;
                 }
             }
             b'[' => {
                 out.push_str(r"\[");
                 i += 1;
-                can_start_range = true;
+                range_start = RangeStart::Single;
             }
             b'&' => {
                 out.push_str(r"\&");
                 i += 1;
-                can_start_range = true;
+                range_start = RangeStart::Single;
             }
             b'~' => {
                 out.push_str(r"\~");
                 i += 1;
-                can_start_range = true;
+                range_start = RangeStart::Single;
             }
             _ => {
                 let ch = pattern[i..].chars().next().expect("i < len");
                 out.push(ch);
                 i += ch.len_utf8();
-                can_start_range = true;
+                range_start = RangeStart::Single;
             }
         }
     }
@@ -851,5 +881,75 @@ mod tests {
                 "invalid patternProperties key must be rejected: {invalid_pattern}"
             );
         }
+    }
+
+    #[test]
+    fn ecma_class_shorthand_hyphens_are_normalized_and_enforced() {
+        // Common ECMA-262 patterns where `-` is adjacent to a character class shorthand
+        // (`\w`, `\d`, `\s`, `\S`) must compile AND enforce exact Annex B semantics.
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                r"^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$",
+                &["alice.bob-1@sub-domain.example.com"],
+                &["alice!bob@example.com", "not-an-email"],
+            ),
+            (r"^[\w-\.]+$", &["foo-bar.baz_1"], &["foo!bar", "a b"]),
+            (r"^[a-\w]+$", &["a-z_9"], &["!", " "]),
+            (r"^[\d-a]+$", &["0-9a"], &["b", "z"]),
+            (r"^[a-\d]+$", &["a-5"], &["b", "."]),
+            (r"^[0-\d]+$", &["0-5"], &["a", "."]),
+            (r"^[a-z-\d]+$", &["a", "m", "z", "-", "5"], &[".", "!"]),
+            (r"^[\d-\s]+$", &["5- \t"], &["a", "!"]),
+            // Annex B `ClassAtom - ClassAtom` consumes both atoms even on a class-escape union:
+            // `[\d-a-f]` matches digits, `-`, `a`, `f` (NOT `c`).
+            (r"^[\d-a-f]+$", &["0", "-", "a", "f"], &["c", "e", "z"]),
+            // `[\w--f]` parses `\w--` as union + literal `f` (NOT range `'-'..='f'`, so `.` fails).
+            (r"^[\w--f]+$", &["a", "-", "f", "0"], &[".", "/", "!"]),
+            // `[a-\d--0]` parses `a-\d` as union, then `--0` as range `'-'..='0'` (includes `.`, `/`).
+            (r"^[a-\d--0]+$", &["a", "-", "5", ".", "/", "0"], &["!", "b"]),
+            // `[a-c--\d]` parses `a-c` as range, then `--\d` as union (does NOT include `.`).
+            (r"^[a-c--\d]+$", &["a", "b", "c", "-", "5"], &[".", "d"]),
+        ];
+
+        for (pattern, accepted, rejected) in cases {
+            let schema = admit(json!({"type": "string", "pattern": pattern}))
+                .unwrap_or_else(|e| panic!("valid ECMA-262 pattern rejected: {pattern}: {e}"));
+            assert_eq!(schema.source()["pattern"], json!(pattern));
+            for value in *accepted {
+                let violations = schema.violations(&json!(value));
+                assert!(
+                    violations.is_empty(),
+                    "pattern {pattern} should accept {value:?}, got {violations:?}"
+                );
+            }
+            for value in *rejected {
+                assert!(
+                    !schema.violations(&json!(value)).is_empty(),
+                    "pattern {pattern} must reject {value:?} (must not silently drop enforcement)"
+                );
+            }
+        }
+
+        // `\p{...}` / `\P{...}` next to `-` is a syntax error in both `/u` and Annex B JS and
+        // must NOT be normalized into a valid pattern.
+        for invalid in [r"^[\p{L}-a]+$", r"^[a-\p{L}]+$"] {
+            assert!(
+                admit(json!({"type": "string", "pattern": invalid})).is_err(),
+                "invalid unicode property range must be rejected: {invalid}"
+            );
+        }
+
+        // Also enforced in `patternProperties` (must not be dropped as uncompilable).
+        let props = admit(json!({
+            "type": "object",
+            "patternProperties": {
+                r"^[\w-\.]+$": {"type": "integer"}
+            },
+            "additionalProperties": false
+        }))
+        .expect("patternProperties with [\\w-\\.] must admit and enforce");
+        assert!(props.violations(&json!({"a-b.c": 1})).is_empty());
+        assert!(!props.violations(&json!({"a-b.c": "wrong"})).is_empty());
+        assert!(!props.violations(&json!({"a!b": 1})).is_empty());
     }
 }

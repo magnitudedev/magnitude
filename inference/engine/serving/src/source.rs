@@ -5,6 +5,7 @@
 //! The CLI serves one in-process engine; the service resolves canonical models,
 //! ensures instances and leases them. Tests serve scripted models.
 use crate::error::ServingError;
+use crate::sampling::SamplingDefaults;
 use futures_util::future::BoxFuture;
 use magnitude_chat::{
     output::{Completion, OutputEvent, Progress, TimingSnapshot},
@@ -98,10 +99,12 @@ pub enum ModelLookup<'a> {
     Exact(&'a str),
 }
 
-/// One bound model generation paired with the canonical model ID serving it.
+/// One bound model generation paired with the canonical model ID serving it
+/// and its configured per-model sampling defaults.
 pub struct BoundInvocation {
     pub model: String,
     pub invocation: Box<dyn ModelInvocation>,
+    pub sampling_defaults: SamplingDefaults,
 }
 
 /// Normalize a protocol `model` field: trim whitespace and treat empty values as omitted.

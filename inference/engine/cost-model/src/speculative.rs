@@ -222,6 +222,21 @@ impl SpeculativePrice {
         sequences: u64,
         depth: u32,
     ) -> Result<SpeculativeRate, PriceError> {
+        Self::resident_with_target_io(target, draft, pricing, sequences, depth, |_| 0.0)
+    }
+
+    /// Price a resident target with `draft` at `sequences` sequences and
+    /// `depth` tokens, adding `target_io_seconds(rows)` of uncached target
+    /// lookup-table SSD I/O to both plain decode (`rows = sequences`) and
+    /// speculative verify (`rows = sequences * (v + 1)`).
+    pub fn resident_with_target_io(
+        target: &Census,
+        draft: &DraftCensus,
+        pricing: &Pricing<'_>,
+        sequences: u64,
+        depth: u32,
+        target_io_seconds: impl Fn(u64) -> f64,
+    ) -> Result<SpeculativeRate, PriceError> {
         target.decode_step(sequences)?;
         Self::price_with(
             draft,
@@ -230,7 +245,7 @@ impl SpeculativePrice {
             |width| Self::draft_launch(width, pricing.figures, sequences, depth),
             |rows, lookahead| {
                 let p = Pricing { figures: pricing.figures, lookahead };
-                Ok(launch_terms(target, &p, sequences, rows, depth)?.total())
+                Ok(launch_terms(target, &p, sequences, rows, depth)?.total() + target_io_seconds(rows))
             },
         )
     }
@@ -258,6 +273,24 @@ impl SpeculativePrice {
         held: &HeldSlots,
         sequences: u64,
         depth: u32,
+    ) -> Result<SpeculativeRate, PriceError> {
+        Self::streamed_with_target_io(target, draft, pricing, layers, read, held, sequences, depth, |_| 0.0)
+    }
+
+    /// [`Self::streamed`], adding `target_io_seconds(rows)` of uncached target
+    /// lookup-table SSD I/O to both plain decode (`rows = sequences`) and
+    /// speculative verify (`rows = sequences * (v + 1)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn streamed_with_target_io(
+        target: &TargetCensus,
+        draft: &DraftCensus,
+        pricing: &Pricing<'_>,
+        layers: &StreamedLayers,
+        read: ReadLine,
+        held: &HeldSlots,
+        sequences: u64,
+        depth: u32,
+        target_io_seconds: impl Fn(u64) -> f64,
     ) -> Result<SpeculativeRate, PriceError> {
         let partition = layers.has_draft().then(|| layers.partition_draft(held));
         let (target_layers, target_held) = match &partition {
@@ -297,10 +330,11 @@ impl SpeculativePrice {
             |rows, lookahead| {
                 let p = Pricing { figures: pricing.figures, lookahead };
                 let compute = target.each(|census| launch_terms(census, &p, sequences, rows, depth))?;
-                Ok(match target_layers {
+                let step = match target_layers {
                     Some(tl) => tl.step_seconds(None, read, target_held, rows as f64, compute).total_seconds,
                     None => compute.resident,
-                })
+                };
+                Ok(step + target_io_seconds(rows))
             },
         )
     }

@@ -26,7 +26,7 @@
 //! tables only where its includer reads them (`Dialect::guarded`), each
 //! under `SEISMIC_TABLES_READ_<TABLE>(ID)`, which the includer defines.
 
-use magnitude_ggml::tables::{CODEBOOKS, ELASTIC_E2M1_GRID, GRIDS, GridPoints};
+use magnitude_ggml::tables::{CODEBOOKS, ELASTIC_E2M1_GRID, ELASTIC_OFF8_GRID, GRIDS, GridPoints};
 use seismic_lang::external_tables::RepackTable;
 use seismic_lang::native_name::native_macro;
 use seismic_lang::producer_decl;
@@ -691,6 +691,38 @@ fn main() {
             let e2m1: Vec<String> = ELASTIC_E2M1_GRID.iter().map(|v| format!("0x{v:04x}u")).collect();
             let mut table = "namespace grids { __device__ const unsigned short elastic_e2m1[1024] = {\n".to_owned();
             body(&mut table, &e2m1);
+            table += "}; }\n\n";
+            let bf16_of = |v: i32| -> u16 { ((v as f32).to_bits() >> 16) as u16 };
+            let f16_of = |v: i32| -> u16 {
+                if v == 0 {
+                    return 0;
+                }
+                let bits = (v as f32).to_bits();
+                let sign = (bits >> 16) & 0x8000;
+                let exp = (((bits >> 23) & 0xff) as i32 - 127 + 15) as u32;
+                let mant = (bits >> 13) & 0x3ff;
+                (sign | (exp << 10) | mant) as u16
+            };
+            let pack_pairs = |enc: &dyn Fn(i32) -> u16| -> Vec<String> {
+                ELASTIC_OFF8_GRID
+                    .iter()
+                    .map(|&word| {
+                        let b = word.to_le_bytes();
+                        let v0 = enc(i32::from(b[0]) - 8) as u32;
+                        let v1 = enc(i32::from(b[1]) - 8) as u32;
+                        let v2 = enc(i32::from(b[2]) - 8) as u32;
+                        let v3 = enc(i32::from(b[3]) - 8) as u32;
+                        format!("{{0x{:08x}u, 0x{:08x}u}}", v0 | (v1 << 16), v2 | (v3 << 16))
+                    })
+                    .collect()
+            };
+            let bf16 = pack_pairs(&bf16_of);
+            table += "namespace grids { __device__ const uint2 elastic_bf16[1024] = {\n";
+            body(&mut table, &bf16);
+            table += "}; }\n\n";
+            let f16 = pack_pairs(&f16_of);
+            table += "namespace grids { __device__ const uint2 elastic_f16[1024] = {\n";
+            body(&mut table, &f16);
             table += "}; }\n\n";
             text += &table;
         }

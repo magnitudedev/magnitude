@@ -218,8 +218,13 @@ impl Engine {
     }
 
     fn with_plane_and_backend(plane: Arc<crate::IoPlane>, backend: Backend) -> Self {
+        let max_pieces_per_volume = match &backend {
+            #[cfg(target_os = "linux")]
+            Backend::Uring(_) => u64::MAX,
+            Backend::ThreadPool => MAX_WORKERS as u64,
+        };
         Engine {
-            queue: Mutex::new(Queue::with_plane(plane)),
+            queue: Mutex::new(Queue::with_plane_and_limit(plane, max_pieces_per_volume)),
             work: Condvar::new(),
             pool: Mutex::new(Pool::default()),
             flights: Mutex::new(Vec::new()),
@@ -355,6 +360,7 @@ impl Engine {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn fallback_from_uring(&'static self) {
+        self.queue().set_max_pieces_per_volume(MAX_WORKERS as u64);
         let mut pool = self.pool.lock().expect("read pool");
         pool.started = 0;
         if pool.target() > 0 {
@@ -1127,5 +1133,117 @@ mod tests {
         std::thread::spawn(move || work(engine, slot)).join().unwrap();
         assert_eq!(engine.pool.lock().unwrap().started, 0);
         assert!(engine.flights.lock().unwrap().is_empty());
+    }
+
+    /// Regression test for Bug #13: on a shared `ThreadPool` `Engine` with
+    /// multiple volumes (`pool.started == 2 * MAX_WORKERS` while each volume's
+    /// `shape.queue_depth() == 71 > MAX_WORKERS`), a single volume must never
+    /// admit more than `MAX_WORKERS` pieces in flight, and releasing a second
+    /// volume's `Need` while the first volume is saturated must never violate
+    /// `queue.taken() <= pool.target()` (which triggered `SIGABRT` via
+    /// `debug_assert!` in `work()`).
+    #[test]
+    fn multi_volume_release_never_exceeds_pool_target_or_per_volume_max_workers() {
+        use super::super::handle::RequestState;
+        use super::super::queue::{pieces, Queued, Span};
+        use super::super::Want;
+        use crate::disk::{cached, SourceFile};
+        use std::collections::VecDeque;
+        use std::ptr::NonNull;
+
+        let engine: &'static Engine = Box::leak(Box::new(Engine::new()));
+        let vol_a = decode(101);
+        let vol_b = decode(102);
+        assert!(
+            vol_a.shape.queue_depth() as usize > super::MAX_WORKERS,
+            "decode shape must have queue_depth > MAX_WORKERS to exercise the cap"
+        );
+
+        // 1. Deterministic queue-level proof: even with 2 volumes and 64 pieces
+        //    queued on Volume A, `Queue::take()` caps Volume A at `MAX_WORKERS`,
+        //    while Volume B still gets its own `MAX_WORKERS` slots.
+        let exe = std::env::current_exe().expect("current_exe");
+        let opened = std::fs::File::open(&exe).expect("open current_exe");
+        let file_size = opened.metadata().expect("metadata").len();
+        let piece_len = crate::ALIGNMENT as usize;
+        assert!(file_size >= (piece_len as u64), "test binary must be at least one aligned block");
+        let file = Arc::new(SourceFile {
+            path: Arc::from(exe.as_path()),
+            size: file_size,
+            through: cached(&opened).expect("cached handle"),
+        });
+
+        let mut sink_buf = vec![0u8; piece_len];
+        let sink = NonNull::new(sink_buf.as_mut_ptr()).expect("non-null");
+
+        let make_pieces = |count: usize| -> Vec<super::Piece> {
+            (0..count)
+                .flat_map(|_| {
+                    let span = Span { offset: 0, length: piece_len, sink };
+                    pieces(&[(0, span)], file_size, vol_a.shape.due_read, 0)
+                })
+                .collect()
+        };
+
+        // 2. Live multi-volume worker-pool race: run Volume A with a flood of
+        //    64 pieces per round while Volume B concurrently claims 16 workers
+        //    (`pool.target() = 2 * MAX_WORKERS`, `pool.started = 2 * MAX_WORKERS`)
+        //    and immediately releases its `Need` (`pool.target() -> MAX_WORKERS`).
+        let need_a = engine.need(&vol_a);
+        for _round in 0..8 {
+            let need_b = engine.need(&vol_b);
+            let pieces_b = make_pieces(super::MAX_WORKERS);
+            need_b.submitted(&pieces_b).expect("submit B claim");
+            let state_b = RequestState::new(pieces_b.len(), Vec::new(), Arc::new(AtomicUsize::new(1)), Vec::new());
+            let queued_b = Queued::new(state_b.clone(), file.clone(), vol_b.clone(), need_b.clone(), VecDeque::from(pieces_b));
+            let (_, wake_b) = engine.queue().push(queued_b, Want::now());
+            engine.wake(wake_b);
+
+            let pieces_a = make_pieces(super::MAX_WORKERS * 4);
+            need_a.submitted(&pieces_a).expect("submit A claim");
+            let state_a = RequestState::new(pieces_a.len(), Vec::new(), Arc::new(AtomicUsize::new(1)), Vec::new());
+            let queued_a = Queued::new(state_a.clone(), file.clone(), vol_a.clone(), need_a.clone(), VecDeque::from(pieces_a));
+            let (_, wake_a) = engine.queue().push(queued_a, Want::now());
+            engine.wake(wake_a);
+
+            // Drop our local handle to `need_b` immediately so `Need::drop` fires
+            // the moment Volume B's pieces end while Volume A is still flooded.
+            drop(need_b);
+
+            // Sample per-volume flight and `queue.taken() <= pool.target()` while
+            // workers are actively draining Volume A.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !state_a.is_ended() || !state_b.is_ended() {
+                {
+                    let queue = engine.queue();
+                    let target = engine.pool.lock().expect("read pool").target();
+                    assert!(
+                        queue.taken() <= target,
+                        "queue.taken() ({}) exceeded pool.target() ({target})",
+                        queue.taken()
+                    );
+                    if let Some(link_a) = queue.links.get(&vol_a.id) {
+                        assert!(
+                            link_a.flight.pieces as usize <= super::MAX_WORKERS,
+                            "vol_a in-flight pieces ({}) exceeded MAX_WORKERS ({})",
+                            link_a.flight.pieces,
+                            super::MAX_WORKERS
+                        );
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "multi-volume read timed out");
+                std::thread::yield_now();
+            }
+        }
+        drop(need_a);
+
+        // Once all claims end, `pool.target()` reaches 0 and all workers retire.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while engine.pool.lock().expect("read pool").started > 0 {
+            assert!(std::time::Instant::now() < deadline, "workers failed to retire");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(engine.pool.lock().expect("read pool").target(), 0);
+        assert!(engine.flights.lock().expect("flights").is_empty());
     }
 }

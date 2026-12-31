@@ -364,9 +364,11 @@ impl NativePreparationCache {
         let _sizing = crate::programs::graph::sizing::SizingScope::enter_with_device(Some(
             *device.properties(),
         ));
-        // The search imports the weights its units measure through the
-        // import kernels.
-        let import = imports(&mut Specializer::new(device), plan)?;
+        // Collect import formations lazily without compiling them serially; the
+        // first round's `enter_census_with_imports` compiles them in parallel
+        // on the worker pool under `TuningEvent::Compiling` progress before any
+        // tuning input is built.
+        let mut deferred_imports = Some(collect_imports(device, plan)?);
         let objective = super::tuning::Objective::new(graph_demand.terms.clone());
         let walks = Walks {
             plan,
@@ -388,8 +390,14 @@ impl NativePreparationCache {
             // replacement and forms and searches it there; nothing else is
             // counted again.
             loop {
-                let (mut searched, round_formed) =
-                    walks.search_round(device, tuner, std::mem::take(&mut formed), search)?;
+                let round_imports = deferred_imports.take().unwrap_or_default();
+                let (mut searched, round_formed) = walks.search_round(
+                    device,
+                    tuner,
+                    std::mem::take(&mut formed),
+                    round_imports,
+                    search,
+                )?;
                 formed = round_formed;
                 if !searched.stale() {
                     break Ok::<_, CatalogFailure>(searched);
@@ -406,7 +414,7 @@ impl NativePreparationCache {
             charges,
             tuning,
             limits,
-            TuningWeights::new(charges, load, tuning.weights, &import),
+            TuningWeights::deferred(charges, load, tuning.weights),
             invocations,
         )
         .held_to(room)
@@ -503,6 +511,85 @@ fn epsilon(definition: &ModelDefinition) -> Result<f32, CatalogFailure> {
             outcome,
         }
     })
+}
+
+/// Collect lazy formations of `plan`'s unique weight-import kernels so a search
+/// can compile them in parallel inside `Tuner::enter_census_with_imports` under
+/// `TuningEvent::Compiling` progress rather than serially before the count walk.
+fn collect_imports<'a>(
+    device: &'a Device,
+    plan: &ProgramPlan,
+) -> Result<super::import::DeferredImports<'a>, CatalogFailure> {
+    use seismic::Entry as _;
+    let spec = Specializer::count(device);
+    let mut deferred = super::import::DeferredImports::default();
+    let mut seen_dense = HashSet::new();
+    let mut seen_repack = HashSet::new();
+    let mut seen_bound = HashSet::new();
+    for slot in plan.imports() {
+        match *slot {
+            ImportProgramSlot::Dense { source, resident } => {
+                if !seen_dense.insert((source, resident)) {
+                    continue;
+                }
+                let bindings = dense_binding_name(source, resident);
+                let entry = import_dense::native_entry_with(import_dense::Elements {
+                    E: Element::dense(source),
+                    U: Element::dense(resident),
+                });
+                let specialization = spec.fixed_specialization(&bindings, &[], &entry)?;
+                deferred.push(Box::new(move || {
+                    super::specialization::prepare_program(device, entry, &specialization)
+                        .map(|kernel| super::import::FormedImport::Dense((source, resident), kernel))
+                        .map_err(|error| CatalogFailure::Preparation {
+                            entry: import_dense::Entry::NAME,
+                            bindings,
+                            outcome: error.to_string(),
+                        })
+                }));
+            }
+            ImportProgramSlot::Repack { source, resident } => {
+                if crate::planning::packing_run(resident).is_some() && seen_bound.insert(resident) {
+                    let bindings = resident.name().to_owned();
+                    let entry =
+                        packing_bound::native_entry_with(packing_bound::Elements { W: resident });
+                    let specialization = spec.fixed_specialization(&bindings, &[], &entry)?;
+                    deferred.push(Box::new(move || {
+                        super::specialization::prepare_program(device, entry, &specialization)
+                            .map(|kernel| {
+                                super::import::FormedImport::PackingBound(resident, kernel)
+                            })
+                            .map_err(|error| CatalogFailure::Preparation {
+                                entry: packing_bound::Entry::NAME,
+                                bindings,
+                                outcome: error.to_string(),
+                            })
+                    }));
+                }
+                if !seen_repack.insert((source, resident)) {
+                    continue;
+                }
+                let bindings = element_binding_name(source, resident);
+                let entry = repack_weight::native_entry_with(repack_weight::Elements {
+                    E: source,
+                    U: resident,
+                });
+                let specialization = spec.fixed_specialization(&bindings, &[], &entry)?;
+                deferred.push(Box::new(move || {
+                    super::specialization::prepare_program(device, entry, &specialization)
+                        .map(|kernel| {
+                            super::import::FormedImport::Repack((source, resident), kernel)
+                        })
+                        .map_err(|error| CatalogFailure::Preparation {
+                            entry: repack_weight::Entry::NAME,
+                            bindings,
+                            outcome: error.to_string(),
+                        })
+                }));
+            }
+        }
+    }
+    Ok(deferred)
 }
 
 /// Prepare the weight-import entries of `plan`'s import slots.
@@ -668,11 +755,12 @@ impl Walks<'_> {
         device: &'a Device,
         tuner: Box<Tuner<'a>>,
         formed: HashSet<KernelRequest>,
+        imports: super::import::DeferredImports<'a>,
         search: Search,
     ) -> Result<(Box<Tuner<'a>>, HashSet<KernelRequest>), CatalogFailure> {
         let (counted, untuned) = self.count(device, tuner, formed, search)?;
         let formed = untuned.formed();
-        let mut searched = self.census(device, counted, untuned, search)?;
+        let mut searched = self.census(device, counted, untuned, imports, search)?;
         searched.run_search()?;
         #[cfg(feature = "tuning-survey")]
         let searched = if !super::tuning::survey::installed() {
@@ -703,15 +791,17 @@ impl Walks<'_> {
     }
 
     /// A round's census of the units with optional work, once the count's
-    /// mandatory phase formed `untuned` and every unit's canonical default.
+    /// mandatory phase formed `untuned`, `imports`, and every unit's canonical
+    /// default.
     fn census<'a>(
         &self,
         device: &Device,
         mut counted: Box<Tuner<'a>>,
         untuned: UntunedEntries<'a>,
+        imports: super::import::DeferredImports<'a>,
         search: Search,
     ) -> Result<Box<Tuner<'a>>, CatalogFailure> {
-        counted.enter_census(untuned)?;
+        counted.enter_census_with_imports(untuned, imports)?;
         let (_, tuning) = self.walk(
             Specializer::count(device),
             Tuning::Tuner(counted),
@@ -1059,7 +1149,7 @@ impl<'a> Preparation<'a> {
         let b = target.embedding();
         if let Some(kernel) = spec.fixed(
             &format!("{b:?}"),
-            &[("D", self.hidden)],
+            &[("D", self.hidden), ("RHT", b.rht_mode())],
             embedding_rows::native_entry_with(embedding_rows::Elements {
                 EW: b.table,
                 A: b.activation,
@@ -1925,6 +2015,7 @@ impl<'a> Preparation<'a> {
                     output,
                     activation,
                     norm,
+                    binding.fused_rht_out(),
                     scopes.clone(),
                 )?
                 .map(SublayerOutput::PostNorm),
@@ -1935,6 +2026,7 @@ impl<'a> Preparation<'a> {
                     activation,
                     norm,
                     gate,
+                    binding.fused_rht_out(),
                     scopes.clone(),
                 )?
                 .map(SublayerOutput::GatedPostNorm),
@@ -2535,6 +2627,7 @@ impl<'a> Preparation<'a> {
                     binding.output,
                     binding.activation,
                     norm,
+                    0,
                     scopes,
                 )?
                 .map(SublayerOutput::PostNorm),
@@ -2545,6 +2638,7 @@ impl<'a> Preparation<'a> {
                     binding.activation,
                     norm,
                     gate,
+                    0,
                     scopes,
                 )?
                 .map(SublayerOutput::GatedPostNorm),
@@ -2929,6 +3023,7 @@ impl<'a> Preparation<'a> {
                     scopes: scopes.clone(),
                     epsilon: self.epsilon,
                     pre_normed: false,
+                    rht: binding.fused_rht_up(),
                 })?
                 .map(DenseExpansionKernel::Gated),
             None => self
@@ -2958,10 +3053,25 @@ impl<'a> Preparation<'a> {
                 })?
                 .map(SublayerOutput::Residual),
             SublayerTail::PostNorm { norm, .. } => self
-                .post_norm(WeightKind::DenseDown, down, activation, norm, scopes.clone())?
+                .post_norm(
+                    WeightKind::DenseDown,
+                    down,
+                    activation,
+                    norm,
+                    binding.fused_rht_down(),
+                    scopes.clone(),
+                )?
                 .map(SublayerOutput::PostNorm),
             SublayerTail::GatedPostNorm { norm, gate } => self
-                .gated_post_norm(WeightKind::DenseDown, down, activation, norm, gate, scopes.clone())?
+                .gated_post_norm(
+                    WeightKind::DenseDown,
+                    down,
+                    activation,
+                    norm,
+                    gate,
+                    binding.fused_rht_down(),
+                    scopes.clone(),
+                )?
                 .map(SublayerOutput::GatedPostNorm),
         };
         let rht = match binding.input_basis.filter(|_| binding.uses_rht()) {
@@ -2969,13 +3079,22 @@ impl<'a> Preparation<'a> {
             Some(basis) => {
                 let rht_up = binding.rht_up();
                 let rht_down = binding.rht_down();
-                let rht_k = fixed!(
-                    self.spec,
-                    block_fwht_256,
-                    format!("A={}", activation.name()),
-                    block_fwht_256::Elements { A: activation }
-                );
-                let pre_norm = if rht_up {
+                let fused_up = binding.fused_rht_up();
+                let fused_down = binding.fused_rht_down();
+                let ext_up = binding.needs_external_rht_up();
+                let ext_down = binding.needs_external_rht_down();
+                let rht_k = if ext_up || ext_down {
+                    fixed!(
+                        self.spec,
+                        block_fwht_256,
+                        format!("A={}", activation.name()),
+                        block_fwht_256::Elements { A: activation }
+                    )
+                    .map(Some)
+                } else {
+                    Some(None)
+                };
+                let pre_norm = if ext_up {
                     let (nw, nm) = if plain_input {
                         (Element::f32(), 0)
                     } else {
@@ -2995,7 +3114,7 @@ impl<'a> Preparation<'a> {
                 } else {
                     Some(None)
                 };
-                let gated_up = match (rht_up, gate) {
+                let gated_up = match (ext_up, gate) {
                     (true, Some(gate_el)) => {
                         let seg = self.projection(ProjectSegmentsTuning {
                             weights: [gate_el, up, gate_el, gate_el],
@@ -3026,6 +3145,8 @@ impl<'a> Preparation<'a> {
                         basis,
                         rht_up,
                         rht_down,
+                        fused_up,
+                        fused_down,
                         rht,
                         pre_norm,
                         gated_up,
@@ -3063,6 +3184,7 @@ impl<'a> Preparation<'a> {
             binding.projection,
             binding.activation,
             norm,
+            0,
             scopes,
         )?;
         Ok(gate
@@ -3563,6 +3685,7 @@ impl<'a> Preparation<'a> {
             scopes: dense_scopes.clone(),
             epsilon: self.epsilon,
             pre_normed: false,
+            rht: 0,
         })?;
         let down = self.projection(ProjectRowsTuning::single(
             dense.down,
@@ -4325,6 +4448,7 @@ impl<'a> Preparation<'a> {
                     groups: job.key.groups,
                     output: job.key.output,
                     callers: job.callers,
+                    rht: 0,
                 },
             )? {
                 self.block_attn_res_projects.insert(job.key, ranged);
@@ -4361,16 +4485,13 @@ impl<'a> Preparation<'a> {
         weight: Element,
         activation: Element,
         norm: Element,
+        rht: u64,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<PostNormKernels>, CatalogFailure> {
-        let project = self.projection(ProjectRowsTuning::single(
-            weight,
-            activation,
-            kind,
-            1,
-            Element::f32(),
-            scopes,
-        ))?;
+        let project = self.projection(
+            ProjectRowsTuning::single(weight, activation, kind, 1, Element::f32(), scopes)
+                .with_rht(rht),
+        )?;
         let residual = fixed!(
             self.spec,
             post_norm_residual,
@@ -4384,6 +4505,7 @@ impl<'a> Preparation<'a> {
 
     /// A gated post-norm tail: the output projection `kind` into F32 rows, then
     /// the row op that normalizes and spherically gates them into the residual.
+    #[allow(clippy::too_many_arguments)]
     fn gated_post_norm(
         &mut self,
         kind: WeightKind,
@@ -4391,16 +4513,13 @@ impl<'a> Preparation<'a> {
         activation: Element,
         norm: Element,
         gate: Element,
+        rht: u64,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<GatedPostNormKernels>, CatalogFailure> {
-        let project = self.projection(ProjectRowsTuning::single(
-            weight,
-            activation,
-            kind,
-            1,
-            Element::f32(),
-            scopes,
-        ))?;
+        let project = self.projection(
+            ProjectRowsTuning::single(weight, activation, kind, 1, Element::f32(), scopes)
+                .with_rht(rht),
+        )?;
         let residual = fixed!(
             self.spec,
             gated_post_norm_residual,
@@ -4548,6 +4667,7 @@ impl<'a> Preparation<'a> {
                             scopes: scopes.clone(),
                             epsilon,
                             pre_normed: binding.plain_input,
+                            rht: 0,
                         })?
                         .map(DenseExpansionKernel::Gated),
                     None => self
@@ -4566,7 +4686,7 @@ impl<'a> Preparation<'a> {
                 };
                 let output = match binding.shared_output_norm {
                     Some(norm) => self
-                        .post_norm(WeightKind::SharedDown, down, activation, norm, scopes.clone())?
+                        .post_norm(WeightKind::SharedDown, down, activation, norm, 0, scopes.clone())?
                         .map(SublayerOutput::PostNorm),
                     None => self
                         .projection(DenseOutputTuning {
@@ -6053,7 +6173,7 @@ impl<'a> Preparation<'a> {
         let b = draft_plan.embedding();
         let embedding = self.spec.fixed(
             &format!("{b:?}"),
-            &[("D", self.hidden)],
+            &[("D", self.hidden), ("RHT", b.rht_mode())],
             embedding_rows::native_entry_with(embedding_rows::Elements {
                 EW: b.table,
                 A: b.activation,
@@ -6259,7 +6379,7 @@ impl<'a> Preparation<'a> {
                 let rank = markov.rank;
                 let embedding = self.spec.fixed(
                     &bindings,
-                    &[("D", rank)],
+                    &[("D", rank), ("RHT", 0)],
                     embedding_rows::native_entry_with(embedding_rows::Elements {
                         EW: markov.embedding,
                         A: activation,
@@ -6464,6 +6584,7 @@ impl<'a> Preparation<'a> {
                         scopes,
                         epsilon: this.epsilon,
                         pre_normed: true,
+                        rht: 0,
                     })
                 })? {
                     expand.insert((gate, up), kernel);
@@ -6528,7 +6649,7 @@ impl<'a> Preparation<'a> {
             )?;
             let successor = self.spec.fixed(
                 &format!("selector EW={}", selector.successor.name()),
-                &[("D", selector.rank)],
+                &[("D", selector.rank), ("RHT", 0)],
                 embedding_rows::native_entry_with(embedding_rows::Elements {
                     EW: selector.successor,
                     A: activation,

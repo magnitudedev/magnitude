@@ -89,6 +89,12 @@ pub(crate) struct Terms {
     index: HashMap<Term, TermId>,
     nullable: Vec<bool>,
     first: Vec<Bytes>,
+    /// Whether a word may begin with an unbounded repetition (e.g. a framed
+    /// string body or scanner loop).
+    starts_unbounded: Vec<bool>,
+    /// Whether a word may end with an unbounded repetition (e.g. a scanner
+    /// loop), used to avoid splitting a scanner from its following delimiter.
+    ends_unbounded: Vec<bool>,
 }
 
 pub(crate) const EMPTY: TermId = 0;
@@ -100,6 +106,8 @@ impl Terms {
             index: HashMap::new(),
             nullable: Vec::new(),
             first: Vec::new(),
+            starts_unbounded: Vec::new(),
+            ends_unbounded: Vec::new(),
         };
         let empty = terms.intern(Term::Seq(Vec::new()));
         debug_assert_eq!(empty, EMPTY);
@@ -114,6 +122,12 @@ impl Terms {
     pub(crate) fn first(&self, id: TermId) -> &Bytes {
         &self.first[id as usize]
     }
+    pub(crate) fn starts_unbounded(&self, id: TermId) -> bool {
+        self.starts_unbounded[id as usize]
+    }
+    pub(crate) fn ends_unbounded(&self, id: TermId) -> bool {
+        self.ends_unbounded[id as usize]
+    }
     /// Every word is exactly one scalar value.
     pub(crate) fn single_character(&self, id: TermId) -> bool {
         match self.get(id) {
@@ -127,23 +141,35 @@ impl Terms {
         if let Some(&id) = self.index.get(&term) {
             return id;
         }
-        let (nullable, first) = match &term {
-            Term::Chars(set) => (false, lead_bytes(set)),
+        let (nullable, first, starts_unbounded, ends_unbounded) = match &term {
+            Term::Chars(set) => (false, lead_bytes(set), false, false),
             Term::Literal(text) => {
                 let mut first = [0; 4];
                 set_byte(&mut first, text.as_bytes()[0]);
-                (false, first)
+                (false, first, false, false)
             }
             Term::Seq(parts) => {
                 let mut first = [0; 4];
                 let mut nullable = true;
+                let mut starts_unbounded = false;
                 for &part in parts {
                     if nullable {
                         union(&mut first, &self.first[part as usize]);
+                        starts_unbounded |= self.starts_unbounded[part as usize];
                     }
                     nullable &= self.nullable[part as usize];
                 }
-                (nullable, first)
+                let mut ends_unbounded = false;
+                for &part in parts.iter().rev() {
+                    if self.ends_unbounded[part as usize] {
+                        ends_unbounded = true;
+                        break;
+                    }
+                    if !self.nullable[part as usize] {
+                        break;
+                    }
+                }
+                (nullable, first, starts_unbounded, ends_unbounded)
             }
             Term::Alt(parts) => {
                 let mut first = [0; 4];
@@ -153,19 +179,42 @@ impl Terms {
                 (
                     parts.iter().any(|&part| self.nullable[part as usize]),
                     first,
+                    parts
+                        .iter()
+                        .any(|&part| self.starts_unbounded[part as usize]),
+                    parts.iter().any(|&part| self.ends_unbounded[part as usize]),
                 )
             }
-            Term::Repeat(part, min, _) => (
-                *min == 0 || self.nullable[*part as usize],
+            Term::Repeat(part, min, max) => {
+                let (starts, ends) = match max {
+                    None => (true, true),
+                    Some(max) if *max > 0 => (
+                        self.starts_unbounded[*part as usize],
+                        self.ends_unbounded[*part as usize],
+                    ),
+                    Some(_) => (false, false),
+                };
+                (
+                    *min == 0 || self.nullable[*part as usize],
+                    self.first[*part as usize],
+                    starts,
+                    ends,
+                )
+            }
+            Term::NonEmpty(part) => (
+                false,
                 self.first[*part as usize],
+                self.starts_unbounded[*part as usize],
+                self.ends_unbounded[*part as usize],
             ),
-            Term::NonEmpty(part) => (false, self.first[*part as usize]),
         };
         let id = TermId::try_from(self.list.len()).expect("terminal count fits u32");
         self.list.push(term.clone());
         self.index.insert(term, id);
         self.nullable.push(nullable);
         self.first.push(first);
+        self.starts_unbounded.push(starts_unbounded);
+        self.ends_unbounded.push(ends_unbounded);
         id
     }
 

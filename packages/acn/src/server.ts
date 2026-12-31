@@ -532,20 +532,24 @@ const makeCodexWebSocketProxy = (
 
 const inferenceServiceUnavailableResponse = (
   protocol: "openai" | "anthropic" | "codex" | "hermes" | "claude-code",
+  state: "Starting" | "Stopping",
 ) => {
-  const requestId = `req_acn_stopping_${Date.now()}`
+  const requestId = `req_acn_${state.toLowerCase()}_${Date.now()}`
+  const message = state === "Starting"
+    ? "Local inference service is starting"
+    : "Local inference service is restarting"
   const body = protocol === "anthropic" || protocol === "claude-code"
     ? {
         type: "error",
         error: {
           type: "overloaded_error",
-          message: "Local inference service is restarting",
+          message,
         },
         request_id: requestId,
       }
     : {
         error: {
-          message: "Local inference service is restarting",
+          message,
           type: "server_error",
           param: null,
           code: "service_unavailable",
@@ -558,101 +562,92 @@ const inferenceServiceUnavailableResponse = (
 }
 
 const makeInferenceProxy = (
-  icn: InferenceProxyTarget,
   protocol: "openai" | "anthropic" | "codex" | "hermes" | "claude-code",
   network: NetworkAccess,
-  fetchTarget: InferenceFetch = fetch,
-  usage?: ServingUsage,
-  activity?: InferenceActivityApi,
-  lifecycle?: AcnServiceLifecycleApi,
-) => {
-  const anthropicGateway = protocol === "claude-code"
-    ? makeAnthropicGateway(icn, fetchTarget)
-    : undefined
-  const codexGateway = protocol === "codex" ? makeCodexGateway(icn, fetchTarget) : undefined
-  const hermesGateway = protocol === "hermes" ? makeHermesGateway(icn, fetchTarget) : undefined
-  return (request: HttpServerRequest.HttpServerRequest) => Effect.gen(function* () {
-    // The wildcard proxy route is also the most specific OPTIONS route. Handle
-    // browser preflight locally instead of forwarding it to an ICN operation.
-    if (request.method === "OPTIONS") return yield* OptionsRouteHandler(request)
-    const source = request.source
-    if (!(source instanceof Request)) {
-      return HttpServerResponse.text("Unsupported request transport", { status: 500 })
+  lifecycle: AcnServiceLifecycleApi,
+) => (request: HttpServerRequest.HttpServerRequest) => Effect.gen(function* () {
+  // The wildcard proxy route is also the most specific OPTIONS route. Handle
+  // browser preflight locally instead of forwarding it to an ICN operation.
+  if (request.method === "OPTIONS") return yield* OptionsRouteHandler(request)
+  const source = request.source
+  if (!(source instanceof Request)) {
+    return HttpServerResponse.text("Unsupported request transport", { status: 500 })
+  }
+  if (!isLocalCaller(request, network) && !authorizesRemoteInference({
+    authorization: request.headers.authorization,
+    "x-api-key": request.headers["x-api-key"],
+  }, network)) {
+    return HttpServerResponse.unsafeJson({ error: {
+      message: "A Magnitude API key is required from other devices. Copy it from Settings → Network access and send it as a Bearer token.",
+      type: "authentication_error",
+    } }, { status: 401, headers: { "www-authenticate": "Bearer realm=\"magnitude\"" } })
+  }
+  const current = yield* lifecycle.runtimeState
+  if (current._tag !== "Ready") {
+    return yield* inferenceServiceUnavailableResponse(protocol, current._tag)
+  }
+  const { icn, fetchTarget = fetch, usage, activity } = current.inference
+  if (protocol === "codex" && source.headers.get("upgrade")?.toLowerCase() === "websocket") {
+    const upgradeOrigin = source.headers.get("origin")
+    if (upgradeOrigin !== null && !isAllowedCorsOrigin(upgradeOrigin)) {
+      return HttpServerResponse.empty({ status: 403 })
     }
-    if (!isLocalCaller(request, network) && !authorizesRemoteInference({
-      authorization: request.headers.authorization,
-      "x-api-key": request.headers["x-api-key"],
-    }, network)) {
-      return HttpServerResponse.unsafeJson({ error: {
-        message: "A Magnitude API key is required from other devices. Copy it from Settings → Network access and send it as a Bearer token.",
-        type: "authentication_error",
-      } }, { status: 401, headers: { "www-authenticate": "Bearer realm=\"magnitude\"" } })
-    }
-    if (lifecycle !== undefined && (yield* lifecycle.state)._tag === "Stopping") {
-      return yield* inferenceServiceUnavailableResponse(protocol)
-    }
-    if (protocol === "codex" && source.headers.get("upgrade")?.toLowerCase() === "websocket") {
-      const upgradeOrigin = source.headers.get("origin")
-      if (upgradeOrigin !== null && !isAllowedCorsOrigin(upgradeOrigin)) {
-        return HttpServerResponse.empty({ status: 403 })
+    const proxy = makeCodexWebSocketProxy(request, source, icn, usage)
+    if (activity === undefined) return yield* proxy
+    return yield* Effect.scoped(Effect.gen(function* () {
+      const admitted = yield* activity.tryHold
+      if (!admitted) return yield* inferenceServiceUnavailableResponse(protocol, "Stopping")
+      return yield* proxy
+    }))
+  }
+  // A request counts as activity from admission until its response body ends.
+  let finish: () => void = () => {}
+  if (activity !== undefined) {
+    const admitted = yield* activity.tryBegin
+    if (Option.isNone(admitted)) return yield* inferenceServiceUnavailableResponse(protocol, "Stopping")
+    finish = admitted.value
+  }
+  const route: Effect.Effect<Either.Either<Response, unknown>> = protocol === "claude-code"
+    ? makeAnthropicGateway(icn, fetchTarget).route(source).pipe(Effect.either)
+    : protocol === "codex"
+      ? makeCodexGateway(icn, fetchTarget).route(source).pipe(Effect.either)
+      : protocol === "hermes"
+        ? makeHermesGateway(icn, fetchTarget).route(source).pipe(Effect.either)
+        : Effect.tryPromise({
+          try: (signal) => protocol === "openai"
+            ? proxyInferenceWebRequest(source, icn, fetchTarget, signal)
+            : proxyLocalAnthropicInferenceRequest(source, icn, fetchTarget, signal),
+          catch: (cause) => new InferenceProxyFailed({ cause }),
+        }).pipe(Effect.either)
+  const response = yield* route.pipe(Effect.onInterrupt(() => Effect.sync(finish)))
+  if (response._tag === "Right") {
+    return HttpServerResponse.fromWeb(finishWithBody(response.right, finish))
+  }
+  finish()
+  yield* Effect.logError("Inference gateway failed", response.left)
+  const requestId = `req_acn_gateway_${Date.now()}`
+  const body = protocol === "anthropic" || protocol === "claude-code"
+    ? {
+        type: "error",
+        error: {
+          type: "api_error",
+          message: "Local inference gateway unavailable",
+        },
+        request_id: requestId,
       }
-      const proxy = makeCodexWebSocketProxy(request, source, icn, usage)
-      if (activity === undefined) return yield* proxy
-      return yield* Effect.scoped(Effect.gen(function* () {
-        const admitted = yield* activity.tryHold
-        if (!admitted) return yield* inferenceServiceUnavailableResponse(protocol)
-        return yield* proxy
-      }))
-    }
-    // A request counts as activity from admission until its response body ends.
-    let finish: () => void = () => {}
-    if (activity !== undefined) {
-      const admitted = yield* activity.tryBegin
-      if (Option.isNone(admitted)) return yield* inferenceServiceUnavailableResponse(protocol)
-      finish = admitted.value
-    }
-    const route: Effect.Effect<Either.Either<Response, unknown>> = anthropicGateway !== undefined
-      ? anthropicGateway.route(source).pipe(Effect.either)
-      : codexGateway !== undefined
-        ? codexGateway.route(source).pipe(Effect.either)
-        : hermesGateway !== undefined
-          ? hermesGateway.route(source).pipe(Effect.either)
-          : Effect.tryPromise({
-            try: (signal) => protocol === "openai"
-              ? proxyInferenceWebRequest(source, icn, fetchTarget, signal)
-              : proxyLocalAnthropicInferenceRequest(source, icn, fetchTarget, signal),
-            catch: (cause) => new InferenceProxyFailed({ cause }),
-          }).pipe(Effect.either)
-    const response = yield* route.pipe(Effect.onInterrupt(() => Effect.sync(finish)))
-    if (response._tag === "Right") {
-      return HttpServerResponse.fromWeb(finishWithBody(response.right, finish))
-    }
-    finish()
-    yield* Effect.logError("Inference gateway failed", response.left)
-    const requestId = `req_acn_gateway_${Date.now()}`
-    const body = protocol === "anthropic" || protocol === "claude-code"
-      ? {
-          type: "error",
-          error: {
-            type: "api_error",
-            message: "Local inference gateway unavailable",
-          },
-          request_id: requestId,
-        }
-      : {
-          error: {
-            message: "Local inference gateway unavailable",
-            type: "server_error",
-            param: null,
-            code: "gateway_unavailable",
-          },
-        }
-    return yield* HttpServerResponse.json(body, {
-      status: 502,
-      headers: { "request-id": requestId },
-    }).pipe(Effect.orDie)
-  })
-}
+    : {
+        error: {
+          message: "Local inference gateway unavailable",
+          type: "server_error",
+          param: null,
+          code: "gateway_unavailable",
+        },
+      }
+  return yield* HttpServerResponse.json(body, {
+    status: 502,
+    headers: { "request-id": requestId },
+  }).pipe(Effect.orDie)
+})
 
 const ROOT_BODY = [
   "Magnitude local service.",
@@ -681,7 +676,13 @@ const invalidHostMessage = (network: NetworkAccess, container: boolean) => netwo
   ? `Invalid Host header. Magnitude accepts local names, IP addresses, host.docker.internal, *.ts.net, and names listed under network.allowedHosts in config.json${container ? ", and any name from a request that sends the network access key" : ""}.`
   : "Invalid Host header. Network access is off; turn it on in Magnitude Settings to reach this service from other devices."
 
-export const installAcnHealthRoutes = (
+/**
+ * Registers the complete ACN HTTP route table once before serving.
+ * RPC and inference handlers read the atomically published runtime state from `lifecycle`, so
+ * callers see structured HTTP 503 with `Retry-After: 1` during `Starting` and `Stopping` and
+ * atomic readiness on `becomeReady` without mutating the router after bind.
+ */
+export const installAcnRoutes = (
   router: HttpLayerRouter.HttpRouter,
   lifecycle: AcnServiceLifecycleApi,
   remote: RemoteAccessApi,
@@ -725,18 +726,6 @@ export const installAcnHealthRoutes = (
     const body = yield* encodeHealthResponse(makeHealthResponse(ACN_VERSION, state))
     return yield* HttpServerResponse.json(body, { status })
   }).pipe(Effect.orDie))
-})
-
-export const installAcnPublicRoutes = (
-  router: HttpLayerRouter.HttpRouter,
-  lifecycle: AcnServiceLifecycleApi,
-  icn: InferenceProxyTarget,
-  remote: RemoteAccessApi,
-  fetchTarget: InferenceFetch = fetch,
-  usage?: ServingUsage,
-  activity?: InferenceActivityApi,
-) => Effect.gen(function* () {
-  const network = remote.network
   yield* router.add("POST", "/rpc", Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest
     const access = yield* remote.access(request)
@@ -762,19 +751,19 @@ export const installAcnPublicRoutes = (
       : HttpServerResponse.empty({ status: 409 })
   }))
   yield* router.prefixed("/inference/v1/proxies/codex").add(
-    "*", "/*", makeInferenceProxy(icn, "codex", network, fetchTarget, usage, activity, lifecycle),
+    "*", "/*", makeInferenceProxy("codex", network, lifecycle),
   )
   yield* router.prefixed("/inference/v1/proxies/hermes").add(
-    "*", "/*", makeInferenceProxy(icn, "hermes", network, fetchTarget, undefined, activity, lifecycle),
+    "*", "/*", makeInferenceProxy("hermes", network, lifecycle),
   )
   yield* router.prefixed("/inference/v1").add(
-    "*", "/*", makeInferenceProxy(icn, "openai", network, fetchTarget, undefined, activity, lifecycle),
+    "*", "/*", makeInferenceProxy("openai", network, lifecycle),
   )
   yield* router.prefixed("/inference/anthropic/proxies/claude-code").add(
-    "*", "/*", makeInferenceProxy(icn, "claude-code", network, fetchTarget, undefined, activity, lifecycle),
+    "*", "/*", makeInferenceProxy("claude-code", network, lifecycle),
   )
   yield* router.prefixed("/inference/anthropic").add(
-    "*", "/*", makeInferenceProxy(icn, "anthropic", network, fetchTarget, undefined, activity, lifecycle),
+    "*", "/*", makeInferenceProxy("anthropic", network, lifecycle),
   )
 })
 
@@ -1048,7 +1037,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
         )
       : memorySessionStore
     const remote = yield* makeRemoteAccess(activeNetwork, sessions)
-    yield* installAcnHealthRoutes(router, lifecycle, remote, inContainer).pipe(
+    yield* installAcnRoutes(router, lifecycle, remote, inContainer).pipe(
       Effect.provideService(FileSystem.FileSystem, Context.get(baseInfrastructure, FileSystem.FileSystem)),
     )
     yield* server.serve(router.asHttpEffect()).pipe(
@@ -1125,7 +1114,6 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       const icn = Context.get(applicationContext, IcnProcess)
       const usage = Context.get(applicationContext, ServingUsage)
       const activity = Context.get(applicationContext, InferenceActivity)
-      yield* installAcnPublicRoutes(router, lifecycle, icn, remote, makeUsageFetch(icn.origin, usage), usage, activity)
       const hardware = yield* Context.get(applicationContext, IcnHardware).get.pipe(
         Effect.map(({ state }) => Option.some(state)),
         Effect.catchAll(() => Effect.succeed(Option.none())),
@@ -1133,8 +1121,16 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       const instances = yield* Context.get(applicationContext, IcnInstances).get
       yield* lifecycle.becomeReady(
         {
-          local: localRpcRouter.asHttpEffect().pipe(Effect.orDie),
-          remote: remoteRpc,
+          rpc: {
+            local: localRpcRouter.asHttpEffect().pipe(Effect.orDie),
+            remote: remoteRpc,
+          },
+          inference: {
+            icn,
+            fetchTarget: makeUsageFetch(icn.origin, usage),
+            usage,
+            activity,
+          },
         },
         Option.map(hardware, snapshot => ({ hardware: snapshot, instances })),
       )

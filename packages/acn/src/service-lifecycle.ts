@@ -3,6 +3,7 @@ import {
   AcnStarting,
   summarizeInferenceHardware,
   type AcnHealthState,
+  type AcnReady,
   type AcnStartupActivity,
   type AcnStartupProgress,
   type AcnStartupRetry,
@@ -12,6 +13,9 @@ import {
 import type { HardwareSnapshot, ModelInstancesSnapshot } from "@magnitudedev/icn-protocol/schemas"
 import { HttpServerRequest, HttpServerResponse } from "@effect/platform"
 import { Context, Deferred, Effect, Layer, Option, SubscriptionRef, Stream, type Scope } from "effect"
+import type { InferenceActivityApi } from "./inference-activity"
+import type { InferenceFetch, InferenceProxyTarget } from "./inference-gateway"
+import type { ServingUsage } from "./serving-usage"
 
 export type AcnRpcApplication = Effect.Effect<
   HttpServerResponse.HttpServerResponse,
@@ -24,20 +28,38 @@ export interface AcnRpcEndpoints {
   readonly remote: Option.Option<AcnRpcApplication>
 }
 
+export interface AcnInferenceBackend {
+  readonly icn: InferenceProxyTarget
+  readonly fetchTarget?: InferenceFetch
+  readonly usage?: ServingUsage
+  readonly activity?: InferenceActivityApi
+}
+
+export interface AcnReadyEndpoints {
+  readonly rpc: AcnRpcEndpoints
+  readonly inference: AcnInferenceBackend
+}
+
 export interface AcnStopRequest {
   readonly reason: AcnStoppingReason
   readonly detail?: string
   readonly permanent?: boolean
 }
 
-interface AcnRuntimeState {
-  readonly lifecycle: AcnHealthState
-  readonly rpc: Option.Option<AcnRpcEndpoints>
-}
+export type AcnRuntimeState =
+  | { readonly _tag: "Starting"; readonly lifecycle: AcnStarting }
+  | {
+      readonly _tag: "Ready"
+      readonly lifecycle: AcnReady
+      readonly rpc: AcnRpcEndpoints
+      readonly inference: AcnInferenceBackend
+    }
+  | { readonly _tag: "Stopping"; readonly lifecycle: AcnStopping }
 
 export interface AcnServiceLifecycleApi {
   readonly changes: Stream.Stream<AcnHealthState>
   readonly state: Effect.Effect<AcnHealthState>
+  readonly runtimeState: Effect.Effect<AcnRuntimeState>
   readonly dispatchRpc: (scope: "Local" | "Remote") => AcnRpcApplication
   readonly reportStarting: (
     activity: AcnStartupActivity,
@@ -46,7 +68,7 @@ export interface AcnServiceLifecycleApi {
   /** Keeps the current activity and progress while a failed startup step waits to run again. */
   readonly reportRetrying: (retry: AcnStartupRetry) => Effect.Effect<void>
   readonly becomeReady: (
-    rpc: AcnRpcEndpoints,
+    endpoints: AcnReadyEndpoints,
     machine: Option.Option<{ readonly hardware: HardwareSnapshot; readonly instances: ModelInstancesSnapshot }>,
   ) => Effect.Effect<void>
   readonly beginStopping: (request: AcnStopRequest) => Effect.Effect<boolean>
@@ -75,12 +97,12 @@ const remoteForbidden = HttpServerResponse.text(
 export const makeAcnServiceLifecycle = (): Effect.Effect<AcnServiceLifecycleApi, never, Scope.Scope> =>
   Effect.gen(function* () {
     const runtime = yield* SubscriptionRef.make<AcnRuntimeState>({
+      _tag: "Starting",
       lifecycle: new AcnStarting({
         activity: "WaitingForOwnership",
         progress: Option.none(),
         retry: Option.none(),
       }),
-      rpc: Option.none(),
     })
     const transitionLock = yield* Effect.makeSemaphore(1)
     const stopping = yield* Deferred.make<AcnStopping>()
@@ -90,7 +112,7 @@ export const makeAcnServiceLifecycle = (): Effect.Effect<AcnServiceLifecycleApi,
       current: AcnRuntimeState,
       request: AcnStopRequest,
     ) => Effect.gen(function* () {
-      if (current.lifecycle._tag === "Stopping") return false
+      if (current._tag === "Stopping") return false
       const next = AcnServiceLifecycleFsm.transition(
         current.lifecycle,
         "Stopping",
@@ -103,8 +125,8 @@ export const makeAcnServiceLifecycle = (): Effect.Effect<AcnServiceLifecycleApi,
         },
       )
       yield* replaceState({
+        _tag: "Stopping",
         lifecycle: next,
-        rpc: Option.none(),
       })
       yield* Deferred.succeed(stopping, next)
       return true
@@ -124,15 +146,15 @@ export const makeAcnServiceLifecycle = (): Effect.Effect<AcnServiceLifecycleApi,
       transitionLock.withPermits(1)(
         Effect.gen(function* () {
           const current = yield* SubscriptionRef.get(runtime)
-          if (current.lifecycle._tag === "Stopping") return
-          if (current.lifecycle._tag !== "Starting") {
+          if (current._tag === "Stopping") return
+          if (current._tag !== "Starting") {
             return yield* Effect.dieMessage(
               "ACN startup activity was reported after readiness",
             )
           }
           yield* replaceState({
+            _tag: "Starting",
             lifecycle: AcnServiceLifecycleFsm.hold(current.lifecycle, updates),
-            rpc: current.rpc,
           })
         }),
       )
@@ -143,12 +165,12 @@ export const makeAcnServiceLifecycle = (): Effect.Effect<AcnServiceLifecycleApi,
     const reportRetrying: AcnServiceLifecycleApi["reportRetrying"] =
       (retry) => holdStarting({ retry: Option.some(retry) })
 
-    const becomeReady: AcnServiceLifecycleApi["becomeReady"] = (rpc, machine) =>
+    const becomeReady: AcnServiceLifecycleApi["becomeReady"] = (endpoints, machine) =>
       transitionLock.withPermits(1)(
         Effect.gen(function* () {
           const current = yield* SubscriptionRef.get(runtime)
-          if (current.lifecycle._tag === "Stopping") return
-          if (current.lifecycle._tag !== "Starting") {
+          if (current._tag === "Stopping") return
+          if (current._tag !== "Starting") {
             return yield* Effect.dieMessage("ACN became ready more than once")
           }
           // A snapshot whose placements do not resolve breaks ICN's contract, as in the hardware projection.
@@ -160,30 +182,32 @@ export const makeAcnServiceLifecycle = (): Effect.Effect<AcnServiceLifecycleApi,
             ),
           })
           yield* replaceState({
+            _tag: "Ready",
             lifecycle: AcnServiceLifecycleFsm.transition(
               current.lifecycle,
               "Ready",
               { hardware: summary },
             ),
-            rpc: Option.some(rpc),
+            rpc: endpoints.rpc,
+            inference: endpoints.inference,
           })
         }).pipe(Effect.uninterruptible),
       )
 
-    const state = SubscriptionRef.get(runtime).pipe(
-      Effect.map((current) => current.lifecycle),
-    )
+    const runtimeState = SubscriptionRef.get(runtime)
+    const state = runtimeState.pipe(Effect.map((current) => current.lifecycle))
 
     return AcnServiceLifecycle.of({
       state,
+      runtimeState,
       changes: runtime.changes.pipe(Stream.map(value => value.lifecycle)),
       dispatchRpc: (scope) => SubscriptionRef.get(runtime).pipe(
         Effect.flatMap((current) => {
-          if (current.lifecycle._tag !== "Ready" || Option.isNone(current.rpc)) {
+          if (current._tag !== "Ready") {
             return Effect.succeed(unavailable(current.lifecycle))
           }
-          if (scope === "Local") return current.rpc.value.local
-          return Option.match(current.rpc.value.remote, {
+          if (scope === "Local") return current.rpc.local
+          return Option.match(current.rpc.remote, {
             onNone: () => Effect.succeed(remoteForbidden),
             onSome: (remoteRpc) => remoteRpc,
           })

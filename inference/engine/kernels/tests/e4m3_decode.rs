@@ -343,14 +343,18 @@ fn e4m3_gathers_match_the_reference_on(device: &Device, scales: Vec<Scale>) {
             device,
             &embedding_rows::native_entry_with(elements()),
             &statics,
-            &[("D", K as u64)],
+            &[("D", K as u64), ("RHT", 0)],
         );
+        let empty_scale = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+        let zero_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
         let out = declared::prepared(device, &embedding_rows::native_entry_with(elements()), &specialization)
             .unwrap()
             .call(&charges, embedding_rows::Args {
                 table: &Tensor::from_host(&charges, element, &table.shape(), &bytes).unwrap(),
                 tokens: &tokens,
                 directory: &directory,
+                table_scale: &empty_scale,
+                rht: &zero_rht,
                 scale: 1.0,
                 normalize: 0,
                 epsilon: 0.0,
@@ -432,10 +436,11 @@ fn e4m3_gemv_products_match_the_reference_on(device: &Device, scales: Vec<Scale>
             device,
             &project_rows::native_entry_with(elements()),
             &statics,
-            &[("G", 1), ("K", K as u64), ("N", n as u64), ("WS", 0), ("WB", 0)],
+            &[("G", 1), ("K", K as u64), ("N", n as u64), ("WS", 0), ("WB", 0), ("RHT", 0)],
         );
         let kernel =
             declared::prepared(device, &project_rows::native_entry_with(elements()), &specialization).unwrap();
+        let no_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
         // 1.0 in BF16 and F16.
         let one = if act == Element::bf16() { 0x3f80u16 } else { 0x3c00u16 };
         let mut actual = Vec::with_capacity(K * n);
@@ -449,6 +454,7 @@ fn e4m3_gemv_products_match_the_reference_on(device: &Device, scales: Vec<Scale>
                     weight: &weight,
                     weight_scale: &f32_tensor(device, &[0], &[]),
                     weight_bound: &f32_tensor(device, &[0], &[]),
+                    rht: &no_rht,
                 })
                 .unwrap()
                 .value;
@@ -559,14 +565,15 @@ fn e4m3_half_packet_gemm_preserves_full_e8m0_exponent() {
         // M=17 with TALL=0, SMALL=0 tests gemm_accumulate -> gemm_store_b -> HalfPacket::values_half4.
         // M=65 with TALL=1 on Metal 3 also tests gemm_tall_stage_item -> HalfPacket::values_half4.
         let mut modes: Vec<(usize, u64)> = vec![(17, 0)];
-        let tall_spec = defaults(&device, &entry, &statics, &[("G", 1), ("K", K as u64), ("N", n as u64), ("WS", 0), ("WB", 0)])
+        let tall_spec = defaults(&device, &entry, &statics, &[("G", 1), ("K", K as u64), ("N", n as u64), ("WS", 0), ("WB", 0), ("RHT", 0)])
             .with_param("TALL", 1);
         if entry.prepare(&device, &tall_spec).is_ok() {
             modes.push((65, 1));
         }
+        let no_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
 
         for (m, tall) in modes {
-            let spec = defaults(&device, &entry, &statics, &[("G", 1), ("K", K as u64), ("N", n as u64), ("WS", 0), ("WB", 0)])
+            let spec = defaults(&device, &entry, &statics, &[("G", 1), ("K", K as u64), ("N", n as u64), ("WS", 0), ("WB", 0), ("RHT", 0)])
                 .with_param("TALL", tall)
                 .with_param("SMALL", 0)
                 .with_param("INT8", 0)
@@ -584,6 +591,7 @@ fn e4m3_half_packet_gemm_preserves_full_e8m0_exponent() {
                     weight: &weight,
                     weight_scale: &f32_tensor(&device, &[0], &[]),
                     weight_bound: &f32_tensor(&device, &[0], &[]),
+                    rht: &no_rht,
                 })
                 .unwrap()
                 .value;

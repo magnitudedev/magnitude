@@ -35,7 +35,8 @@ use magnitude_service_contracts::models::{
     ModelCandidates, ModelCapabilities, ModelDownload, ModelDownloadId, ModelDownloads,
     ModelDownloadsResponse, ModelId, ModelInstance, ModelInstanceId, ModelInstancesInvalidation,
     ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ModelMeshPlacement, ParsedModelId,
-    StartModelDownloadRequest, StartModelDownloadResponse, TightFitContext,
+    SamplingAttachment, SamplingParameters, StartModelDownloadRequest, StartModelDownloadResponse,
+    TightFitContext, VisionAttachment, VisionChoice,
 };
 use magnitude_service_contracts::{
     DeviceSelectionMode, ExecutionBackend, HardwareDeviceController, HardwareDeviceSelection,
@@ -2012,6 +2013,10 @@ mod document {
             DrafterCandidatesResponse,
             ContextChoice,
             ContextAttachment,
+            VisionChoice,
+            VisionAttachment,
+            SamplingParameters,
+            SamplingAttachment,
             TightFitContext,
             ContextCandidatesRequest,
             ContextDrafterEffect,
@@ -3253,6 +3258,7 @@ mod tests {
             drafter: None,
             drafter_pending: false,
             drafter_withheld: false,
+            vision_choice: magnitude_service_contracts::models::VisionChoice::Auto,
             drafter_withheld_reason: None,
             recommended_drafter: None,
             license: None,
@@ -3563,6 +3569,7 @@ mod tests {
                     intrinsic_quality_id: None,
                 },
             },
+            vision: magnitude_service_contracts::models::VisionChoice::Auto,
         }
     }
 
@@ -3702,7 +3709,8 @@ mod tests {
             }],
             "hidden": [local_model_id()],
             "drafters": [{ "modelId": local_model_id(), "drafter": { "_tag": "None" } }],
-            "contexts": [{ "modelId": local_model_id(), "context": { "_tag": "Fixed", "tokens": 24576 } }]
+            "contexts": [{ "modelId": local_model_id(), "context": { "_tag": "Fixed", "tokens": 24576 } }],
+            "sampling": [{ "modelId": local_model_id(), "sampling": { "temperature": 0.75, "repetitionPenalty": 1.125 } }]
         });
         let (status, body) = send(
             test_app(state.clone()),
@@ -4061,6 +4069,7 @@ mod tests {
             projector: magnitude_service_contracts::models::ProjectorVerdict::None,
             drafter: DrafterVerdict::None,
             tight_fit_context: None,
+            fits_without_vision: false,
         }
     }
 
@@ -4363,6 +4372,8 @@ mod tests {
             "ModelFingerprint",
             "LocalModel",
             "LocalModelsConfiguration",
+            "SamplingAttachment",
+            "SamplingParameters",
             "HuggingFaceCredential",
             "HuggingFaceAccess",
             "CandidateInspection",
