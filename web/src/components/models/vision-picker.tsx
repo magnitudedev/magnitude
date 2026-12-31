@@ -151,7 +151,7 @@ export function VisionSection({
         {!disabled && <span className="text-slate-500">· {formatStorageSize(projectorBytes)}</span>}
         <CaretDownIcon
           className={cn(
-            "size-3 text-slate-500 dark:text-slate-400 transition-transform group-hover:text-slate-600",
+            "size-3 text-[var(--quiet)] dark:text-slate-400 transition-transform group-hover:text-slate-600",
             open && "rotate-180",
           )}
         />

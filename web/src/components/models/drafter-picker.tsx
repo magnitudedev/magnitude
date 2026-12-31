@@ -182,7 +182,7 @@ export function DrafterSection({ target, selection, onSelect }: { target: Drafte
       <LightningIcon weight="fill" className={cn("size-3.5", Option.isNone(chosen) ? "text-slate-500 dark:text-slate-400" : "text-orange-500")} />
       <span>{Option.isSome(chosen) && "Using "}<span className="font-medium text-slate-800 underline decoration-slate-300 decoration-dotted underline-offset-2 group-hover:text-blue-700 group-hover:decoration-blue-700 dark:text-slate-200 dark:decoration-slate-600 dark:group-hover:text-blue-400">{Option.match(chosen, { onNone: () => "No drafter", onSome: drafterTitle })}</span></span>
       {download > 0 && <span className="text-slate-500">· {formatStorageSize(download)}</span>}
-      <CaretDownIcon className={cn("size-3 text-slate-500 dark:text-slate-400 transition-transform group-hover:text-slate-600", open && "rotate-180")} />
+      <CaretDownIcon className={cn("size-3 text-[var(--quiet)] dark:text-slate-400 transition-transform group-hover:text-slate-600", open && "rotate-180")} />
     </button>
     {open && <div className="order-last basis-full"><DrafterPicker target={target} selection={selection} onSelect={onSelect} /></div>}
   </>

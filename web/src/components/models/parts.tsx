@@ -293,7 +293,7 @@ export function PlacementBar({ quant }: { quant: QuantView }) {
             label={hint}
             side="bottom"
             align="start"
-            trigger={<button type="button" aria-label={hintText} className="inline-flex rounded-sm text-slate-500 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3" /></button>}
+            trigger={<button type="button" aria-label={hintText} className="inline-flex rounded-sm text-[var(--quiet)] hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3" /></button>}
           />}
         </span>
       })}

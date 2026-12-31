@@ -147,26 +147,26 @@ export function OnboardingSurface({
             <button
               type="button"
               onClick={onFinish}
-              className="group inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-500 transition-colors hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-blue-400"
+              className="group inline-flex cursor-pointer items-center gap-1.5 font-medium text-[var(--quiet)] transition-colors hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-blue-400"
             >
-              <FolderOpenIcon aria-hidden="true" className="size-3.5 text-slate-500 dark:text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" />
+              <FolderOpenIcon aria-hidden="true" className="size-3.5 text-[var(--quiet)] dark:text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" />
               <span>Existing ({existingCount})</span>
-              <ArrowRightIcon aria-hidden="true" className="size-3 text-slate-500 dark:text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" />
+              <ArrowRightIcon aria-hidden="true" className="size-3 text-[var(--quiet)] dark:text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" />
             </button>
           )}
           <button
             type="button"
             onClick={onExploreHuggingFace ?? onFinish}
-            className="group inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-500 transition-colors hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-blue-400"
+            className="group inline-flex cursor-pointer items-center gap-1.5 font-medium text-[var(--quiet)] transition-colors hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-blue-400"
           >
             <HuggingFaceLogo className="size-3.5" />
             <span>Hugging Face</span>
-            <ArrowRightIcon aria-hidden="true" className="size-3 text-slate-500 dark:text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" />
+            <ArrowRightIcon aria-hidden="true" className="size-3 text-[var(--quiet)] dark:text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" />
           </button>
           <button
             type="button"
             onClick={onFinish}
-            className="cursor-pointer font-medium text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-200"
+            className="cursor-pointer font-medium text-[var(--quiet)] transition-colors hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-200"
           >
             Skip
           </button>

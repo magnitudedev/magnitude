@@ -549,7 +549,7 @@ function ExpandedPickPanel({
             type="button"
             onClick={onClose}
             aria-label="Close details"
-            className="cursor-pointer rounded p-0.5 text-slate-500 dark:text-slate-400 transition-colors hover:text-slate-700 dark:hover:text-slate-200"
+            className="cursor-pointer rounded p-0.5 text-[var(--quiet)] dark:text-slate-400 transition-colors hover:text-slate-700 dark:hover:text-slate-200"
           >
             <XIcon className="size-4" />
           </button>
@@ -1420,7 +1420,7 @@ export function ExploreView({
             type="button"
             aria-label="Clear search"
             onClick={() => selectQuery("")}
-            className="absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            className="absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer text-[var(--quiet)] dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
           >
             <XIcon className="size-4" />
           </button>
