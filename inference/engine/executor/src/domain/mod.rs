@@ -1048,6 +1048,85 @@ pub enum MemoryStanding {
     Active,
 }
 
+/// Key for isolated pure-GQA MongrelKV prefix slabs retained inside
+/// [`ExecutorDomain`] across requests. Cryptographically isolated by
+/// `isolation_salt` (`mongrelkv:<sha256>` binding tenant + page + policy),
+/// explicit placement `(pos_offset, n_tokens, captured_token_origin)`, and
+/// `SHA-256` of any warmed `[0..pos_offset)` system-prompt prefix tokens.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct IsolatedMongrelPrefixKey {
+    pub(super) isolation_salt: String,
+    pub(super) pos_offset: u32,
+    pub(super) n_tokens: u32,
+    pub(super) captured_token_origin: u32,
+    pub(super) prefix_tokens_sha256: [u8; 32],
+}
+
+/// Bounded true-LRU cache of isolated pure-GQA MongrelKV [`StateCheckpoint`]s
+/// (zero-copy slab reuse on repeated requests for the same verified page).
+/// Participates in `StateSlabs` (`CacheKind::Prefix`) and synchronous
+/// `make_prefix_reclaimer` eviction under memory pressure.
+pub(super) struct IsolatedMongrelPrefixCache {
+    max_entries: usize,
+    entries: std::collections::VecDeque<(IsolatedMongrelPrefixKey, magnitude_state::StateCheckpoint)>,
+}
+
+impl IsolatedMongrelPrefixCache {
+    const DEFAULT_MAX_ENTRIES: usize = 8;
+
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub(super) fn peek_position(&self, key: &IsolatedMongrelPrefixKey) -> Option<usize> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, cp)| cp.position())
+    }
+
+    pub(super) fn fork(&mut self, key: &IsolatedMongrelPrefixKey) -> Option<SequenceState> {
+        let idx = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(idx)?;
+        let forked = entry.1.fork();
+        self.entries.push_back(entry);
+        Some(forked)
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        key: IsolatedMongrelPrefixKey,
+        checkpoint: magnitude_state::StateCheckpoint,
+    ) {
+        if let Some(idx) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(idx);
+        }
+        self.entries.push_back((key, checkpoint));
+        while self.entries.len() > self.max_entries {
+            self.entries.pop_front();
+        }
+    }
+
+    pub(super) fn evict_oldest(&mut self) -> bool {
+        self.entries.pop_front().is_some()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Single-owner memoized [`magnitude_cost_model::DecodePrice`] step evaluator:
 /// keyed on `(measures_generation, bank_slots, live_steps)` so repeated
 /// counterfactual evaluations across [`ExecutorDomain::value_cache`],
@@ -1341,6 +1420,11 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// Lazily derived and cached MongrelKV [`HydrationTargetContract`] for this
     /// loaded decoder so hydrated opens do not re-derive `ModelStateLayout`.
     hydration_contract: RefCell<Option<Result<magnitude_state::mongrelkv::HydrationTargetContract, String>>>,
+    /// Bounded true-LRU cache of isolated pure-GQA MongrelKV prefix slabs
+    /// (`StateCheckpoint`s keyed by `(isolation_salt, pos_offset, n_tokens,
+    /// captured_token_origin, prefix_tokens_sha256)`). Evicted synchronously by
+    /// `make_prefix_reclaimer` under VRAM pressure and cleared on `Drop`.
+    mongrel_prefix_slabs: Rc<RefCell<IsolatedMongrelPrefixCache>>,
     /// Single-owner memoized [`magnitude_cost_model::DecodePrice`] step cache
     /// shared across cache valuation, priors, and drafter-yield counterfactuals.
     decode_price_cache: RefCell<Option<DecodePriceCache>>,
@@ -1409,6 +1493,8 @@ impl<F: ProgramFamily> Drop for ExecutorDomain<F> {
             }
             Err(error) => panic!("a queued step the dropped load never claimed: {error}"),
         }
+        self.mongrel_prefix_slabs.borrow_mut().clear();
+        self.target_store.invalidate_mongrelkv_device_cache();
     }
 }
 
@@ -4723,6 +4809,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             measures_generation: 0,
             streamed_layers: None,
             hydration_contract: RefCell::new(None),
+            mongrel_prefix_slabs: Rc::new(RefCell::new(IsolatedMongrelPrefixCache::new(
+                IsolatedMongrelPrefixCache::DEFAULT_MAX_ENTRIES,
+            ))),
             decode_price_cache: RefCell::new(None),
             resize_held: ResizeHeld::default(),
             shrink_step: false,
@@ -5017,30 +5106,39 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let slabs = self.state_slabs.weak();
             let pinned = Rc::downgrade(&self.queue_pinned);
             let evictor = Rc::downgrade(&self.prefix_evictor);
+            let mongrel_slabs = Rc::downgrade(&self.mongrel_prefix_slabs);
             let valuer = Rc::downgrade(&self.prefix_valuer);
             let srv = Rc::downgrade(&self.served);
             crate::memory::ledger::LocalReclaimer::new(move |need, boundary| {
                 if boundary == crate::memory::ledger::ReliefBoundary::InFlight {
                     return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
                 }
-                let (Some(fam), Some(res), Some(target), Some(slabs), Some(pinned), Some(evictor)) = (
+                let (Some(fam), Some(res), Some(target), Some(slabs), Some(pinned), Some(evictor), Some(mongrel_slabs)) = (
                     fam.upgrade(),
                     res.upgrade(),
                     target.upgrade(),
                     slabs.upgrade(),
                     pinned.upgrade(),
                     evictor.upgrade(),
+                    mongrel_slabs.upgrade(),
                 ) else {
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
                 };
                 if pinned.get() || !fam.expert_bank().is_none_or(|bank| bank.in_gap()) {
                     return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
                 }
-                let Some(evict_one) = evictor.borrow().clone() else {
+                let evict_one = evictor.borrow().clone();
+                if evict_one.is_none() && mongrel_slabs.borrow().is_empty() {
+                    if target.mongrelkv_device_cache_stats().device_cache_entries > 0 {
+                        target.invalidate_mongrelkv_device_cache();
+                    }
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
-                };
+                }
                 if class == crate::memory::ledger::PoolClass::RecurrentState && target.recurrent_pool().is_none() {
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+                }
+                if target.mongrelkv_device_cache_stats().device_cache_entries > 0 {
+                    target.invalidate_mongrelkv_device_cache();
                 }
                 let head = head.as_ref().and_then(std::rc::Weak::upgrade);
                 let valuer_fn = valuer.upgrade().and_then(|v| v.borrow().clone());
@@ -5054,7 +5152,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     if bank_gated && !res.ledgers().device().pool_prefix_yields_to_bank(class) {
                         break;
                     }
-                    if !(evict_one)() {
+                    let evicted_standard = evict_one.as_ref().is_some_and(|f| (f)());
+                    let evicted_any = if evicted_standard {
+                        true
+                    } else {
+                        mongrel_slabs.borrow_mut().evict_oldest()
+                    };
+                    if !evicted_any {
                         break;
                     }
                     evicted += 1;
@@ -5145,6 +5249,44 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// remaining retained prefixes outvalue `CacheKind::Bank`.
     pub fn register_prefix_valuer(&self, valuer: Rc<dyn Fn() -> Option<PrefixValuation>>) {
         *self.prefix_valuer.borrow_mut() = Some(valuer);
+    }
+
+    /// Warm up MongrelKV runtime resources (DMA transfer queue and cached
+    /// decoder `HydrationTargetContract`) during model load so the first
+    /// hydrated request avoids cold-start queue/contract initialization.
+    /// Allocates zero device VRAM and is safe to call on every load.
+    pub fn warmup_mongrelkv(&self) {
+        self.target_store.warmup_mongrelkv();
+        let mut cache = self.hydration_contract.borrow_mut();
+        if cache.is_none() {
+            let derived = magnitude_state::ModelStateLayout::derive(
+                &self.definition.decoder,
+                &[],
+                magnitude_state::KvCodec::Dense,
+                0,
+            )
+            .and_then(|l| {
+                magnitude_state::mongrelkv::HydrationTargetContract::from_decoder(
+                    &self.definition.decoder,
+                    &l,
+                )
+                .map_err(|e| e.to_string())
+            });
+            *cache = Some(derived);
+        }
+    }
+
+    /// Drop all isolated MongrelKV prefix slabs and device hydrated caches,
+    /// settling state slab accounting immediately.
+    pub fn invalidate_mongrelkv_caches(&mut self) {
+        self.mongrel_prefix_slabs.borrow_mut().clear();
+        self.target_store.invalidate_mongrelkv_device_cache();
+        self.settle_state_slabs();
+    }
+
+    /// Number of isolated pure-GQA MongrelKV prefix slabs currently retained.
+    pub fn isolated_mongrel_prefix_slab_count(&self) -> usize {
+        self.mongrel_prefix_slabs.borrow().len()
     }
 
     #[cfg(test)]

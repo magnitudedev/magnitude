@@ -155,6 +155,9 @@ enum Command {
         /// Require a verified companion manifest and combined checksum for every MongrelKV page.
         #[arg(long)]
         mongrel_kv_require_manifest: bool,
+        /// Opt-in immutable path cache for MongrelKV pages (default: disabled; only enable for content-addressed/immutable directories).
+        #[arg(long)]
+        mongrel_kv_immutable_page_cache: bool,
     },
     Doctor,
     Version {
@@ -296,10 +299,12 @@ async fn run(command: Command) -> anyhow::Result<()> {
             mongrel_kv_base_fingerprint,
             mongrel_kv_system_prompt_sha256,
             mongrel_kv_require_manifest,
+            mongrel_kv_immutable_page_cache,
         } => {
             let mut mongrel_kv = magnitude_engine::mongrelkv::MongrelKvConfig::disabled();
             mongrel_kv.allowed_page_dirs = mongrel_kv_dirs;
             mongrel_kv.allow_inline_pages = allow_mongrel_kv_inline;
+            mongrel_kv.immutable_page_cache = mongrel_kv_immutable_page_cache;
             if mongrel_kv_hmac_key.is_some() && mongrel_kv_hmac_key_file.is_some() {
                 anyhow::bail!("specify either --mongrel-kv-hmac-key or --mongrel-kv-hmac-key-file, not both");
             }

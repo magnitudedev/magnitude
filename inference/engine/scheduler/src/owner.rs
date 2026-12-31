@@ -4029,12 +4029,13 @@ impl<F: ProgramFamily> Service<F> {
                 let from = matched
                     .as_ref()
                     .map(|(opened, state)| (state.as_ref(), opened.position));
-                let opened = this.domain.open_state_with_mongrelkv(
+                let opened = this.domain.open_state_with_mongrelkv_retention(
                     unchained,
                     id,
                     from,
                     rows,
                     inject_payload,
+                    allow_mongrel_prefix_reuse,
                 );
                 let opened_prefix = matched.map(|(opened, _)| opened);
                 Ok(opened.map(|(resident_pos, encodes)| {

@@ -1377,8 +1377,10 @@ fn unsupported_architecture_and_toctou_fail_closed_atomically() {
         },
     )
     .unwrap();
-    let last = tampered.page_bytes.len() - 1;
-    tampered.page_bytes[last] ^= 0xFF;
+    let mut tampered_bytes = tampered.page_bytes.as_slice().to_vec();
+    let last = tampered_bytes.len() - 1;
+    tampered_bytes[last] ^= 0xFF;
+    tampered.page_bytes = magnitude_state::mongrelkv::SharedPageBytes::from(tampered_bytes);
     assert!(matches!(
         store.hydrate_mongrelkv(&mut bindings, store.create().unwrap(), &tampered, &contract),
         Err(MongrelKvError::Security(_))
@@ -3819,7 +3821,7 @@ fn bit_exact_direct_and_fused_staging_parity_and_negatives() {
 
         let forged_nan = VerifiedMongrelKvPayload {
             format_tag: FORMAT_TAG_MKKV,
-            page_bytes: good_bf16.clone(),
+            page_bytes: good_bf16.clone().into(),
             n_tokens: 8,
             pos_offset: 0,
             captured_token_origin: 0,
@@ -3863,7 +3865,7 @@ fn bit_exact_direct_and_fused_staging_parity_and_negatives() {
             format_tag: FORMAT_TAG_MKKV,
             pinned_crc32: crc32_ieee(&bad_bytes),
             pinned_sha256: "f".repeat(64),
-            page_bytes: bad_bytes,
+            page_bytes: bad_bytes.into(),
             n_tokens: 8,
             pos_offset: 0,
             captured_token_origin: 0,
@@ -3891,7 +3893,7 @@ fn bit_exact_direct_and_fused_staging_parity_and_negatives() {
             format_tag: FORMAT_TAG_MKKV,
             pinned_crc32: crc32_ieee(&bad_i8),
             pinned_sha256: sha256_hex(&bad_i8),
-            page_bytes: bad_i8,
+            page_bytes: bad_i8.into(),
             n_tokens: 8,
             pos_offset: 0,
             captured_token_origin: 0,
@@ -4669,4 +4671,476 @@ fn gemma4_30l_60l_e2b_scope8_generic_global_and_fail_closed() {
             "malformed scope_id=8 wire must fail closed"
         );
     }
+}
+
+fn build_scope8_bf16_with_fn<F: Fn(usize, usize, usize, usize) -> (f32, f32)>(
+    ver: u16,
+    nkv: u16,
+    ntok: u32,
+    lids: &[u16],
+    hd: u16,
+    val_fn: F,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"MKKV");
+    out.extend_from_slice(&ver.to_le_bytes());
+    out.push(8u8);
+    out.push(if ver == 1 { 0u8 } else { 0xFFu8 });
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&nkv.to_le_bytes());
+    out.extend_from_slice(&ntok.to_le_bytes());
+    out.extend_from_slice(&(lids.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    let dlen = ntok * u32::from(nkv) * u32::from(hd) * 2;
+    for &lid in lids {
+        out.extend_from_slice(&lid.to_le_bytes());
+        out.extend_from_slice(&hd.to_le_bytes());
+        if ver == 1 {
+            out.push(1u8);
+            out.push(0u8);
+        } else {
+            out.push(1u8);
+            out.push(0u8);
+            out.push(0u8);
+            out.push(0u8);
+        }
+        out.extend_from_slice(&dlen.to_le_bytes());
+        out.extend_from_slice(&dlen.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut k_buf = Vec::with_capacity(dlen as usize);
+        let mut v_buf = Vec::with_capacity(dlen as usize);
+        for t in 0..(ntok as usize) {
+            for h in 0..(nkv as usize) {
+                for d in 0..(hd as usize) {
+                    let (kf, vf) = val_fn(lid as usize, t, h, d);
+                    k_buf.extend_from_slice(&((kf.to_bits() >> 16) as u16).to_le_bytes());
+                    v_buf.extend_from_slice(&((vf.to_bits() >> 16) as u16).to_le_bytes());
+                }
+            }
+        }
+        out.extend_from_slice(&k_buf);
+        out.extend_from_slice(&v_buf);
+    }
+    out
+}
+
+#[test]
+fn wave2_i4_partial_overlap_slice_injection_preserves_rope_delta_pos_and_fails_closed() {
+    let n_layers = 4usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 64usize;
+    let n_tokens = 8usize;
+    let pos_offset = 4u32;
+    let captured_origin = 0u32; // delta_pos = +4
+
+    let mut comps = Vec::new();
+    let mut layer_rope = BTreeMap::new();
+    for lid in 0..n_layers {
+        comps.push(
+            ComponentDescriptor::new(
+                LayerRef::Target(lid as u32),
+                KvCodec::Dense.spec(DType::BF16, head_dim, head_dim),
+                n_kv_heads,
+            )
+            .unwrap(),
+        );
+        layer_rope.insert(
+            lid as u32,
+            LayerRopeContract {
+                style: RopeStyle::NeoX,
+                rope_dim: head_dim,
+                rope_base: 1_000_000.0,
+                freq_scale: 1.0,
+                freq_factors: None,
+                has_k_norm_after_rope: false,
+                ext_factor: 0.0,
+            },
+        );
+    }
+    let (store, mut bindings) = open_cpu_store(
+        64,
+        16,
+        vec![HistoryDomainPlan {
+            layout: HistoryDomainLayout::Token { components: comps },
+            logical_rows: 512,
+        }],
+        &[],
+    );
+    let contract = HydrationTargetContract {
+        layer_rope,
+        bank_components: Vec::new(),
+        supports_mhsp: false,
+        supports_chsp: false,
+    };
+
+    let page_bytes = build_scope8_bf16_with_fn(
+        1,
+        n_kv_heads as u16,
+        n_tokens as u32,
+        &[0, 1, 2, 3],
+        head_dim as u16,
+        |layer_id, t, h, d| {
+            let kf = ((layer_id + 1) as f32 * 0.1)
+                + ((t + 1) as f32 * 0.05)
+                + ((h + 1) as f32 * 0.01)
+                + ((d % 7) as f32 * 0.002);
+            (kf, -kf * 0.5)
+        },
+    );
+    let mut cfg = MongrelKvConfig::disabled();
+    cfg.allow_inline_pages = true;
+    let payload = load_and_verify_page(
+        &cfg,
+        &PageLoadRequest {
+            source: PageSourceInput::InlineBytes {
+                page_bytes: &page_bytes,
+                manifest_json: None,
+                raw_bytes: None,
+            },
+            tenant_id: "i4-partial",
+            pos_offset,
+            captured_token_origin: Some(captured_origin),
+            expected_crc32: None,
+            expected_sha256: None,
+            request_system_prompt_sha256: None,
+            request_base_fingerprint: None,
+            enable_thinking: false,
+        },
+    )
+    .unwrap();
+
+    // Helper to read all committed rows of a given plane for a sequence state.
+    let read_plane_bytes = |store: &StateStore, seq: &magnitude_state::SequenceState, layer_id: u32, is_v: bool| {
+        let dom = HistoryDomainId(0);
+        let planes = store.history_planes().unwrap();
+        let target_vec = if is_v {
+            magnitude_state::VectorKind::Value
+        } else {
+            magnitude_state::VectorKind::Key
+        };
+        let plane = planes
+            .iter()
+            .find(|p| p.layer == LayerRef::Target(layer_id) && p.vector == target_vec)
+            .expect("plane exists");
+        let mut out = Vec::new();
+        for (start, count) in seq.history_ranges(dom) {
+            let chunk = plane
+                .buffer
+                .slice_leading(start as u64, (start + count) as u64)
+                .unwrap()
+                .read_to_host()
+                .unwrap();
+            out.extend_from_slice(&chunk);
+        }
+        out
+    };
+
+    // Reference full hydration starting at base_position = pos_offset (4) -> end = 12.
+    let full_base = {
+        let adv = OwnedStateAdvance::begin(store.create().unwrap(), pos_offset as usize)
+            .ok()
+            .unwrap();
+        let OwnedAdvanceResolution::Committed(s) = adv.commit_all().ok().unwrap() else {
+            panic!("commit prefix");
+        };
+        s
+    };
+    let full = store
+        .hydrate_mongrelkv(&mut bindings, full_base, &payload, &contract)
+        .unwrap();
+    assert_eq!(full.state.position(), (pos_offset as usize) + n_tokens);
+    assert_eq!(full.report.hydrated_tokens, n_tokens);
+
+    // Partial-overlap hydration: fork full state at interior position 7 (overlaps 3 tokens of the
+    // 8-token page!), then slice-inject ONLY the remaining 5 tokens [3..8) with the SAME delta_pos = +4!
+    let cp_full = full.state.checkpoint();
+    let partial_base = cp_full.fork_at(7).unwrap();
+    let partial = store
+        .hydrate_mongrelkv(&mut bindings, partial_base, &payload, &contract)
+        .unwrap();
+    assert_eq!(partial.state.position(), (pos_offset as usize) + n_tokens);
+    assert_eq!(
+        partial.report.hydrated_tokens,
+        n_tokens - 3,
+        "partial-overlap slice-injection must write only the remaining 5 tokens"
+    );
+
+    // Verify every layer's K & V rows [0..12) are bit-exact between full and partial-overlap!
+    for layer_id in 0..n_layers {
+        let full_k = read_plane_bytes(&store, &full.state, layer_id as u32, false);
+        let part_k = read_plane_bytes(&store, &partial.state, layer_id as u32, false);
+        let full_v = read_plane_bytes(&store, &full.state, layer_id as u32, true);
+        let part_v = read_plane_bytes(&store, &partial.state, layer_id as u32, true);
+        assert_eq!(
+            full_k, part_k,
+            "layer {layer_id} K mismatch after partial-overlap RoPE slice"
+        );
+        assert_eq!(
+            full_v, part_v,
+            "layer {layer_id} V mismatch after partial-overlap RoPE slice"
+        );
+    }
+
+    // Full-overlap (base_position == pos_offset + n_tokens) succeeds as a 0-token no-op.
+    let exact_base = cp_full.fork();
+    let noop = store
+        .hydrate_mongrelkv(&mut bindings, exact_base, &payload, &contract)
+        .unwrap();
+    assert_eq!(noop.state.position(), (pos_offset as usize) + n_tokens);
+    assert_eq!(noop.report.hydrated_tokens, 0);
+
+    // Out-of-slice NaN inside [0..3) MUST still fail closed even when slicing [3..8)!
+    let mut bad_bytes = page_bytes.clone();
+    // In build_scope8_bf16_with_fn (ver=1), layer 0 K payload starts immediately after header (20 B) + layer 0 desc (22 B) = 42 B.
+    let first_k_off = mongrelkv::MKKV_HEADER_BYTES + mongrelkv::MKKV_V1_LAYER_DESC_BYTES;
+    bad_bytes[first_k_off..first_k_off + 2].copy_from_slice(&0x7FC0u16.to_le_bytes());
+    let forged_nan = VerifiedMongrelKvPayload {
+        format_tag: FORMAT_TAG_MKKV,
+        pinned_crc32: crc32_ieee(&bad_bytes),
+        pinned_sha256: sha256_hex(&bad_bytes),
+        page_bytes: bad_bytes.into(),
+        n_tokens: n_tokens as u32,
+        pos_offset,
+        captured_token_origin: captured_origin,
+        isolation_salt: "mongrelkv:nan-outside-slice".into(),
+        allow_sparse_swa_compaction: false,
+    };
+    let err = store.hydrate_mongrelkv(
+        &mut bindings,
+        cp_full.fork_at(7).unwrap(),
+        &forged_nan,
+        &contract,
+    );
+    assert!(
+        matches!(err, Err(MongrelKvError::Validation(_))),
+        "NaN outside partial slice must still fail closed"
+    );
+
+    // Missing left gap (base_position < pos_offset) must fail closed.
+    let short_base = cp_full.fork_at(2).unwrap();
+    assert!(
+        matches!(
+            store.hydrate_mongrelkv(&mut bindings, short_base, &payload, &contract),
+            Err(MongrelKvError::Validation(_))
+        ),
+        "base_position < pos_offset must fail closed"
+    );
+}
+
+#[test]
+fn wave2_i6_i7_digest_immutable_caches_batched_transfer_device_cache_and_none_alias() {
+    let n_layers = 4usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 64usize;
+    let n_tokens = 4usize;
+    let mut comps = Vec::new();
+    let mut layer_rope = BTreeMap::new();
+    for lid in 0..n_layers {
+        comps.push(
+            ComponentDescriptor::new(
+                LayerRef::Target(lid as u32),
+                KvCodec::Dense.spec(DType::BF16, head_dim, head_dim),
+                n_kv_heads,
+            )
+            .unwrap(),
+        );
+        layer_rope.insert(lid as u32, LayerRopeContract::pure_nope());
+    }
+    let (store, mut bindings) = open_cpu_store(
+        64,
+        16,
+        vec![HistoryDomainPlan {
+            layout: HistoryDomainLayout::Token { components: comps },
+            logical_rows: 512,
+        }],
+        &[],
+    );
+    let contract = HydrationTargetContract {
+        layer_rope,
+        bank_components: Vec::new(),
+        supports_mhsp: false,
+        supports_chsp: false,
+    };
+
+    // Build a scope_id=8 BF16 page + companion manifest using `"quant": "none"` alias!
+    let page_bytes = build_scope8_bf16_with_fn(
+        1,
+        n_kv_heads as u16,
+        n_tokens as u32,
+        &[0, 1, 2, 3],
+        head_dim as u16,
+        |_, _, _, _| (1.0, 1.0),
+    );
+    let page_sha = sha256_hex(&page_bytes);
+    let page_crc = crc32_ieee(&page_bytes);
+    let root = make_temp_dir("wave2_caches");
+    let page_path = root.join("scope8_none.mkkv");
+    let manifest_path = root.join("scope8_none.manifest.json");
+    std::fs::write(&page_path, &page_bytes).unwrap();
+    let dir = conformance_dir();
+    let mut manifest_val: Value = serde_json::from_slice(
+        &std::fs::read(dir.join("security/golden_manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let mobj = manifest_val.as_object_mut().unwrap();
+    mobj.insert("representation_kind".into(), serde_json::json!("mongrel_kv"));
+    mobj.insert("dtype".into(), serde_json::json!("bf16"));
+    mobj.insert("quantization".into(), serde_json::json!("none"));
+    mobj.insert("layer_set".into(), serde_json::json!([0, 1, 2, 3]));
+    mobj.insert("shape".into(), serde_json::json!([n_tokens, n_kv_heads, head_dim]));
+    mobj.insert("checksum".into(), serde_json::json!(""));
+    mobj.insert("content_hash".into(), serde_json::json!(""));
+    mobj.insert("payload_reference".into(), serde_json::json!("scope8_none.mkkv"));
+    mobj.insert("manifest_hmac_hex".into(), Value::Null);
+    mobj.insert("valid_from_ts".into(), serde_json::json!(0));
+    mobj.insert("valid_to_ts".into(), serde_json::json!(i64::MAX));
+    mobj.insert("system_prompt_sha256".into(), Value::Null);
+    mobj.insert("base_fingerprint".into(), Value::Null);
+    let manifest_json = serde_json::to_string_pretty(&manifest_val).unwrap();
+    std::fs::write(&manifest_path, &manifest_json).unwrap();
+
+    // 1. Default config (`immutable_page_cache == false`): TOCTOU-safe digest cache hits on repeat,
+    //    `Arc<[u8]>` avoids copying on hit, and in-place overwrite immediately misses & detects corruption!
+    let mut cfg = MongrelKvConfig::disabled();
+    cfg.allowed_page_dirs = vec![root.clone()];
+    cfg.security_policy.require_manifest = true;
+    assert!(
+        !cfg.immutable_page_cache,
+        "immutable_page_cache must default to false"
+    );
+
+    let make_req = |tenant_id: &'static str, expected_crc32: Option<u32>| PageLoadRequest {
+        source: PageSourceInput::DiskPath {
+            page_path: &page_path,
+            manifest_path: Some(&manifest_path),
+            raw_path: None,
+        },
+        tenant_id,
+        pos_offset: 0,
+        captured_token_origin: None,
+        expected_crc32,
+        expected_sha256: Some(&page_sha),
+        request_system_prompt_sha256: None,
+        request_base_fingerprint: None,
+        enable_thinking: false,
+    };
+    let req = make_req("tenant-w2", Some(page_crc));
+    let p1 = load_and_verify_page(&cfg, &req)
+        .expect("scope_id=8 quant='none' manifest must succeed");
+    let s1 = cfg.cache_stats();
+    assert_eq!(s1.digest_misses, 1);
+    assert_eq!(s1.digest_hits, 0);
+
+    let p2 = load_and_verify_page(&cfg, &req).unwrap();
+    let s2 = cfg.cache_stats();
+    assert_eq!(
+        s2.digest_hits, 1,
+        "second verified read must hit TOCTOU-safe digest cache"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(&p1.page_bytes.0, &p2.page_bytes.0),
+        "digest cache hit must share Arc<[u8]> with zero 50 MB buffer clone"
+    );
+
+    // Tamper file on disk in place -> TOCTOU-safe digest cache MUST re-read, miss, and fail closed!
+    let mut corrupted = page_bytes.clone();
+    *corrupted.last_mut().unwrap() ^= 0x5A;
+    std::fs::write(&page_path, &corrupted).unwrap();
+    assert!(
+        load_and_verify_page(&cfg, &req).is_err(),
+        "default TOCTOU-safe cache must catch in-place disk tamper"
+    );
+    std::fs::write(&page_path, &page_bytes).unwrap();
+
+    // 2. Opt-in `immutable_page_cache = true`: zero disk read on hit even after unlink,
+    //    while STILL re-enforcing per-request expected_crc32/expected_sha256 and tenant salt!
+    let mut imm_cfg = MongrelKvConfig::disabled();
+    imm_cfg.allowed_page_dirs = vec![root.clone()];
+    imm_cfg.security_policy.require_manifest = true;
+    imm_cfg.immutable_page_cache = true;
+    let p_imm1 = load_and_verify_page(&imm_cfg, &req).unwrap();
+    assert_eq!(imm_cfg.cache_stats().immutable_path_misses, 1);
+    // Remove files from disk to prove second call performs zero disk I/O.
+    std::fs::remove_file(&page_path).unwrap();
+    std::fs::remove_file(&manifest_path).unwrap();
+    let p_imm2 = load_and_verify_page(&imm_cfg, &req).unwrap();
+    assert_eq!(imm_cfg.cache_stats().immutable_path_hits, 1);
+    assert!(std::sync::Arc::ptr_eq(
+        &p_imm1.page_bytes.0,
+        &p_imm2.page_bytes.0
+    ));
+    // Different tenant still gets distinct isolation_salt.
+    let req_other_tenant = make_req("tenant-other", Some(page_crc));
+    let p_other = load_and_verify_page(&imm_cfg, &req_other_tenant).unwrap();
+    assert_ne!(p_imm2.isolation_salt, p_other.isolation_salt);
+    // Wrong expected_crc32 still fails closed on immutable cache hit!
+    let req_bad_crc = make_req("tenant-w2", Some(page_crc ^ 1));
+    assert!(matches!(
+        load_and_verify_page(&imm_cfg, &req_bad_crc),
+        Err(MongrelKvError::Security(_))
+    ));
+    // Explicit invalidation clears immutable cache -> deleted file now fails closed.
+    imm_cfg.invalidate_immutable_page_cache();
+    assert!(load_and_verify_page(&imm_cfg, &req).is_err());
+
+    // 3. Issue 11 warmup + I7 batched pinned transfer + bounded device hydrated cache!
+    store.warmup_mongrelkv();
+    assert!(
+        store.mongrelkv_device_cache_stats().warmed_up,
+        "warmup_mongrelkv must initialize transfer runtime"
+    );
+
+    let h1 = store
+        .hydrate_mongrelkv_preverified(&mut bindings, store.create().unwrap(), &p1, &contract)
+        .unwrap();
+    let d1 = store.mongrelkv_device_cache_stats();
+    assert_eq!(d1.device_cache_misses, 1);
+    assert_eq!(d1.device_cache_entries, 1);
+    assert!(
+        d1.batched_transfer_batches >= 1 || d1.batched_transfer_runs >= 8,
+        "expected batched transfer on 4L K+V planes, got {d1:?}"
+    );
+
+    // Reloading same page into a fresh sequence hits bounded device hydrated cache!
+    let h2 = store
+        .hydrate_mongrelkv_preverified(&mut bindings, store.create().unwrap(), &p1, &contract)
+        .unwrap();
+    let d2 = store.mongrelkv_device_cache_stats();
+    assert_eq!(
+        d2.device_cache_hits, 1,
+        "second hydration must hit bounded device hydrated cache"
+    );
+
+    let dom = HistoryDomainId(0);
+    let planes = store.history_planes().unwrap();
+    for (p_idx, plane) in planes.iter().enumerate() {
+        let mut b1 = Vec::new();
+        for (start, count) in h1.state.history_ranges(dom) {
+            b1.extend_from_slice(
+                &plane
+                    .buffer
+                    .slice_leading(start as u64, (start + count) as u64)
+                    .unwrap()
+                    .read_to_host()
+                    .unwrap(),
+            );
+        }
+        let mut b2 = Vec::new();
+        for (start, count) in h2.state.history_ranges(dom) {
+            b2.extend_from_slice(
+                &plane
+                    .buffer
+                    .slice_leading(start as u64, (start + count) as u64)
+                    .unwrap()
+                    .read_to_host()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(b1, b2, "cached hydration plane {p_idx} bytes mismatch");
+    }
+
+    store.invalidate_mongrelkv_device_cache();
+    assert_eq!(store.mongrelkv_device_cache_stats().device_cache_entries, 0);
+    let _ = std::fs::remove_dir_all(&root);
 }

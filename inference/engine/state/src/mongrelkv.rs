@@ -7,6 +7,12 @@
 //! `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` confined file loading are delegated
 //! directly to the canonical [`mongrelkv`] crate (zero duplicated wire codec code).
 
+use crate::mongrelkv_cache::{
+    CachedHydratedDevicePage, CachedPlaneSlice, CachedRecurrentSlice, HydratedDeviceBacking,
+    HydratedDeviceCacheKey, ImmutablePathKey, MongrelKvVerificationCaches, VerificationDigestKey,
+    VerifiedPageCacheEntry, compute_allowed_dirs_digest, compute_policy_static_digest,
+    materialize_verified_payload_from_cache,
+};
 use crate::{
     BankComponent, Claims, Codec, ComponentDescriptor, ComponentSpec, DomainHistory,
     HistoryDomainId, HistoryDomainKind, HistoryValue, LayerRef, PlaneName, RowDemand,
@@ -36,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Minimum payload/staging byte volume before fanning out across the persistent work pool.
 const PARALLEL_WORK_THRESHOLD_BYTES: usize = 32 * 1024;
@@ -52,6 +59,13 @@ pub const FORMAT_TAG_MKKV: u8 = 1;
 pub const FORMAT_TAG_MHSP: u8 = 2;
 pub const FORMAT_TAG_CHSP: u8 = 3;
 
+pub use crate::mongrelkv_cache::{
+    DEFAULT_DEVICE_HYDRATED_CACHE_MAX_BYTES, DEFAULT_DEVICE_HYDRATED_CACHE_MAX_ENTRIES,
+    DEFAULT_DIGEST_CACHE_MAX_BYTES, DEFAULT_DIGEST_CACHE_MAX_ENTRIES,
+    DEFAULT_IMMUTABLE_PATH_CACHE_MAX_BYTES, DEFAULT_IMMUTABLE_PATH_CACHE_MAX_ENTRIES,
+    DEFAULT_STAGING_SLAB_MAX_BYTES, MongrelKvCacheStats, MongrelKvDeviceCacheStats,
+    SharedPageBytes,
+};
 pub use mongrelkv::{
     KvQuantKind, MAX_HYBRID_PAGE_BYTES, MAX_MANIFEST_BYTES, MAX_MKKV_BLOB_BYTES, MkkvLayer,
     MkkvPage, MongrelKvScope, constant_time_eq, encode_mkkv_v1, encode_mkkv_v1_with_options,
@@ -100,6 +114,13 @@ pub struct MongrelKvConfig {
     pub security_policy: PageSecurityPolicy,
     /// Permit sparse global-only `MKKV` injection with empty-SWA compaction (no zero-key dilution).
     pub allow_sparse_swa_compaction: bool,
+    /// Opt-in immutable path cache (`false` by default = TOCTOU-safe single-`dirfd` re-read +
+    /// SHA-256/CRC32 hash on every disk request). Enable only when allowlisted directories store
+    /// immutable/content-addressed snapshots, or call [`Self::invalidate_immutable_page_cache`]
+    /// upon rotation.
+    pub immutable_page_cache: bool,
+    /// Bounded true-LRU TOCTOU-safe digest cache and opt-in immutable path cache.
+    caches: Arc<MongrelKvVerificationCaches>,
 }
 
 impl Default for MongrelKvConfig {
@@ -118,7 +139,24 @@ impl MongrelKvConfig {
             max_inline_bytes: MAX_MKKV_BLOB_BYTES,
             security_policy: PageSecurityPolicy::default(),
             allow_sparse_swa_compaction: true,
+            immutable_page_cache: false,
+            caches: Arc::new(MongrelKvVerificationCaches::default()),
         }
+    }
+
+    /// Atomically bumps the immutable path cache generation and clears all cached path entries.
+    pub fn invalidate_immutable_page_cache(&self) {
+        self.caches.invalidate_immutable_paths();
+    }
+
+    /// Clears all entries in the TOCTOU-safe digest-keyed verification cache.
+    pub fn invalidate_digest_cache(&self) {
+        self.caches.invalidate_digest_cache();
+    }
+
+    /// Returns live hit/miss counters and occupancy for digest and immutable path caches.
+    pub fn cache_stats(&self) -> MongrelKvCacheStats {
+        self.caches.stats()
     }
 
     /// Returns `true` when either confined disk directories or inline page payloads are enabled.
@@ -226,7 +264,8 @@ impl MongrelKvConfig {
             || self.security_policy.require_manifest
             || self.security_policy.require_checksum
             || self.security_policy.require_system_prompt_sha256
-            || self.security_policy.require_base_fingerprint;
+            || self.security_policy.require_base_fingerprint
+            || self.immutable_page_cache;
         if has_policy && !self.is_enabled() {
             return Err(MongrelKvError::Disabled(
                 "MongrelKV policy flags (--mongrel-kv-*) require --enable-mongrel-kv-dir or --allow-mongrel-kv-inline"
@@ -304,9 +343,10 @@ pub struct PageLoadRequest<'a> {
 /// it satisfies Magnitude's strict positional postcard wire invariant (`tests/postcard_wires.rs`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedMongrelKvPayload {
-    /// Complete raw binary page bytes (`MKKV`, `MHSP`, or `CHSP`), re-verified on the
-    /// worker before mutating any live GPU/CPU slab (TOCTOU guard).
-    pub page_bytes: Vec<u8>,
+    /// Complete raw binary page bytes (`MKKV`, `MHSP`, or `CHSP`) stored behind an `Arc<[u8]>`
+    /// so scheduler/worker cloning never copies 50 MB blobs, re-verified on the worker before
+    /// mutating any live GPU/CPU slab (TOCTOU guard).
+    pub page_bytes: SharedPageBytes,
     /// Lowercase 64-hex SHA-256 digest pinned during host verification.
     pub pinned_sha256: String,
     /// IEEE-802.3 CRC32 pinned during host verification.
@@ -337,9 +377,8 @@ impl VerifiedMongrelKvPayload {
         }
     }
 
-    /// Worker-side TOCTOU re-verification of `pinned_crc32` and `pinned_sha256` before
-    /// any live KV/recurrent tensor mutation.
-    pub fn verify_pinned_integrity(&self) -> Result<(), MongrelKvError> {
+    /// Fast CRC32-only integrity check over `self.page_bytes`.
+    pub fn verify_pinned_crc32(&self) -> Result<(), MongrelKvError> {
         let actual_crc = crc32_ieee(&self.page_bytes);
         if actual_crc != self.pinned_crc32 {
             return Err(MongrelKvError::Security(format!(
@@ -347,6 +386,13 @@ impl VerifiedMongrelKvPayload {
                 self.pinned_crc32
             )));
         }
+        Ok(())
+    }
+
+    /// Worker-side TOCTOU re-verification of `pinned_crc32` and `pinned_sha256` before
+    /// any live KV/recurrent tensor mutation.
+    pub fn verify_pinned_integrity(&self) -> Result<(), MongrelKvError> {
+        self.verify_pinned_crc32()?;
         let actual_sha = sha256_hex(&self.page_bytes);
         if !constant_time_eq(actual_sha.as_bytes(), self.pinned_sha256.as_bytes()) {
             return Err(MongrelKvError::Security(
@@ -384,6 +430,29 @@ pub fn load_and_verify_page(
             "enable_thinking=true is forbidden with MongrelKV injection (fail-closed)".into(),
         ));
     }
+
+    let policy_static_digest = compute_policy_static_digest(config);
+    let immutable_key = match request.source {
+        PageSourceInput::DiskPath {
+            page_path,
+            manifest_path,
+            raw_path,
+        } if config.immutable_page_cache && !config.allowed_page_dirs.is_empty() => {
+            let key = ImmutablePathKey {
+                allowed_dirs_digest: compute_allowed_dirs_digest(&config.allowed_page_dirs),
+                generation: config.caches.immutable_generation(),
+                page_path: page_path.to_string_lossy().into_owned(),
+                manifest_path: manifest_path.map(|p| p.to_string_lossy().into_owned()),
+                raw_path: raw_path.map(|p| p.to_string_lossy().into_owned()),
+                policy_static_digest: policy_static_digest.clone(),
+            };
+            if let Some(cached) = config.caches.get_immutable_path(&key) {
+                return materialize_verified_payload_from_cache(config, request, cached);
+            }
+            Some(key)
+        }
+        _ => None,
+    };
 
     let max_disk_page_bytes = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
     let (page_bytes, manifest_bytes, raw_bytes) = match request.source {
@@ -469,15 +538,10 @@ pub fn load_and_verify_page(
         }
     };
 
-    let manifest: Option<MemoryPageManifest> = match manifest_bytes {
-        Some(ref bytes) => {
-            // Strict closed-schema manifest parser: rejects duplicate JSON keys,
-            // unknown top-level/nested fields, and non-boolean `is_oscar_rv_folded`/`enable_thinking`.
-            let parsed = parse_manifest_json(bytes)?;
-            Some(parsed)
-        }
-        None => None,
-    };
+    // Compute fresh cryptographic digests of the read bundle BEFORE consulting the TOCTOU-safe
+    // digest cache so any in-place file overwrite misses and undergoes full re-verification.
+    let manifest_sha256 = manifest_bytes.as_deref().map(sha256_hex);
+    let raw_sha256 = raw_bytes.as_deref().map(sha256_hex);
 
     // Merge policy with per-request integrity pins (policy constraints are never weakened).
     let mut effective_policy = config.security_policy.clone();
@@ -507,51 +571,56 @@ pub fn load_and_verify_page(
         }
     }
 
-    // When an explicit CRC32 pin is supplied, verify it synchronously up front to fail fast
-    // before parsing or SHA-256; otherwise overlap CRC32 with SHA-256 + numeric validation.
-    let precomputed_crc32 = if let Some(exp_crc) = effective_policy.expected_crc32 {
+    // Compute fresh CRC32 + SHA-256 (overlapped across worker threads when >= 32 KiB) so the
+    // TOCTOU-safe digest cache can skip wire parsing, 50 MB numeric validation, and HMAC checks
+    // on identical content without ever trusting mutable filesystem metadata.
+    let (pre_crc32, pre_sha256) = if let Some(exp_crc) = effective_policy.expected_crc32 {
         let actual_crc = crc32_ieee(&page_bytes);
         if actual_crc != exp_crc {
             return Err(MongrelKvError::Security(format!(
                 "page CRC32 mismatch: actual 0x{actual_crc:08x} != expected 0x{exp_crc:08x}"
             )));
         }
-        Some(actual_crc)
+        (actual_crc, sha256_hex(&page_bytes))
+    } else if page_bytes.len() >= PARALLEL_WORK_THRESHOLD_BYTES {
+        seismic_threads::pool::join(|| crc32_ieee(&page_bytes), || sha256_hex(&page_bytes))
     } else {
-        None
+        (crc32_ieee(&page_bytes), sha256_hex(&page_bytes))
     };
-
-    let hash_and_validate = |validate: &(dyn Fn() -> Result<(), MongrelKvError> + Sync)|
-     -> Result<(u32, String), MongrelKvError> {
-        let (sha, (crc, valid_res)) = if page_bytes.len() >= PARALLEL_WORK_THRESHOLD_BYTES {
-            seismic_threads::pool::join(
-                || sha256_hex(&page_bytes),
-                || match precomputed_crc32 {
-                    Some(crc) => (crc, validate()),
-                    None => seismic_threads::pool::join(|| crc32_ieee(&page_bytes), validate),
-                },
-            )
-        } else {
-            (
-                sha256_hex(&page_bytes),
-                (
-                    precomputed_crc32.unwrap_or_else(|| crc32_ieee(&page_bytes)),
-                    validate(),
-                ),
-            )
-        };
-        if let Some(ref exp_sha) = effective_policy.expected_sha256 {
-            if !constant_time_eq(
-                sha.as_bytes(),
-                exp_sha.trim().to_ascii_lowercase().as_bytes(),
-            ) {
-                return Err(MongrelKvError::Security(
-                    "page SHA-256 digest mismatch".into(),
-                ));
-            }
+    if let Some(ref exp_sha) = effective_policy.expected_sha256 {
+        if !constant_time_eq(
+            pre_sha256.as_bytes(),
+            exp_sha.trim().to_ascii_lowercase().as_bytes(),
+        ) {
+            return Err(MongrelKvError::Security(
+                "page SHA-256 digest mismatch".into(),
+            ));
         }
-        valid_res?;
-        Ok((crc, sha))
+    }
+
+    let digest_key = VerificationDigestKey {
+        blob_sha256: pre_sha256.clone(),
+        blob_crc32: pre_crc32,
+        manifest_sha256,
+        raw_sha256,
+        policy_static_digest,
+    };
+    if let Some(cached) = config.caches.get_by_digest(&digest_key) {
+        let verified = materialize_verified_payload_from_cache(config, request, cached)?;
+        if let Some(imm_key) = immutable_key {
+            config.caches.insert_immutable_path(imm_key, digest_key);
+        }
+        return Ok(verified);
+    }
+
+    let manifest: Option<MemoryPageManifest> = match manifest_bytes {
+        Some(ref bytes) => {
+            // Strict closed-schema manifest parser: rejects duplicate JSON keys,
+            // unknown top-level/nested fields, and non-boolean `is_oscar_rv_folded`/`enable_thinking`.
+            let parsed = parse_manifest_json(bytes)?;
+            Some(parsed)
+        }
+        None => None,
     };
 
     let format = PageFormat::detect(&page_bytes)?;
@@ -565,10 +634,17 @@ pub fn load_and_verify_page(
     ) = match format {
         PageFormat::Mkkv => {
             let view = MkkvWireView::parse(&page_bytes)?;
-            let (crc, sha) = hash_and_validate(&|| view.validate_all_numeric())?;
+            view.validate_all_numeric()?;
             view.verify_manifest_for_generic_global(manifest.as_ref())?;
             let meta = view.metadata_page();
-            (view.n_tokens, FORMAT_TAG_MKKV, meta, None, crc, sha)
+            (
+                view.n_tokens,
+                FORMAT_TAG_MKKV,
+                meta,
+                None,
+                pre_crc32,
+                pre_sha256,
+            )
         }
         PageFormat::Mhsp => {
             if request.pos_offset != 0 {
@@ -583,14 +659,14 @@ pub fn load_and_verify_page(
                     "MHSP header enable_thinking != 0 is forbidden (fail-closed)".into(),
                 ));
             }
-            let (crc, sha) = hash_and_validate(&|| view.validate_all_numeric())?;
+            view.validate_all_numeric()?;
             (
                 view.envelope.n_pos,
                 FORMAT_TAG_MHSP,
                 None,
                 Some(view.envelope),
-                crc,
-                sha,
+                pre_crc32,
+                pre_sha256,
             )
         }
         PageFormat::Chsp => {
@@ -601,14 +677,14 @@ pub fn load_and_verify_page(
                 )));
             }
             let view = ChspWireView::parse(&page_bytes)?;
-            let (crc, sha) = hash_and_validate(&|| view.validate_all_numeric())?;
+            view.validate_all_numeric()?;
             (
                 view.envelope.n_pos,
                 FORMAT_TAG_CHSP,
                 None,
                 Some(view.envelope),
-                crc,
-                sha,
+                pre_crc32,
+                pre_sha256,
             )
         }
     };
@@ -680,8 +756,23 @@ pub fn load_and_verify_page(
         request.pos_offset,
     )?;
 
+    let shared_bytes = SharedPageBytes::from(page_bytes);
+    let cache_entry = VerifiedPageCacheEntry {
+        bytes: shared_bytes.len().saturating_add(1024),
+        page_bytes: shared_bytes.clone(),
+        pinned_sha256: pinned_sha256.clone(),
+        pinned_crc32,
+        n_tokens,
+        format_tag,
+        manifest,
+    };
+    config.caches.insert_digest(digest_key.clone(), cache_entry);
+    if let Some(imm_key) = immutable_key {
+        config.caches.insert_immutable_path(imm_key, digest_key);
+    }
+
     Ok(VerifiedMongrelKvPayload {
-        page_bytes,
+        page_bytes: shared_bytes,
         pinned_sha256,
         pinned_crc32,
         pos_offset: request.pos_offset,
@@ -1763,7 +1854,11 @@ impl<'a> MkkvWireView<'a> {
             } else {
                 self.quant.as_str()
             };
-            if m.quantization != exp_q {
+            let quant_matches = m.quantization == exp_q
+                || (m.quantization == "none"
+                    && !self.is_mixed_v2
+                    && self.quant == KvQuantKind::Bf16);
+            if !quant_matches {
                 return Err(MongrelKvError::Security(format!(
                     "manifest quantization '{}' does not match MKKV '{}'",
                     m.quantization, exp_q
@@ -3490,7 +3585,10 @@ fn encode_vec_into_dense(
     Ok(())
 }
 
-/// Stage one MKKV K or V tensor directly into target `PlaneTarget` buffers (zero full-layer `Vec<f32>`).
+/// Stage one MKKV K or V tensor (or a `[source_token_start .. source_token_start + load_rows)`
+/// partial-overlap slice thereof) directly into target `PlaneTarget` buffers (zero full-layer
+/// `Vec<f32>`). When slicing a sub-range, validates the full wire tensor numerics so out-of-slice
+/// non-finite/non-canonical values still fail closed (`spec/SECURITY.md §3.3`).
 #[allow(clippy::too_many_arguments)]
 fn stage_mkkv_plane_direct(
     domain: HistoryDomainId,
@@ -3498,18 +3596,59 @@ fn stage_mkkv_plane_direct(
     data: &[u8],
     scales_f16: &[u8],
     quant: KvQuantKind,
-    rows: usize,
+    source_token_start: usize,
+    load_rows: usize,
+    total_rows: usize,
     heads: usize,
     head_dim: usize,
     rope_table: Option<&PartialRopeDeltaTable>,
     label: &str,
 ) -> Result<Vec<StagedPlaneWrite>, MongrelKvError> {
-    let total_vecs = rows
+    if source_token_start
+        .checked_add(load_rows)
+        .is_none_or(|end| end > total_rows)
+    {
+        return Err(MongrelKvError::Validation(format!(
+            "{label} slice [{source_token_start}..+{load_rows}) exceeds total_rows {total_rows}"
+        )));
+    }
+    let is_partial = source_token_start > 0 || load_rows < total_rows;
+    if is_partial {
+        validate_mkkv_tensor_numeric(data, scales_f16, quant, label)?;
+    }
+    if load_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let elems_per_row = heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| MongrelKvError::Validation("KV elements-per-row overflow".into()))?;
+    let elem_start = source_token_start
+        .checked_mul(elems_per_row)
+        .ok_or_else(|| MongrelKvError::Validation("KV slice start overflow".into()))?;
+    let total_vecs = load_rows
         .checked_mul(heads)
         .ok_or_else(|| MongrelKvError::Validation("KV vector count overflow".into()))?;
     let n_elements = total_vecs
         .checked_mul(head_dim)
         .ok_or_else(|| MongrelKvError::Validation("KV element count overflow".into()))?;
+    let elem_end = elem_start
+        .checked_add(n_elements)
+        .ok_or_else(|| MongrelKvError::Validation("KV slice end overflow".into()))?;
+    let (slice_data, slice_scales): (&[u8], &[u8]) = if !is_partial {
+        (data, scales_f16)
+    } else {
+        match quant {
+            KvQuantKind::Bf16 => (&data[elem_start * 2..elem_end * 2], &[]),
+            KvQuantKind::Int8Group32 => (
+                &data[elem_start..elem_end],
+                &scales_f16[(elem_start / 32) * 2..(elem_end / 32) * 2],
+            ),
+            KvQuantKind::Int4Group32 => (
+                &data[elem_start / 2..elem_end / 2],
+                &scales_f16[(elem_start / 32) * 2..(elem_end / 32) * 2],
+            ),
+        }
+    };
 
     match target {
         PlaneTarget::Dense {
@@ -3532,8 +3671,8 @@ fn stage_mkkv_plane_direct(
                 let mut head_buf = vec![0.0f32; head_dim];
                 for v_idx in 0..total_vecs {
                     dequant_mkkv_vec_into_f32(
-                        data,
-                        scales_f16,
+                        slice_data,
+                        slice_scales,
                         quant,
                         v_idx * head_dim,
                         &mut head_buf,
@@ -3548,9 +3687,9 @@ fn stage_mkkv_plane_direct(
                 }
                 out
             } else {
-                encode_mkkv_direct_dense(data, scales_f16, quant, n_elements, dtype, label)?
+                encode_mkkv_direct_dense(slice_data, slice_scales, quant, n_elements, dtype, label)?
             };
-            if bytes.len() != rows * row_bytes {
+            if bytes.len() != load_rows * row_bytes {
                 return Err(MongrelKvError::Validation(
                     "encoded dense KV byte length mismatch".into(),
                 ));
@@ -3593,8 +3732,8 @@ fn stage_mkkv_plane_direct(
             let mut words = vec![0u32; words_per_vec];
             for v_idx in 0..total_vecs {
                 dequant_mkkv_vec_into_f32(
-                    data,
-                    scales_f16,
+                    slice_data,
+                    slice_scales,
                     quant,
                     v_idx * head_dim,
                     &mut head_buf,
@@ -3615,7 +3754,9 @@ fn stage_mkkv_plane_direct(
                     &mut coeffs[v_idx * coeff_stride..(v_idx + 1) * coeff_stride],
                 )?;
             }
-            if codes.len() != rows * codes_row_bytes || coeffs.len() != rows * coeff_row_bytes {
+            if codes.len() != load_rows * codes_row_bytes
+                || coeffs.len() != load_rows * coeff_row_bytes
+            {
                 return Err(MongrelKvError::Validation(
                     "encoded affine KV byte length mismatch".into(),
                 ));
@@ -3750,7 +3891,9 @@ enum StageJob<'a> {
         data: &'a [u8],
         scales: &'a [u8],
         quant: KvQuantKind,
-        rows: usize,
+        source_token_start: usize,
+        load_rows: usize,
+        total_rows: usize,
         heads: usize,
         head_dim: usize,
         rope_table: Option<Box<PartialRopeDeltaTable>>,
@@ -3840,7 +3983,9 @@ fn run_stage_job(job: &StageJob<'_>) -> Result<StageJobOutput, MongrelKvError> {
             data,
             scales,
             quant,
-            rows,
+            source_token_start,
+            load_rows,
+            total_rows,
             heads,
             head_dim,
             rope_table,
@@ -3851,7 +3996,9 @@ fn run_stage_job(job: &StageJob<'_>) -> Result<StageJobOutput, MongrelKvError> {
             data,
             scales,
             *quant,
-            *rows,
+            *source_token_start,
+            *load_rows,
+            *total_rows,
             *heads,
             *head_dim,
             rope_table.as_deref(),
@@ -4073,8 +4220,12 @@ fn find_target_layer(
 /// Phase-1 prepared hydration plan whose `jobs` are 100% `Send + Sync` for parallel execution.
 struct PreparedHydration<'a> {
     format: PageFormat,
+    previous_position: usize,
     new_position: usize,
     hydrated_tokens: usize,
+    total_page_tokens: usize,
+    source_token_start: usize,
+    is_pure_global_mkkv: bool,
     hydrated_layers: Vec<u16>,
     /// Per stored domain: rows to append (`0` for skipped SWA and `Shared` domains).
     domain_row_counts: Vec<usize>,
@@ -4107,15 +4258,38 @@ fn prepare_mkkv_hydration<'a>(
         )));
     }
     let pos_offset = payload.pos_offset as usize;
-    if base_position != pos_offset {
-        return Err(MongrelKvError::Validation(format!(
-            "base SequenceState position ({base_position}) must equal MongrelKV pos_offset ({pos_offset})"
-        )));
-    }
     let n_tokens = page.n_tokens as usize;
-    let new_position = pos_offset
+    let end_position = pos_offset
         .checked_add(n_tokens)
         .ok_or_else(|| MongrelKvError::Validation("pos_offset + n_tokens overflow".into()))?;
+    if base_position < pos_offset {
+        return Err(MongrelKvError::Validation(format!(
+            "base SequenceState position ({base_position}) is behind MongrelKV pos_offset ({pos_offset}); missing left gap forbidden"
+        )));
+    }
+    let is_pure_global_mkkv = !page.has_local_layers()
+        && store.domains.iter().all(|d| {
+            matches!(
+                d.kind,
+                HistoryDomainKind::Token | HistoryDomainKind::Shared { .. }
+            )
+        });
+    let (source_token_start, load_tokens, new_position) = if base_position == pos_offset {
+        (0usize, n_tokens, end_position)
+    } else {
+        if !is_pure_global_mkkv {
+            return Err(MongrelKvError::Validation(format!(
+                "partial-overlap slice-injection (base_position={base_position} > pos_offset={pos_offset}) is only permitted for complete pure-GQA global MKKV pages"
+            )));
+        }
+        if base_position >= end_position {
+            (n_tokens, 0usize, base_position)
+        } else {
+            let src_start = base_position - pos_offset;
+            let remaining = end_position - base_position;
+            (src_start, remaining, end_position)
+        }
+    };
     if new_position > store.context_capacity {
         return Err(MongrelKvError::Validation(format!(
             "hydrated position {new_position} exceeds store context_capacity {}",
@@ -4123,6 +4297,9 @@ fn prepare_mkkv_hydration<'a>(
         )));
     }
 
+    // Critical RoPE invariant (Issue 4): keep `delta_pos = pos_offset - captured_token_origin`
+    // even during partial-overlap slice-injection (`source_token_start > 0`) so token `t`
+    // landing at `base_position + (t - src_start) == pos_offset + t` is NEVER double-shifted.
     let delta_pos = (payload.pos_offset as i128) - (payload.captured_token_origin as i128);
     if delta_pos != 0 && page.has_local_layers() {
         return Err(MongrelKvError::Validation(
@@ -4223,7 +4400,9 @@ fn prepare_mkkv_hydration<'a>(
             data: layer.k_data,
             scales: layer.k_scales_f16,
             quant: layer.quant,
-            rows: n_tokens,
+            source_token_start,
+            load_rows: load_tokens,
+            total_rows: n_tokens,
             heads: comp.heads,
             head_dim,
             rope_table,
@@ -4236,7 +4415,9 @@ fn prepare_mkkv_hydration<'a>(
                 data: layer.v_data,
                 scales: layer.v_scales_f16,
                 quant: layer.quant,
-                rows: n_tokens,
+                source_token_start,
+                load_rows: load_tokens,
+                total_rows: n_tokens,
                 heads: comp.heads,
                 head_dim,
                 rope_table: None,
@@ -4273,7 +4454,7 @@ fn prepare_mkkv_hydration<'a>(
                     )));
                 }
                 covered_layers.extend(covered.iter().copied());
-                domain_row_counts[dom_idx] = n_tokens;
+                domain_row_counts[dom_idx] = load_tokens;
             }
             HistoryDomainKind::Window { .. } => {
                 if covered.is_empty() {
@@ -4327,8 +4508,12 @@ fn prepare_mkkv_hydration<'a>(
 
     Ok(PreparedHydration {
         format: PageFormat::Mkkv,
+        previous_position: base_position,
         new_position,
-        hydrated_tokens: n_tokens,
+        hydrated_tokens: load_tokens,
+        total_page_tokens: n_tokens,
+        source_token_start,
+        is_pure_global_mkkv,
         hydrated_layers,
         domain_row_counts,
         skipped_swa_domains,
@@ -4891,8 +5076,12 @@ fn prepare_mhsp_hydration<'a>(
 
     Ok(PreparedHydration {
         format: PageFormat::Mhsp,
+        previous_position: 0,
         new_position: n_pos,
         hydrated_tokens: n_pos,
+        total_page_tokens: n_pos,
+        source_token_start: 0,
+        is_pure_global_mkkv: false,
         hydrated_layers,
         domain_row_counts,
         skipped_swa_domains: Vec::new(),
@@ -5140,8 +5329,12 @@ fn prepare_chsp_hydration<'a>(
 
     Ok(PreparedHydration {
         format: PageFormat::Chsp,
+        previous_position: 0,
         new_position: n_pos,
         hydrated_tokens: n_pos,
+        total_page_tokens: n_pos,
+        source_token_start: 0,
+        is_pure_global_mkkv: false,
         hydrated_layers,
         domain_row_counts,
         skipped_swa_domains: Vec::new(),
@@ -5153,12 +5346,14 @@ fn prepare_chsp_hydration<'a>(
     })
 }
 
-/// Write `bytes` (covering `total_rows` logical rows of `row_bytes` each) across the physical
-/// slab `ranges` of `(domain, region)` in `store`, splitting cleanly at slab boundaries.
-fn write_staged_plane(
+/// Collect `(dst_slab_view, byte_slice)` chunks for `write` across physical slab `ranges`,
+/// splitting cleanly at slab boundaries so all planes & recurrent banks can be uploaded in one
+/// batched pinned `seismic::Transfer::copy` submission.
+fn collect_plane_write_chunks<'a>(
     store: &StateStore,
-    write: &StagedPlaneWrite,
+    write: &'a StagedPlaneWrite,
     ranges: &[(usize, usize)],
+    out: &mut Vec<(seismic::Tensor, &'a [u8])>,
 ) -> Result<(), MongrelKvError> {
     let backing = store.backing.borrow();
     let slabs = &backing.history.slabs()[write.domain.0].slabs;
@@ -5176,11 +5371,10 @@ fn write_staged_plane(
                     "staged plane write exceeded buffer bounds".into(),
                 ));
             }
-            let mut view = slabs
+            let view = slabs
                 .region_rows(write.region, cursor as u64, chunk as u64)
                 .map_err(crate::Error::from)?;
-            view.write_from_host(&write.bytes[byte_offset..end_offset])
-                .map_err(crate::Error::from)?;
+            out.push((view, &write.bytes[byte_offset..end_offset]));
             byte_offset = end_offset;
             cursor += chunk;
             remaining -= chunk;
@@ -5190,6 +5384,51 @@ fn write_staged_plane(
         return Err(MongrelKvError::Validation(format!(
             "staged plane wrote {byte_offset} bytes != expected {}",
             write.bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Collect `(src_byte_offset, dst_slab_view, byte_len)` D2D runs for a cached plane slice
+/// `[source_token_start .. source_token_start + load_rows)`.
+fn collect_cached_plane_runs(
+    store: &StateStore,
+    slice: &CachedPlaneSlice,
+    source_token_start: usize,
+    load_rows: usize,
+    ranges: &[(usize, usize)],
+    out: &mut Vec<(u64, seismic::Tensor, u64)>,
+) -> Result<(), MongrelKvError> {
+    let expected_bytes = load_rows * slice.row_bytes;
+    let base_off = slice.byte_offset + (source_token_start * slice.row_bytes) as u64;
+    let backing = store.backing.borrow();
+    let slabs = &backing.history.slabs()[slice.domain.0].slabs;
+    let slab_rows = store.domains[slice.domain.0].slab_rows;
+    let mut byte_offset = 0usize;
+    for &(start, count) in ranges {
+        let mut cursor = start;
+        let mut remaining = count;
+        while remaining > 0 {
+            let chunk = remaining.min(slab_rows - (cursor % slab_rows));
+            let chunk_bytes = chunk * slice.row_bytes;
+            let end_offset = byte_offset + chunk_bytes;
+            if end_offset > expected_bytes {
+                return Err(MongrelKvError::Validation(
+                    "cached plane slice exceeded expected bounds".into(),
+                ));
+            }
+            let view = slabs
+                .region_rows(slice.region, cursor as u64, chunk as u64)
+                .map_err(crate::Error::from)?;
+            out.push((base_off + byte_offset as u64, view, chunk_bytes as u64));
+            byte_offset = end_offset;
+            cursor += chunk;
+            remaining -= chunk;
+        }
+    }
+    if byte_offset != expected_bytes {
+        return Err(MongrelKvError::Validation(format!(
+            "cached plane wrote {byte_offset} bytes != expected {expected_bytes}"
         )));
     }
     Ok(())
@@ -5226,23 +5465,119 @@ fn read_plane_ranges(
 }
 
 impl StateStore {
+    /// Eagerly warms up the `seismic::Transfer` queue and pinned staging slab on startup
+    /// (Issue 11) so Request 0 never pays cold transfer-stream / pinned-allocator latency.
+    pub fn warmup_mongrelkv(&self) {
+        self.mongrelkv_runtime
+            .borrow_mut()
+            .warmup(&self.device, &self.charges);
+    }
+
+    /// Drops all cached hydrated pages and staging slabs in this store's MongrelKV device cache.
+    pub fn invalidate_mongrelkv_device_cache(&self) {
+        self.mongrelkv_runtime.borrow_mut().clear_caches();
+    }
+
+    /// Returns telemetry counters for this store's pinned transfer batcher and device cache.
+    pub fn mongrelkv_device_cache_stats(&self) -> MongrelKvDeviceCacheStats {
+        self.mongrelkv_runtime.borrow().stats()
+    }
+
     /// Atomically hydrate a verified MongrelKV page (`MKKV` v1/v2, `MHSP` v1/v2, or `CHSP` v1/v2)
-    /// into `base_state` using strict two-phase staging:
+    /// into `base_state` using strict two-phase staging, batched pinned `seismic::Transfer`
+    /// uploads, bounded device hydrated caching, and pure-GQA partial-overlap slice-injection:
     ///
-    /// 1. **Phase 1:** Re-verify pinned CRC32 & SHA-256 (TOCTOU protection), decode/validate
-    ///    wire payload, enforce architecture/geometry/RoPE contracts, dequantize, rebase RoPE,
-    ///    and encode all target slab/bank buffers in host staging memory without mutating any
-    ///    live slab or `base_state`.
+    /// 1. **Phase 1:** Re-verify pinned CRC32 & SHA-256 (TOCTOU protection), consult the bounded
+    ///    device hydrated cache (or decode/validate/dequant/RoPE-rebase on miss) without mutating
+    ///    any live slab or `base_state`.
     /// 2. **Phase 2:** Provision required slabs/banks, reserve private destination rows/banks,
-    ///    upload staged buffers to device slabs, and atomically commit `base_state` (with
-    ///    empty-SWA compaction for sparse global-only `MKKV`). Any upload error drops tentative
-    ///    claims and leaves `base_state` and existing slabs untouched.
+    ///    batch-upload all plane & recurrent chunks in one pinned `Transfer::copy` submission
+    ///    (or one D2D `Transfer::copy` on device cache hit), and atomically commit `base_state`
+    ///    (with empty-SWA compaction for sparse global-only `MKKV`).
     pub fn hydrate_mongrelkv(
         self: &Rc<Self>,
         bindings: &mut StoreBindings,
-        mut base_state: SequenceState,
+        base_state: SequenceState,
         payload: &VerifiedMongrelKvPayload,
         contract: &HydrationTargetContract,
+    ) -> Result<HydratedSequence, MongrelKvError> {
+        self.hydrate_mongrelkv_inner(bindings, base_state, payload, contract, true)
+    }
+
+    /// Same as [`Self::hydrate_mongrelkv`] when the caller has ALREADY verified
+    /// [`VerifiedMongrelKvPayload::verify_pinned_integrity`] on this immutable `Arc<[u8]>`
+    /// payload in the same open path, eliminating redundant 50 MB SHA-256/CRC32 hashing.
+    pub fn hydrate_mongrelkv_preverified(
+        self: &Rc<Self>,
+        bindings: &mut StoreBindings,
+        base_state: SequenceState,
+        payload: &VerifiedMongrelKvPayload,
+        contract: &HydrationTargetContract,
+    ) -> Result<HydratedSequence, MongrelKvError> {
+        self.hydrate_mongrelkv_inner(bindings, base_state, payload, contract, false)
+    }
+
+    /// Relocates any blocked partial last pages of `base_state` on domains that are about to
+    /// grow during hydration (for example, after an interior `StateCheckpoint::fork_at` for
+    /// partial-overlap slice-injection while another history still extends that page).
+    fn relocate_blocked_tails_for_hydration(
+        &self,
+        bindings: &mut StoreBindings,
+        mut base_state: SequenceState,
+        domain_row_counts: &[usize],
+    ) -> Result<SequenceState, MongrelKvError> {
+        let blocked: Vec<HistoryDomainId> = base_state
+            .blocked_tails()
+            .into_iter()
+            .filter(|dom| domain_row_counts.get(dom.0).copied().unwrap_or(0) > 0)
+            .collect();
+        if blocked.is_empty() {
+            return Ok(base_state);
+        }
+        let demands: Vec<RowDemand> = blocked
+            .iter()
+            .map(|&dom| RowDemand {
+                domain: dom,
+                rows: self.history_page_rows(dom),
+            })
+            .collect();
+        bindings.provision(&demands, 0)?;
+        for dom in blocked {
+            let relocation = crate::OwnedTailRelocation::prepare(base_state, dom)
+                .map_err(|(_state, err)| MongrelKvError::State(err))?;
+            let copy = relocation.copy();
+            for plane_copy in copy.copies() {
+                if plane_copy.from.is_empty() {
+                    continue;
+                }
+                let plane = &copy.planes()[plane_copy.plane_index];
+                let from_start = plane_copy.from[0] as u64;
+                let from_end = (plane_copy.from[0] + plane_copy.from.len()) as u64;
+                let to_start = plane_copy.to[0] as u64;
+                let to_end = (plane_copy.to[0] + plane_copy.to.len()) as u64;
+                let src_view = plane
+                    .slice_leading(from_start, from_end)
+                    .map_err(crate::Error::from)?;
+                let mut dst_view = plane
+                    .slice_leading(to_start, to_end)
+                    .map_err(crate::Error::from)?;
+                let bytes = src_view.read_to_host().map_err(crate::Error::from)?;
+                dst_view
+                    .write_from_host(&bytes)
+                    .map_err(crate::Error::from)?;
+            }
+            base_state = relocation.commit();
+        }
+        Ok(base_state)
+    }
+
+    fn hydrate_mongrelkv_inner(
+        self: &Rc<Self>,
+        bindings: &mut StoreBindings,
+        base_state: SequenceState,
+        payload: &VerifiedMongrelKvPayload,
+        contract: &HydrationTargetContract,
+        verify_integrity: bool,
     ) -> Result<HydratedSequence, MongrelKvError> {
         if !base_state.belongs_to(self) || !Rc::ptr_eq(&bindings.store, self) {
             return Err(MongrelKvError::Validation(
@@ -5250,17 +5585,257 @@ impl StateStore {
             ));
         }
 
-        // Phase 1a: Fast synchronous CRC32 TOCTOU check before structural parsing or staging.
-        let actual_crc = crc32_ieee(&payload.page_bytes);
-        if actual_crc != payload.pinned_crc32 {
-            return Err(MongrelKvError::Security(format!(
-                "TOCTOU page CRC32 mismatch: actual 0x{actual_crc:08x} != pinned 0x{:08x}",
-                payload.pinned_crc32
-            )));
+        // Phase 1a: Fast synchronous CRC32 TOCTOU check when not already pre-verified.
+        if verify_integrity {
+            payload.verify_pinned_crc32()?;
         }
 
-        // Phase 1b: Zero-copy structural parse, contract/geometry enforcement, and parallel
-        // staging job preparation (main thread; zero heavy tensor allocation/dequant).
+        let delta_pos = (payload.pos_offset as i128) - (payload.captured_token_origin as i128);
+        let cache_key = HydratedDeviceCacheKey {
+            pinned_sha256: payload.pinned_sha256.clone(),
+            pinned_crc32: payload.pinned_crc32,
+            format_tag: payload.format_tag,
+            delta_pos,
+            allow_sparse_swa_compaction: payload.allow_sparse_swa_compaction,
+        };
+
+        // Fast path: bounded device hydrated cache hit (skips wire parse, CPU dequant, and RoPE).
+        let cached_hit = self.mongrelkv_runtime.borrow_mut().get_cached(&cache_key);
+        if let Some(cached) = cached_hit {
+            if verify_integrity {
+                let actual_sha = sha256_hex(&payload.page_bytes);
+                if !constant_time_eq(actual_sha.as_bytes(), payload.pinned_sha256.as_bytes()) {
+                    return Err(MongrelKvError::Security(
+                        "TOCTOU page SHA-256 mismatch against pinned verification digest".into(),
+                    ));
+                }
+            }
+            if cached.total_tokens != payload.n_tokens as usize {
+                return Err(MongrelKvError::Security(format!(
+                    "TOCTOU cached n_tokens mismatch: {} != {}",
+                    cached.total_tokens, payload.n_tokens
+                )));
+            }
+            let base_position = base_state.position();
+            let pos_offset = payload.pos_offset as usize;
+            let end_position = pos_offset
+                .checked_add(cached.total_tokens)
+                .ok_or_else(|| {
+                    MongrelKvError::Validation("pos_offset + n_tokens overflow".into())
+                })?;
+            let (src_start, load_tokens, new_position) = match cached.format {
+                PageFormat::Mkkv => {
+                    if base_position < pos_offset {
+                        return Err(MongrelKvError::Validation(format!(
+                            "base SequenceState position ({base_position}) is behind MongrelKV pos_offset ({pos_offset}); missing left gap forbidden"
+                        )));
+                    }
+                    if base_position == pos_offset {
+                        (0usize, cached.total_tokens, end_position)
+                    } else {
+                        if !cached.is_pure_global_mkkv {
+                            return Err(MongrelKvError::Validation(format!(
+                                "partial-overlap slice-injection (base_position={base_position} > pos_offset={pos_offset}) is only permitted for complete pure-GQA global MKKV pages"
+                            )));
+                        }
+                        if base_position >= end_position {
+                            (cached.total_tokens, 0usize, base_position)
+                        } else {
+                            (base_position - pos_offset, end_position - base_position, end_position)
+                        }
+                    }
+                }
+                PageFormat::Mhsp | PageFormat::Chsp => {
+                    if payload.pos_offset != 0 || base_position != 0 {
+                        return Err(MongrelKvError::Validation(format!(
+                            "{} hybrid state pages must be hydrated at pos_offset=0 on a fresh sequence",
+                            cached.format.as_str()
+                        )));
+                    }
+                    (0usize, cached.total_tokens, cached.total_tokens)
+                }
+            };
+            if new_position > self.context_capacity {
+                return Err(MongrelKvError::Validation(format!(
+                    "hydrated position {new_position} exceeds store context_capacity {}",
+                    self.context_capacity
+                )));
+            }
+            if load_tokens == 0 && !cached.needs_recurrent_bank {
+                return Ok(HydratedSequence {
+                    state: base_state,
+                    report: HydrationReport {
+                        format: cached.format,
+                        previous_position: base_position,
+                        new_position,
+                        hydrated_tokens: 0,
+                        hydrated_layers: cached.hydrated_layers,
+                        skipped_swa_domains: cached.skipped_swa_domains,
+                        hydrated_recurrent_bank: None,
+                        isolation_salt: payload.isolation_salt.clone(),
+                        prefix_tokens: cached.prefix_tokens,
+                    },
+                });
+            }
+
+            let domain_row_counts: Vec<usize> = if cached.format == PageFormat::Mkkv
+                && cached.is_pure_global_mkkv
+            {
+                cached
+                    .domain_row_counts
+                    .iter()
+                    .map(|&r| if r > 0 { load_tokens } else { 0 })
+                    .collect()
+            } else {
+                cached.domain_row_counts.clone()
+            };
+
+            let mut base_state =
+                self.relocate_blocked_tails_for_hydration(bindings, base_state, &domain_row_counts)?;
+            let tails: Vec<Tail> = base_state
+                .snapshot
+                .domains
+                .iter()
+                .map(|d| d.claims.tail())
+                .collect();
+            let demands: Vec<RowDemand> = self
+                .history_domains()
+                .map(|dom| RowDemand {
+                    domain: dom,
+                    rows: self.page_demand(dom, tails[dom.0].end(), domain_row_counts[dom.0]),
+                })
+                .collect();
+            let bank_demand = usize::from(cached.needs_recurrent_bank);
+            bindings.provision(&demands, bank_demand)?;
+
+            let claims = self.reserve_rows(&tails, &domain_row_counts)?;
+            let mut following = if cached.needs_recurrent_bank {
+                Some(self.successor_bank()?)
+            } else {
+                None
+            };
+
+            let mut d2d_runs: Vec<(u64, seismic::Tensor, u64)> =
+                Vec::with_capacity(cached.plane_slices.len() + cached.recurrent_slices.len());
+            if load_tokens > 0 {
+                for slice in &cached.plane_slices {
+                    let ranges = claims[slice.domain.0].ranges();
+                    let slice_rows = if cached.format == PageFormat::Mkkv && cached.is_pure_global_mkkv {
+                        load_tokens
+                    } else {
+                        slice.rows
+                    };
+                    let slice_src = if cached.format == PageFormat::Mkkv && cached.is_pure_global_mkkv {
+                        src_start
+                    } else {
+                        0
+                    };
+                    collect_cached_plane_runs(
+                        self,
+                        slice,
+                        slice_src,
+                        slice_rows,
+                        &ranges,
+                        &mut d2d_runs,
+                    )?;
+                }
+            }
+            let hydrated_recurrent_bank = if let Some(ref bank) = following {
+                let bank_idx = bank.index();
+                let backing = self.backing.borrow();
+                let recurrent = backing.recurrent.as_ref().ok_or_else(|| {
+                    MongrelKvError::UnsupportedArchitecture(
+                        "StateStore has no recurrent backing for hybrid page".into(),
+                    )
+                })?;
+                for rec in &cached.recurrent_slices {
+                    let view = recurrent
+                        .slabs()
+                        .region_rows(rec.component_index, bank_idx as u64, 1)
+                        .map_err(crate::Error::from)?;
+                    d2d_runs.push((rec.byte_offset, view, rec.byte_len as u64));
+                }
+                Some(bank_idx)
+            } else {
+                None
+            };
+
+            match &cached.backing {
+                HydratedDeviceBacking::DeviceTensor(dev_buf) => {
+                    self.mongrelkv_runtime
+                        .borrow_mut()
+                        .copy_device_slices_batched(&self.device, dev_buf, &d2d_runs)?;
+                }
+                HydratedDeviceBacking::HostBytes(host_buf) => {
+                    let host_chunks: Vec<(seismic::Tensor, &[u8])> = d2d_runs
+                        .into_iter()
+                        .map(|(off, dst, len)| {
+                            let s = off as usize;
+                            let e = s + (len as usize);
+                            (dst, &host_buf[s..e])
+                        })
+                        .collect();
+                    self.mongrelkv_runtime.borrow_mut().upload_chunks_batched(
+                        &self.device,
+                        &self.charges,
+                        &host_chunks,
+                        None,
+                    )?;
+                }
+            }
+
+            // Phase 2e: Atomic commit into `base_state` (infallible from here).
+            for (dom_idx, (history, dom_claims)) in base_state
+                .snapshot
+                .domains
+                .iter_mut()
+                .zip(claims)
+                .enumerate()
+            {
+                let dom_id = HistoryDomainId(dom_idx);
+                if cached.skipped_swa_domains.contains(&dom_id) {
+                    let empty = Claims::new(&self.domains[dom_idx].arena, Vec::new());
+                    empty.set_live(true);
+                    *history = DomainHistory {
+                        start: new_position,
+                        claims: empty,
+                    };
+                } else {
+                    history.claims.append(dom_claims);
+                    let total_rows = history.claims.rows();
+                    if matches!(self.domains[dom_idx].kind, HistoryDomainKind::Window { .. })
+                        && total_rows < new_position
+                    {
+                        history.start = new_position - total_rows;
+                    }
+                }
+            }
+            if let Some(ref mut bank) = following {
+                std::mem::swap(&mut base_state.snapshot.bank, bank);
+            }
+            base_state.snapshot.tape = 0;
+            base_state.snapshot.position = new_position;
+            base_state.expected_end = base_state.expected_end.max(new_position);
+            base_state.trim();
+
+            return Ok(HydratedSequence {
+                state: base_state,
+                report: HydrationReport {
+                    format: cached.format,
+                    previous_position: base_position,
+                    new_position,
+                    hydrated_tokens: load_tokens,
+                    hydrated_layers: cached.hydrated_layers,
+                    skipped_swa_domains: cached.skipped_swa_domains,
+                    hydrated_recurrent_bank,
+                    isolation_salt: payload.isolation_salt.clone(),
+                    prefix_tokens: cached.prefix_tokens,
+                },
+            });
+        }
+
+        // Phase 1b (Cache Miss): Zero-copy structural parse, contract/geometry enforcement, and
+        // parallel staging job preparation.
         let prepared_res = match payload.format() {
             Ok(PageFormat::Mkkv) => {
                 prepare_mkkv_hydration(self, base_state.position(), payload, contract)
@@ -5276,42 +5851,74 @@ impl StateStore {
         let prepared = match prepared_res {
             Ok(p) => p,
             Err(err) => {
-                // Verify SHA-256 even when structural parsing fails so a CRC32-colliding tamper
-                // still surfaces as `MongrelKvError::Security` (matching `verify_pinned_integrity`).
-                let actual_sha = sha256_hex(&payload.page_bytes);
-                if !constant_time_eq(actual_sha.as_bytes(), payload.pinned_sha256.as_bytes()) {
-                    return Err(MongrelKvError::Security(
-                        "TOCTOU page SHA-256 mismatch against pinned verification digest".into(),
-                    ));
+                if verify_integrity {
+                    // Verify SHA-256 even when structural parsing fails so a CRC32-colliding
+                    // tamper still surfaces as `MongrelKvError::Security`.
+                    let actual_sha = sha256_hex(&payload.page_bytes);
+                    if !constant_time_eq(actual_sha.as_bytes(), payload.pinned_sha256.as_bytes()) {
+                        return Err(MongrelKvError::Security(
+                            "TOCTOU page SHA-256 mismatch against pinned verification digest"
+                                .into(),
+                        ));
+                    }
                 }
                 return Err(err);
             }
         };
 
-        // Phase 1c: Overlap pinned SHA-256 verification with parallel per-layer direct/fused
-        // staging, then enforce constant-time SHA-256 equality BEFORE unwrapping or mutating.
-        let (actual_sha, staged_res) = if prepared.work_bytes >= PARALLEL_WORK_THRESHOLD_BYTES
-            || payload.page_bytes.len() >= PARALLEL_WORK_THRESHOLD_BYTES
-        {
-            seismic_threads::pool::join(
-                || sha256_hex(&payload.page_bytes),
-                || execute_staging_jobs(&prepared.jobs, prepared.work_bytes),
-            )
+        // Phase 1c: Overlap pinned SHA-256 verification (when needed) with parallel staging.
+        let staged_res = if verify_integrity {
+            let (actual_sha, res) = if prepared.work_bytes >= PARALLEL_WORK_THRESHOLD_BYTES
+                || payload.page_bytes.len() >= PARALLEL_WORK_THRESHOLD_BYTES
+            {
+                seismic_threads::pool::join(
+                    || sha256_hex(&payload.page_bytes),
+                    || execute_staging_jobs(&prepared.jobs, prepared.work_bytes),
+                )
+            } else {
+                (
+                    sha256_hex(&payload.page_bytes),
+                    execute_staging_jobs(&prepared.jobs, prepared.work_bytes),
+                )
+            };
+            if !constant_time_eq(actual_sha.as_bytes(), payload.pinned_sha256.as_bytes()) {
+                return Err(MongrelKvError::Security(
+                    "TOCTOU page SHA-256 mismatch against pinned verification digest".into(),
+                ));
+            }
+            res
         } else {
-            (
-                sha256_hex(&payload.page_bytes),
-                execute_staging_jobs(&prepared.jobs, prepared.work_bytes),
-            )
+            execute_staging_jobs(&prepared.jobs, prepared.work_bytes)
         };
-        if !constant_time_eq(actual_sha.as_bytes(), payload.pinned_sha256.as_bytes()) {
-            return Err(MongrelKvError::Security(
-                "TOCTOU page SHA-256 mismatch against pinned verification digest".into(),
-            ));
-        }
         let (plane_writes, mut recurrent_writes) = staged_res?;
         recurrent_writes.extend(prepared.fixed_recurrent_writes);
 
-        // Phase 2a: Provision required slabs and recurrent bank capacity.
+        if prepared.hydrated_tokens == 0 && !prepared.needs_recurrent_bank {
+            let previous_position = base_state.position();
+            return Ok(HydratedSequence {
+                state: base_state,
+                report: HydrationReport {
+                    format: prepared.format,
+                    previous_position,
+                    new_position: prepared.new_position,
+                    hydrated_tokens: 0,
+                    hydrated_layers: prepared.hydrated_layers,
+                    skipped_swa_domains: prepared.skipped_swa_domains,
+                    hydrated_recurrent_bank: None,
+                    isolation_salt: payload.isolation_salt.clone(),
+                    prefix_tokens: prepared.prefix_tokens,
+                },
+            });
+        }
+
+        // Phase 2a: Relocate any blocked partial last page (e.g. partial-overlap interior fork
+        // whose page is still continued by another resident/cached sequence), then provision
+        // required slabs and recurrent bank capacity.
+        let mut base_state = self.relocate_blocked_tails_for_hydration(
+            bindings,
+            base_state,
+            &prepared.domain_row_counts,
+        )?;
         let tails: Vec<Tail> = base_state
             .snapshot
             .domains
@@ -5336,13 +5943,14 @@ impl StateStore {
             None
         };
 
-        // Phase 2c: Upload staged history planes into reserved private slab runs.
+        // Phase 2c+2d: Collect ALL plane slab runs and recurrent bank runs into ONE batched
+        // pinned `seismic::Transfer` upload (replacing 100-170 synchronous `write_from_host` calls).
+        let mut upload_chunks: Vec<(seismic::Tensor, &[u8])> =
+            Vec::with_capacity(plane_writes.len() * 2 + recurrent_writes.len());
         for write in &plane_writes {
             let ranges = claims[write.domain.0].ranges();
-            write_staged_plane(self, write, &ranges)?;
+            collect_plane_write_chunks(self, write, &ranges, &mut upload_chunks)?;
         }
-
-        // Phase 2d: Upload staged recurrent bank components into private successor bank.
         let hydrated_recurrent_bank = if let Some(ref bank) = following {
             let bank_idx = bank.index();
             let backing = self.backing.borrow();
@@ -5352,17 +5960,130 @@ impl StateStore {
                 )
             })?;
             for write in &recurrent_writes {
-                let mut view = recurrent
+                let view = recurrent
                     .slabs()
                     .region_rows(write.component_index, bank_idx as u64, 1)
                     .map_err(crate::Error::from)?;
-                view.write_from_host(&write.bytes)
-                    .map_err(crate::Error::from)?;
+                upload_chunks.push((view, &write.bytes));
             }
             Some(bank_idx)
         } else {
             None
         };
+
+        // When hydrating a full page, also populate the bounded device hydrated cache in the same
+        // pinned transfer pass so subsequent requests copy straight D2D (or from packed cache).
+        let is_full_page = prepared.source_token_start == 0
+            && prepared.hydrated_tokens == prepared.total_page_tokens;
+        let mut packed_layout = None;
+        if is_full_page {
+            let mut offset = 0usize;
+            let mut plane_slices = Vec::with_capacity(plane_writes.len());
+            for w in &plane_writes {
+                let aligned = offset.next_multiple_of(16);
+                let rows = if w.row_bytes > 0 {
+                    w.bytes.len() / w.row_bytes
+                } else {
+                    0
+                };
+                plane_slices.push(CachedPlaneSlice {
+                    domain: w.domain,
+                    region: w.region,
+                    row_bytes: w.row_bytes,
+                    rows,
+                    byte_offset: aligned as u64,
+                    byte_len: w.bytes.len(),
+                });
+                offset = aligned.saturating_add(w.bytes.len());
+            }
+            let mut recurrent_slices = Vec::with_capacity(recurrent_writes.len());
+            for w in &recurrent_writes {
+                let aligned = offset.next_multiple_of(16);
+                recurrent_slices.push(CachedRecurrentSlice {
+                    component_index: w.component_index,
+                    byte_offset: aligned as u64,
+                    byte_len: w.bytes.len(),
+                });
+                offset = aligned.saturating_add(w.bytes.len());
+            }
+            let total_packed = offset.next_multiple_of(16);
+            if total_packed > 0 && total_packed <= DEFAULT_DEVICE_HYDRATED_CACHE_MAX_BYTES {
+                let dev_opt = self
+                    .mongrelkv_runtime
+                    .borrow_mut()
+                    .try_alloc_device_cache_tensor(&self.device, &self.charges, total_packed);
+                packed_layout = Some((total_packed, plane_slices, recurrent_slices, dev_opt));
+            }
+        }
+
+        if let Some((total_packed, plane_slices, recurrent_slices, Some(dev_buf))) = packed_layout {
+            let mut extra_writes: Vec<(seismic::Tensor, u64, &[u8])> =
+                Vec::with_capacity(plane_slices.len() + recurrent_slices.len());
+            for (s, w) in plane_slices.iter().zip(plane_writes.iter()) {
+                extra_writes.push((dev_buf.clone(), s.byte_offset, &w.bytes));
+            }
+            for (s, w) in recurrent_slices.iter().zip(recurrent_writes.iter()) {
+                extra_writes.push((dev_buf.clone(), s.byte_offset, &w.bytes));
+            }
+            self.mongrelkv_runtime.borrow_mut().upload_chunks_batched(
+                &self.device,
+                &self.charges,
+                &upload_chunks,
+                Some(&extra_writes),
+            )?;
+            self.mongrelkv_runtime.borrow_mut().insert_cached(
+                cache_key,
+                CachedHydratedDevicePage {
+                    format: prepared.format,
+                    total_tokens: prepared.total_page_tokens,
+                    hydrated_layers: prepared.hydrated_layers.clone(),
+                    domain_row_counts: prepared.domain_row_counts.clone(),
+                    skipped_swa_domains: prepared.skipped_swa_domains.clone(),
+                    needs_recurrent_bank: prepared.needs_recurrent_bank,
+                    prefix_tokens: prepared.prefix_tokens.clone(),
+                    is_pure_global_mkkv: prepared.is_pure_global_mkkv,
+                    plane_slices,
+                    recurrent_slices,
+                    backing: HydratedDeviceBacking::DeviceTensor(dev_buf),
+                    total_bytes: total_packed,
+                },
+            );
+        } else {
+            self.mongrelkv_runtime.borrow_mut().upload_chunks_batched(
+                &self.device,
+                &self.charges,
+                &upload_chunks,
+                None,
+            )?;
+            if let Some((total_packed, plane_slices, recurrent_slices, None)) = packed_layout {
+                let mut host_packed = vec![0u8; total_packed];
+                for (s, w) in plane_slices.iter().zip(plane_writes.iter()) {
+                    let off = s.byte_offset as usize;
+                    host_packed[off..off + w.bytes.len()].copy_from_slice(&w.bytes);
+                }
+                for (s, w) in recurrent_slices.iter().zip(recurrent_writes.iter()) {
+                    let off = s.byte_offset as usize;
+                    host_packed[off..off + w.bytes.len()].copy_from_slice(&w.bytes);
+                }
+                self.mongrelkv_runtime.borrow_mut().insert_cached(
+                    cache_key,
+                    CachedHydratedDevicePage {
+                        format: prepared.format,
+                        total_tokens: prepared.total_page_tokens,
+                        hydrated_layers: prepared.hydrated_layers.clone(),
+                        domain_row_counts: prepared.domain_row_counts.clone(),
+                        skipped_swa_domains: prepared.skipped_swa_domains.clone(),
+                        needs_recurrent_bank: prepared.needs_recurrent_bank,
+                        prefix_tokens: prepared.prefix_tokens.clone(),
+                        is_pure_global_mkkv: prepared.is_pure_global_mkkv,
+                        plane_slices,
+                        recurrent_slices,
+                        backing: HydratedDeviceBacking::HostBytes(Arc::from(host_packed)),
+                        total_bytes: total_packed,
+                    },
+                );
+            }
+        }
 
         // Phase 2e: Atomic commit into `base_state` (infallible from here).
         for (dom_idx, (history, dom_claims)) in base_state
@@ -5405,7 +6126,7 @@ impl StateStore {
             state: base_state,
             report: HydrationReport {
                 format: prepared.format,
-                previous_position: payload.pos_offset as usize,
+                previous_position: prepared.previous_position,
                 new_position: prepared.new_position,
                 hydrated_tokens: prepared.hydrated_tokens,
                 hydrated_layers: prepared.hydrated_layers,
