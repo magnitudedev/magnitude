@@ -446,6 +446,19 @@ impl Package {
         Self::open_target_shards(&[target_path.to_path_buf()], projector_path)
     }
 
+    pub fn without_tokenizer(&self) -> Self {
+        let target = self.target.without_tokenizer();
+        Self {
+            tokenizer: TokenizerPayload::from_directory(target.directory()),
+            target,
+            store: self.store.clone(),
+            projector: self.projector.as_ref().map(GgufArtifact::without_tokenizer),
+            draft: self.draft.as_ref().map(GgufArtifact::without_tokenizer),
+            identity: self.identity,
+            templates: self.templates.clone(),
+        }
+    }
+
     pub fn target(&self) -> &GgufArtifact {
         &self.target
     }
@@ -618,7 +631,9 @@ fn discover_projector(target: &Path) -> Result<Option<PathBuf>, Error> {
 #[cfg(test)]
 mod tests {
     use super::{Package, PackageHeaders};
-    use crate::gguf::{Encoding, Metadata, Scalar, StoredHeader, StoredMetadata, StoredType, Value, ValueType};
+    use crate::gguf::{
+        Array, Encoding, Metadata, Scalar, StoredHeader, StoredMetadata, StoredType, Strings, Value, ValueType,
+    };
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -674,6 +689,13 @@ mod tests {
                     value: Value::Scalar(Scalar::String(name.into())),
                 },
                 stored: StoredType::Scalar(ValueType::String),
+            });
+            metadata.push(StoredMetadata {
+                metadata: Metadata {
+                    name: "tokenizer.ggml.tokens".into(),
+                    value: Value::Array(Array::from([name, "</s>"].into_iter().collect::<Strings>())),
+                },
+                stored: StoredType::Array(ValueType::String),
             });
         }
         let header = StoredHeader::new(
@@ -758,6 +780,26 @@ mod tests {
             vec![0x44; 102]
         );
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_package_without_its_tokenizer_reads_the_same_components() {
+        let root = temporary_directory("without-tokenizer");
+        let component = |name: &str, fill| {
+            write_shard(&root.join(name), 0, 1, None, Some(name), &[("weight", vec![2, 256], Encoding::Q4K)], fill)
+        };
+        let target = component("target.gguf", 0x33);
+        let package = Package::open_target_shards(&[target], None).unwrap().with_draft(component("draft.gguf", 0x44)).unwrap();
+        let bare = package.without_tokenizer();
+        assert_eq!(bare.manifest(), package.manifest());
+        assert!(package.tokenizer().value("tokenizer.ggml.tokens").is_some());
+        assert!(bare.tokenizer().metadata.is_empty());
+        for (component, fill) in [(bare.target(), 0x33), (bare.draft().unwrap(), 0x44)] {
+            assert!(component.directory().value("general.name").is_some());
+            assert!(component.directory().value("tokenizer.ggml.tokens").is_none());
+            assert_eq!(component.tensor("weight").unwrap().read().unwrap(), vec![fill; 288]);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

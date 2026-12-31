@@ -3091,7 +3091,7 @@ impl<T: Clone> ComponentLoader<T> {
         Self {
             store: RefCell::new(store),
             definition,
-            package,
+            package: std::sync::Arc::new(package.without_tokenizer()),
             import,
             owned_experts,
             cached: RefCell::new(None),
