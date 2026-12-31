@@ -4443,3 +4443,230 @@ fn bench_magnitude_mongrelkv_load_and_hydrate_timing() {
         "[MAGNITUDE TIMING HYBRID 512tok 8R+4A] load_chsp_v1={load_chsp_ms:.2}ms hydrate_chsp_v1->f16={hydrate_chsp_ms:.2}ms load_mhsp_v2={load_mhsp_ms:.2}ms hydrate_mhsp_v2->affine={hydrate_mhsp_ms:.2}ms"
     );
 }
+
+#[test]
+fn gemma4_30l_60l_e2b_scope8_generic_global_and_fail_closed() {
+    fn build_scope8_bf16(
+        ver: u16,
+        nkv: u16,
+        ntok: u32,
+        lids: &[u16],
+        hd: u16,
+        v1_is_glob: u8,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MKKV");
+        out.extend_from_slice(&ver.to_le_bytes());
+        out.push(8u8);
+        out.push(if ver == 1 { 0u8 } else { 0xFFu8 });
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&nkv.to_le_bytes());
+        out.extend_from_slice(&ntok.to_le_bytes());
+        out.extend_from_slice(&(lids.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let dlen = ntok * u32::from(nkv) * u32::from(hd) * 2;
+        for &lid in lids {
+            out.extend_from_slice(&lid.to_le_bytes());
+            out.extend_from_slice(&hd.to_le_bytes());
+            if ver == 1 {
+                out.push(v1_is_glob);
+                out.push(0u8);
+            } else {
+                out.push(1u8);
+                out.push(0u8);
+                out.push(0u8);
+                out.push(0u8);
+            }
+            out.extend_from_slice(&dlen.to_le_bytes());
+            out.extend_from_slice(&dlen.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            for _ in 0..(dlen) {
+                out.extend_from_slice(&0x3F80u16.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    let mut cfg = MongrelKvConfig::disabled();
+    cfg.allow_inline_pages = true;
+
+    // 1. Positive wire parsing + hydration for Gemma 4 30L (2 global / 8 SWA), 60L (4/16), E2B (1/4)
+    for (n_layers, global_lids, global_nkv, swa_nkv, ver) in [
+        (30u16, vec![5u16, 11, 17, 23, 29], 2usize, 8usize, 2u16),
+        (
+            60u16,
+            vec![5u16, 11, 17, 23, 29, 35, 41, 47, 53, 59],
+            4usize,
+            16usize,
+            1u16,
+        ),
+        (15u16, vec![4u16, 9, 14], 1usize, 4usize, 2u16),
+    ] {
+        let wire = build_scope8_bf16(ver, global_nkv as u16, 4, &global_lids, 512, 1);
+        let verified = load_and_verify_page(
+            &cfg,
+            &PageLoadRequest {
+                source: PageSourceInput::InlineBytes {
+                    page_bytes: &wire,
+                    manifest_json: None,
+                    raw_bytes: None,
+                },
+                tenant_id: "g4-scope8",
+                pos_offset: 0,
+                captured_token_origin: None,
+                expected_crc32: None,
+                expected_sha256: None,
+                request_system_prompt_sha256: None,
+                request_base_fingerprint: None,
+                enable_thinking: false,
+            },
+        )
+        .expect("valid scope_id=8 page must verify");
+        assert_eq!(verified.n_tokens, 4);
+
+        let mut global_comps = Vec::new();
+        let mut swa_comps = Vec::new();
+        let mut layer_rope = BTreeMap::new();
+        for lid in 0..n_layers {
+            if global_lids.contains(&lid) {
+                global_comps.push(
+                    ComponentDescriptor::new(
+                        LayerRef::Target(u32::from(lid)),
+                        KvCodec::Dense.spec(DType::BF16, 512, 512),
+                        global_nkv,
+                    )
+                    .unwrap(),
+                );
+                layer_rope.insert(u32::from(lid), LayerRopeContract::gemma4_global());
+            } else {
+                swa_comps.push(
+                    ComponentDescriptor::new(
+                        LayerRef::Target(u32::from(lid)),
+                        KvCodec::Dense.spec(DType::BF16, 64, 64),
+                        swa_nkv,
+                    )
+                    .unwrap(),
+                );
+                layer_rope.insert(u32::from(lid), LayerRopeContract::pure_nope());
+            }
+        }
+        let (store, mut bindings) = open_cpu_store(
+            128,
+            16,
+            vec![
+                HistoryDomainPlan {
+                    layout: HistoryDomainLayout::Token {
+                        components: global_comps,
+                    },
+                    logical_rows: 128,
+                },
+                HistoryDomainPlan {
+                    layout: HistoryDomainLayout::Window {
+                        components: swa_comps,
+                        rows: 32,
+                    },
+                    logical_rows: 128,
+                },
+            ],
+            &[],
+        );
+        let contract = HydrationTargetContract {
+            layer_rope,
+            bank_components: Vec::new(),
+            supports_mhsp: false,
+            supports_chsp: false,
+        };
+        let seq = store.create().unwrap();
+        let hydrated = store
+            .hydrate_mongrelkv(&mut bindings, seq, &verified, &contract)
+            .expect("scope_id=8 hydration must succeed on Gemma 4 target");
+        assert_eq!(hydrated.report.hydrated_layers, global_lids);
+        assert_eq!(hydrated.report.new_position, 4);
+
+        // 24L fa_5_11_17_23 page MUST fail closed on 30L and 60L!
+        if n_layers >= 30 {
+            let mut l24 = Vec::new();
+            for lid in [5u16, 11, 17, 23] {
+                let data = vec![0x80u8, 0x3Fu8].repeat(4 * global_nkv * 512);
+                l24.push(mongrelkv::MkkvLayer {
+                    layer_id: lid,
+                    head_dim: 512,
+                    is_global: true,
+                    quant: None,
+                    k_data: data.clone(),
+                    v_data: data,
+                    k_scales_f16: Vec::new(),
+                    v_scales_f16: Vec::new(),
+                });
+            }
+            let p24 = mongrelkv::MkkvPage {
+                scope: MongrelKvScope::Fa5To23GlobalOnly,
+                quant: KvQuantKind::Bf16,
+                group_size: 0,
+                n_tokens: 4,
+                n_kv_heads: global_nkv as u16,
+                is_mixed_v2: false,
+                layers: l24,
+            };
+            let w24 = mongrelkv::encode_mkkv_v1_with_options(&p24, false).unwrap();
+            let v24 = load_and_verify_page(
+                &cfg,
+                &PageLoadRequest {
+                    source: PageSourceInput::InlineBytes {
+                        page_bytes: &w24,
+                        manifest_json: None,
+                        raw_bytes: None,
+                    },
+                    tenant_id: "g4-24l",
+                    pos_offset: 0,
+                    captured_token_origin: None,
+                    expected_crc32: None,
+                    expected_sha256: None,
+                    request_system_prompt_sha256: None,
+                    request_base_fingerprint: None,
+                    enable_thinking: false,
+                },
+            )
+            .unwrap();
+            let seq2 = store.create().unwrap();
+            let err = store.hydrate_mongrelkv(&mut bindings, seq2, &v24, &contract);
+            assert!(
+                matches!(err, Err(MongrelKvError::UnsupportedArchitecture(_))),
+                "24L page must fail closed on {n_layers}L Gemma 4"
+            );
+        }
+    }
+
+    // 2. Negative wire cases for scope_id=8
+    for bad in [
+        build_scope8_bf16(2, 2, 1, &[11, 5], 64, 1),
+        build_scope8_bf16(2, 2, 1, &[5, 5], 64, 1),
+        build_scope8_bf16(1, 2, 1, &[5, 11], 64, 0),
+        build_scope8_bf16(2, 2, 1, &[], 64, 1),
+        build_scope8_bf16(2, 1, 1, &(0u16..65).collect::<Vec<_>>(), 32, 1),
+    ] {
+        assert!(
+            load_and_verify_page(
+                &cfg,
+                &PageLoadRequest {
+                    source: PageSourceInput::InlineBytes {
+                        page_bytes: &bad,
+                        manifest_json: None,
+                        raw_bytes: None,
+                    },
+                    tenant_id: "g4-bad",
+                    pos_offset: 0,
+                    captured_token_origin: None,
+                    expected_crc32: None,
+                    expected_sha256: None,
+                    request_system_prompt_sha256: None,
+                    request_base_fingerprint: None,
+                    enable_thinking: false,
+                },
+            )
+            .is_err(),
+            "malformed scope_id=8 wire must fail closed"
+        );
+    }
+}

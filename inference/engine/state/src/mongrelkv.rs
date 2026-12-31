@@ -42,6 +42,11 @@ const PARALLEL_WORK_THRESHOLD_BYTES: usize = 32 * 1024;
 /// Q8_0 block byte width (`2 B FP16 scale + 32 i8`).
 const Q8_0_BLOCK_BYTES: usize = mongrelkv::hybrid::Q8_0_BLOCK_BYTES;
 
+/// Canonical wire scope ID for architecture-agnostic global-only MKKV pages (`"generic_global"`).
+const MKKV_SCOPE_ID_GENERIC_GLOBAL: u8 = 8;
+/// Maximum layer count permitted for `scope_id = 8` (`"generic_global"`).
+const MKKV_GENERIC_GLOBAL_MAX_LAYERS: usize = 64;
+
 /// Format tag carried on the postcard-safe [`VerifiedMongrelKvPayload`] wire struct.
 pub const FORMAT_TAG_MKKV: u8 = 1;
 pub const FORMAT_TAG_MHSP: u8 = 2;
@@ -561,8 +566,9 @@ pub fn load_and_verify_page(
         PageFormat::Mkkv => {
             let view = MkkvWireView::parse(&page_bytes)?;
             let (crc, sha) = hash_and_validate(&|| view.validate_all_numeric())?;
+            view.verify_manifest_for_generic_global(manifest.as_ref())?;
             let meta = view.metadata_page();
-            (view.n_tokens, FORMAT_TAG_MKKV, Some(meta), None, crc, sha)
+            (view.n_tokens, FORMAT_TAG_MKKV, meta, None, crc, sha)
         }
         PageFormat::Mhsp => {
             if request.pos_offset != 0 {
@@ -1352,7 +1358,9 @@ struct MkkvLayerView<'a> {
 
 /// Zero-copy parsed structural view of an `MKKV` v1 or v2 binary page.
 struct MkkvWireView<'a> {
-    scope: MongrelKvScope,
+    scope: Option<MongrelKvScope>,
+    #[allow(dead_code)]
+    scope_id: u8,
     quant: KvQuantKind,
     group_size: u16,
     n_tokens: u32,
@@ -1381,7 +1389,13 @@ impl<'a> MkkvWireView<'a> {
             ));
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        let scope = MongrelKvScope::from_wire_id(bytes[6])?;
+        let scope_id = bytes[6];
+        let is_generic_global = scope_id == MKKV_SCOPE_ID_GENERIC_GLOBAL;
+        let scope = if is_generic_global {
+            None
+        } else {
+            Some(MongrelKvScope::from_wire_id(scope_id)?)
+        };
         let quant_byte = bytes[7];
         let group_size = u16::from_le_bytes([bytes[8], bytes[9]]);
         let n_kv_heads = u16::from_le_bytes([bytes[10], bytes[11]]);
@@ -1393,18 +1407,27 @@ impl<'a> MkkvWireView<'a> {
                 "unsupported non-zero MKKV flags 0x{flags:04x}"
             )));
         }
-        let expected_layers = scope.layer_ids();
         if n_tokens == 0 || n_kv_heads == 0 {
             return Err(MongrelKvError::Validation(
                 "MKKV n_tokens and n_kv_heads must be >= 1".into(),
             ));
         }
-        if n_layers != expected_layers.len() {
-            return Err(MongrelKvError::Validation(format!(
-                "MKKV header n_layers ({n_layers}) != expected {} for scope {}",
-                expected_layers.len(),
-                scope.as_str()
-            )));
+        if is_generic_global {
+            if n_layers == 0 || n_layers > MKKV_GENERIC_GLOBAL_MAX_LAYERS {
+                return Err(MongrelKvError::Validation(format!(
+                    "MKKV generic_global n_layers ({n_layers}) must be in 1..={MKKV_GENERIC_GLOBAL_MAX_LAYERS}"
+                )));
+            }
+        } else {
+            let s = scope.expect("legacy scope checked above");
+            let expected_layers = s.layer_ids();
+            if n_layers != expected_layers.len() {
+                return Err(MongrelKvError::Validation(format!(
+                    "MKKV header n_layers ({n_layers}) != expected {} for scope {}",
+                    expected_layers.len(),
+                    s.as_str()
+                )));
+            }
         }
 
         let advance_slice =
@@ -1460,7 +1483,8 @@ impl<'a> MkkvWireView<'a> {
                 let mut pos = MKKV_HEADER_BYTES;
                 let mut expanded_fp32_bytes = 0usize;
                 let mut layers = Vec::with_capacity(n_layers);
-                for &exp_id in expected_layers {
+                let mut prev_lid: Option<u16> = None;
+                for idx in 0..n_layers {
                     let desc_end = pos
                         .checked_add(MKKV_V1_LAYER_DESC_BYTES)
                         .ok_or_else(|| MongrelKvError::Validation("MKKV offset overflow".into()))?;
@@ -1470,10 +1494,9 @@ impl<'a> MkkvWireView<'a> {
                     let layer_id = u16::from_le_bytes([d[0], d[1]]);
                     let head_dim = u16::from_le_bytes([d[2], d[3]]);
                     let is_global_byte = d[4];
-                    if layer_id != exp_id {
+                    if head_dim == 0 {
                         return Err(MongrelKvError::Validation(format!(
-                            "MKKV layer id ({layer_id}) does not match expected {exp_id} for scope {}",
-                            scope.as_str()
+                            "MKKV layer {layer_id} head_dim must be >= 1"
                         )));
                     }
                     if is_global_byte > 1 {
@@ -1481,13 +1504,39 @@ impl<'a> MkkvWireView<'a> {
                             "MKKV invalid is_global byte {is_global_byte}"
                         )));
                     }
-                    let exp_global = MongrelKvScope::is_global_layer(exp_id);
-                    if (is_global_byte == 1) != exp_global {
-                        return Err(MongrelKvError::Validation(format!(
-                            "MKKV layer {exp_id} is_global={} does not match expected {exp_global}",
-                            is_global_byte == 1
-                        )));
-                    }
+                    let exp_global = if is_generic_global {
+                        if let Some(prev) = prev_lid {
+                            if layer_id <= prev {
+                                return Err(MongrelKvError::Validation(format!(
+                                    "MKKV generic_global layer[{idx}] id ({layer_id}) must be strictly ascending after {prev}"
+                                )));
+                            }
+                        }
+                        prev_lid = Some(layer_id);
+                        if is_global_byte != 1 {
+                            return Err(MongrelKvError::Validation(format!(
+                                "MKKV v1 generic_global layer {layer_id} requires is_global=1"
+                            )));
+                        }
+                        true
+                    } else {
+                        let s = scope.expect("legacy scope checked above");
+                        let exp_id = s.layer_ids()[idx];
+                        if layer_id != exp_id {
+                            return Err(MongrelKvError::Validation(format!(
+                                "MKKV layer id ({layer_id}) does not match expected {exp_id} for scope {}",
+                                s.as_str()
+                            )));
+                        }
+                        let g = MongrelKvScope::is_global_layer(exp_id);
+                        if (is_global_byte == 1) != g {
+                            return Err(MongrelKvError::Validation(format!(
+                                "MKKV layer {exp_id} is_global={} does not match expected {g}",
+                                is_global_byte == 1
+                            )));
+                        }
+                        g
+                    };
                     if d[5] != 0 {
                         return Err(MongrelKvError::Validation(format!(
                             "MKKV non-zero reserved descriptor byte 0x{:02x}",
@@ -1507,7 +1556,7 @@ impl<'a> MkkvWireView<'a> {
                         || vs_len != exp_slen
                     {
                         return Err(MongrelKvError::Validation(format!(
-                            "MKKV layer {exp_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_dlen}/{exp_slen}/{exp_slen})"
+                            "MKKV layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_dlen}/{exp_slen}/{exp_slen})"
                         )));
                     }
                     check_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
@@ -1535,6 +1584,7 @@ impl<'a> MkkvWireView<'a> {
                 }
                 Ok(Self {
                     scope,
+                    scope_id,
                     quant,
                     group_size,
                     n_tokens,
@@ -1557,7 +1607,8 @@ impl<'a> MkkvWireView<'a> {
                 let mut pos = MKKV_HEADER_BYTES;
                 let mut expanded_fp32_bytes = 0usize;
                 let mut layers = Vec::with_capacity(n_layers);
-                for &exp_id in expected_layers {
+                let mut prev_lid: Option<u16> = None;
+                for idx in 0..n_layers {
                     let desc_end = pos.checked_add(MKKV_V2_LAYER_DESC_BYTES).ok_or_else(|| {
                         MongrelKvError::Validation("MKKV v2 offset overflow".into())
                     })?;
@@ -1566,12 +1617,32 @@ impl<'a> MkkvWireView<'a> {
                     })?;
                     let layer_id = u16::from_le_bytes([d[0], d[1]]);
                     let head_dim = u16::from_le_bytes([d[2], d[3]]);
-                    if layer_id != exp_id {
+                    if head_dim == 0 {
                         return Err(MongrelKvError::Validation(format!(
-                            "MKKV v2 layer id ({layer_id}) does not match expected {exp_id} for scope {}",
-                            scope.as_str()
+                            "MKKV v2 layer {layer_id} head_dim must be >= 1"
                         )));
                     }
+                    let exp_global = if is_generic_global {
+                        if let Some(prev) = prev_lid {
+                            if layer_id <= prev {
+                                return Err(MongrelKvError::Validation(format!(
+                                    "MKKV v2 generic_global layer[{idx}] id ({layer_id}) must be strictly ascending after {prev}"
+                                )));
+                            }
+                        }
+                        prev_lid = Some(layer_id);
+                        true
+                    } else {
+                        let s = scope.expect("legacy scope checked above");
+                        let exp_id = s.layer_ids()[idx];
+                        if layer_id != exp_id {
+                            return Err(MongrelKvError::Validation(format!(
+                                "MKKV v2 layer id ({layer_id}) does not match expected {exp_id} for scope {}",
+                                s.as_str()
+                            )));
+                        }
+                        MongrelKvScope::is_global_layer(exp_id)
+                    };
                     let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
                         MongrelKvError::Validation(format!(
                             "MKKV v2 layer {layer_id} invalid layer_quant_id {} (expected 1=bf16, 2=int8_g32, 3=int4_g32)",
@@ -1592,7 +1663,6 @@ impl<'a> MkkvWireView<'a> {
                             d[6], d[7]
                         )));
                     }
-                    let exp_global = MongrelKvScope::is_global_layer(exp_id);
                     let k_len = u32::from_le_bytes([d[8], d[9], d[10], d[11]]) as usize;
                     let v_len = u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize;
                     let ks_len = u32::from_le_bytes([d[16], d[17], d[18], d[19]]) as usize;
@@ -1606,7 +1676,7 @@ impl<'a> MkkvWireView<'a> {
                         || vs_len != exp_slen
                     {
                         return Err(MongrelKvError::Validation(format!(
-                            "MKKV v2 layer {exp_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_dlen}/{exp_slen}/{exp_slen})"
+                            "MKKV v2 layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_dlen}/{exp_slen}/{exp_slen})"
                         )));
                     }
                     check_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
@@ -1634,6 +1704,7 @@ impl<'a> MkkvWireView<'a> {
                 }
                 Ok(Self {
                     scope,
+                    scope_id,
                     quant: KvQuantKind::Bf16,
                     group_size: 0,
                     n_tokens,
@@ -1653,16 +1724,53 @@ impl<'a> MkkvWireView<'a> {
     }
 
     /// Zero-layer metadata facade for `verify_page_security` (which inspects only scope/quant).
-    fn metadata_page(&self) -> MkkvPage {
-        MkkvPage {
-            scope: self.scope,
+    /// Returns `None` for `scope_id = 8` (`"generic_global"`), verified by
+    /// [`Self::verify_manifest_for_generic_global`].
+    fn metadata_page(&self) -> Option<MkkvPage> {
+        self.scope.map(|scope| MkkvPage {
+            scope,
             quant: self.quant,
             group_size: self.group_size,
             n_tokens: self.n_tokens,
             n_kv_heads: self.n_kv_heads,
             is_mixed_v2: self.is_mixed_v2,
             layers: Vec::new(),
+        })
+    }
+
+    fn verify_manifest_for_generic_global(
+        &self,
+        manifest: Option<&MemoryPageManifest>,
+    ) -> Result<(), MongrelKvError> {
+        if self.scope.is_some() {
+            return Ok(());
         }
+        let Some(m) = manifest else {
+            return Ok(());
+        };
+        if !m.layer_set.is_empty() {
+            let expected: Vec<u16> = self.layers.iter().map(|l| l.layer_id).collect();
+            if m.layer_set != expected {
+                return Err(MongrelKvError::Security(format!(
+                    "manifest layer_set {:?} does not match generic_global MKKV layers {:?}",
+                    m.layer_set, expected
+                )));
+            }
+        }
+        if !m.quantization.is_empty() {
+            let exp_q = if self.is_mixed_v2 {
+                "mixed_v2"
+            } else {
+                self.quant.as_str()
+            };
+            if m.quantization != exp_q {
+                return Err(MongrelKvError::Security(format!(
+                    "manifest quantization '{}' does not match MKKV '{}'",
+                    m.quantization, exp_q
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn validate_all_numeric(&self) -> Result<(), MongrelKvError> {
