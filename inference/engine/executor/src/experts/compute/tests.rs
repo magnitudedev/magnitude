@@ -346,3 +346,156 @@ fn stale_disallowed_cpus_fall_back_gracefully_instead_of_failing_start() {
     until(|| job.ended.load(Ordering::Acquire) == 1);
     assert_eq!(job.runs.iter().map(|r| r.load(Ordering::Acquire)).sum::<usize>(), 4);
 }
+
+#[test]
+fn adaptive_idle_transitions_from_spin_to_yield_to_park_and_resets() {
+    let t0 = Instant::now();
+    let mut idle = AdaptiveIdle::default();
+
+    // Noticer window: spin < 50 us, yield < 2 ms, park >= 2 ms.
+    assert_eq!(idle.step_at(t0, NOTICER_SPIN_WINDOW, NOTICER_YIELD_WINDOW), IdleStep::Spin);
+    assert_eq!(idle.step_at(t0 + Duration::from_micros(49), NOTICER_SPIN_WINDOW, NOTICER_YIELD_WINDOW), IdleStep::Spin);
+    assert_eq!(idle.step_at(t0 + Duration::from_micros(50), NOTICER_SPIN_WINDOW, NOTICER_YIELD_WINDOW), IdleStep::Yield);
+    assert_eq!(idle.step_at(t0 + Duration::from_micros(300), NOTICER_SPIN_WINDOW, NOTICER_YIELD_WINDOW), IdleStep::Yield);
+    assert_eq!(idle.step_at(t0 + Duration::from_micros(1_999), NOTICER_SPIN_WINDOW, NOTICER_YIELD_WINDOW), IdleStep::Yield);
+    assert_eq!(idle.step_at(t0 + Duration::from_millis(2), NOTICER_SPIN_WINDOW, NOTICER_YIELD_WINDOW), IdleStep::Park);
+    // Subsequent timeouts after parking stay parked without re-spinning.
+    assert_eq!(idle.step_at(t0 + Duration::from_millis(5), NOTICER_SPIN_WINDOW, NOTICER_YIELD_WINDOW), IdleStep::Park);
+
+    // Real work resets the window from the next idle instant.
+    idle.reset();
+    let t1 = t0 + Duration::from_millis(5);
+    assert_eq!(idle.step_at(t1, NOTICER_SPIN_WINDOW, NOTICER_YIELD_WINDOW), IdleStep::Spin);
+    assert_eq!(idle.step_at(t1 + Duration::from_micros(50), NOTICER_SPIN_WINDOW, NOTICER_YIELD_WINDOW), IdleStep::Yield);
+    assert_eq!(idle.step_at(t1 + Duration::from_millis(2), NOTICER_SPIN_WINDOW, NOTICER_YIELD_WINDOW), IdleStep::Park);
+
+    // Sibling waiting window: spin < 50 us, yield < 500 us, park >= 500 us.
+    idle.reset();
+    assert_eq!(idle.step_at(t1, WORKER_SPIN_WINDOW, WORKER_YIELD_WINDOW), IdleStep::Spin);
+    assert_eq!(idle.step_at(t1 + Duration::from_micros(250), WORKER_SPIN_WINDOW, WORKER_YIELD_WINDOW), IdleStep::Yield);
+    assert_eq!(idle.step_at(t1 + Duration::from_micros(500), WORKER_SPIN_WINDOW, WORKER_YIELD_WINDOW), IdleStep::Park);
+}
+
+/// A minimal 1-expert f32 site layer for testing `HostCompute` flight and
+/// noticer parking behavior.
+fn tiny_site_layer() -> (SiteLayer, super::super::site::SiteShape) {
+    use super::super::site::{SiteRecords, SiteScales, SiteShape, SiteTensors};
+    use seismic::Tensor;
+
+    let cpu = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+    let charges = seismic::Charges::tally(&cpu);
+    let (h, f, experts) = (64usize, 64usize, 1usize);
+    let shape = SiteShape {
+        table: magnitude_kernels::SlotTable::site(2, 1),
+        rows: 1,
+        choices: 1,
+        experts,
+        hidden: h,
+        features: f,
+        function: magnitude_kernels::cpu_library::cpu::lib::core::functions::SILU,
+        limit: None,
+        expert_output_norm: None,
+        input_basis: None,
+    };
+    let make_records = |r: usize, c: usize| {
+        let bytes = vec![0u8; experts * r * c * 4];
+        let tensor = Tensor::shared(&charges, seismic::Element::f32(), &[experts as u64, r as u64, c as u64]).unwrap();
+        let records = Records::rows(&tensor, (r * c * 4) as u64, experts as u64).unwrap();
+        // SAFETY: no worker reads these records yet.
+        unsafe { records.tensor(0).write_shared(0, &bytes).unwrap() };
+        SiteRecords::new(records, r, c, seismic::Element::f32()).unwrap()
+    };
+    let tensors = SiteTensors {
+        gate: None,
+        up: make_records(f, h),
+        down: make_records(h, f),
+    };
+    let scales = SiteScales {
+        gate: None,
+        up: None,
+        down: None,
+        output_norm: None,
+    };
+    (SiteLayer::owned(&charges, tensors, scales, shape).unwrap(), shape)
+}
+
+fn wait_site_answer(layer: &SiteLayer, slot: usize, step: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (layer.ready(slot) & !super::super::site::FAILED) < step {
+        assert!(Instant::now() < deadline, "site never answered slot {slot} step {step}");
+        std::hint::spin_loop();
+    }
+    assert_eq!(layer.ready(slot), step, "site failed slot {slot} step {step}");
+}
+
+/// During an active flight on non-macOS hosts, the noticing worker stays
+/// unparked across >200 µs inter-request gaps (avoiding Windows sub-ms timer
+/// stalls) and still parks cleanly once idle past `NOTICER_YIELD_WINDOW` or
+/// when the flight ends.
+#[test]
+fn noticer_stays_responsive_across_inter_layer_gaps_and_parks_when_idle() {
+    let (layer, shape) = tiny_site_layer();
+    let compute = HostCompute::start(vec![layer], &ComputeThreads::placeable(2)).unwrap();
+    let handle = compute.handle();
+    let x = vec![0.25f32; shape.hidden];
+
+    // No flight active: workers are parked with no noticer claimed.
+    assert!(!handle.inner.site.has_noticer());
+    assert!(!handle.inner.noticer_parked.load(Ordering::Acquire));
+
+    let flight = handle.flight().expect("site layer must issue a flight");
+    let layer = &handle.layers()[0];
+    let mut step = 1u64;
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut verified_gap = false;
+        for _ in 0..5 {
+            let slot = shape.slot(step);
+            layer.request(step, &[(0, 0, 1.0, 0)], &x);
+            wait_site_answer(layer, slot, step);
+            step += 1;
+
+            let gap_start = Instant::now();
+            let mut parked_during_gap = false;
+            while gap_start.elapsed() < Duration::from_micros(300) {
+                if handle.inner.noticer_parked.load(Ordering::Acquire) {
+                    parked_during_gap = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if gap_start.elapsed() < Duration::from_millis(1) {
+                assert!(
+                    !parked_during_gap,
+                    "noticer parked during a {} us inter-request gap (window {:?})",
+                    gap_start.elapsed().as_micros(),
+                    NOTICER_YIELD_WINDOW
+                );
+                verified_gap = true;
+                break;
+            }
+        }
+        assert!(verified_gap, "could not observe an un-stalled >300 us inter-request gap");
+    }
+
+    // Issue a follow-up request and verify it completes cleanly.
+    let slot = shape.slot(step);
+    layer.request(step, &[(0, 0, 1.0, 0)], &x);
+    wait_site_answer(layer, slot, step);
+    step += 1;
+
+    // With no further requests during the flight, the noticer eventually parks
+    // instead of burning CPU indefinitely.
+    until(|| handle.inner.noticer_parked.load(Ordering::Acquire));
+
+    // Explicit wake + request still completes promptly after parking.
+    let slot = shape.slot(step);
+    layer.request(step, &[(0, 0, 1.0, 0)], &x);
+    handle.wake_noticer();
+    wait_site_answer(layer, slot, step);
+
+    // Dropping the flight releases noticing and parks all workers cleanly.
+    drop(flight);
+    until(|| !handle.inner.site.has_noticer() && !handle.inner.noticer_parked.load(Ordering::Acquire));
+}

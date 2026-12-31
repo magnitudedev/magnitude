@@ -1632,8 +1632,8 @@ fn write_synthetic_llama_q4k_gguf(
         "{{ messages[0].content }}",
     );
 
-    let q4k_type = magnitude_artifacts::gguf::Encoding::Q4K as u32;
-    let f32_type = magnitude_artifacts::gguf::Encoding::F32 as u32;
+    let q4k_type = magnitude_artifacts::gguf::Encoding::Q4K.ggml_id();
+    let f32_type = magnitude_artifacts::gguf::Encoding::F32.ggml_id();
     let mut offset = 0u64;
     for (name, shape, is_q4k, nbytes) in &tensors {
         push_str(&mut hdr, name);
@@ -5994,8 +5994,8 @@ fn write_synthetic_qwen36_moe_q2k_gguf(
     push_kv_u32(&mut hdr, "tokenizer.ggml.eos_token_id", (vocab - 1) as u32);
     push_kv_str(&mut hdr, "tokenizer.chat_template", "{{ messages[0].content }}");
 
-    let q2k_type = magnitude_artifacts::gguf::Encoding::Q2K as u32;
-    let f32_type = magnitude_artifacts::gguf::Encoding::F32 as u32;
+    let q2k_type = magnitude_artifacts::gguf::Encoding::Q2K.ggml_id();
+    let f32_type = magnitude_artifacts::gguf::Encoding::F32.ggml_id();
     let mut offset = 0u64;
     for (name, shape, kind, nbytes) in &tensors {
         push_str(&mut hdr, name);
@@ -9329,8 +9329,8 @@ fn write_synthetic_ergo_gguf(
     push_kv_u32(&mut hdr, "tokenizer.ggml.eos_token_id", (vocab - 1) as u32);
     push_kv_str(&mut hdr, "tokenizer.chat_template", "{{ messages[0].content }}");
 
-    let q2k_type = magnitude_artifacts::gguf::Encoding::Q2K as u32;
-    let f32_type = magnitude_artifacts::gguf::Encoding::F32 as u32;
+    let q2k_type = magnitude_artifacts::gguf::Encoding::Q2K.ggml_id();
+    let f32_type = magnitude_artifacts::gguf::Encoding::F32.ggml_id();
     let mut offset = 0u64;
     for (name, shape, kind, nbytes) in &tensors {
         push_str(&mut hdr, name);
@@ -9776,7 +9776,7 @@ fn write_synthetic_ergo_mxfp4_gguf(
         for &dim in shape.iter().rev() {
             hdr.extend_from_slice(&dim.to_le_bytes());
         }
-        hdr.extend_from_slice(&(*enc as u32).to_le_bytes());
+        hdr.extend_from_slice(&enc.ggml_id().to_le_bytes());
         hdr.extend_from_slice(&offset.to_le_bytes());
         offset = (offset + *nbytes).div_ceil(32) * 32;
     }
@@ -10095,12 +10095,54 @@ fn ergo_mxfp4_single_gpu_resident_and_streamed_e2e() {
     assert_eq!(res_dense_55.len(), vocab as usize);
     assert_eq!(res_dense_72.len(), vocab as usize);
 
+    // Probe this backend's exact expert-bank floor so single-window and multi-window
+    // streamed room bounds adapt cleanly across Metal (~83 MiB floor) and CUDA (~141 MiB floor).
+    let probe_bound = magnitude_executor::WeightBound::Room(1);
+    let probe_resolved = EngineConfiguration {
+        package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
+        model: ModelPolicy {
+            draft_policy: None,
+            method: ModelMethod::Plain,
+            mtp_proposals: None,
+            kv_codec: Some(KvCodec::Dense),
+            lookahead: false,
+            exported_logits_rows: 1,
+            numerical_profile: None,
+            weight_bound: Some(probe_bound),
+            record_routes: false,
+        },
+        context_tokens: Some(512),
+        service: ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(128),
+            decode_tokens: 32,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        },
+        path: ExecutionPath::Native,
+        device: DeviceRequest::Selector(selector),
+        kernel_cache: resolve_test_kernel_cache(Some(probe_bound)),
+        release: ReleaseRate::of_machine(None),
+    }
+    .resolve()
+    .expect("resolve Ergo MXFP4 floor probe manifest");
+    let bank_floor =
+        match magnitude_engine::composition::settle_load_measurements(&probe_resolved.manifest) {
+            Err(magnitude_engine::error::LoadError::WeightBound(below)) => below.needed,
+            other => panic!("expected WeightBoundBelowWeights for Room(1) probe, got {other:?}"),
+        };
+    assert!(
+        bank_floor < res_bytes,
+        "expected streamable expert bank (bank_floor {bank_floor} < resident {res_bytes})"
+    );
+    let single_window_room = bank_floor + ((res_bytes - bank_floor) * 2) / 3;
+    let multi_window_room = (bank_floor + (1 << 20)).min(single_window_room - 1);
+
     // 2. Streamed single-window (windows == 1): tight enough to stream, large enough for 1 window.
-    // Total resident weights ~132 MB; bank floor ~83 MB.
     let (s1_logits, s1_toks, s1_bytes) = run_case(
         "streamed-w1-dense-56",
         KvCodec::Dense,
-        Some(magnitude_executor::WeightBound::Room(112 << 20)),
+        Some(magnitude_executor::WeightBound::Room(single_window_room)),
         56,
         8,
     );
@@ -10110,25 +10152,31 @@ fn ergo_mxfp4_single_gpu_resident_and_streamed_e2e() {
         .zip(&s1_logits)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
-    eprintln!("[ergo-mxfp4-606] streamed (112MiB) vs resident max_diff={max_diff_s1:.4e} toks={s1_toks:?} ref={res_dense_toks:?}");
-    assert!(max_diff_s1 < 1e-2, "streamed (112MiB) diverged from resident: max_diff={max_diff_s1}");
-    assert_eq!(s1_toks, res_dense_toks, "streamed (112MiB) tokens diverged from resident");
+    eprintln!("[ergo-mxfp4-606] streamed ({single_window_room} B) vs resident max_diff={max_diff_s1:.4e} toks={s1_toks:?} ref={res_dense_toks:?}");
+    assert!(max_diff_s1 < 1e-2, "streamed ({single_window_room} B) diverged from resident: max_diff={max_diff_s1}");
+    assert_eq!(s1_toks, res_dense_toks, "streamed ({single_window_room} B) tokens diverged from resident");
 
     // 3. Streamed multi-window (windows > 1): tight room just above the bank floor forcing multiple expert pass windows!
     let (sm_logits, sm_toks, sm_bytes) = run_case(
         "streamed-multiwindow-k8v4-56",
         KvCodec::AffineK8V4,
-        Some(magnitude_executor::WeightBound::Room(84 << 20)),
+        Some(magnitude_executor::WeightBound::Room(multi_window_room)),
         56,
         8,
     );
-    assert!(sm_bytes < s1_bytes, "expected tighter streamed bank ({sm_bytes} < {s1_bytes})");
+    assert!(
+        sm_bytes < res_bytes && sm_bytes <= s1_bytes,
+        "expected streamed bank no larger than single-window ({sm_bytes} <= {s1_bytes} < {res_bytes})"
+    );
+    if gpu.backend() == BackendName::Metal {
+        assert!(sm_bytes < s1_bytes, "expected tighter streamed bank on Metal ({sm_bytes} < {s1_bytes})");
+    }
     let max_diff_sm = res_k8v4_56
         .iter()
         .zip(&sm_logits)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
-    eprintln!("[ergo-mxfp4-606] streamed multi-window (84MiB) vs resident max_diff={max_diff_sm:.4e} toks={sm_toks:?} ref={res_k8v4_toks:?}");
-    assert!(max_diff_sm < 1e-2, "multi-window streamed (84MiB) diverged from resident: max_diff={max_diff_sm}");
-    assert_eq!(sm_toks, res_k8v4_toks, "multi-window streamed (84MiB) tokens diverged from resident");
+    eprintln!("[ergo-mxfp4-606] streamed multi-window ({multi_window_room} B) vs resident max_diff={max_diff_sm:.4e} toks={sm_toks:?} ref={res_k8v4_toks:?}");
+    assert!(max_diff_sm < 1e-2, "multi-window streamed ({multi_window_room} B) diverged from resident: max_diff={max_diff_sm}");
+    assert_eq!(sm_toks, res_k8v4_toks, "multi-window streamed ({multi_window_room} B) tokens diverged from resident");
 }

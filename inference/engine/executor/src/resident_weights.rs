@@ -193,6 +193,10 @@ pub struct ResidentTarget {
     /// (`Changes::own`), reconcile memory readings, and manage deferred
     /// host-tier backing on both banked and non-banked targets.
     pub(crate) ledgers: crate::memory::ledger::DeviceLedgers,
+    /// Sharded growing KV/recurrent pools opened via `LoadPools::open_sharded_at`
+    /// so `MeshStateStore` reuses the rank's single pool pair instead of opening
+    /// duplicate pools (`None` on single-device `LoadPools::open_at`).
+    pub(crate) sharded_state_pools: Option<magnitude_state::StatePools>,
     /// The residency cache that imported the target: its target imports'
     /// bytes, as imported, are the target's resident imports' (a streamed
     /// table's stagings at the floor's class; those it holds beyond it for
@@ -468,6 +472,7 @@ pub(crate) fn import_target(
             None
         },
         ledgers: residency.ledgers().clone(),
+        sharded_state_pools: residency.sharded_state_pools(),
         imports: residency.imports(),
     })
 }

@@ -365,7 +365,7 @@ impl ManagedModelDownloads {
                         %error,
                         "could not resume interrupted download request"
                     );
-                    if !matches!(error, InventoryError::NotReady(_) | InventoryError::Busy(_)) {
+                    if !error.transient() {
                         self.forget_unresumed_request(&request);
                     }
                 }
@@ -841,7 +841,7 @@ fn prune_terminal_maps(
 
 fn bundle_packages(bundle: &ServableModelBundle) -> Vec<&ModelPackage> {
     match bundle {
-        ServableModelBundle::Standalone { package } => vec![package],
+        ServableModelBundle::Standalone { package, .. } => vec![package],
         ServableModelBundle::SpeculativeDecoding {
             target,
             draft_source,
@@ -1379,6 +1379,7 @@ mod tests {
             target,
             draft_source: SpeculativeDraftSource::Separate { draft },
             method: SpeculativeMethod::DSpark,
+            vision: magnitude_service_contracts::models::VisionChoice::Auto,
         }
     }
 
@@ -1466,7 +1467,10 @@ mod tests {
         )]);
         let record = DownloadRecord {
             id: ModelDownloadId("model_download_test".to_owned()),
-            bundle: ServableModelBundle::Standalone { package },
+            bundle: ServableModelBundle::Standalone {
+                package,
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
+            },
             for_model: test_model(),
             attempt_ids: vec![attempt_id],
             cancelled: false,
@@ -1495,6 +1499,7 @@ mod tests {
             id: ModelDownloadId("model_download_test".to_owned()),
             bundle: ServableModelBundle::Standalone {
                 package: package("package_test", 10),
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             for_model: test_model(),
             attempt_ids: vec![DownloadAttemptId("attempt_missing".to_owned())],
@@ -1535,6 +1540,7 @@ mod tests {
             id,
             bundle: ServableModelBundle::Standalone {
                 package: package.clone(),
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             for_model: test_model(),
             attempt_ids: vec![attempt_id.clone()],
@@ -1636,6 +1642,7 @@ mod tests {
                 id: standalone_id,
                 bundle: ServableModelBundle::Standalone {
                     package: target.clone(),
+                    vision: magnitude_service_contracts::models::VisionChoice::Auto,
                 },
                 for_model: test_model(),
                 attempt_ids: vec![target_id.clone()],
@@ -1675,7 +1682,10 @@ mod tests {
         )]);
         let record = DownloadRecord {
             id: ModelDownloadId("model_download_test".to_owned()),
-            bundle: ServableModelBundle::Standalone { package },
+            bundle: ServableModelBundle::Standalone {
+                package,
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
+            },
             for_model: test_model(),
             attempt_ids: vec![attempt_id],
             cancelled: true,
@@ -1727,6 +1737,7 @@ mod tests {
                     id: download_id,
                     bundle: ServableModelBundle::Standalone {
                         package: pkg.clone(),
+                        vision: magnitude_service_contracts::models::VisionChoice::Auto,
                     },
                     for_model: test_model(),
                     attempt_ids: vec![attempt_id],
@@ -1930,6 +1941,7 @@ mod tests {
                     id: download_id.clone(),
                     bundle: ServableModelBundle::Standalone {
                         package: pkg.clone(),
+                        vision: magnitude_service_contracts::models::VisionChoice::Auto,
                     },
                     for_model: test_model(),
                     attempt_ids: vec![attempt_id.clone()],
@@ -2163,5 +2175,53 @@ mod tests {
             downloads.start_model(test_model(), None).await,
             Err(InventoryError::NotReady(_))
         ));
+    }
+
+    struct Refusing(fn() -> InventoryError);
+
+    impl ModelAcquisition for Refusing {
+        fn bundle(
+            &self,
+            _model_id: ModelId,
+            _part: Option<LocalModelPart>,
+        ) -> BoxFuture<'_, Result<Option<ServableModelBundle>, InventoryError>> {
+            Box::pin(async move { Err((self.0)()) })
+        }
+    }
+
+    /// A download interrupted by a restart outlives a startup that could not resolve it, such as
+    /// one without a network (#674), and ends once its model is no longer added.
+    #[tokio::test]
+    async fn an_interrupted_download_outlives_a_failure_that_can_pass() {
+        let upstream: fn() -> InventoryError =
+            || InventoryError::Upstream("dns error".to_owned());
+        let assessment: fn() -> InventoryError = || InventoryError::ModelOperation {
+            code: "assessment_failed".to_owned(),
+            message: "no certified layout".to_owned(),
+            retryable: true,
+        };
+        let removed: fn() -> InventoryError =
+            || InventoryError::NotFound("not a model added from Hugging Face".to_owned());
+        for (failure, kept) in [(upstream, true), (assessment, true), (removed, false)] {
+            let (root, _cache, downloads) = test_downloads().await;
+            let requested = RequestedDownload {
+                model: test_model(),
+                part: None,
+            };
+            downloads.change_requests(|requests| {
+                requests.admitted(requested.clone(), ModelDownloadId("model_download".to_owned()));
+                true
+            });
+
+            let restarted = ManagedModelDownloads::open(Arc::clone(&downloads.manager))
+                .await
+                .expect("reopen downloads");
+            restarted.set_model_acquisition(Arc::new(Refusing(failure)));
+            restarted.resume_requested_downloads().await;
+
+            let stored = crate::requested_downloads::RequestedDownloads::load(root.path());
+            let expected = if kept { vec![requested] } else { Vec::new() };
+            assert_eq!(stored.unresumed(), expected, "{}", failure());
+        }
     }
 }

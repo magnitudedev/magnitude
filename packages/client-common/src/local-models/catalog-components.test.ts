@@ -65,6 +65,7 @@ describe("missing model part offers", () => {
           deficitBytes: 1,
           limitingResource: "System memory",
           tightFitContext: Option.none(),
+          fitsWithoutVision: false,
         },
       },
     }

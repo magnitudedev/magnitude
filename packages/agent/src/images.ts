@@ -2,11 +2,16 @@ import { Effect, Option } from "effect"
 import {
   imageMediaTypeFromFilename,
   type ImageMediaType,
+  isViewableImageMediaType,
   MAX_IMAGE_FILE_UPLOAD_BYTES,
+  VIEWABLE_IMAGE_MEDIA_TYPES,
+  type ViewableImageMediaType,
 } from "@magnitudedev/acn-protocol/schemas/attachments"
 import type { StoredFile } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { writeBlobAtomically } from "./blobs"
 import { failure } from "./tools/tool"
+
+export { isViewableImageMediaType, VIEWABLE_IMAGE_MEDIA_TYPES, type ViewableImageMediaType }
 
 /** Matches `inference/engine/artifacts/src/media.rs` (`MAX_PREPARED_BYTES = 512 << 20`). */
 export const MAX_PREPARED_IMAGE_BYTES = 512 * 1024 * 1024
@@ -41,6 +46,14 @@ export const estimatedPreparedImageBytes = (width: number, height: number): numb
   const alignedHeight = Math.ceil(height / PREPARED_IMAGE_CELL_ALIGN) * PREPARED_IMAGE_CELL_ALIGN
   return alignedWidth * alignedHeight * PREPARED_IMAGE_BYTES_PER_PIXEL
 }
+
+/** Whether pixel dimensions exceed `preprocessing.rs` dimension or aspect-ratio limits. */
+export const exceedsImageDimensions = (width: number, height: number): boolean =>
+  width <= 0
+  || height <= 0
+  || width > MAX_IMAGE_DIMENSION
+  || height > MAX_IMAGE_DIMENSION
+  || Math.max(width, height) / Math.min(width, height) > MAX_IMAGE_ASPECT_RATIO
 
 /** Whether a single image's raw decoded pixel buffer exceeds `MAX_PREPARED_IMAGE_BYTES` in `preprocessing.rs`. */
 export const exceedsDecodedImageCapacity = (width: number, height: number): boolean =>
@@ -137,6 +150,12 @@ export const imageInfo = (bytes: Uint8Array): Option.Option<{ readonly mediaType
     header.mediaType !== "image/bmp",
   )
 
+/** An image's sniffed header only when `magnitude-inference` can decode it (PNG, JPEG, or WebP). */
+export const viewableImageInfo = (bytes: Uint8Array): Option.Option<{ readonly mediaType: ViewableImageMediaType; readonly width: number; readonly height: number }> =>
+  Option.filter(imageInfo(bytes), (header): header is { readonly mediaType: ViewableImageMediaType; readonly width: number; readonly height: number } =>
+    isViewableImageMediaType(header.mediaType),
+  )
+
 /** Validates and atomically saves image bytes into `sessions/<sessionId>/blobs/<id>`. */
 export const saveImage = (sessionDirectory: string, image: { readonly name?: string; readonly bytes: Uint8Array }) => Effect.gen(function* () {
   const label = image.name ?? "image"
@@ -154,11 +173,7 @@ export const saveImage = (sessionDirectory: string, image: { readonly name?: str
   if (info.mediaType === "image/gif") {
     return yield* Effect.fail(failure(`${label} is a GIF, which local models cannot view. Attach PNG, JPEG, or WebP images.`))
   }
-  if (
-    info.width > MAX_IMAGE_DIMENSION ||
-    info.height > MAX_IMAGE_DIMENSION ||
-    Math.max(info.width, info.height) / Math.min(info.width, info.height) > MAX_IMAGE_ASPECT_RATIO
-  ) {
+  if (exceedsImageDimensions(info.width, info.height)) {
     return yield* Effect.fail(failure(`${label} has unsupported dimensions (${info.width}×${info.height}).`))
   }
   if (exceedsDecodedImageCapacity(info.width, info.height)) {

@@ -12,7 +12,8 @@ const EditInput = Schema.Struct({
 })
 
 // Small models often miss exact matches by a quote, dash or space. A miss is retried with those
-// variants made equal, mapping the match back to the file's own text (OpenCode's behaviour).
+// variants made equal, mapping the match back to the file's own text (OpenCode's behaviour). Each variant is one
+// character for one, so a position in the normalized text is the same position in the file's.
 const variants: ReadonlyArray<readonly [RegExp, string]> = [
   [/[‘’‚‛]/g, "'"],
   [/[“”„‟]/g, "\""],
@@ -22,19 +23,24 @@ const variants: ReadonlyArray<readonly [RegExp, string]> = [
 
 const normalize = (text: string) => variants.reduce((current, [pattern, plain]) => current.replace(pattern, plain), text)
 
-const occurrences = (haystack: string, needle: string) => {
-  const found: number[] = []
+interface Match {
+  readonly start: number
+  readonly end: number
+}
+
+const occurrences = (haystack: string, needle: string): ReadonlyArray<Match> => {
+  const found: Match[] = []
   if (needle.length === 0) return found
   let index = haystack.indexOf(needle)
   while (index !== -1) {
-    found.push(index)
+    found.push({ start: index, end: index + needle.length })
     index = haystack.indexOf(needle, index + needle.length)
   }
   return found
 }
 
 /** Lines matching the old text with trailing whitespace ignored, as positions in the original. */
-const lineTolerantMatches = (content: string, oldString: string): ReadonlyArray<{ readonly start: number; readonly end: number }> => {
+const lineTolerantMatches = (content: string, oldString: string): ReadonlyArray<Match> => {
   const lines = content.split("\n")
   const wanted = oldString.split("\n").map((line) => normalize(line).trimEnd())
   const offsets: number[] = []
@@ -43,7 +49,7 @@ const lineTolerantMatches = (content: string, oldString: string): ReadonlyArray<
     offsets.push(offset)
     offset += line.length + 1
   }
-  const matches: { start: number; end: number }[] = []
+  const matches: Match[] = []
   for (let i = 0; i + wanted.length <= lines.length; i++) {
     if (wanted.every((line, j) => normalize(lines[i + j]!).trimEnd() === line)) {
       const last = i + wanted.length - 1
@@ -52,6 +58,14 @@ const lineTolerantMatches = (content: string, oldString: string): ReadonlyArray<
     }
   }
   return matches
+}
+
+/** Where the old text stands in the file: exactly, else with variants made equal, else with trailing whitespace ignored too. */
+const findMatches = (content: string, oldString: string): ReadonlyArray<Match> => {
+  const exact = occurrences(content, oldString)
+  if (exact.length > 0) return exact
+  const variant = occurrences(normalize(content), normalize(oldString))
+  return variant.length > 0 ? variant : lineTolerantMatches(content, oldString)
 }
 
 const lineOf = (content: string, index: number) => content.slice(0, index).split("\n").length
@@ -99,8 +113,7 @@ export const editTool = defineTool({
     const oldString = input.oldString.replace(/\r\n/g, "\n")
     const newString = input.newString.replace(/\r\n/g, "\n")
 
-    const exact = occurrences(content, oldString).map((start) => ({ start, end: start + oldString.length }))
-    const matches = exact.length > 0 ? exact : lineTolerantMatches(content, oldString)
+    const matches = findMatches(content, oldString)
     if (matches.length === 0) {
       const hint = nearestLines(content, oldString)
       return yield* Effect.fail(failure(

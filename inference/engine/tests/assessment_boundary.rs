@@ -54,7 +54,7 @@ impl Gguf {
 
     /// `shape` is outermost first, as the engine reads it.
     fn tensor(&mut self, name: &str, shape: &[u64], encoding: Encoding) {
-        self.tensor_type(name, shape, encoding as u32);
+        self.tensor_type(name, shape, encoding.ggml_id());
     }
 
     fn tensor_type(&mut self, name: &str, shape: &[u64], type_id: u32) {
@@ -68,7 +68,7 @@ impl Gguf {
             .iter_mut()
             .find(|(existing, ..)| existing == name)
             .unwrap_or_else(|| panic!("no tensor {name}"));
-        tensor.2 = encoding as u32;
+        tensor.2 = encoding.ggml_id();
     }
 
     fn remove_tensor(&mut self, name: &str) {
@@ -140,7 +140,7 @@ impl Gguf {
             out.extend(offset.to_le_bytes());
             let bytes = Encoding::ALL
                 .into_iter()
-                .find(|encoding| *encoding as u32 == *type_id)
+                .find(|encoding| encoding.ggml_id() == *type_id)
                 .map_or(0, |encoding| {
                     shape.iter().product::<u64>() / encoding.block_elements()
                         * encoding.block_bytes()

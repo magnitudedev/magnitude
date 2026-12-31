@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use futures_util::future::BoxFuture;
 use magnitude_service_contracts::models::{
     InstalledModelPackage, InstalledModelPackages, InstalledModelPackagesResponse,
-    ModelBundleInput, ModelFailure, ModelFile, ModelFileId, ModelFileRelationship, ModelFileRole,
-    ModelId, ModelPackage, ModelPackageId, ModelPackageInstallationOrigin, ModelPackageOperand,
-    ModelPackageProperties, ModelPackageSource, PackageValidation, ResolvedServableModelBundle,
-    ServableModelBundle, ServingProfile,
+    LocalModelsConfiguration, ModelBundleInput, ModelFailure, ModelFile, ModelFileId,
+    ModelFileRelationship, ModelFileRole, ModelId, ModelPackage, ModelPackageId,
+    ModelPackageInstallationOrigin, ModelPackageOperand, ModelPackageProperties,
+    ModelPackageSource, PackageValidation, ResolvedServableModelBundle, ServableModelBundle,
+    ServingProfile,
 };
 use magnitude_service_contracts::{
     ComponentRelationship, ComponentRole, ContentIdentity, ExternalOrigin, HubCacheOwner,
@@ -687,12 +688,13 @@ pub fn speculative_servable_model_bundle_key(
 pub fn servable_model_bundle_key_for_bundle(
     bundle: &ServableModelBundle,
 ) -> ServableModelBundleKey {
-    match bundle {
-        ServableModelBundle::Standalone { package } => servable_model_bundle_key(&[&package.id]),
+    let base = match bundle {
+        ServableModelBundle::Standalone { package, .. } => servable_model_bundle_key(&[&package.id]),
         ServableModelBundle::SpeculativeDecoding {
             target,
             draft_source,
             method,
+            ..
         } => speculative_servable_model_bundle_key(
             &target.id,
             match draft_source {
@@ -703,6 +705,15 @@ pub fn servable_model_bundle_key_for_bundle(
             },
             method,
         ),
+    };
+    if !bundle.vision_enabled() && bundle.target_package().has_projector() {
+        let mut digest = Sha256::new();
+        digest.update(b"magnitude-servable-model-bundle-no-vision-v1\0");
+        digest.update(base.0.as_bytes());
+        digest.update(b"\0");
+        ServableModelBundleKey(format!("bundle_{:x}", digest.finalize()))
+    } else {
+        base
     }
 }
 
@@ -778,12 +789,18 @@ impl ManagedModelStore {
     /// Whether a copy outside Magnitude's store is a found model the configuration hides: by the
     /// ID it has as a found model, or by the Explore model whose exact target it is.
     pub(crate) fn hidden_occurrence(&self, record: &InstalledPackageRecord) -> bool {
+        self.local_models_configuration_snapshot()
+            .is_ok_and(|configuration| self.hidden_occurrence_in(record, &configuration))
+    }
+
+    pub(crate) fn hidden_occurrence_in(
+        &self,
+        record: &InstalledPackageRecord,
+        configuration: &LocalModelsConfiguration,
+    ) -> bool {
         if record.installed.origin == ModelPackageInstallationOrigin::Magnitude {
             return false;
         }
-        let Ok(configuration) = self.local_models.read() else {
-            return false;
-        };
         let package = &record.installed.package;
         record
             .model_id()
@@ -1151,12 +1168,15 @@ impl ManagedModelStore {
     fn resolve_standalone(
         &self,
         package: ModelPackageOperand,
+        vision: magnitude_service_contracts::models::VisionChoice,
     ) -> BoxFuture<'_, Result<ResolvedServableModelBundle, InventoryError>> {
         Box::pin(async move {
             let resolved = self.resolve_package_operand(package).await?;
             let bundle = ServableModelBundle::Standalone {
                 package: resolved.package,
-            };
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
+            }
+            .with_vision(vision);
             let mut result = ResolvedServableModelBundle::new(bundle, resolved.model, None);
             if let Some(guard) = resolved.resolution_guard {
                 result = result.retain_resolution_guard(guard);
@@ -1171,6 +1191,7 @@ impl ManagedModelStore {
         target: ModelPackageOperand,
         draft_source: magnitude_service_contracts::models::SpeculativeDraftSourceInput,
         method: magnitude_service_contracts::models::SpeculativeMethod,
+        vision: magnitude_service_contracts::models::VisionChoice,
     ) -> BoxFuture<'_, Result<ResolvedServableModelBundle, InventoryError>> {
         Box::pin(async move {
             let target = self.resolve_package_operand(target).await?;
@@ -1203,7 +1224,9 @@ impl ManagedModelStore {
                 target: target.package,
                 draft_source,
                 method,
-            };
+                vision: magnitude_service_contracts::models::VisionChoice::Auto,
+            }
+            .with_vision(vision);
             let mut result = ResolvedServableModelBundle::new(bundle, target.model, draft_model);
             for guard in [target.resolution_guard, draft_guard].into_iter().flatten() {
                 result = result.retain_resolution_guard(guard);
@@ -1374,12 +1397,15 @@ impl InstalledModelPackages for ManagedModelStore {
         bundle: ModelBundleInput,
     ) -> BoxFuture<'_, Result<ResolvedServableModelBundle, InventoryError>> {
         match bundle {
-            ModelBundleInput::Standalone { package } => self.resolve_standalone(package),
+            ModelBundleInput::Standalone { package, vision } => {
+                self.resolve_standalone(package, vision)
+            }
             ModelBundleInput::SpeculativeDecoding {
                 target,
                 draft_source,
                 method,
-            } => self.resolve_speculative(target, draft_source, method),
+                vision,
+            } => self.resolve_speculative(target, draft_source, method, vision),
         }
     }
 
@@ -1929,6 +1955,91 @@ mod tests {
                 validated.primary.as_ref().and_then(|p| p.quantization.as_deref()),
             ),
             "IQ3_S"
+        );
+    }
+
+    #[test]
+    fn bundle_key_incorporates_vision_only_when_disabled_on_projector_target() {
+        use magnitude_service_contracts::models::{ServableModelBundle, VisionChoice};
+
+        let weights = ModelFile {
+            id: ModelFileId("file_w".to_owned()),
+            path: PathBuf::from("model.gguf"),
+            role: ModelFileRole::Weights,
+            size_bytes: 100,
+            tensor_storage_bytes: None,
+            sha256: "a".repeat(64),
+        };
+        let projector = ModelFile {
+            id: ModelFileId("file_p".to_owned()),
+            path: PathBuf::from("mmproj.gguf"),
+            role: ModelFileRole::Projector,
+            size_bytes: 50,
+            tensor_storage_bytes: None,
+            sha256: "b".repeat(64),
+        };
+        let make_pkg = |id: &str, with_projector: bool| ModelPackage {
+            id: ModelPackageId(id.to_owned()),
+            source: ModelPackageSource::Local {
+                path: PathBuf::from("/models"),
+            },
+            files: if with_projector {
+                vec![weights.clone(), projector.clone()]
+            } else {
+                vec![weights.clone()]
+            },
+            relationships: if with_projector {
+                vec![ModelFileRelationship::ProjectorFor {
+                    projector_file_id: projector.id.clone(),
+                    weights_file_id: weights.id.clone(),
+                }]
+            } else {
+                Vec::new()
+            },
+            properties: ModelPackageProperties {
+                format: "gguf".to_owned(),
+                quantization: "Q4_K_M".to_owned(),
+                quantization_name: "4-bit".to_owned(),
+                architecture: "qwen35".to_owned(),
+                maximum_context_length: Some(32_768),
+                intrinsic_model_id: None,
+                intrinsic_quality_id: None,
+            },
+        };
+
+        let vlm = make_pkg("pkg_vlm", true);
+        let vlm_auto = ServableModelBundle::Standalone {
+            package: vlm.clone(),
+            vision: VisionChoice::Auto,
+        };
+        let vlm_off = ServableModelBundle::Standalone {
+            package: vlm.clone(),
+            vision: VisionChoice::Disabled,
+        };
+        assert_eq!(
+            super::servable_model_bundle_key_for_bundle(&vlm_auto),
+            super::servable_model_bundle_key(&[&vlm.id]),
+            "Auto vision preserves the canonical v1 bundle key"
+        );
+        assert_ne!(
+            super::servable_model_bundle_key_for_bundle(&vlm_auto),
+            super::servable_model_bundle_key_for_bundle(&vlm_off),
+            "Disabled vision on a VLM produces a distinct bundle key"
+        );
+
+        let text = make_pkg("pkg_text", false);
+        let text_auto = ServableModelBundle::Standalone {
+            package: text.clone(),
+            vision: VisionChoice::Auto,
+        };
+        let text_off = ServableModelBundle::Standalone {
+            package: text,
+            vision: VisionChoice::Disabled,
+        };
+        assert_eq!(
+            super::servable_model_bundle_key_for_bundle(&text_auto),
+            super::servable_model_bundle_key_for_bundle(&text_off),
+            "Disabled vision on a text-only model leaves the bundle key unchanged"
         );
     }
 }

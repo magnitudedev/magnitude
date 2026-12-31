@@ -179,12 +179,27 @@ native readout_project_rows for metal from "metal/readout_project_rows.metal":
 # (`projection::Gathered`).
 native readout_project_rows for cuda from "cuda/readout_project_rows.cu":
     static (V, D, S, I, WS, RHT, COARSE)
-    let RHT_SHARED_RESERVE = 9216 + form(OW, GEMV_RECORDS) * 8192 + (1 - form(OW, GEMV_RECORDS)) * form(OW, S8_ENTRIES) * (16384 - 12288 * min(1, axis(OW, CODES) / 8))
+    let RHT_BIAS = min(1, axis(OW, COEFF_BIAS))
+    let RHT_PAIR = 4 + RHT_BIAS
+    let RHT_TRELLIS = min(1, axis(OW, CODES) / 8)
+    let RHT_TRELLIS_OP = RHT_TRELLIS * (1 - min(1, axis(OW, CODES_OFFSET) / 9)) * (1 - min(1, axis(OW, CODE_HIGH_BITS)))
+    let RHT_TRELLIS_RAW = RHT_TRELLIS - RHT_TRELLIS_OP
+    let RHT_GRID = form(OW, S8_ENTRIES) * (1 - RHT_TRELLIS)
+    let RHT_IQ3XXS = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 32)) * (1 - min(1, axis(OW, CODE_HIGH_BITS)))
+    let RHT_IQ3S = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 32)) * min(1, axis(OW, CODE_HIGH_BITS))
+    let RHT_IQ2S = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 24)) * min(1, axis(OW, CODE_HIGH_BITS))
+    let RHT_IQ2XS = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(OW, CODE_HIGH_BITS))) * (1 - min(1, axis(OW, COEFF_CARRIED))) * form(OW, GEMV_RECORDS)
+    let RHT_IQ2XXS = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(OW, CODE_HIGH_BITS))) * min(1, axis(OW, COEFF_CARRIED)) * form(OW, GEMV_RECORDS)
+    let RHT_IQ1M = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 16)) * form(OW, GEMV_RECORDS)
+    let RHT_IQ1S = RHT_GRID * min(1, axis(OW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 16)) * (1 - form(OW, GEMV_RECORDS))
+    let RHT_UNK = RHT_GRID * max(min(1, axis(OW, CODE_LOW_BITS) / 32), max(1 - min(1, axis(OW, CODE_LOW_BITS) / 8), min(1, axis(OW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(OW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(OW, CODE_HIGH_BITS))) * (1 - form(OW, GEMV_RECORDS))))
+    let RHT_SHARED_RESERVE = 9216 + SHARED_ROW_TABLES_BYTES(RHT_TRELLIS_OP, RHT_TRELLIS_RAW, RHT_IQ3XXS, RHT_IQ3S, RHT_IQ2S, RHT_IQ2XS, 0, RHT_IQ2XXS, 0, RHT_IQ1M, RHT_IQ1S, RHT_UNK)
+    let RHT_SHARED_LIMIT = min(device.shared_bytes_per_group, device.shared_bytes_per_unit / 2) * (1 - RHT_BIAS) * (1 - min(1, operands(OW))) + device.shared_bytes_per_group * (1 - (1 - RHT_BIAS) * (1 - min(1, operands(OW))))
     where (RHT == 0 or operands(OW) == 0) and (COARSE == 0 or (axis(OW, CODES) == 8 and axis(OW, CODE_HIGH_BITS) > 0))
     project dense single (weight) gathered token_rows
     restate arithmetic SPLIT in [1, 2] default 1
     scratch rht_staged bytes (O * D * 2) when RHT != 0 and (I > 0 or O <= 16 or INT8 == 0)
-    launch readout_project_rows_rht_stage before gemv when RHT != 0 and ((I == 0 and (O > 1 or D * SHARED_ROW_PAIR_BYTES / 2 + RHT_SHARED_RESERVE > device.shared_bytes_per_group) and (O <= 16 or INT8 == 0)) or (I > 0 and D * SHARED_ROW_PAIR_BYTES / 2 + RHT_SHARED_RESERVE > device.shared_bytes_per_group)):
+    launch readout_project_rows_rht_stage before gemv when RHT != 0 and ((I == 0 and (O > 1 or D * RHT_PAIR / 2 + RHT_SHARED_RESERVE > RHT_SHARED_LIMIT) and (O <= 16 or INT8 == 0)) or (I > 0 and D * SHARED_ROW_PAIR_BYTES / 2 + RHT_SHARED_RESERVE > device.shared_bytes_per_group)):
         reads (INT8, OPERAND)
         staging
         threadgroups (O, 1, 1)

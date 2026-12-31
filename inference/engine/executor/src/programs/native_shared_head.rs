@@ -311,6 +311,8 @@ struct SharedHeadForm<R = Argument<f64>, T = Table> {
     epsilon: R,
     /// `embedding_rows`' (`scale`, `normalize`, `epsilon`).
     embedding: (R, i32, R),
+    /// Static inverse RHT mode for `embedding_rows` (`0`, `1`, or `2`).
+    embedding_rht: u64,
     /// The head's own table as its scope is stored.
     projection: readout::StoredHead,
     /// Whether its passes select through the certified levels.
@@ -330,6 +332,7 @@ impl<R, T> Numbers<R> for SharedHeadForm<R, T> {
             shaped: self.shaped,
             epsilon: f(self.epsilon),
             embedding: (f(scale), normalize, f(epsilon)),
+            embedding_rht: self.embedding_rht,
             projection: self.projection,
             certified: self.certified,
             clustered: self.clustered,
@@ -346,6 +349,7 @@ impl<R, T> SharedHeadForm<R, T> {
             shaped: self.shaped,
             epsilon: self.epsilon,
             embedding: self.embedding,
+            embedding_rht: self.embedding_rht,
             projection: self.projection,
             certified: self.certified,
             clustered: self.clustered.map(&mut f),
@@ -468,11 +472,23 @@ fn split_shared_head(
             .split(&LayerBank::<NativeGraphMetadata>::Held, None, None)
         })
         .collect::<Result<(Vec<_>, Vec<_>), GraphError>>()?;
+    let target_table_element = load
+        .weight_by_role(WeightRole {
+            scope: WeightScope::Target,
+            kind: WeightKind::Embedding,
+        })
+        .ok_or("missing planned target embedding weight")?
+        .resident;
+    let embedding_rht = crate::programs::native_target_graph::embedding_rht_mode(
+        geometry.target,
+        target_table_element,
+    );
     let form = SharedHeadForm {
         steps: class.steps,
         shaped: class.shaped,
         epsilon: geometry.epsilon,
         embedding: (f64::from(scale), normalize, f64::from(embedding_epsilon)),
+        embedding_rht,
         projection: readout::HeadPlans::of(load, head)?.selected(),
         certified: geometry.plan.clustered.is_none()
             && readout::HeadPlans::for_recipe(load, head, head, true)?.certifies(class.slots),
@@ -576,12 +592,22 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         })
         .transpose()?;
 
+    let rht_tag = GraphConstant::empty_of(
+        &mut graph,
+        Element::i32(),
+        &[0, topology.embedding_rht],
+        &mut constants,
+    )?;
+    let (table_scale, scale_extent) =
+        table.scale(&mut graph, planned, &mut weights, &mut constants)?;
     let embedding_dims = [
         ("M", slots.clone()),
         ("V", table.rows.clone()),
         ("D", hidden.clone()),
         ("R", Dim::from(0)),
         ("F", Dim::from(1)),
+        ("WS", scale_extent.clone()),
+        ("RHT", Dim::from(topology.embedding_rht)),
     ];
     let join_dims = [("M", slots.clone()), ("D", hidden.clone()), ("T", Dim::from(2))];
     let tokens = graph.input_for(entries.embedding, "tokens", &embedding_dims)?;
@@ -629,11 +655,15 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                             ("D", hidden.clone()),
                             ("R", directory.shape[0].clone()),
                             ("F", directory.shape[1].clone()),
+                            ("WS", scale_extent.clone()),
+                            ("RHT", Dim::from(topology.embedding_rht)),
                         ],
                         embedding_rows::WorkflowArgs {
                             table: (&gathered).into(),
                             tokens,
                             directory: (&directory.tensor).into(),
+                            table_scale: (&table_scale).into(),
+                            rht: (&rht_tag).into(),
                             scale,
                             normalize: normalize.into(),
                             epsilon: embedding_epsilon,
@@ -686,6 +716,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 taps: joined.tensor_mut().into(),
             },
         )?;
+        let no_rht = GraphConstant::empty_of(&mut graph, Element::i32(), &[0, 0u64], &mut constants)?;
         let mut residual = graph
             .enqueue(
                 G::pick(entries.input, &slots),
@@ -696,12 +727,14 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                     ("N", width.clone()),
                     ("WS", input.operands.scale.extent.clone()),
                     ("WB", input.operands.bound.extent.clone()),
+                    ("RHT", Dim::from(0u64)),
                 ],
                 project_rows::WorkflowArgs {
                     source: joined.tensor().into(),
                     weight: (&input.weight).into(),
                     weight_scale: (&input.operands.scale.tensor).into(),
                     weight_bound: (&input.operands.bound.tensor).into(),
+                    rht: (&no_rht).into(),
                 },
             )?
             .value;
@@ -970,12 +1003,14 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                             ("N", hidden.clone()),
                             ("WS", chain.operands.scale.extent.clone()),
                             ("WB", chain.operands.bound.extent.clone()),
+                            ("RHT", Dim::from(0u64)),
                         ],
                         project_rows::WorkflowArgs {
                             source: (&features).into(),
                             weight: (&chain.weight).into(),
                             weight_scale: (&chain.operands.scale.tensor).into(),
                             weight_bound: (&chain.operands.bound.tensor).into(),
+                            rht: (&no_rht).into(),
                         },
                     )?
                     .value,

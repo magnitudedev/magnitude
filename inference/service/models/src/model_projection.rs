@@ -57,12 +57,7 @@ pub(crate) fn effective_configuration_model(
     configuration: &ModelServingConfiguration,
     present: &BTreeMap<ModelPackageId, &InstalledModelPackage>,
 ) -> EffectiveModel {
-    let target = match &configuration.bundle {
-        ServableModelBundle::Standalone { package }
-        | ServableModelBundle::SpeculativeDecoding {
-            target: package, ..
-        } => package,
-    };
+    let target = configuration.bundle.target_package();
     let Some(installed_target) = present.get(&target.id).copied() else {
         return EffectiveModel::Unavailable {
             failure: ModelFailure {
@@ -118,12 +113,7 @@ fn validation_failure(installed: &InstalledModelPackage) -> Option<ModelFailure>
 }
 
 pub(crate) fn ready_model(bundle: &ServableModelBundle, profile: ServingProfile) -> ReadyModel {
-    let package = match bundle {
-        ServableModelBundle::Standalone { package }
-        | ServableModelBundle::SpeculativeDecoding {
-            target: package, ..
-        } => package,
-    };
+    let package = bundle.target_package();
     ReadyModel {
         metadata: ModelMetadata {
             format: package.properties.format.clone(),
@@ -148,7 +138,7 @@ pub(crate) fn bundle_packages(
     bundle: &ServableModelBundle,
 ) -> Box<dyn Iterator<Item = &ModelPackage> + '_> {
     match bundle {
-        ServableModelBundle::Standalone { package } => Box::new(std::iter::once(package)),
+        ServableModelBundle::Standalone { package, .. } => Box::new(std::iter::once(package)),
         ServableModelBundle::SpeculativeDecoding {
             target,
             draft_source,

@@ -75,37 +75,30 @@ impl PartialOrd for Foreign {
 impl Ord for Foreign {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        self.key
-            .cmp(&other.key)
-            // A hash is an ordering accelerator, never identity.
-            .then_with(|| match (&self.identity, &other.identity) {
-                // Arena-owned expression handles have a unique debug form
-                // (sort, owner, ordinal), which closes the otherwise-unsound
-                // collision case. One node has one debug form, so equal nodes
-                // need not render it.
-                (ForeignIdentity::Node, ForeignIdentity::Node) => {
-                    if self.node == other.node {
-                        Ordering::Equal
-                    } else {
-                        format!("{:?}", self.node).cmp(&format!("{:?}", other.node))
-                    }
+        // Order purely by deterministic structural identity — never by `key`,
+        // whose hash depends on `ArenaId` (non-deterministic across parallel
+        // checker workers) and would otherwise vary `Poly::terms` iteration
+        // order and re-interned arena nodes across builds.
+        match (&self.identity, &other.identity) {
+            (ForeignIdentity::Node, ForeignIdentity::Node) => {
+                self.node.order_key().cmp(&other.node.order_key())
+            }
+            (ForeignIdentity::Node, ForeignIdentity::Extremum { .. }) => Ordering::Less,
+            (ForeignIdentity::Extremum { .. }, ForeignIdentity::Node) => Ordering::Greater,
+            (
+                ForeignIdentity::Extremum { max, operands },
+                ForeignIdentity::Extremum {
+                    max: other_max,
+                    operands: other_operands,
+                },
+            ) => max.cmp(other_max).then_with(|| {
+                if Rc::ptr_eq(operands, other_operands) {
+                    Ordering::Equal
+                } else {
+                    operands.cmp(other_operands)
                 }
-                (ForeignIdentity::Node, ForeignIdentity::Extremum { .. }) => Ordering::Less,
-                (ForeignIdentity::Extremum { .. }, ForeignIdentity::Node) => Ordering::Greater,
-                (
-                    ForeignIdentity::Extremum { max, operands },
-                    ForeignIdentity::Extremum {
-                        max: other_max,
-                        operands: other_operands,
-                    },
-                ) => max.cmp(other_max).then_with(|| {
-                    if Rc::ptr_eq(operands, other_operands) {
-                        Ordering::Equal
-                    } else {
-                        operands.cmp(other_operands)
-                    }
-                }),
-            })
+            }),
+        }
     }
 }
 impl std::hash::Hash for Foreign {

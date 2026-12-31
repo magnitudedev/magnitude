@@ -54,18 +54,39 @@ fn gathered_row[R, F](directory: &tensor[R, F] i32, selected: i32) -> i32 where 
 # `tokens` has the `sample_rows` result layout (token, status), so a step can
 # embed the previous step's selection directly on the device; `directory`
 # addresses the table's rows (`gathered_row`), and a row it names none for is
-# zeros. The decoded row is multiplied by `scale` (√D for Gemma's text rows, 1
-# elsewhere) and, with `normalize` nonzero, RMS-normalized without a weight
-# (`epsilon`; Muse) before its one rounding to A. Both results hold that
+# zeros. When `RHT != 0`, the decoded row is inverse-rotated from the artifact
+# input basis (`1`: inverse fixed `RHT256`, `2`: `WHT256`) in F32 before scaling.
+# The row is multiplied by `scale * table_factor` (`scale` is √D for Gemma's text
+# rows, 1 elsewhere; `table_factor` is `1.0` for `WS == 0`, `table_scale[0]` for
+# `WS == 1`, or `table_scale[token]` for `WS == V`, matching `token_embd.scale` /
+# `token_embd.row_scale`) and, with `normalize` nonzero, RMS-normalized without a
+# weight (`epsilon`; Muse) before its one rounding to A. Both results hold that
 # rounded row.
-fn embedding_rows[M, V, D, R, F](table: &tensor[V, D] EW, tokens: &tensor[M, 2] i32,
-    directory: &tensor[R, F] i32, scale: f32, normalize: i32, epsilon: f32)
-    -> (tensor[M, D] A, tensor[M, D] f32) where R >= 0 and F >= 1:
+fn embedding_rows[M, V, D, R, F, WS, RHT](table: &tensor[V, D] EW, tokens: &tensor[M, 2] i32,
+    directory: &tensor[R, F] i32, table_scale: &tensor[WS] f32, rht: &host tensor[0, RHT] i32,
+    scale: f32, normalize: i32, epsilon: f32)
+    -> (tensor[M, D] A, tensor[M, D] f32)
+    where R >= 0 and F >= 1 and WS >= 0 and (WS <= 1 or WS == V) and (WS <= 1 or R == 0) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and D >= 256 and D % 256 == 0)):
+    let mut raw = tensor[M, D] f32
+    let mut unrotated = tensor[M, D] f32
     let mut embedded = tensor[M, D] A
     parallel for row in 0..M:
         let token = gathered_row(directory, tokens[row, 0])
         if token >= 0:
-            let value = f32(table[token]) * scale
+            raw[row] = f32(table[token])
+        else:
+            for column in 0..D:
+                raw[row, column] = 0.0
+    apply_inverse_static_rht(raw, unrotated, i32(RHT))
+    parallel for row in 0..M:
+        let token = gathered_row(directory, tokens[row, 0])
+        if token >= 0:
+            let mut table_factor = f32(1.0)
+            if WS == 1:
+                table_factor = table_scale[0]
+            if WS > 1:
+                table_factor = table_scale[token]
+            let value = unrotated[row] * (scale * table_factor)
             let mut inverse = f32(1.0)
             if normalize != 0:
                 inverse = rsqrt(sum_any_order(value * value) / f32(D) + epsilon)
@@ -79,7 +100,7 @@ fn embedding_rows[M, V, D, R, F](table: &tensor[V, D] EW, tokens: &tensor[M, 2] 
 # 32-value rows16/rows32 packets (<seismic/gather.h>). (CUDA: 128 threads
 # over mma16 lane chunks.)
 native embedding_rows for metal from "metal/embedding_rows.metal":
-    static (D)
+    static (D, RHT)
     launch embedding_rows:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -87,7 +108,7 @@ native embedding_rows for metal from "metal/embedding_rows.metal":
 # CUDA: 128 threads, each decoding 16 values of an mma16 lane chunk. (Metal:
 # 256 threads over rows16 packets.)
 native embedding_rows for cuda from "cuda/embedding_rows.cu":
-    static (D)
+    static (D, RHT)
     launch embedding_rows:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (128, 1, 1)
@@ -112,7 +133,7 @@ native conditioning_overlay for cuda from "cuda/conditioning_overlay.cu":
 # Vulkan: the RMS inverse is a launch of its own (it returns at once when
 # `normalize` is 0); see `vulkan/embedding_rows.comp`.
 native embedding_rows for vulkan from "vulkan/embedding_rows.comp":
-    static (D)
+    static (D, RHT)
     where form(EW, DECODED) == 1
     scratch inverses bytes (M * 4)
     launch embedding_rows_inverse:

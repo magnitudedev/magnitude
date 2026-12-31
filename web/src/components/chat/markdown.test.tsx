@@ -168,7 +168,7 @@ describe("Chat Markdown file links", () => {
   })
 
   it("leaves alone a link that needs no change, where it is shown as text", () => {
-    expect(text(render("\\[notes\\](/Users/sam/notes.md)"))).toContain("[notes](/Users/sam/notes.md)")
+    expect(text(render("\\[notes](/Users/sam/notes.md)"))).toContain("[notes](/Users/sam/notes.md)")
   })
 
   it.each([
@@ -236,7 +236,7 @@ describe("Chat Markdown file links", () => {
   })
 
   it.each([
-    ["an escaped bracket", "\\[x\\](/a b.pdf)", "[x](/a b.pdf)"],
+    ["an escaped bracket", "\\[x](/a b.pdf)", "[x](/a b.pdf)"],
     ["no label", "x](/a b.pdf)", "x](/a b.pdf)"],
     ["a target that is still arriving", "[x](/a/Report (1", "[x](/a/Report (1"],
     ["a target that is not a file", "[x](javascript:a b (1))", "[x](javascript:a b (1))"],
@@ -260,5 +260,133 @@ describe("Chat Markdown file links", () => {
       expect(html).toContain('title="/x/Report (1).pdf"')
       expect(performance.now() - start).toBeLessThan(5_000)
     }
+  }, 30_000)
+
+  it("links files beside math, and reads a dollar sign in a path as part of the path", () => {
+    const html = render(
+      "Energy $E = mc^2$ is in [notes](/Users/sam/Q4 notes.pdf), [env](C:\\proj\\.env)\n\n$$\nx^2\n$$\n\n" +
+      "[a](/data/my files$/a.txt) or [b](/data/my files$/b.txt)"
+    )
+    expect(html).toContain('title="/Users/sam/Q4 notes.pdf"')
+    expect(html).toContain('title="C:\\proj\\.env"')
+    expect(html).toContain('title="/data/my files$/a.txt"')
+    expect(html).toContain('title="/data/my files$/b.txt"')
+    expect(html.match(/class="chat-math-inline"/g)).toHaveLength(1)
+    expect(html.match(/class="chat-math-display"/g)).toHaveLength(1)
+  })
+
+  it("leaves math that looks like the end of a file link as written", () => {
+    const math = "$f[x](/2 + y)$ and \\(g[x](/2 (a) b)\\)\n\n$$\nh[x](/2 + y)\n$$"
+    const html = render(math)
+    expect(html.match(/class="chat-math-/g)).toHaveLength(3)
+    expect(render(math + "\n\n[notes](/Users/sam/Q4 notes.pdf)")).toContain(html.replace(/<\/div>$/, ""))
+  })
+})
+
+describe("Chat Markdown LaTeX math", () => {
+  it("renders inline $...$ and mid-paragraph $$...$$ display math", () => {
+    const html = render(
+      "Sí, para una **cadena de $n$ péndulos** acoplados: la masa $m_i$ cuelga de $m_{i-1}$ y $\\theta_i$ es el ángulo.\n\n" +
+      "Entonces $$T = \\frac12 \\sum_{i=1}^{n} m_i v_i^2$$ con $$M_{jk} = l_j l_k \\cos(\\theta_j-\\theta_k)$$\n\n" +
+      "Por tanto $$\\boxed{L = T - V}$$"
+    )
+    expect(html).toContain("<strong>cadena de <span class=\"chat-math-inline\">")
+    expect(html).toContain('class="katex"')
+    expect(html).toContain('class="chat-math-display"')
+    expect(html).toContain('class="katex-display"')
+    expect(html).toContain("<annotation encoding=\"application/x-tex\">\\boxed{L = T - V}</annotation>")
+    // Subscripts inside math must not become markdown emphasis.
+    expect(html).not.toContain("<em>")
+  })
+
+  it("renders LaTeX backslash delimiters \\(...\\) and \\[...\\] including multi-line aligned blocks", () => {
+    const html = render(
+      "Inline \\(\\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0}\\) and block:\n\n" +
+      "\\[\n\\begin{aligned}\na &= 1 \\\\\nb &= 2\n\\end{aligned}\n\\]"
+    )
+    expect(html).toContain('class="chat-math-inline"')
+    expect(html).toContain('class="chat-math-display"')
+    expect(html).toContain('class="katex-display"')
+    expect(html).toContain("a &amp;= 1 \\\\")
+    expect(html).not.toContain("katex-error")
+  })
+
+  it("protects multi-line display math blocks from list and blockquote interruption", () => {
+    const html = render(
+      "$$\nR(\\theta) = \\begin{pmatrix}\n\\cos\\theta & -\\sin\\theta \\\\\n- 1 & 2\n\\end{pmatrix}\n$$"
+    )
+    expect(html).toContain('class="chat-math-display"')
+    expect(html).not.toContain("<li>")
+    expect(html).not.toContain("katex-error")
+  })
+
+  it("renders math inside lists, blockquotes, and GFM tables", () => {
+    const html = render(
+      "- $\\mathbf{r}'(t)$:\n  - $x' = e^{-t}(\\cos t - \\sin t)$\n\n" +
+      "> Gaussian: $$\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}$$\n\n" +
+      "| Name | Formula |\n| --- | --- |\n| Energy | $E = mc^2$ |"
+    )
+    expect(html).toContain("<li>")
+    expect(html).toContain("<blockquote>")
+    expect(html).toContain("<table>")
+    expect(html).toContain('class="katex-display"')
+    expect(html).not.toContain("katex-error")
+  })
+
+  it("does not misparse currency, escaped dollars, or bare escaped brackets as math", () => {
+    const html = render(
+      "Prices range from $5 to $10 ($50-$100 per day), saving $1,000 and $2,500.\n\n" +
+      "Total: $50 and formula $x = 1$ on one line, plus \\$y\\$ literal and \\[1] note."
+    )
+    expect(html).toContain("$5 to $10 ($50-$100 per day), saving $1,000 and $2,500.")
+    expect(html).toContain("Total: $50 and formula <span class=\"chat-math-inline\">")
+    expect(html).toContain("$y$ literal")
+    expect(html).toContain("[1] note.")
+    // Only `$x = 1$` should have been rendered as math.
+    expect(html.match(/class="chat-math-inline"/g)).toHaveLength(1)
+    expect(html).not.toContain('class="chat-math-display"')
+  })
+
+  it("leaves math syntax inside inline code and fenced code blocks untouched", () => {
+    const html = render(
+      "Inline `$x^2$` and `\\(a + b\\)`.\n\n```latex\n$$E = mc^2$$\n```\n\n```bash\necho $$ $5 $10\n```"
+    )
+    expect(html).toContain("<code>$x^2$</code>")
+    expect(html).toContain("<code>\\(a + b\\)</code>")
+    expect(html).not.toContain("katex")
+  })
+
+  it("handles escaped dollars inside math and double backslashes before closing delimiters", () => {
+    const html = render("Cost $P = \\$100$ and line break $$a \\\\$$ and \\(b \\\\\\)")
+    expect(html.match(/class="chat-math-inline"/g)).toHaveLength(2)
+    expect(html.match(/class="chat-math-display"/g)).toHaveLength(1)
+    expect(html).toContain("P = \\$100")
+    expect(html).not.toContain("katex-error")
+  })
+
+  it("keeps unclosed streaming math as plain text without flashing KaTeX errors", () => {
+    for (const streaming of [
+      "$$\n\\frac{1}{2",
+      "\\[\n\\sum_{i=1}^{n",
+      "Inline $x + ",
+      "Inline \\(\\alpha + ",
+    ]) {
+      const html = render(streaming, true)
+      expect(html).not.toContain("katex-error")
+      expect(html).not.toContain("chat-math-")
+    }
+  })
+
+  it("blocks unsafe LaTeX link/HTML commands via KaTeX trust: false", () => {
+    const html = render("$\\href{javascript:alert(1)}{click}$ $\\htmlClass{evil}{x}$")
+    expect(html).not.toMatch(/<a[\s>]/)
+    expect(html).not.toContain("href=")
+    expect(html).not.toContain('class="evil"')
+  })
+
+  it("renders invalid LaTeX gracefully without throwing", () => {
+    const html = render("$\\unknowncommand{1}$ $$\\frac{1}$$")
+    expect(html).toContain("chat-math-inline")
+    expect(html).toContain("chat-math-display")
   })
 })

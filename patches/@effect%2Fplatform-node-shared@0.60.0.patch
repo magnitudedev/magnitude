@@ -1,0 +1,102 @@
+diff --git a/dist/cjs/internal/commandExecutor.js b/dist/cjs/internal/commandExecutor.js
+index 4ba67b41eff47b03f6af854bf2c651cd46793b61..0450ce04049d560b2e4f2230062253b5bae6fd15 100644
+--- a/dist/cjs/internal/commandExecutor.js
++++ b/dist/cjs/internal/commandExecutor.js
+@@ -30,6 +30,17 @@ const toPlatformError = (method, error, command) => {
+   }, "");
+   return (0, _error.handleErrnoException)("Command", method)(error, [flattened]);
+ };
++// When a process exits, Node discards piped output that nothing is listening for, so listen from the moment it starts.
++const holdOutput = handle => {
++  for (const stream of [handle.stdout, handle.stderr]) stream?.on("readable", _Function.constUndefined);
++};
++// Output nobody read is discarded, as Node would have done; a reader still attached keeps its stream.
++const releaseOutput = handle => {
++  for (const stream of [handle.stdout, handle.stderr]) {
++    stream?.off("readable", _Function.constUndefined);
++    if (stream?.listenerCount("readable") === 0) stream.resume();
++  }
++};
+ const ProcessProto = {
+   [CommandExecutor.ProcessTypeId]: CommandExecutor.ProcessTypeId,
+   ...Inspectable.BaseProto,
+@@ -55,6 +66,7 @@ const runCommand = fileSystem => command => {
+             },
+             detached: process.platform !== "win32"
+           });
++          holdOutput(handle);
+           handle.on("error", err => {
+             resume(Effect.fail(toPlatformError("spawn", err, command)));
+           });
+@@ -69,6 +81,11 @@ const runCommand = fileSystem => command => {
+           });
+         }));
+         const killProcessGroup = process.platform === "win32" ? (handle, _) => Effect.async(resume => {
++          // Windows may give an exited process's PID to an unrelated one, which taskkill would then end.
++          if (handle.exitCode !== null || handle.signalCode !== null) {
++            resume(Effect.fail(toPlatformError("kill", new globalThis.Error("Process has already exited"), command)));
++            return;
++          }
+           ChildProcess.exec(`taskkill /pid ${handle.pid} /T /F`, error => {
+             if (error) {
+               resume(Effect.fail(toPlatformError("kill", toError(error), command)));
+@@ -99,7 +116,7 @@ const runCommand = fileSystem => command => {
+             }
+             return Effect.void;
+           });
+-        }))), Effect.map(([handle, exitCodeDeferred]) => {
++        }).pipe(Effect.ensuring(Effect.sync(() => releaseOutput(handle)))))), Effect.map(([handle, exitCodeDeferred]) => {
+           let stdin = Sink.drain;
+           if (handle.stdin !== null) {
+             stdin = (0, _sink.fromWritable)(() => handle.stdin, err => toPlatformError("toWritable", toError(err), command));
+diff --git a/dist/esm/internal/commandExecutor.js b/dist/esm/internal/commandExecutor.js
+index 0b60da66c81ca7b6d40f31d1f33b26d6d76a277e..f86550780d2ec2885c8dee67031b7aaf3b712720 100644
+--- a/dist/esm/internal/commandExecutor.js
++++ b/dist/esm/internal/commandExecutor.js
+@@ -23,6 +23,17 @@ const toPlatformError = (method, error, command) => {
+   }, "");
+   return handleErrnoException("Command", method)(error, [flattened]);
+ };
++// When a process exits, Node discards piped output that nothing is listening for, so listen from the moment it starts.
++const holdOutput = handle => {
++  for (const stream of [handle.stdout, handle.stderr]) stream?.on("readable", constUndefined);
++};
++// Output nobody read is discarded, as Node would have done; a reader still attached keeps its stream.
++const releaseOutput = handle => {
++  for (const stream of [handle.stdout, handle.stderr]) {
++    stream?.off("readable", constUndefined);
++    if (stream?.listenerCount("readable") === 0) stream.resume();
++  }
++};
+ const ProcessProto = {
+   [CommandExecutor.ProcessTypeId]: CommandExecutor.ProcessTypeId,
+   ...Inspectable.BaseProto,
+@@ -48,6 +59,7 @@ const runCommand = fileSystem => command => {
+             },
+             detached: process.platform !== "win32"
+           });
++          holdOutput(handle);
+           handle.on("error", err => {
+             resume(Effect.fail(toPlatformError("spawn", err, command)));
+           });
+@@ -62,6 +74,11 @@ const runCommand = fileSystem => command => {
+           });
+         }));
+         const killProcessGroup = process.platform === "win32" ? (handle, _) => Effect.async(resume => {
++          // Windows may give an exited process's PID to an unrelated one, which taskkill would then end.
++          if (handle.exitCode !== null || handle.signalCode !== null) {
++            resume(Effect.fail(toPlatformError("kill", new globalThis.Error("Process has already exited"), command)));
++            return;
++          }
+           ChildProcess.exec(`taskkill /pid ${handle.pid} /T /F`, error => {
+             if (error) {
+               resume(Effect.fail(toPlatformError("kill", toError(error), command)));
+@@ -92,7 +109,7 @@ const runCommand = fileSystem => command => {
+             }
+             return Effect.void;
+           });
+-        }))), Effect.map(([handle, exitCodeDeferred]) => {
++        }).pipe(Effect.ensuring(Effect.sync(() => releaseOutput(handle)))))), Effect.map(([handle, exitCodeDeferred]) => {
+           let stdin = Sink.drain;
+           if (handle.stdin !== null) {
+             stdin = fromWritable(() => handle.stdin, err => toPlatformError("toWritable", toError(err), command));

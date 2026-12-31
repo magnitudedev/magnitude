@@ -11,10 +11,12 @@
 
 
 // The source rows, read in place unless the weight takes them as NVFP4
-// operands, which the GEMV forms at M = 1 and the stage launch above.
+// operands or static RHT rotates them, which the GEMV forms at M = 1 and the
+// stage launch above.
 using SourceElement = ELEMENT_OF(SEISMIC_ELEMENT_A);
 using Raw = projection::Plain<SourceElement, projection::AllRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
+using BasePro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
+using Pro = projection::WithRht<SEISMIC_STATIC_RHT, BasePro>;
 using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0), (SEISMIC_DIM_WS > 1), false>;
 
 // Group `group`'s source columns, weight rows, partials and output columns.
@@ -29,10 +31,31 @@ using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0), (SEISMIC_DIM_WS > 1),
 #define PROJECTION_WB projection::NoWeight
 #define PROJECTION_WEIGHT_TYPES projection::op::Types<packets::W0>
 #define PROJECTION_INT8 PACKETS_FORM_INT8(KERNEL_W0)
-#define PROJECTION_ROWS(group) Pro{Raw{GROUP_SOURCE(group), SEISMIC_SOURCE_STRIDE_0, projection::AllRows{}}}
+#define PROJECTION_ROWS(group)                                                                            \
+    projection::with_rht<SEISMIC_STATIC_RHT>(                                                             \
+        BasePro{Raw{GROUP_SOURCE(group), SEISMIC_SOURCE_STRIDE_0, projection::AllRows{}}})
 #define PROJECTION_PLACE(group) GROUP_SOURCE(group)
 #define PROJECTION_PLACE_STRIDE SEISMIC_SOURCE_STRIDE_0
+#if SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+#if defined(SEISMIC_FORMING_PROJECT_ROWS_GEMV) || defined(SEISMIC_FORMING_PROJECT_ROWS_GEMV16)
+#define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+#elif defined(SEISMIC_FORMING_PROJECT_ROWS_GEMM) || defined(SEISMIC_FORMING_PROJECT_ROWS_GEMM_SMALL)
+#ifdef SEISMIC_BUFFER_SCRATCH_STAGED
+#define PROJECTION_STAGING                                                                                \
+    (PROJECTION_S8 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED) : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED))
+#else
+#define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+#endif
+#elif defined(SEISMIC_BUFFER_SCRATCH_STAGED)
 #define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
+#else
+#define PROJECTION_STAGING nullptr
+#endif
+#elif defined(SEISMIC_BUFFER_SCRATCH_STAGED)
+#define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
+#else
+#define PROJECTION_STAGING nullptr
+#endif
 #define PROJECTION_GROUPS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)
 // Group `group`'s share of the split partials: `parts` parts of M x N each.
 #define PROJECTION_PARTIALS(group, parts)                                                                 \
@@ -52,6 +75,27 @@ using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0), (SEISMIC_DIM_WS > 1),
                                                                     SEISMIC_WEIGHT_SCALE_STRIDE_0,        \
                                                                     (projection::u64)(group) * SEISMIC_DIM_N), \
                   projection::ScaleRef<false>{1.0f})
+
+#ifdef SEISMIC_FORMING_PROJECT_ROWS_RHT_STAGE
+template <unsigned INT8, unsigned OPERAND>
+__global__ void project_rows_rht_stage(SEISMIC_KERNEL_PARAMS) {
+    seismic_dependency_start();
+    const projection::u64 lo = (projection::u64)blockIdx.y * 2048ull;
+    const projection::u64 hi = lo + 2048ull < PROJECTION_K ? lo + 2048ull : PROJECTION_K;
+    if (PROJECTION_M > projection::GEMV_ROWS) {
+        using Storage = typename projection::op::OperandsOf<OPERAND, PROJECTION_WEIGHT_TYPES>::type::Storage;
+        projection::form_row<Storage>(
+            PROJECTION_ROWS(0u), blockIdx.x, PROJECTION_K,
+            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED) + lo * (projection::u64)Storage::bytes, nullptr, 1, lo, hi,
+            PROJECTION_K);
+    } else {
+        projection::form_row(
+            PROJECTION_ROWS(0u), blockIdx.x, PROJECTION_K,
+            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED) + lo * (projection::u64)projection::Act::bytes, nullptr, 1,
+            lo, hi, PROJECTION_K);
+    }
+}
+#endif
 
 #ifdef SEISMIC_FORMING_PROJECT_ROWS_STAGE
 template <unsigned INT8, unsigned K64, unsigned OPERAND>

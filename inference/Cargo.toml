@@ -233,27 +233,46 @@ opt-level = 3
 opt-level = 3
 
 # Model headers are hashed and parsed on every Hugging Face and local-model path; unoptimized
-# hashing makes development builds several times slower there than release builds.
+# hashing and gzip compression make development builds and catalog bundle encoding several times
+# slower than release builds. `flate2` delegates compression to `zlib-rs` / `miniz_oxide` + `crc32fast`.
 [profile.dev.package.sha2]
 opt-level = 3
 
 [profile.dev.package.flate2]
 opt-level = 3
 
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
 [profile.release]
 debug = 1
 
-# Generated kernel dispatch wrappers and CPU SIMD kernel crates contain tens of thousands of lines
-# of generated code whose debuginfo bloats .rlib files, slows release compiles, and triggers severe
-# LLVM CodeView overhead on Windows. Keep symbol names (.symtab) and stack unwinding (.eh_frame)
-# without per-line debug tables.
+# Generated kernel dispatch wrappers, CPU SIMD kernel crates, and the largest engine/runtime crates
+# generate massive debuginfo that bloats .rlib files past CI's sccache cap, slows release compiles,
+# and triggers severe LLVM CodeView overhead on Windows. Keep symbol names (.symtab) and stack
+# unwinding (.eh_frame) without per-line debug tables.
 [profile.release.package.magnitude-kernels]
+debug = 0
+
+[profile.release.package.magnitude-kernels-contracts]
 debug = 0
 
 [profile.release.package.magnitude-kernels-cpu]
 debug = 0
 
 [profile.release.package.seismic-native-cpu]
+debug = 0
+
+[profile.release.package.seismic-runtime]
+debug = 0
+
+[profile.release.package.magnitude-executor]
 debug = 0
 
 # Optimize build scripts, proc-macros, and build-dependencies (seismic-build, postcard, sha2, etc.)

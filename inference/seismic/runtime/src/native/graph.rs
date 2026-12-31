@@ -44,7 +44,7 @@ use seismic_lang::registry::BackendName;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 static NEXT_NATIVE_GRAPH: AtomicU64 = AtomicU64::new(1);
 static NEXT_DAG_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -5978,6 +5978,7 @@ impl NativeGraphPlan {
             family,
             arena,
             parks: Vec::new(),
+            reclaim: None,
         }
     }
 }
@@ -6936,6 +6937,25 @@ pub struct NativeGraphFamilyOutputSlot {
     arena: Option<Arc<Allocation>>,
 }
 
+/// Reclaim handle paired with an activated [`NativeGraphOutputs`]. If the
+/// outputs are dropped without being recycled via [`NativeGraphOutputs::recycle`],
+/// [`NativeGraphOutputs::drop`] deposits the underlying
+/// [`NativeGraphFamilyOutputSlot`] here (provided no exported tensor views
+/// outlived the outputs) so RAII pool guards can never leak a slot across
+/// fallible execution steps.
+pub struct NativeGraphOutputReclaim {
+    slot: Arc<Mutex<Option<Result<NativeGraphFamilyOutputSlot, WorkflowError>>>>,
+}
+
+impl NativeGraphOutputReclaim {
+    pub fn take(&self) -> Option<Result<NativeGraphFamilyOutputSlot, WorkflowError>> {
+        self.slot
+            .lock()
+            .expect("native graph output reclaim lock poisoned")
+            .take()
+    }
+}
+
 impl NativeGraphFamilyOutputSlot {
     /// Release the slot's arena: the bytes the device is no longer
     /// charged, those of an arena it alone held ([`released`]).
@@ -6947,15 +6967,31 @@ impl NativeGraphFamilyOutputSlot {
         self,
         plan: &Arc<NativeGraphPlan>,
     ) -> Result<NativeGraphOutputs, WorkflowError> {
+        self.activate_reclaimable(plan)
+            .map(|(outputs, _)| outputs)
+            .map_err(|(_, error)| error)
+    }
+
+    /// Activate `plan` while pairing the returned [`NativeGraphOutputs`] with a
+    /// [`NativeGraphOutputReclaim`] handle that recovers this slot if the
+    /// outputs are dropped on error without calling [`NativeGraphOutputs::recycle`].
+    /// On plan mismatch, returns `(self, WorkflowError)` without losing the slot.
+    pub fn activate_reclaimable(
+        self,
+        plan: &Arc<NativeGraphPlan>,
+    ) -> Result<(NativeGraphOutputs, NativeGraphOutputReclaim), (Self, WorkflowError)> {
         let valid = self
             .family
             .plan_index
             .get(&plan.identity)
             .is_some_and(|&idx| Arc::ptr_eq(&self.family.plans[idx], plan));
         if !valid {
-            return Err(WorkflowError::NativeGraphSlotMismatch);
+            return Err((self, WorkflowError::NativeGraphSlotMismatch));
         }
-        Ok(plan.outputs_from_arena(self.arena, Some(self.family)))
+        let reclaim = Arc::new(Mutex::new(None));
+        let mut outputs = plan.outputs_from_arena(self.arena, Some(self.family));
+        outputs.reclaim = Some(Arc::downgrade(&reclaim));
+        Ok((outputs, NativeGraphOutputReclaim { slot: reclaim }))
     }
 }
 
@@ -7502,6 +7538,10 @@ pub struct NativeGraphOutputs {
     /// The value each park of the queued run took, by its timeline node
     /// ([`Self::park`]).
     parks: Vec<(usize, u64)>,
+    /// Weak reference to an active [`NativeGraphOutputReclaim`] cell; armed
+    /// only while an RAII pool guard owns the activation and cleared once
+    /// recycled or handed off (`hold`/`publish`).
+    reclaim: Option<Weak<Mutex<Option<Result<NativeGraphFamilyOutputSlot, WorkflowError>>>>>,
 }
 
 impl NativeGraphOutputs {
@@ -7571,9 +7611,7 @@ impl NativeGraphOutputs {
         Ok(self)
     }
 
-    /// Return a family output slot after all exported tensor handles have
-    /// been released. A live export prevents reuse of the same physical bytes.
-    pub fn recycle(self) -> Result<NativeGraphFamilyOutputSlot, WorkflowError> {
+    fn try_take_slot(&self) -> Result<NativeGraphFamilyOutputSlot, WorkflowError> {
         let family = self
             .family
             .clone()
@@ -7591,6 +7629,13 @@ impl NativeGraphOutputs {
             family,
             arena: self.arena.clone(),
         })
+    }
+
+    /// Return a family output slot after all exported tensor handles have
+    /// been released. A live export prevents reuse of the same physical bytes.
+    pub fn recycle(mut self) -> Result<NativeGraphFamilyOutputSlot, WorkflowError> {
+        self.reclaim = None;
+        self.try_take_slot()
     }
     pub fn exported_tensor(&self, reference: WorkflowResultRef) -> Option<Arc<TensorInner>> {
         if !self.submitted
@@ -7610,6 +7655,17 @@ impl NativeGraphOutputs {
             .get(reference.node as usize)?
             .get(reference.result as usize)?
             .clone()
+    }
+}
+
+impl Drop for NativeGraphOutputs {
+    fn drop(&mut self) {
+        if let Some(cell) = self.reclaim.take().and_then(|weak| weak.upgrade()) {
+            let result = self.try_take_slot();
+            *cell
+                .lock()
+                .expect("native graph output reclaim lock poisoned") = Some(result);
+        }
     }
 }
 
@@ -8812,6 +8868,60 @@ impl NativeGraphSequence {
     ) -> Result<(NativeGraphCompletion, super::transfer::TransferSync), CallError> {
         self.submit_inner(false, true)
             .map(|(completion, fence)| (completion, fence.expect("signal=true yields a fence")))
+    }
+
+    pub fn submit_on_transfer(
+        self,
+        transfer: &super::transfer::TransferInner,
+    ) -> Result<(u64, super::transfer::TransferSync), super::transfer::TransferError> {
+        use super::transfer::TransferError;
+        if self.runs.is_empty()
+            || !self.dag_ops.is_empty()
+            || !self.gate_waits.is_empty()
+            || !self.leading_copies.is_empty()
+            || !self.cuda_external_ops.is_empty()
+            || self.runs.iter().any(|run| !run.timelines.is_empty() || !run.stamps.is_empty())
+        {
+            return Err(TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(
+                "a sequence on a transfer queue is runs of launches alone".into(),
+            )));
+        }
+        super::transfer::TransferInner::wait_adopted_tensors(&self.binding_leases)?;
+        self.device
+            .pending_slab_repairs
+            .flush()
+            .map_err(TransferError::RefusedBeforeIssue)?;
+        let access = merge_access(self.access);
+        let runs = Arc::new(self.runs);
+        let nodes = runs
+            .iter()
+            .enumerate()
+            .flat_map(|(run, queued)| (0..queued.plan.topology.nodes.len()).map(move |node| (run, node)))
+            .collect::<Vec<_>>();
+        let boundaries = nodes.len() + 1;
+        let list = SequenceList {
+            runs: &runs,
+            nodes,
+            boundaries: vec![Vec::new(); boundaries],
+            stamps: vec![Vec::new(); boundaries],
+            cuda_external_ops: &[],
+            has_cuda_external_ops: false,
+            whole_step_hold_budget: None,
+            fail_direct_after_external_ops: None,
+            access_summary: std::sync::OnceLock::new(),
+        };
+        let fences = self.after_transfers.iter().collect::<Vec<_>>();
+        let submitted = transfer.enqueue_cuda_kernel_batch(
+            self.device.device_id(),
+            &fences,
+            &access,
+            runs.clone(),
+            |queue, value, wait_events, record_event| {
+                super::cuda::launch_on_transfer(queue, value, wait_events, record_event, &list)
+            },
+        );
+        drop(self.binding_leases);
+        submitted
     }
 
     /// [`Self::submit`], observing the work's device interval where
@@ -10134,6 +10244,11 @@ impl NativeGraphCompletion {
     /// Wait for the run and report its outcome.
     pub fn wait(self) -> Result<(), CallError> {
         self.submission.wait()
+    }
+    /// Wait for the run and report both its outcome and whether all committed
+    /// device work is proven drained (quiesced).
+    pub fn wait_outcome(self) -> crate::api::CompletionOutcome {
+        self.submission.wait_outcome()
     }
     /// The submission of the run (every run of a sequence), whose device
     /// time its trace reports ([`super::GraphPoint`]).

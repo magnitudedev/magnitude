@@ -507,6 +507,7 @@ pub(crate) struct ReadoutTapPorts {
     /// The fusion's packing bound port (`WeightPlan::bound`; empty where
     /// the plan has none).
     pub fusion_bound: NativePort,
+    pub fusion_rht: NativePort,
 }
 
 #[derive(Clone)]
@@ -853,6 +854,13 @@ impl PreparedTargetReadoutGraphs {
                 &[],
             )
             .map_err(|error| error.to_string())?;
+            let no_rht = seismic::Tensor::from_host(
+                charges,
+                Element::i32(),
+                &[0, 0],
+                &[],
+            )
+            .map_err(|error| error.to_string())?;
             if let Some(rows) = graph.final_rows() {
                 // A hyper-connection exit's partials have no norm: the
                 // port is empty.
@@ -903,6 +911,7 @@ impl PreparedTargetReadoutGraphs {
                     &taps.fusion_bound,
                     fusion.projection.bound().unwrap_or(&absent_scale),
                 ));
+                fixed.push((&taps.fusion_rht, &no_rht));
             }
             bound.insert(
                 (*fuses, *class),
@@ -1241,6 +1250,7 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
             let fusion_scale = graph.port(Element::f32(), &[scale_extent])?;
             // Its packing bound (`WeightPlan::bound`), or an absent one.
             let fusion_bound = graph.port(Element::f32(), &[plan.bound])?;
+            let fusion_rht = graph.port(Element::i32(), &[0, 0])?;
             let fused = graph
                 .enqueue::<project_rows::Entry>(
                     G::pick(fusion, &Dim::from(class.rows)),
@@ -1251,12 +1261,14 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                         ("N", geometry.hidden),
                         ("WS", scale_extent),
                         ("WB", plan.bound),
+                        ("RHT", 0),
                     ],
                     project_rows::WorkflowArgs {
                         source: fusion_source.into(),
                         weight: weight.tensor().into(),
                         weight_scale: fusion_scale.tensor().into(),
                         weight_bound: fusion_bound.tensor().into(),
+                        rht: fusion_rht.tensor().into(),
                     },
                 )?
                 .value;
@@ -1277,6 +1289,7 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                     fusion: weight,
                     fusion_scale,
                     fusion_bound,
+                    fusion_rht,
                 }),
                 out_rows,
                 conditioning,

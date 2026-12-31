@@ -38,7 +38,9 @@ const IORING_OFF_CQ_RING: i64 = 0x8000_0000;
 const IORING_OFF_SQES: i64 = 0x1000_0000;
 
 const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+const IORING_FEAT_NO_IOWAIT: u32 = 1 << 17;
 const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+const IORING_ENTER_NO_IOWAIT: u32 = 1 << 7;
 const IORING_REGISTER_PROBE: libc::c_uint = 8;
 const IO_URING_OP_SUPPORTED: u16 = 1 << 0;
 
@@ -228,6 +230,8 @@ pub(crate) struct IoUring {
     cq_mask: u32,
     cqes: *const IoUringCqe,
     cq_head: u32,
+
+    no_iowait: u32,
 }
 
 // SAFETY: `IoUring` is constructed on the spawning thread and moved exclusively
@@ -337,6 +341,7 @@ impl IoUring {
                 cq_mask,
                 cqes,
                 cq_head,
+                no_iowait: if params.features & IORING_FEAT_NO_IOWAIT != 0 { IORING_ENTER_NO_IOWAIT } else { 0 },
             })
         }
     }
@@ -428,6 +433,14 @@ impl IoUring {
     }
 
     fn submit_and_wait(&mut self, min_complete: u32) -> io::Result<u32> {
+        self.enter(min_complete, if min_complete > 0 { IORING_ENTER_GETEVENTS } else { 0 })
+    }
+
+    fn submit_and_idle(&mut self) -> io::Result<u32> {
+        self.enter(1, IORING_ENTER_GETEVENTS | self.no_iowait)
+    }
+
+    fn enter(&mut self, min_complete: u32, flags: u32) -> io::Result<u32> {
         if self.pending_sqes > 0 {
             // SAFETY: publishes all SQEs written up to `sq_tail` to the kernel.
             unsafe { (*self.sq_tail_kernel).store(self.sq_tail, Ordering::Release) };
@@ -436,7 +449,6 @@ impl IoUring {
         if to_submit == 0 && min_complete == 0 {
             return Ok(0);
         }
-        let flags = if min_complete > 0 { IORING_ENTER_GETEVENTS } else { 0 };
         loop {
             // SAFETY: valid `io_uring_enter` syscall on our owned `fd`.
             let ret = unsafe {
@@ -1429,7 +1441,8 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
         //    (unless CQEs are already sitting in the CQ ring).
         let min_complete = u32::from(ring.cq_ready() == 0);
         if min_complete > 0 || ring.has_pending_sqes() {
-            let res = ring.submit_and_wait(min_complete);
+            let idle = min_complete > 0 && inflight_count == 0;
+            let res = if idle { ring.submit_and_idle() } else { ring.submit_and_wait(min_complete) };
             promote_consumed_sqes(&ring, &mut slots);
             if let Err(err) = res {
                 abort_ring_fatal(engine, ctl, ring, slots, local_scratch, err);

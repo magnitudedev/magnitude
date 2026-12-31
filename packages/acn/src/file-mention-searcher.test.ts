@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -68,6 +68,13 @@ describe("searchMentions", () => {
     expect((await search(cwd, "budget")).slice(0, 2)).toEqual(["Notes/Finances/budget.csv", "archive/old/deep/er/budget-2019.csv"])
     expect(await search(cwd, "finan")).toContain("Notes/Finances/")
     expect(await search(cwd, "[budget")).toEqual([])
+  })
+
+  test("finds a match when ripgrep prints more warnings than a pipe holds", async () => {
+    const cwd = await makeCwd()
+    await writeFile(join(cwd, "budget.csv"), "")
+    await writeFile(join(cwd, ".ignore"), "[z-a]\n".repeat(20_000))
+    expect(await search(cwd, "budget")).toEqual(["budget.csv"])
   })
 
   test("scopes recent mentions to cwd and relativizes absolute recent paths under cwd", async () => {
@@ -217,6 +224,17 @@ describe("writeFile", () => {
     expect(Either.isRight(saved)).toBe(true)
     expect([...await readFile(path)]).toEqual([0xef, 0xbb, 0xbf, ...Buffer.from("a\r\nb\r\nc\r\n")])
     if (process.platform !== "win32") expect((await stat(path)).mode & 0o777).toBe(0o755)
+  })
+
+  test.skipIf(process.platform === "win32")("saves through a link to the file it points at, keeping the link", async () => {
+    const cwd = await makeCwd()
+    await mkdir(join(cwd, "shared"))
+    await writeFile(join(cwd, "shared", "AGENTS.md"), "one\n")
+    await symlink(join("shared", "AGENTS.md"), join(cwd, "CLAUDE.md"))
+    const saved = await run((searcher) => searcher.writeFile(DirectoryPathSchema.make(cwd), { path: "CLAUDE.md", content: "two\n", baseSha256: hash("one\n") }))
+    expect(Either.isRight(saved)).toBe(true)
+    expect(await readFile(join(cwd, "shared", "AGENTS.md"), "utf8")).toBe("two\n")
+    expect((await lstat(join(cwd, "CLAUDE.md"))).isSymbolicLink()).toBe(true)
   })
 
   test("refuses to save over a file that isn't UTF-8 text", async () => {

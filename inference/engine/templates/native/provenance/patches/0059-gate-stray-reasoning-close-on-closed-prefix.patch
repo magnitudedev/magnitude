@@ -1,0 +1,134 @@
+Gate `stray_reasoning_close` on `reasoning_closed_in_prefix` across `lfm2`, `kimi-k2`,
+`qwen3-coder`, and `chat-auto-parser-generator`.
+
+Patch 0057 attached `stray_reasoning_close` whenever `enable_thinking == false` and reasoning was
+not opened in the generation prefix for `lfm2`, `qwen3-coder`, and `chat-auto-parser-generator`,
+and unconditionally on `enable_thinking == false` in `kimi-k2`. For templates that leave `<think>`
+to the model and ignore `enable_thinking` (such as `LFM2.5-1.2B-Thinking` and `Kimi-K2-Thinking`),
+`enable_thinking: false` rendered a byte-identical prompt while changing the compiled parser,
+causing reasoning inspection to hallucinate a disabled `"none"` effort mode (#918).
+
+Match `ergo`, `gemma4`, `minicpm5`, and `ministral3` by gating `stray_reasoning_close` strictly on
+`reasoning_closed_in_prefix && extract_reasoning`:
+- Add `reasoning_closed_in_prefix` / `parse_reasoning` handling to `kimi-k2.cpp`.
+- Replace `!thinking_opened` / `reasoning_disabled` guards in `lfm2.cpp`, `qwen3-coder.cpp`, and
+  `chat-auto-parser-generator.cpp` with `reasoning_closed_in_prefix && extract_reasoning`, and
+  remove the now-unused `thinking_opened` local in `lfm2.cpp`.
+diff --git a/common/chat-auto-parser-generator.cpp b/common/chat-auto-parser-generator.cpp
+index ac2d7bdd3..cb6457b63 100644
+--- a/common/chat-auto-parser-generator.cpp
++++ b/common/chat-auto-parser-generator.cpp
+@@ -287,8 +287,7 @@ common_peg_arena autoparser::build_parser(const generation_params &         inpu
+         }
+         const std::string prefix_delimiter = reasoning_closed_in_prefix ? std::string() : reasoning_start;
+         auto prefix = p.prefix(generation_prompt, prefix_delimiter);
+-        if (reasoning_disabled && !inputs.has_continuation() && extract_reasoning &&
+-            !ctx.reasoning_opened && reasoning.mode != reasoning_mode::NONE && !reasoning_end.empty()) {
++        if (reasoning_closed_in_prefix && extract_reasoning) {
+             prefix = prefix + p.stray_reasoning_close(reasoning_end);
+         }
+         // Tool turns join directly with `+`: inserting `space` before a choice between
+diff --git a/common/parsers/kimi-k2.cpp b/common/parsers/kimi-k2.cpp
+index 8b1d13b0b..a2298d538 100644
+--- a/common/parsers/kimi-k2.cpp
++++ b/common/parsers/kimi-k2.cpp
+@@ -53,8 +53,16 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+     }
+ 
+     const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
+-
+-    common_chat_apply_cached_parser(tmpl, inputs, "", data, [&](common_chat_params & data) {
++    const auto think_pos = data.generation_prompt.rfind(THINK_START);
++    const bool reasoning_closed_in_prefix =
++        reasoning_disabled && !inputs.has_continuation() &&
++        think_pos != std::string::npos &&
++        data.generation_prompt.find(THINK_END, think_pos + THINK_START.size()) != std::string::npos;
++    const bool parse_reasoning = extract_reasoning && !reasoning_closed_in_prefix;
++    const std::string parser_prefix = reasoning_closed_in_prefix ? data.generation_prompt : GEN_PROMPT;
++    const std::string parser_key    = reasoning_closed_in_prefix ? data.generation_prompt : "";
++
++    common_chat_apply_cached_parser(tmpl, inputs, parser_key, data, [&](common_chat_params & data) {
+     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+         // Kimi K2 Thinking format:
+         // - Reasoning: <think>{reasoning}</think>
+@@ -71,11 +79,11 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+ 
+         // Note: this model is CRAZY. It can diverge from its supposed tool calling pattern in so many ways it's not funny.
+         // For example, it can call tools at the end of reasoning without closing reasoning...
+-        auto reasoning = extract_reasoning ? p.optional(THINK_START + p.reasoning(
++        auto reasoning = parse_reasoning ? p.optional(THINK_START + p.reasoning(
+             p.until_one_of({ THINK_END, "<|tool_calls_section_begin|>", "<|tool_call_begin|>" })) +
+             p.optional(p.literal(THINK_END))) : p.eps();
+-        auto generation_prompt = p.literal(GEN_PROMPT);
+-        if (reasoning_disabled && !inputs.has_continuation() && extract_reasoning) {
++        auto generation_prompt = p.literal(parser_prefix);
++        if (reasoning_closed_in_prefix && extract_reasoning) {
+             generation_prompt = generation_prompt + p.stray_reasoning_close(THINK_END);
+         }
+ 
+@@ -89,7 +97,7 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+         // Content / response-format only parser (no callable tools)
+         if (!has_tool_calls) {
+             if (has_response_format) {
+-                auto closed_reasoning = extract_reasoning
++                auto closed_reasoning = parse_reasoning
+                     ? p.optional(p.rule("reasoning-block", THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END))
+                     : p.eps();
+                 return generation_prompt + closed_reasoning + p.space() + response_format + end;
+@@ -127,7 +135,7 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+                 p.repeat(CALL_BEGIN + tool_choice, 1, max_calls) + section_end,
+             }));
+             auto body = p.space() + (required_calls | response_format);
+-            if (!extract_reasoning) {
++            if (!parse_reasoning) {
+                 return generation_prompt + body + end;
+             }
+             auto after_thought = (THINK_END + body) | required_calls;
+@@ -144,7 +152,7 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+ 
+         auto content_before_tools =
+             p.text_before_calls(p.content(p.until_one_of({ SECTION_BEGIN, CALL_BEGIN })), inputs.tool_choice);
+-        if (!extract_reasoning) {
++        if (!parse_reasoning) {
+             return generation_prompt + content_before_tools + tool_calls + end;
+         }
+ 
+diff --git a/common/parsers/lfm2.cpp b/common/parsers/lfm2.cpp
+index e5c72c33a..0c957b6a0 100644
+--- a/common/parsers/lfm2.cpp
++++ b/common/parsers/lfm2.cpp
+@@ -87,10 +87,6 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &
+         supports_reasoning && reasoning_disabled && !inputs.has_continuation() &&
+         think_pos != std::string::npos &&
+         data.generation_prompt.find(THINK_END, think_pos + THINK_START.size()) != std::string::npos;
+-    const bool thinking_opened =
+-        supports_reasoning && !reasoning_closed_in_prefix &&
+-        think_pos != std::string::npos &&
+-        data.generation_prompt.find(THINK_END, think_pos + THINK_START.size()) == std::string::npos;
+     const bool parse_reasoning = extract_reasoning && !reasoning_closed_in_prefix;
+     const std::string parser_prefix = reasoning_closed_in_prefix ? data.generation_prompt : GEN_PROMPT;
+     const std::string parser_key    = reasoning_closed_in_prefix ? data.generation_prompt : "";
+@@ -98,8 +94,7 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &
+     common_chat_apply_cached_parser(tmpl, inputs, parser_key, data, [&](common_chat_params & data) {
+     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+         auto generation_prompt = p.literal(parser_prefix);
+-        if (supports_reasoning && reasoning_disabled && !inputs.has_continuation() &&
+-            extract_reasoning && !thinking_opened) {
++        if (reasoning_closed_in_prefix && extract_reasoning) {
+             generation_prompt = generation_prompt + p.stray_reasoning_close(THINK_END);
+         }
+         auto end = p.end();
+diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+index ceac10a50..f565daa00 100644
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -118,8 +118,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+         auto generation_prompt = p.literal(parser_prefix);
+-        if (supports_reasoning && reasoning_disabled && !inputs.has_continuation() &&
+-            extract_reasoning && !thinking_opened) {
++        if (reasoning_closed_in_prefix && extract_reasoning) {
+             generation_prompt = generation_prompt + p.stray_reasoning_close("</think>");
+         }
+ 

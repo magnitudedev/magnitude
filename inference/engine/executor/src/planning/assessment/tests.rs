@@ -134,6 +134,8 @@ fn checked_embedding_graph_distinguishes_upload_from_selected_input() {
         ("D", definition.decoder.hidden),
         ("R", 0),
         ("F", 1),
+        ("WS", 0),
+        ("RHT", 0),
     ];
     let mut invalid = NativeGraphMetadata::new(BackendName::Cpu);
     let wrong_table = invalid.port(Element::f32(), &[1, 1]).unwrap();
@@ -141,6 +143,8 @@ fn checked_embedding_graph_distinguishes_upload_from_selected_input() {
         .input_for::<magnitude_kernels::embedding_rows::Entry>(&elements, "tokens", &dimensions)
         .unwrap();
     let direct = invalid.port(Element::i32(), &[0, 1]).unwrap();
+    let empty_scale = invalid.port(Element::f32(), &[0]).unwrap();
+    let zero_rht = invalid.port(Element::i32(), &[0, 0]).unwrap();
     let mismatch = invalid.enqueue::<magnitude_kernels::embedding_rows::Entry>(
         &elements,
         &dimensions,
@@ -148,6 +152,8 @@ fn checked_embedding_graph_distinguishes_upload_from_selected_input() {
             table: wrong_table.tensor().into(),
             tokens: tokens.tensor().into(),
             directory: direct.tensor().into(),
+            table_scale: empty_scale.tensor().into(),
+            rht: zero_rht.tensor().into(),
             scale: 1.0.into(),
             normalize: 0.into(),
             epsilon: 0.0.into(),
@@ -2516,6 +2522,44 @@ fn block_free_space_is_the_allowance_or_the_stranded_tails_whichever_is_more() {
             0
         );
     }
+}
+
+/// Callout 2 regression: when live `available < committed`, `MemoryBudget::device_spare_budget`
+/// must fall back to `capacity.saturating_sub(committed)` instead of collapsing to `0`, so CUDA
+/// `2 MiB` block packing never artificially inflates `required_bytes` on a non-fitting live load.
+#[test]
+fn cuda_block_packing_does_not_inflate_when_available_below_committed() {
+    let mib = 1024 * 1024;
+    let rtx3090 = recorded::rtx3090();
+    let cuda = executor(&rtx3090, BackendName::Cuda);
+    let device_path = cuda.paths(seismic::Contract::DeviceOnly)[0];
+    let mut over_status = unopened(&rtx3090);
+    over_status.sample.grants.push((
+        device_path,
+        Ok(seismic::Reported::new(5 * mib, seismic::ReportedBy::CudaFree)),
+    ));
+    let stable = crate::MemoryBudget::stable(&rtx3090, cuda, &over_status).unwrap();
+    let over_live = crate::MemoryBudget::live_status(&rtx3090, cuda, &over_status).unwrap();
+    assert_eq!(over_live.available(), 5 * mib);
+    assert!(over_live.available() < 6 * mib);
+    assert_eq!(
+        over_live.device_spare_budget(6 * mib),
+        stable.device_spare_budget(6 * mib),
+        "when available < committed, spare budget must fall back to structural capacity rather than 0"
+    );
+    assert_eq!(
+        DeviceProcessBytes::derive(
+            BackendName::Cuda,
+            0,
+            [(0, mib + mib / 2); 4],
+            Some(over_live.device_spare_budget(6 * mib)),
+        )
+        .unwrap()
+        .bytes()
+        .unwrap(),
+        0,
+        "CUDA 2 MiB block packing must not inflate required_bytes when live available < committed"
+    );
 }
 
 /// The worker's device bytes are the backend's context and a cost per

@@ -158,7 +158,6 @@ void routed_stage_host() {
         }
         streaming_device_barrier();
         if (tid == 0u) {
-            streaming_system_fence();
             const uint64_t gen = streaming_load_u64(STREAMING_AT(ready, SEISMIC_CONST_READY_RING_GEN * SEISMIC_READY_SLOT_STRIDE_0));
             const uint64_t q = streaming_step(step, SEISMIC_STEP_STRIDE_0);
             const uint64_t seq_idx = SEISMIC_CONST_READY_RING_SEQUENCE * SEISMIC_READY_SLOT_STRIDE_0;

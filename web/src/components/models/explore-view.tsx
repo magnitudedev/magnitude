@@ -416,10 +416,12 @@ const HOVER_PREFETCH_MS = 120
  * `prefetched` model is opened before it is shown open. Hovering or focusing a collapsed Hugging Face card warms its
  * quant list ahead of a click.
  */
-function OfferedCard({ model, expanded, prefetched, onPrefetch, download, drafters, contexts, notices, useOpened, ...rest }: Omit<Parameters<typeof ExpandingModel>[0], "footer" | "drafter" | "context" | "notice"> & {
+function OfferedCard({ model, expanded, prefetched, onPrefetch, download, drafters, contexts, visions, placements, notices, useOpened, ...rest }: Omit<Parameters<typeof ExpandingModel>[0], "footer" | "drafter" | "context" | "vision" | "placement" | "notice"> & {
   prefetched: boolean; onPrefetch?: ((key: string) => void) | undefined; download: (model: OfferedModel, quant: QuantView) => ReactNode; useOpened: (model: OfferedModel, open: boolean, inspectCatalogRepo?: boolean) => OfferedModel
   drafters: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   contexts: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
+  visions: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
+  placements: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   notices: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
 }) {
   const [showAllRepoQuants, setShowAllRepoQuants] = useState(false)
@@ -461,8 +463,10 @@ function OfferedCard({ model, expanded, prefetched, onPrefetch, download, drafte
         </div>
       ) : undefined}
       notice={notices && (quant => notices(opened, quant))}
+      placement={placements && (quant => placements(opened, quant))}
       drafter={drafters && (quant => drafters(opened, quant))}
       context={contexts && (quant => contexts(opened, quant))}
+      vision={visions && (quant => visions(opened, quant))}
       footer={quant => download(opened, quant)} />
   </div>
 }
@@ -485,6 +489,8 @@ function ExpandedPickPanel({
   download,
   drafters,
   contexts,
+  visions,
+  placements,
   notices,
 }: {
   model: OfferedModel
@@ -499,6 +505,8 @@ function ExpandedPickPanel({
   download: (model: OfferedModel, quant: QuantView) => ReactNode
   drafters?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   contexts?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
+  visions?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
+  placements?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   notices?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
 }) {
   const activeModel = useOpened(model, showAllQuants, true)
@@ -574,11 +582,12 @@ function ExpandedPickPanel({
         )}
 
         {notices && <div className="mt-3 empty:hidden">{notices(displayModel, current)}</div>}
-        {current.fits && <div className="mt-4"><PlacementBar quant={current} /></div>}
+        {placements ? placements(displayModel, current) : (current.fits && <div className="mt-4"><PlacementBar quant={current} /></div>)}
 
         <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-3">
           <Fragment key="drafter">{drafters?.(displayModel, current)}</Fragment>
           <Fragment key="context">{contexts?.(displayModel, current)}</Fragment>
+          <Fragment key="vision">{visions?.(displayModel, current)}</Fragment>
           <div key="footer" className="ml-auto">{download(displayModel, current)}</div>
         </div>
 
@@ -651,6 +660,8 @@ function MagnitudePicksSection({
   download,
   drafters,
   contexts,
+  visions,
+  placements,
   notices,
 }: {
   picks: readonly Recommendation[]
@@ -667,6 +678,8 @@ function MagnitudePicksSection({
   download: (model: OfferedModel, quant: QuantView) => ReactNode
   drafters?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   contexts?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
+  visions?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
+  placements?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   notices?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
 }) {
   if (picks.length === 0 && !roomNote) return null
@@ -761,6 +774,8 @@ function MagnitudePicksSection({
           download={download}
           drafters={drafters}
           contexts={contexts}
+          visions={visions}
+          placements={placements}
           notices={notices}
         />
       )}
@@ -961,6 +976,8 @@ export function ExploreView({
   download,
   drafters,
   contexts,
+  visions,
+  placements,
   notices,
   useOpened,
   huggingFace,
@@ -979,6 +996,8 @@ export function ExploreView({
   download: (model: OfferedModel, quant: QuantView) => ReactNode
   drafters?: (model: OfferedModel, quant: QuantView) => ReactNode
   contexts?: (model: OfferedModel, quant: QuantView) => ReactNode
+  visions?: (model: OfferedModel, quant: QuantView) => ReactNode
+  placements?: (model: OfferedModel, quant: QuantView) => ReactNode
   notices?: (model: OfferedModel, quant: QuantView) => ReactNode
   useOpened: (model: OfferedModel, open: boolean, inspectCatalogRepo?: boolean) => OfferedModel
   huggingFace?: ExploreHuggingFaceAccess | undefined
@@ -1027,6 +1046,8 @@ export function ExploreView({
       download={download}
       drafters={drafters}
       contexts={contexts}
+      visions={visions}
+      placements={placements}
       notices={notices}
       useOpened={useOpened}
     />
@@ -1310,6 +1331,8 @@ export function ExploreView({
             download={download}
             drafters={drafters}
             contexts={contexts}
+            visions={visions}
+            placements={placements}
             notices={notices}
           />
         )}

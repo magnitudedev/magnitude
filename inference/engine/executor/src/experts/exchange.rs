@@ -18,6 +18,8 @@ mod watchdog;
 
 pub(crate) use pulse::{Pulse, abort_all_for_process_exit as abort_pulses_for_process_exit};
 pub(in crate::experts) use watchdog::{Bound, Bounds, Kind, Park, Parked, Probe, Progress, Trip, Watchdog, Watched, Witness, abort};
+#[cfg(test)]
+pub(in crate::experts) use watchdog::Watch;
 
 use super::Words;
 use magnitude_kernels::{SlotTable, constants};

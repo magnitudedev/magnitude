@@ -337,6 +337,7 @@ describe("adding models with a drafter", () => {
       version: Option.some("Q4_K_P"),
       drafter: { _tag: "None" },
       context: Option.none(),
+      vision: Option.none(),
       force: false,
     })
     expect(text).toContain("Drafter: none")
@@ -623,7 +624,7 @@ const leakyModels = () => {
   const assessed = makeAddedModel().servingState as Extract<LocalModel["servingState"], { _tag: "Assessed" }>
   const tooLarge = makeFolderModel({
     modelId: LocalFormModelIdSchema.make("local:too-large-q8_0:ffffffffffff"),
-    servingState: { ...assessed, assessment: { _tag: "DoesNotFit", assessmentId: ModelAssessmentIdSchema.make("assessment_large"), environmentId: AssessmentEnvironmentIdSchema.make("environment_test"), profile: { contextLength: 4096 }, shortfall: { contextLength: 32_768 }, memoryDomains: [memoryEvidence], totalRequiredBytes: 10, deficitBytes: 4, limitingResource: "cuda0", tightFitContext: Option.none() } },
+    servingState: { ...assessed, assessment: { _tag: "DoesNotFit", assessmentId: ModelAssessmentIdSchema.make("assessment_large"), environmentId: AssessmentEnvironmentIdSchema.make("environment_test"), profile: { contextLength: 4096 }, shortfall: { contextLength: 32_768 }, memoryDomains: [memoryEvidence], totalRequiredBytes: 10, deficitBytes: 4, limitingResource: "cuda0", tightFitContext: Option.none(), fitsWithoutVision: false } },
   })
   return { catalog, catalogs, optimizing, found, loadingFound, tooLarge, added: withEvidence(makeAddedModel()) }
 }

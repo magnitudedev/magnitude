@@ -38,12 +38,14 @@ Magnitude reads `~/.magnitude/config.json`, or `%USERPROFILE%\.magnitude\config.
 | `network.tls` | `{"certificate": "...", "key": "..."}`: paths of PEM files of the certificate (with its chain) and its private key. The `network.bind` address then serves HTTPS; loopback stays plain HTTP. Requires `network.bind` to be one non-loopback IP address. See [Network access](/api/network-access#https). | Next start |
 | `inference.enginePort` | Pin the internal inference engine's loopback port (`1`–`65535`). Absent picks a free port automatically. Overridden by `MAGNITUDE_ENGINE_PORT`. | Next start |
 | `devices` | GPUs used for inference: `{"mode": "automatic"}` or `{"mode": "custom", "deviceIds": [...]}`. Managed by **Models** and `magnitude devices set`. | Immediately from CLI/app (next start if hand-edited) |
-| `memoryLimits` | RAM/VRAM caps and reserves in bytes (`host`, `vram`, and per-GPU `devices` by physical device ID). Absent means automatic. Managed by **Models** and `magnitude memory`. | Immediately from CLI/app (next start if hand-edited) |
+| `memoryLimits` | RAM/VRAM caps and reserves in bytes (`host`, global discrete-GPU default `vram`, and per-GPU `devices` by physical device ID; a per-GPU entry replaces `vram` for that GPU). Absent means automatic. Managed by **Models** and `magnitude memory`. | Immediately from CLI/app (next start if hand-edited) |
 | `modelIdleTimeoutMinutes` | Minutes a loaded model stays loaded without requests. A whole number from `1` to `65535`, or `null` to never unload automatically. Absent means `60`. Also configurable in **Settings → General → Unload idle models**. | Immediately from Settings (next start if edited by hand) |
 | `contextLimits.softCapRatio` | Fraction of a model's context window used before compaction. Default `0.9`. | Next model load |
 | `contextLimits.softCapMaxTokens` | Absolute cap on context tokens, or `null`. | Next model load |
 | `providers` | OpenAI-compatible endpoints to expose alongside local models. Run `magnitude docs custom-endpoints` for the schema. | Immediately |
 | `models` | Model folders, models added from Hugging Face, hidden models and chosen drafters. Managed by **Models**, **Settings → Storage** and `magnitude models`; edit it with those rather than by hand. | Immediately |
+| `chatInstructions` | Extra instructions appended to Magnitude's system prompt in every **Chat** message (up to 65,536 characters). Empty or whitespace-only omits the key. Also configurable in **Settings → Chat → Custom instructions**. | Next message |
+| `chatSystemPrompt` | Replaces Magnitude's built-in base system prompt in **Chat** (up to 65,536 characters). Configured in `config.json` only; if `chatInstructions` is also set, it is still appended to this prompt. | Next message |
 | `chatModelDefaults` | Each model's **Chat** defaults, from **Settings → Chat**. | Next message |
 | `pinnedVersion` | The version updates stay on. Set by `magnitude update pin` and `magnitude update install <version>`; `magnitude update unpin` removes it. | Immediately |
 | `onboarding` | `Completed` once first-run setup is done. Absent shows setup again. | Next app start |

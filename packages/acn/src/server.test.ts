@@ -14,7 +14,7 @@ import { describe, expect, it, vi } from "vitest"
 import { ACN_INSTANCE_ID } from "./identity"
 import { makeAcnServiceLifecycle } from "./service-lifecycle"
 import { installRemoteAccessRoutes, makeRemoteAccess } from "./remote-access"
-import { ACN_PUBLIC_PORT, AcnNetworkTlsError, AcnServerBindError, acnRpcServerOptions, acnStartupFailureDetail, bindHttpServer, formatBindError, installAcnHealthRoutes, installAcnPublicRoutes, launchAcnServer, loopbackFallback, readNetworkAccess, readNetworkTls } from "./server"
+import { ACN_PUBLIC_PORT, AcnNetworkTlsError, AcnServerBindError, acnRpcServerOptions, acnStartupFailureDetail, bindHttpServer, formatBindError, installAcnRoutes, launchAcnServer, loopbackFallback, readNetworkAccess, readNetworkTls } from "./server"
 
 describe("ACN startup failure presentation", () => {
   it("finishes a delayed stopping report after application acquisition fails", async () => {
@@ -87,11 +87,7 @@ describe("ACN public HTTP listener", () => {
       const icnOrigin = loopbackOrigin(yield* listen(icn, 0))
       const publicRouter = yield* HttpLayerRouter.make
       const remote = yield* makeRemoteAccess(LOOPBACK_ONLY)
-      yield* installAcnHealthRoutes(publicRouter, lifecycle, remote)
-      yield* installAcnPublicRoutes(publicRouter, lifecycle, {
-        origin: new URL(icnOrigin),
-        clientOptions: { headers: { authorization: "Bearer private-icn" } },
-      }, remote)
+      yield* installAcnRoutes(publicRouter, lifecycle, remote)
       const origin = loopbackOrigin(yield* listen(publicRouter, 0))
       expect(ACN_PUBLIC_PORT).toBe(10100)
       expect(yield* (yield* http.get(`${origin}/inference`)).text).toContain("/inference/v1")
@@ -121,7 +117,18 @@ describe("ACN public HTTP listener", () => {
         Effect.provideService(RpcServer.Protocol, protocol),
         Effect.forkScoped,
       )
-      yield* lifecycle.becomeReady({ local: rpcRouter.asHttpEffect().pipe(Effect.orDie), remote: Option.none() }, Option.none())
+      yield* lifecycle.becomeReady(
+        {
+          rpc: { local: rpcRouter.asHttpEffect().pipe(Effect.orDie), remote: Option.none() },
+          inference: {
+            icn: {
+              origin: new URL(icnOrigin),
+              clientOptions: { headers: { authorization: "Bearer private-icn" } },
+            },
+          },
+        },
+        Option.none(),
+      )
 
       expect((yield* http.get(`${origin}/health`)).status).toBe(200)
       expect((yield* rpc(origin, undefined)).status).toBe(409)
@@ -148,6 +155,111 @@ describe("ACN public HTTP listener", () => {
       expect(dispatched).toBe(1)
     })).pipe(Effect.provide(Layer.merge(FetchHttpClient.layer, BunContext.layer))))
   })
+
+  it("returns structured 503 during Starting and Stopping, 404 on /api/health, 200 on /, and transitions atomically on becomeReady", async () => {
+    const webDir = await mkdtemp(join(tmpdir(), "magnitude-acn-webapp-"))
+    await Bun.write(join(webDir, "index.html"), "<!doctype html><div id=root>Desktop UI</div>")
+    vi.stubEnv("MAGNITUDE_WEB_DIST", webDir)
+    try {
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const http = yield* HttpClient.HttpClient
+        const lifecycle = yield* makeAcnServiceLifecycle()
+        const icn = yield* HttpLayerRouter.make
+        yield* icn.add("GET", "/v1/models", Effect.succeed(HttpServerResponse.unsafeJson({ object: "list", data: [] })))
+        const icnOrigin = loopbackOrigin(yield* listen(icn, 0))
+        const publicRouter = yield* HttpLayerRouter.make
+        const remote = yield* makeRemoteAccess(LOOPBACK_ONLY)
+        yield* installAcnRoutes(publicRouter, lifecycle, remote)
+        const origin = loopbackOrigin(yield* listen(publicRouter, 0))
+
+        const postJson = (path: string, body = "{}") => http.execute(
+          HttpClientRequest.post(`${origin}${path}`, { body: HttpBody.text(body, "application/json") }),
+        )
+        const postRpc = () => http.execute(
+          HttpClientRequest.post(`${origin}/rpc`, {
+            headers: { "x-magnitude-acn-id": ACN_INSTANCE_ID },
+            body: HttpBody.text("{}\n", "application/ndjson"),
+          }),
+        )
+
+        // During Starting: all service routes exist before bind and return structured 503, /api/health is 404 (not SPA HTML), and / loads UI.
+        expect((yield* http.get(`${origin}/health`)).status).toBe(503)
+
+        const apiHealth = yield* http.get(`${origin}/api/health`)
+        expect(apiHealth.status).toBe(404)
+        expect(yield* apiHealth.text).not.toContain("Desktop UI")
+
+        const ui = yield* http.get(`${origin}/`)
+        expect(ui.status).toBe(200)
+        expect(yield* ui.text).toContain("Desktop UI")
+
+        const startingModels = yield* http.get(`${origin}/inference/v1/models`)
+        expect(startingModels.status).toBe(503)
+        expect(startingModels.headers["retry-after"]).toBe("1")
+        expect(yield* startingModels.json).toMatchObject({
+          error: { type: "server_error", code: "service_unavailable" },
+        })
+
+        const startingChat = yield* postJson("/inference/v1/chat/completions")
+        expect(startingChat.status).toBe(503)
+        expect(startingChat.headers["retry-after"]).toBe("1")
+        expect(yield* startingChat.json).toMatchObject({
+          error: { type: "server_error", code: "service_unavailable" },
+        })
+
+        const startingAnthropic = yield* postJson("/inference/anthropic/v1/messages")
+        expect(startingAnthropic.status).toBe(503)
+        expect(startingAnthropic.headers["retry-after"]).toBe("1")
+        expect(yield* startingAnthropic.json).toMatchObject({
+          type: "error",
+          error: { type: "overloaded_error" },
+        })
+
+        const startingRpc = yield* postRpc()
+        expect(startingRpc.status).toBe(503)
+        expect(startingRpc.headers["retry-after"]).toBe("1")
+
+        // Immediately on becomeReady: /health, /inference/v1/models, and /rpc all atomically succeed with 200.
+        const rpcRouter = yield* HttpLayerRouter.make
+        yield* rpcRouter.add("POST", "/rpc", Effect.succeed(HttpServerResponse.text("rpc-ready")))
+        yield* lifecycle.becomeReady(
+          {
+            rpc: { local: rpcRouter.asHttpEffect().pipe(Effect.orDie), remote: Option.none() },
+            inference: { icn: { origin: new URL(icnOrigin), clientOptions: { headers: {} } } },
+          },
+          Option.none(),
+        )
+        expect((yield* http.get(`${origin}/health`)).status).toBe(200)
+        expect((yield* http.get(`${origin}/inference/v1/models`)).status).toBe(200)
+        const readyRpc = yield* postRpc()
+        expect(readyRpc.status).toBe(200)
+        expect(yield* readyRpc.text).toBe("rpc-ready")
+
+        // On beginStopping: all service endpoints return structured 503 + Retry-After: 1.
+        yield* lifecycle.beginStopping({ reason: "administrative" })
+        expect((yield* http.get(`${origin}/health`)).status).toBe(503)
+        const stoppingModels = yield* http.get(`${origin}/inference/v1/models`)
+        expect(stoppingModels.status).toBe(503)
+        expect(stoppingModels.headers["retry-after"]).toBe("1")
+        expect(yield* stoppingModels.json).toMatchObject({
+          error: { type: "server_error", code: "service_unavailable" },
+        })
+        const stoppingAnthropic = yield* postJson("/inference/anthropic/v1/messages")
+        expect(stoppingAnthropic.status).toBe(503)
+        expect(stoppingAnthropic.headers["retry-after"]).toBe("1")
+        expect(yield* stoppingAnthropic.json).toMatchObject({
+          type: "error",
+          error: { type: "overloaded_error" },
+        })
+        const stoppingRpc = yield* postRpc()
+        expect(stoppingRpc.status).toBe(503)
+        expect(stoppingRpc.headers["retry-after"]).toBe("1")
+      })).pipe(Effect.provide(Layer.merge(FetchHttpClient.layer, BunContext.layer))))
+    } finally {
+      vi.unstubAllEnvs()
+      await rm(webDir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe("ACN network access", () => {
@@ -165,16 +277,26 @@ describe("ACN network access", () => {
       const icnOrigin = loopbackOrigin(yield* listen(icn, 0))
       const publicRouter = yield* HttpLayerRouter.make
       const remoteAccess = yield* makeRemoteAccess(network)
-      yield* installAcnHealthRoutes(publicRouter, lifecycle, remoteAccess)
-      yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL(icnOrigin), clientOptions: { headers: {} } }, remoteAccess)
+      yield* installAcnRoutes(publicRouter, lifecycle, remoteAccess)
       const port = yield* listen(publicRouter, 0, "0.0.0.0")
-      const rpcRouter = yield* HttpLayerRouter.make
-      yield* rpcRouter.add("POST", "/rpc", Effect.succeed(HttpServerResponse.text("local-dispatched")))
-      yield* lifecycle.becomeReady({ local: rpcRouter.asHttpEffect().pipe(Effect.orDie), remote: Option.none() }, Option.none())
       const local = loopbackOrigin(port)
       const remote = `http://${external}:${port}`
       const get = (url: string, headers: Record<string, string> = {}) => http.execute(HttpClientRequest.get(url, { headers }))
       const rpc = (base: string, headers: Record<string, string> = {}) => http.execute(HttpClientRequest.post(`${base}/rpc`, { headers: { "x-magnitude-acn-id": ACN_INSTANCE_ID, ...headers }, body: HttpBody.text("{}\n", "application/ndjson") }))
+
+      // Unauthenticated remote caller during Starting still receives 401 (never 503 leak), while authorized caller gets 503.
+      expect((yield* get(`${remote}/inference/v1/models`)).status).toBe(401)
+      expect((yield* get(`${remote}/inference/v1/models`, { authorization: "Bearer mag-test-key" })).status).toBe(503)
+
+      const rpcRouter = yield* HttpLayerRouter.make
+      yield* rpcRouter.add("POST", "/rpc", Effect.succeed(HttpServerResponse.text("local-dispatched")))
+      yield* lifecycle.becomeReady(
+        {
+          rpc: { local: rpcRouter.asHttpEffect().pipe(Effect.orDie), remote: Option.none() },
+          inference: { icn: { origin: new URL(icnOrigin), clientOptions: { headers: {} } } },
+        },
+        Option.none(),
+      )
 
       const localHealth = yield* get(`${local}/health`)
       expect(localHealth.status).toBe(200)
@@ -233,8 +355,7 @@ describe("ACN network access", () => {
       const lifecycle = yield* makeAcnServiceLifecycle()
       const publicRouter = yield* HttpLayerRouter.make
       const remoteAccess = yield* makeRemoteAccess({ ...network, remoteApp: true })
-      yield* installAcnHealthRoutes(publicRouter, lifecycle, remoteAccess, true)
-      yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL("http://127.0.0.1:1"), clientOptions: { headers: {} } }, remoteAccess)
+      yield* installAcnRoutes(publicRouter, lifecycle, remoteAccess, true)
       const port = yield* listen(publicRouter, 0, "0.0.0.0")
       const AllowedRpc = Rpc.make("Allowed", { success: Schema.String })
       const LocalOnlyRpc = Rpc.make("LocalOnly", { success: Schema.String })
@@ -267,8 +388,11 @@ describe("ACN network access", () => {
       )
       yield* lifecycle.becomeReady(
         {
-          local: localRpcRouter.asHttpEffect().pipe(Effect.orDie),
-          remote: Option.some(remoteRpcRouter.asHttpEffect().pipe(Effect.orDie)),
+          rpc: {
+            local: localRpcRouter.asHttpEffect().pipe(Effect.orDie),
+            remote: Option.some(remoteRpcRouter.asHttpEffect().pipe(Effect.orDie)),
+          },
+          inference: { icn: { origin: new URL("http://127.0.0.1:1"), clientOptions: { headers: {} } } },
         },
         Option.none(),
       )
@@ -348,8 +472,7 @@ describe("ACN network access", () => {
       }
       const remoteAccess = yield* makeRemoteAccess(nativeRemoteNetwork)
       // container = false: native installation with opt-in remoteApp
-      yield* installAcnHealthRoutes(publicRouter, lifecycle, remoteAccess, false)
-      yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL(icnOrigin), clientOptions: { headers: {} } }, remoteAccess)
+      yield* installAcnRoutes(publicRouter, lifecycle, remoteAccess, false)
       const port = yield* listen(publicRouter, 0, "0.0.0.0")
 
       const AllowedRpc = Rpc.make("GetNetworkAccess", { success: Schema.String })
@@ -383,8 +506,11 @@ describe("ACN network access", () => {
       )
       yield* lifecycle.becomeReady(
         {
-          local: localRpcRouter.asHttpEffect().pipe(Effect.orDie),
-          remote: Option.some(remoteRpcRouter.asHttpEffect().pipe(Effect.orDie)),
+          rpc: {
+            local: localRpcRouter.asHttpEffect().pipe(Effect.orDie),
+            remote: Option.some(remoteRpcRouter.asHttpEffect().pipe(Effect.orDie)),
+          },
+          inference: { icn: { origin: new URL(icnOrigin), clientOptions: { headers: {} } } },
         },
         Option.none(),
       )
@@ -431,7 +557,7 @@ describe("ACN network access", () => {
       const http = yield* HttpClient.HttpClient
       const lifecycle = yield* makeAcnServiceLifecycle()
       const publicRouter = yield* HttpLayerRouter.make
-      yield* installAcnHealthRoutes(publicRouter, lifecycle, yield* makeRemoteAccess(LOOPBACK_ONLY))
+      yield* installAcnRoutes(publicRouter, lifecycle, yield* makeRemoteAccess(LOOPBACK_ONLY))
       const origin = loopbackOrigin(yield* listen(publicRouter, 0))
       const get = (headers: Record<string, string>) => http.execute(HttpClientRequest.get(`${origin}/health`, { headers }))
       expect((yield* get({ host: "192.168.1.2:1" })).status).toBe(421)
@@ -443,7 +569,7 @@ describe("ACN network access", () => {
     const http = yield* HttpClient.HttpClient
     const lifecycle = yield* makeAcnServiceLifecycle()
     const publicRouter = yield* HttpLayerRouter.make
-    yield* installAcnHealthRoutes(publicRouter, lifecycle, yield* makeRemoteAccess(network), container)
+    yield* installAcnRoutes(publicRouter, lifecycle, yield* makeRemoteAccess(network), container)
     const origin = loopbackOrigin(yield* listen(publicRouter, 0))
     const get = (headers: Record<string, string>) => http.execute(HttpClientRequest.get(`${origin}/health`, { headers }))
     expect((yield* get({ host: "magnitude:10100", authorization: "Bearer mag-test-key" })).status).toBe(container ? 503 : 421)

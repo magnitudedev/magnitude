@@ -271,6 +271,10 @@ pub(super) struct Residency {
     /// What waits on that publication, answered as residency is released
     /// ([`Held`]).
     pub(super) owed: Owed,
+    /// Evicted host-tier records whose fixed `Records` view removal was
+    /// deferred while steps `< release_at` were still in flight, drained in
+    /// [`Self::retire`] once `Steps::frontier() >= release_at`.
+    pub(super) deferred_tier_views: Vec<(Step, Vec<Vec<u32>>)>,
 }
 
 /// What each layer holds as residency last published it: the directory's
@@ -961,6 +965,7 @@ impl Residency {
         }
         self.core.retired = frontier;
         self.core.directory.drain_pending(frontier);
+        self.drain_deferred_tier_views(frontier);
         self.core.directory.drain_staging_with(self.prefetch.reached(), &self.core.steps, |group, slot| {
             self.shared
                 .transport
@@ -1635,6 +1640,42 @@ impl Residency {
     pub(super) fn address_tier(&mut self, views: Vec<Vec<crate::experts::source::Records>>) {
         self.owed.deferred_records.extend(self.shared.compute.address(&views));
         self.core.address_tier(views, &mut self.owed.deferred_records);
+    }
+
+    /// Strip deferred fixed-view holes for any host-tier shrink whose running
+    /// steps `< release_at` have all ended (`frontier >= release_at`).
+    pub(super) fn drain_deferred_tier_views(&mut self, frontier: Step) {
+        if self.deferred_tier_views.is_empty() {
+            return;
+        }
+        if !self.core.has_tier() {
+            self.deferred_tier_views.clear();
+            return;
+        }
+        let mut due = Vec::new();
+        self.deferred_tier_views.retain(|(release_at, evicted)| {
+            if frontier >= *release_at {
+                due.push(evicted.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for evicted in due {
+            let still_absent: Vec<Vec<u32>> = evicted
+                .into_iter()
+                .enumerate()
+                .map(|(group, records)| {
+                    records
+                        .into_iter()
+                        .filter(|&r| !self.core.directory.host(group).is_backed(r))
+                        .collect()
+                })
+                .collect();
+            if let Ok(views) = self.core.tier_views(&still_absent) {
+                self.address_tier(views);
+            }
+        }
     }
 
     /// What decode serving reads and writes of it (`decode::Serving`).

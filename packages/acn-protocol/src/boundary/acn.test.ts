@@ -7,7 +7,7 @@ import { AcnRpcRecoveryPolicyTag } from "../transport/recovery"
 import { AcnRpcGroup, MagnitudeRpcs, RemoteAcnRpcGroup } from "./acn"
 import { Connection } from "./connection"
 import { Configuration } from "./configuration"
-import { SetSessionConfigPayload } from "./session"
+import { ReadBlobPayload, ReadToolOutputPayload, Session, SetSessionConfigPayload } from "./session"
 
 describe("session configuration edits", () => {
   it("requires one bounded change and marks SetSessionConfig atMostOnce", () => {
@@ -24,6 +24,23 @@ describe("session configuration edits", () => {
 
     const setConfig = AcnRpcGroup.requests.get("SetSessionConfig")!
     expect(Context.getOption(setConfig.annotations, AcnRpcRecoveryPolicyTag)).toMatchObject({ _tag: "Some", value: "AtMostOnce" })
+  })
+
+  it("rejects traversal sessionId and blobId values at the RPC boundary", () => {
+    const decodeRemove = Schema.decodeUnknownEither(Session.remove.payloadSchema)
+    const decodeReadBlob = Schema.decodeUnknownEither(ReadBlobPayload)
+    const decodeReadToolOutput = Schema.decodeUnknownEither(ReadToolOutputPayload)
+
+    expect(decodeRemove({ sessionId: "session-1" })._tag).toBe("Right")
+    expect(decodeReadBlob({ sessionId: "session-1", blobId: "blob-1" })._tag).toBe("Right")
+
+    for (const unsafe of ["..", ".", "../escape", "..\\escape", "a/b", "/tmp/x", "C:evil", "bad\0id"]) {
+      expect(decodeRemove({ sessionId: unsafe })._tag, `RemoveSession(${unsafe})`).toBe("Left")
+      expect(decodeReadBlob({ sessionId: unsafe, blobId: "blob-1" })._tag).toBe("Left")
+      expect(decodeReadBlob({ sessionId: "session-1", blobId: unsafe })._tag).toBe("Left")
+      expect(decodeReadToolOutput({ sessionId: unsafe, blobId: "blob-1", offset: 0, limit: 10 })._tag).toBe("Left")
+      expect(decodeReadToolOutput({ sessionId: "session-1", blobId: unsafe, offset: 0, limit: 10 })._tag).toBe("Left")
+    }
   })
 })
 

@@ -949,8 +949,8 @@ impl<'m> Subject<'m> {
             .expect("a subject's entry has a native implementation")
     }
 
-    /// [`NativeImplementation::search_statics`] of `implementation`, once per
-    /// `fixed`.
+    /// [`NativeImplementation::search_statics`] of `implementation` on the
+    /// backend's floor, once per `fixed`.
     fn statics(
         &self,
         implementation: &'m NativeImplementation,
@@ -968,8 +968,9 @@ impl<'m> Subject<'m> {
             .entry((Bound::of(implementation), key))
             .or_insert_with(|| {
                 implementation
+                    .at_device(&seismic_lang::device::BackendFloor(implementation.backend))
                     .search_statics(fixed)
-                    .expect("an implementation at bindings reads no element")
+                    .expect("an implementation at bindings on a device reads no element")
             })
             .clone()
     }
@@ -2174,6 +2175,8 @@ fn form_values(
     let mut settled = vec![false; values.len()];
     let mut failed = vec![false; values.len()];
     let mut rows: Vec<(usize, Row)> = Vec::new();
+    let on_device =
+        implementation.at_device(&seismic_lang::device::BackendFloor(implementation.backend));
     for (index, form) in values.iter().enumerate() {
         let specialization = search
             .kept
@@ -2181,17 +2184,13 @@ fn form_values(
             .chain(rows.iter().map(|(_, row)| row))
             .map(|row| &row.specialization)
             .find(|specialization| {
-                holds(specialization, *form)
-                    && implementation
-                        .at_device(&seismic_lang::device::BackendFloor(implementation.backend))
-                        .validate(specialization)
-                        .is_ok()
+                holds(specialization, *form) && on_device.validate(specialization).is_ok()
             })
             .cloned()
             .or_else(|| {
-                implementation
+                on_device
                     .search_form(form.0, form.1, form.2)
-                    .expect("an implementation at bindings reads no element")
+                    .expect("an implementation at bindings on a device reads no element")
             });
         let Some(specialization) = specialization else {
             continue;

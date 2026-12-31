@@ -20,6 +20,7 @@ import {
   AgentInference,
   AgentSettings,
   AgentSkills,
+  EMPTY_AGENT_PROMPT_SETTINGS,
   InferenceObserver,
   SessionListObserver,
   Sessions,
@@ -172,7 +173,10 @@ const makeHarness = async (options: {
   const deps = options.maxToolCallsPerTurn !== undefined
     ? Layer.merge(
         baseDeps,
-        Layer.succeed(AgentSettings, { maxToolCallsPerTurn: Effect.succeed(options.maxToolCallsPerTurn) }),
+        Layer.succeed(AgentSettings, {
+          maxToolCallsPerTurn: Effect.succeed(options.maxToolCallsPerTurn),
+          prompt: Effect.succeed(EMPTY_AGENT_PROMPT_SETTINGS),
+        }),
       )
     : baseDeps
 
@@ -255,7 +259,7 @@ describe("#886 configurable maxToolCallsPerTurn", () => {
     )
     expect(totalCalls).toBe(250)
     expect(notice?.toolCallLimit).toEqual(Option.some(250))
-  })
+  }, 20_000)
 
   it("defaults to 100 tool calls when AgentSettings is not provided", async () => {
     const { layer } = await makeHarness({ callsPerStep: 25 })

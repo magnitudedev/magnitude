@@ -226,11 +226,11 @@ describe("makeHermesConnector fallback detection and connection", () => {
 
       yield* service.connect(HarnessIdSchema.make("hermes"), { model: Option.some(modelId), installSkill: true })
       const connectedYaml = parseDocument(yield* fs.readFileString(paths.hermes)).toJS()
-      expect(connectedYaml).toMatchObject({
+      expect(connectedYaml).toEqual({
         providers: { magnitude: hermesProviderConfig(testModels) },
         model: { provider: "custom:magnitude", default: hermesLocalModelId(modelId) },
-        agent: { reasoning_overrides: { [hermesLocalModelId(modelId)]: "high" } },
       })
+      expect(connectedYaml).not.toHaveProperty("agent.reasoning_overrides")
 
       const inspected = yield* service.inspect
       expect(inspected.find((entry) => entry.id === "hermes")).toMatchObject({

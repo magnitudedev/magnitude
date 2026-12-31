@@ -162,6 +162,64 @@ __device__ __forceinline__ void fwht_256_warp_mode(float (&v)[8], unsigned int l
     }
 }
 
+// Compile-time inverse static basis mode (`0`: identity, `1`: inverse universal
+// fixed RHT256 `((y @ H_256) / 16) * D`, `2`: self-inverse WHT256 `(y @ H_256) / 16`).
+template <int MODE>
+__device__ __forceinline__ void fwht_256_warp_inverse_mode(float (&v)[8], unsigned int lane) {
+    if constexpr (MODE == 0) {
+        return;
+    } else {
+        // Stage 0 (stride 1)
+        #pragma unroll
+        for (unsigned int j = 0u; j < 8u; j += 2u) {
+            const float a = v[j];
+            const float b = v[j + 1u];
+            v[j] = a + b;
+            v[j + 1u] = a - b;
+        }
+        // Stage 1 (stride 2)
+        #pragma unroll
+        for (unsigned int g = 0u; g < 8u; g += 4u) {
+            #pragma unroll
+            for (unsigned int j = 0u; j < 2u; ++j) {
+                const float a = v[g + j];
+                const float b = v[g + j + 2u];
+                v[g + j] = a + b;
+                v[g + j + 2u] = a - b;
+            }
+        }
+        // Stage 2 (stride 4)
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const float a = v[j];
+            const float b = v[j + 4u];
+            v[j] = a + b;
+            v[j + 4u] = a - b;
+        }
+        // Stages 3..7 (strides 8..128) via warp XOR shuffles
+        #pragma unroll
+        for (unsigned int mask = 1u; mask < 32u; mask <<= 1u) {
+            const bool upper = (lane & mask) != 0u;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 8u; ++j) {
+                const float other = __shfl_xor_sync(0xffffffffu, v[j], mask);
+                v[j] = upper ? (other - v[j]) : (v[j] + other);
+            }
+        }
+        #pragma unroll
+        for (unsigned int j = 0u; j < 8u; ++j) {
+            v[j] *= 0.0625f;
+        }
+        if constexpr (MODE == 1) {
+            const unsigned int byte_mask = (fixed_neg_mask_word(lane >> 2u) >> ((lane & 3u) << 3u)) & 0xFFu;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 8u; ++j) {
+                v[j] = __uint_as_float(__float_as_uint(v[j]) ^ (((byte_mask >> j) & 1u) << 31u));
+            }
+        }
+    }
+}
+
 } // namespace rht
 
 #endif

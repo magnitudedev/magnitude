@@ -1,4 +1,4 @@
-import { windowChrome, windowControlColors } from "./window-chrome"
+import { windowChrome, windowsTitleBarOverlay } from "./window-chrome"
 import { raiseWindow } from "./window-raise"
 import { absorbStandaloneInstallation, makeMacCliRegistration } from "@magnitudedev/daemon-management/desktop-native"
 import { ApplicationUpdateControlFailed } from "@magnitudedev/sdk/desktop-host"
@@ -6,17 +6,17 @@ import { makeRendererRecovery } from "./renderer-recovery"
 import { makeHostActions } from "./host-actions"
 import { UpdateSetupRefused, updateSetupReason } from "./update-setup"
 import { RunningFromDiskImage, runsFromDiskImage, startupFailureDetail } from "./startup-failure"
-import { nativeQuitFailureDecision, resolveQuitFailure } from "./quit-failure"
+import { makeQuitFailureDecider, nativeQuitFailureDecision, waitForDesktopQuit, type DesktopQuitIntent } from "./quit-failure"
 import { buildApplicationMenu, buildContextMenu } from "./application-menu"
 import { buildTrayMenu, MODEL_STATUS_ITEM } from "./tray-menu"
-import { loadTrayStatusRow } from "./tray-status"
+import { loadMacTray } from "./tray-status"
 import { initializeLoginStartup, makeLoginStartup, WINDOWS_APPLICATION_ID } from "./login-startup"
 import { ApplicationUpdateFailed, ApplicationUpdateSource, makeApplicationUpdate, unavailableApplicationUpdate, readLinuxUpdateMetadata, makeUpdateIdentity, makeUpdateSchedule, makeLinuxUpdateSource, makeWindowsUpdateSource, hostedUpdateSource, startMacForegroundInstallation, macStartupUpdateOperation, MAC_INSTALL_PREPARED_UPDATE_ARG } from "@magnitudedev/daemon-management/application-update"
 import { PreparedUpdateInstaller, reconcilePreparedUpdate, recordStartupFailure, installPreparedUpdate, UpdateHardwareSource, updateHardwareFromService, type UpdateInstallationIntent } from "@magnitudedev/daemon-management/application-update"
 import { isNewerVersion } from "@magnitudedev/release"
 import { LINUX_DESKTOP_EXECUTABLE_PATH } from "@magnitudedev/release/executables"
 import { ReleaseTarget, UpdateClientMetadata } from "@magnitudedev/release/hosted-update"
-import { makeAppearancePreferences, makeUpdatePreferences, UpdatePreferences } from "@magnitudedev/daemon-management/desktop-native"
+import { makeAppearancePreferences, makeUiZoomPreferences, makeUpdatePreferences, UpdatePreferences } from "@magnitudedev/daemon-management/desktop-native"
 import { readUpdateConfiguration, isUpdateAcceptanceBuild } from "./update-config"
 import { makeTrayOwnerLayer, NativeTrayFactory, NativeTrayFailed, TrayOwner, type TrayMenu } from "./tray-owner"
 import { CommandExecutor, FetchHttpClient } from "@effect/platform"
@@ -31,7 +31,7 @@ import { join, resolve, dirname } from "node:path"
 import { homedir, tmpdir } from "node:os"
 import { isPathInsideDirectory } from "@magnitudedev/storage"
 import { fileURLToPath } from "node:url"
-import { Cause, Context, Deferred, Duration, Effect, Either, Exit, Fiber, Layer, Option, Queue, Ref, Runtime, Schema, Schedule, Scope, Stream } from "effect"
+import { Cause, Context, Deferred, Duration, Effect, Either, Exit, Fiber, Layer, Option, Queue, Ref, Runtime, Schema, Schedule, Scope, Stream, SubscriptionRef } from "effect"
 import { RpcServer } from "@effect/rpc"
 import {
   acquireApplicationOwner, applicationStateDirectory, firstNonEmptyCaseInsensitive, isUpdateInstallationActive, NativeHost, nativeHostLayer,
@@ -47,7 +47,7 @@ import {
 import { ProcessGroupController } from "@magnitudedev/utils/process-groups"
 import { ProcessGroupControllerLive } from "@magnitudedev/utils/process-groups/native"
 import { nativeWindowsPrivatePipesLayer, WindowsPipeName } from "@magnitudedev/utils/windows-native"
-import { type ApplicationSnapshot, type OwnedServiceState } from "@magnitudedev/sdk/desktop-host"
+import { DEFAULT_UI_ZOOM, snapUiZoom, stepUiZoom, type ApplicationSnapshot, type OwnedServiceState, type UiZoom } from "@magnitudedev/sdk/desktop-host"
 import { HostError, InferenceHostRpcs, ModelTrayPresentation, type HostNotice, type Page } from "./desktop-rpc"
 import type { QuitFailureDecision } from "@magnitudedev/client-common/application/contracts"
 import { makeElectronRpcServerLayer } from "./electron-rpc"
@@ -73,7 +73,9 @@ if (process.platform === "win32" && app.isPackaged) {
 }
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, "../../..")
-const background = process.argv.includes("--background") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings({ type: "mainAppService" }).wasOpenedAtLogin)
+// Electron records the login AppleEvent just before ready. Only read launch intent after that.
+const launchedInBackground = () => process.argv.includes("--background") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings({ type: "mainAppService" }).wasOpenedAtLogin)
+if (process.platform === "darwin" && !app.isPackaged) app.setActivationPolicy("accessory")
 const installPreparedUpdateOnly = process.platform === "darwin" && app.isPackaged && process.argv.includes(MAC_INSTALL_PREPARED_UPDATE_ARG)
 const applicationRuntime: ApplicationRuntime = app.isPackaged
   ? { _tag: "Installed", resourcesDirectory: process.resourcesPath, layout: "Desktop" }
@@ -90,17 +92,29 @@ const addonPath = applicationNativeHostPath(applicationRuntime, process.platform
 let exiting = false
 let canPresentErrors = process.platform !== "win32"
 let systemShutdownRequested = false
-let earlyQuitRequested = false
+let earlyQuitIntent: DesktopQuitIntent | undefined
 let restartPreparedUpdate: ((intent: UpdateInstallationIntent) => Effect.Effect<"Started" | "Deferred", ApplicationUpdateFailed>) | undefined
 let startupMacUpdate = false
 let macUpdateOperation: "Install" | "Recover" = "Install"
 let startupUpdateDeferred = false
 let reopenAfterUpdate = false
 // Quit before the main runtime starts.
-let requestQuit: () => void = () => { earlyQuitRequested = true }
-app.on("before-quit", event => { if (!exiting) { event.preventDefault(); requestQuit() } })
-// OS-requested termination must retire the owned service before Electron exits.
-if (process.platform !== "win32") process.on("SIGTERM", () => requestQuit())
+let requestQuit: (intent?: DesktopQuitIntent) => void = (intent = "Quit") => {
+  earlyQuitIntent = earlyQuitIntent === "Terminate" ? "Terminate" : intent
+}
+app.on("before-quit", event => { if (!exiting) { event.preventDefault(); requestQuit("Quit") } })
+// OS-requested termination must retire the owned service before Electron exits, never blocked by UI dialogs.
+if (process.platform !== "win32") process.on("SIGTERM", () => requestQuit("Terminate"))
+// Accessory (LSUIElement) apps can open standalone native dialogs behind Finder with no Dock/Cmd+Tab entry.
+const focusMacStandaloneDialog = (promote: () => void = () => app.setActivationPolicy("regular")) => {
+  if (process.platform !== "darwin") return
+  promote()
+  app.focus({ steal: true })
+}
+const showFatalErrorBox = (title: string, content: string) => {
+  focusMacStandaloneDialog()
+  dialog.showErrorBox(title, content)
+}
 app.on("window-all-closed", () => {})
 const program = Effect.scoped(Effect.gen(function* () {
   const native = yield* NativeHost
@@ -111,6 +125,7 @@ const program = Effect.scoped(Effect.gen(function* () {
   }
   const stateDir = yield* applicationStateDirectory({ platform: process.platform, dataDirectory: dataDir, override: Option.fromNullable(stateOverride) })
   yield* Effect.promise(() => app.whenReady())
+  const background = launchedInBackground()
   yield* Effect.sync(() => handleAppProtocol(resolveRendererDir(here)))
   const owner = yield* acquireApplicationOwner(stateDir, { _tag: "Desktop", intent: background ? "EnsureRunning" : "ShowWindow" })
   if (owner._tag === "Forwarded") { exiting = true; app.quit(); return }
@@ -140,10 +155,14 @@ const program = Effect.scoped(Effect.gen(function* () {
   const initialAppearance = yield* appearance.read.pipe(Effect.catchAll(error =>
     Effect.logWarning(error.message).pipe(Effect.as("system" as const))))
   nativeTheme.themeSource = initialAppearance
+  const uiZoom = yield* makeUiZoomPreferences(dataDir).pipe(Effect.provide(NodeContext.layer))
+  const initialUiZoom = yield* uiZoom.read.pipe(Effect.catchAll(error =>
+    Effect.logWarning(error.message).pipe(Effect.as(DEFAULT_UI_ZOOM))))
+  const currentZoom = yield* SubscriptionRef.make<UiZoom>(initialUiZoom)
   // A system shutdown can end our process before asynchronous cleanup finishes.
   // Never veto it; native lifetime containment remains the hard fallback.
   if (process.platform !== "win32") {
-    const shutdown = () => { systemShutdownRequested = true; requestQuit() }
+    const shutdown = () => { systemShutdownRequested = true; requestQuit("Terminate") }
     powerMonitor.on("shutdown", shutdown)
     yield* Effect.addFinalizer(() => Effect.sync(() => powerMonitor.removeListener("shutdown", shutdown)))
   }
@@ -151,14 +170,19 @@ const program = Effect.scoped(Effect.gen(function* () {
   yield* initializeLoginStartup(loginStartup, stateDir, isolatedProfile).pipe(Effect.provide(NodeContext.layer), Effect.catchAll(error => Effect.logWarning(error.message)))
   const rendererRecovery = yield* makeRendererRecovery
   const hostActions = yield* makeHostActions
-  const quit = yield* Queue.sliding<"Quit" | "RestartUpdate" | "Relaunch">(1)
+  const quit = yield* Queue.sliding<DesktopQuitIntent>(1)
   const state = yield* Ref.make<OwnedServiceState | null>(null)
   const unavailableModel = (label: string): typeof ModelTrayPresentation.Type => ({ label, status: Option.none(), canStop: false })
   const model = yield* Ref.make(unavailableModel("Model status unavailable"))
   const runtime = yield* Effect.runtime<never>()
   const run = (effect: Effect.Effect<unknown>) => { Runtime.runFork(runtime)(effect) }
-  requestQuit = () => run(Queue.offer(quit, "Quit"))
-  if (earlyQuitRequested) yield* Queue.offer(quit, "Quit")
+  let terminateLatched = earlyQuitIntent === "Terminate"
+  const enqueueQuit = (intent: DesktopQuitIntent) => {
+    if (intent === "Terminate") terminateLatched = true
+    return Queue.offer(quit, terminateLatched ? "Terminate" : intent).pipe(Effect.asVoid)
+  }
+  requestQuit = (intent = "Quit") => run(enqueueQuit(intent))
+  if (earlyQuitIntent !== undefined) yield* enqueueQuit(earlyQuitIntent)
   // Resolve login-shell and OS/Keychain/WinHTTP proxy settings in the background so tray, control socket,
   // and window initialization never stall behind a slow shell rc file or WPAD lookup.
   const windowsProxyResolver = process.platform === "win32" && native.resolveWindowsSystemProxy
@@ -252,7 +276,7 @@ const program = Effect.scoped(Effect.gen(function* () {
         if (alreadyApplied) startupUpdateDeferred = false
         else return unavailableApplicationUpdate("Installing", "An application update is being installed.")
       }
-      if (process.platform === "darwin" && !earlyQuitRequested) {
+      if (process.platform === "darwin" && earlyQuitIntent === undefined) {
         const operation = yield* macStartupUpdateOperation(dirname(dirname(process.resourcesPath))).pipe(
           Effect.provideService(PreparedUpdateStore, store), Effect.provide(NodeContext.layer))
         if (Option.isSome(operation)) {
@@ -283,7 +307,7 @@ const program = Effect.scoped(Effect.gen(function* () {
   powerMonitor.on("resume", resumeUpdates)
   yield* Effect.addFinalizer(() => Effect.sync(() => powerMonitor.removeListener("resume", resumeUpdates)))
 
-  const statusRow = yield* loadTrayStatusRow(app.isPackaged
+  const macTray = yield* loadMacTray(app.isPackaged
     ? join(process.resourcesPath, "tray-status.node")
     : join(root, `desktop/dist/native/${process.platform}-${process.arch}/tray-status.node`))
   const nativeTray = Layer.succeed(NativeTrayFactory, { create: Effect.acquireRelease(Effect.try({ try: () => {
@@ -305,11 +329,11 @@ const program = Effect.scoped(Effect.gen(function* () {
     // With the live model row the tray pops its menu up itself: Electron keeps running
     // JavaScript during a menu it pops up, so the row updates while the menu is open.
     let shown: { readonly template: TrayMenu, readonly menu: Menu } | undefined
-    if (Option.isSome(statusRow)) {
+    if (Option.isSome(macTray)) {
       const popUp = () => {
         if (!shown) return
         const index = shown.template.findIndex(item => item.id === MODEL_STATUS_ITEM)
-        if (index >= 0) statusRow.value.expect(index)
+        if (index >= 0) macTray.value.expect(index)
         result.popUpContextMenu(shown.menu)
       }
       result.on("click", popUp)
@@ -317,7 +341,7 @@ const program = Effect.scoped(Effect.gen(function* () {
     }
     const setMenu = (template: TrayMenu) => {
       const menu = Menu.buildFromTemplate([...template])
-      if (Option.isSome(statusRow)) shown = { template, menu }
+      if (Option.isSome(macTray)) shown = { template, menu }
       else result.setContextMenu(menu)
     }
     return { tray: result, syncTheme, setMenu }
@@ -331,21 +355,80 @@ const program = Effect.scoped(Effect.gen(function* () {
     }) })),
   ) })
   let window: BrowserWindow | undefined
+  const applyWindowZoom = (target: BrowserWindow | undefined, zoom: UiZoom) => {
+    if (!target || target.isDestroyed()) return
+    target.webContents.setZoomFactor(zoom)
+    if (process.platform === "win32") {
+      target.setTitleBarOverlay(windowsTitleBarOverlay(nativeTheme.shouldUseDarkColors, zoom))
+    }
+  }
+  const persistUiZoom = (compute: (current: UiZoom) => UiZoom, skipIfUnchanged = false): Effect.Effect<UiZoom, HostError> =>
+    preferenceWrites.withPermits(1)(Effect.gen(function* () {
+      const current = yield* SubscriptionRef.get(currentZoom)
+      const next = snapUiZoom(compute(current))
+      if (skipIfUnchanged && next === current) return current
+      yield* uiZoom.write(next).pipe(
+        Effect.tapError(Effect.logError),
+        Effect.mapError(error => new HostError({ message: error.message })),
+      )
+      yield* SubscriptionRef.set(currentZoom, next)
+      yield* Effect.sync(() => applyWindowZoom(window, next))
+      return next
+    }))
   const windowShown = () => window !== undefined && !window.isDestroyed() && window.isVisible()
+  let wantsWindow = !background
+  const setMacDockVisible = (visible: boolean) => {
+    if (process.platform !== "darwin") return
+    if (Option.isSome(macTray)) macTray.value.setMainWindowOpen(visible)
+    else app.setActivationPolicy(visible ? "regular" : "accessory")
+  }
+  const setMainWindowOpen = (open: boolean) => {
+    wantsWindow = open
+    setMacDockVisible(open)
+  }
+  let standaloneDialogs = 0
+  const withStandaloneDialog = <A, E>(showDialog: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        standaloneDialogs += 1
+        focusMacStandaloneDialog(() => setMacDockVisible(true))
+      }),
+      () => showDialog,
+      () => Effect.sync(() => {
+        standaloneDialogs -= 1
+        if (standaloneDialogs === 0 && !wantsWindow) setMainWindowOpen(false)
+      }),
+    )
   /** Errors raised while the window is shown appear in the app; native dialogs only when there is no window. */
   const showNotice = (notice: HostNotice) => windowShown()
     ? hostActions.publish({ _tag: "ShowNotice", notice })
-    : Effect.sync(() => dialog.showErrorBox(notice.title, notice.description))
-  const pendingQuitDecision = yield* Ref.make(Option.none<Deferred.Deferred<QuitFailureDecision>>())
-  const decideQuitFailure: Effect.Effect<QuitFailureDecision, unknown> = Effect.suspend(() => windowShown()
-    ? Effect.gen(function* () {
-      const decision = yield* Deferred.make<QuitFailureDecision>()
-      yield* Ref.set(pendingQuitDecision, Option.some(decision))
-      yield* hostActions.publish({ _tag: "QuitFailed" })
-      return yield* Deferred.await(decision)
-    })
-    : nativeQuitFailureDecision(options => dialog.showMessageBox(options)))
-  let wantsWindow = !background
+    : withStandaloneDialog(Effect.sync(() => dialog.showErrorBox(notice.title, notice.description)))
+  const rendererLossEpoch = yield* SubscriptionRef.make(0)
+  const noteRendererUnavailable = () => run(SubscriptionRef.update(rendererLossEpoch, epoch => epoch + 1))
+  const quitFailureDecider = yield* makeQuitFailureDecider({
+    canUseInApp: Effect.gen(function* () {
+      if (!windowShown()) return false
+      if (!(yield* hostActions.hasSubscriber)) return false
+      return yield* rendererRecovery.isOperational
+    }),
+    armRendererUnavailable: SubscriptionRef.get(rendererLossEpoch).pipe(
+      Effect.map(startEpoch =>
+        Effect.raceFirst(
+          hostActions.awaitNoSubscribers,
+          rendererLossEpoch.changes.pipe(
+            Stream.filter(epoch => epoch !== startEpoch),
+            Stream.runHead,
+            Effect.asVoid,
+          ),
+        ),
+      ),
+    ),
+    showInApp: hostActions.publish({ _tag: "QuitFailed" }),
+    raiseWindow: Effect.sync(() => {
+      if (window && !window.isDestroyed()) raiseWindow(window, app, process.platform)
+    }),
+    showNativeDialog: withStandaloneDialog(nativeQuitFailureDecision(options => dialog.showMessageBox(options))),
+  })
   let createWindow!: () => BrowserWindow
   const loadRenderer = (target: BrowserWindow | undefined = window) => {
     if (!target || target.isDestroyed()) return Effect.void
@@ -364,7 +447,7 @@ const program = Effect.scoped(Effect.gen(function* () {
   })
   const show = (page?: Page) => Ref.get(state).pipe(Effect.flatMap(current => current?._tag === "Stopping" || current?._tag === "Stopped" ? Effect.void : Effect.gen(function* () {
     if (page !== undefined) yield* hostActions.request(page)
-    wantsWindow = true
+    setMainWindowOpen(true)
     const target = window
     if (!target) return
     const action = yield* rendererRecovery.open
@@ -391,13 +474,13 @@ const program = Effect.scoped(Effect.gen(function* () {
     yield* tray.setMenu(buildTrayMenu({ service: current?._tag ?? "Unknown", model: presentation, updateReady: (update.transfer._tag === "Ready" || update.transfer._tag === "InstallationFailed") }, {
       open: page => run(show(page)),
       stopModel: () => run(hostActions.publish({ _tag: "StopModel" })),
-      quit: requestQuit,
+      quit: () => requestQuit("Quit"),
       restartUpdate: () => run(updates.prepareInstall.pipe(
-        Effect.flatMap(outcome => outcome === "Restart" ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void),
+        Effect.flatMap(outcome => outcome === "Restart" ? enqueueQuit("RestartUpdate") : Effect.void),
         Effect.catchAll(() => Effect.void),
       )),
     }))
-    if (Option.isSome(statusRow) && Option.isSome(presentation.status)) statusRow.value.present(presentation.status.value)
+    if (Option.isSome(macTray) && Option.isSome(presentation.status)) macTray.value.present(presentation.status.value)
   })
   yield* refreshTray
   yield* updates.changes.pipe(Stream.map(value => (value.transfer._tag === "Ready" || value.transfer._tag === "InstallationFailed")), Stream.changes,
@@ -424,7 +507,7 @@ const program = Effect.scoped(Effect.gen(function* () {
         case "DownloadUpdate": return ownerResult(updates.download)
         case "DiscardUpdate": return ownerResult(updates.discard)
         case "InstallUpdate": return updates.prepareInstall.pipe(Effect.match({
-          onSuccess: outcome => ownerDone(outcome === "Restart" ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void),
+          onSuccess: outcome => ownerDone(outcome === "Restart" ? enqueueQuit("RestartUpdate") : Effect.void),
           onFailure: error => ({ reply: { _tag: "Failed" as const, message: error.message }, afterReply: Effect.void }),
         }))
         case "InstallVersion": return ownerResult(preferenceWrites.withPermits(1)(updates.installVersion(request.version)))
@@ -432,8 +515,8 @@ const program = Effect.scoped(Effect.gen(function* () {
         case "SetUpdatePin": return ownerResult(preferenceWrites.withPermits(1)(updates.setPinnedVersion(request.version)))
         case "RefreshUpdateState": return ownerResult(updates.refresh)
         case "SetLoginStartup": return ownerResult(loginStartup.set(request.enabled))
-        case "RestartService": return Effect.succeed(ownerDone(Queue.offer(quit, "Relaunch").pipe(Effect.asVoid)))
-        case "Quit": return Effect.succeed(ownerDone(Queue.offer(quit, "Quit").pipe(Effect.asVoid)))
+        case "RestartService": return Effect.succeed(ownerDone(enqueueQuit("Relaunch")))
+        case "Quit": return Effect.succeed(ownerDone(enqueueQuit("Quit")))
       }
     },
   }
@@ -503,9 +586,9 @@ const program = Effect.scoped(Effect.gen(function* () {
     return {
       state: yield* updates.state,
       ...(action === "install" ? { restarting: restart } : {}),
-      afterReply: restart ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void,
+      afterReply: restart ? enqueueQuit("RestartUpdate") : Effect.void,
     }
-  }).pipe(Effect.mapError(error => new ApplicationUpdateControlFailed({ message: error.message }))), login: action => action === "read" ? loginStartup.read : loginStartup.set(action === "enable"), dispatch: intent => intent === "Quit" ? Queue.offer(quit, "Quit").pipe(Effect.asVoid) : intent === "ShowWindow" ? show() : intent === "Retry" ? service.retry : Effect.void }
+  }).pipe(Effect.mapError(error => new ApplicationUpdateControlFailed({ message: error.message }))), login: action => action === "read" ? loginStartup.read : loginStartup.set(action === "enable"), dispatch: intent => intent === "Quit" ? enqueueQuit("Quit") : intent === "ShowWindow" ? show() : intent === "Retry" ? service.retry : Effect.void }
   if (process.platform === "win32") {
     const name = yield* Schema.decodeUnknown(WindowsPipeName)(owner.socketPath)
     yield* serveWindowsApplicationControl(name, control).pipe(Effect.provide(nativeWindowsPrivatePipesLayer(addonPath)))
@@ -520,9 +603,19 @@ const program = Effect.scoped(Effect.gen(function* () {
       Effect.sync(() => { nativeTheme.themeSource = preference }))),
     SetAppearance: ({ preference }) => preferenceWrites.withPermits(1)(appearance.write(preference)).pipe(Effect.tapError(Effect.logError), Effect.mapError(connectionError),
       Effect.tap(() => Effect.sync(() => { nativeTheme.themeSource = preference })), Effect.as({})),
+    GetUiZoom: () => uiZoom.read.pipe(
+      Effect.tapError(() => SubscriptionRef.set(currentZoom, DEFAULT_UI_ZOOM).pipe(
+        Effect.zipRight(Effect.sync(() => applyWindowZoom(window, DEFAULT_UI_ZOOM))),
+      )),
+      Effect.mapError(connectionError),
+      Effect.tap(zoom => SubscriptionRef.set(currentZoom, zoom).pipe(
+        Effect.zipRight(Effect.sync(() => applyWindowZoom(window, zoom))),
+      )),
+    ),
+    SetUiZoom: ({ zoom }) => persistUiZoom(() => zoom),
+    WatchUiZoom: () => currentZoom.changes.pipe(Stream.changes),
     Retry: () => service.retry.pipe(Effect.as({})),
-    ResolveQuitFailure: ({ decision }) => Ref.getAndSet(pendingQuitDecision, Option.none()).pipe(
-      Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: pending => Deferred.succeed(pending, decision) })), Effect.as({})),
+    ResolveQuitFailure: ({ decision }) => quitFailureDecider.resolve(decision).pipe(Effect.as({})),
     ChooseOpenPath: chooseOpenPath(options => dialog.showOpenDialog(window!, options)),
     ShowNotification: showDesktopNotification({
       isSupported: () => Notification.isSupported(),
@@ -545,21 +638,38 @@ const program = Effect.scoped(Effect.gen(function* () {
   app.on("child-process-gone", childProcessGone)
   yield* Effect.addFinalizer(() => Effect.sync(() => app.removeListener("child-process-gone", childProcessGone)))
   createWindow = () => {
-    const value = new BrowserWindow({ ...windowChrome(process.platform, nativeTheme.shouldUseDarkColors), width: 1120, height: 800, minWidth: 800, minHeight: 600, show: false, title: "Magnitude", icon: app.isPackaged ? join(process.resourcesPath, "application-icon.png") : join(root, "assets/brand/application-icon.png"), backgroundColor: nativeTheme.shouldUseDarkColors ? slate[925] : slate[50], webPreferences: { preload: join(here, "../preload/preload.mjs"), contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false } })
+    const initialWindowZoom = Runtime.runSync(runtime)(SubscriptionRef.get(currentZoom))
+    const value = new BrowserWindow({ ...windowChrome(process.platform, nativeTheme.shouldUseDarkColors, initialWindowZoom), width: 1120, height: 800, minWidth: 800, minHeight: 600, show: false, title: "Magnitude", icon: app.isPackaged ? join(process.resourcesPath, "application-icon.png") : join(root, "assets/brand/application-icon.png"), backgroundColor: nativeTheme.shouldUseDarkColors ? slate[925] : slate[50], webPreferences: { preload: join(here, "../preload/preload.mjs"), contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false } })
+    value.webContents.setZoomFactor(initialWindowZoom)
     const isCurrentWindow = () => window === value
     const syncWindowAppearance = () => {
       value.setBackgroundColor(nativeTheme.shouldUseDarkColors ? slate[925] : slate[50])
-      if (process.platform === "win32") value.setTitleBarOverlay(windowControlColors(nativeTheme.shouldUseDarkColors))
+      if (process.platform === "win32") {
+        value.setTitleBarOverlay(windowsTitleBarOverlay(nativeTheme.shouldUseDarkColors, Runtime.runSync(runtime)(SubscriptionRef.get(currentZoom))))
+      }
     }
     nativeTheme.on("updated", syncWindowAppearance)
-    value.once("closed", () => nativeTheme.removeListener("updated", syncWindowAppearance))
-    value.on("close", event => { if (!exiting) { event.preventDefault(); value.hide() } })
+    value.once("closed", () => {
+      nativeTheme.removeListener("updated", syncWindowAppearance)
+      if (!exiting && isCurrentWindow()) noteRendererUnavailable()
+    })
+    value.on("hide", () => {
+      if (!exiting && isCurrentWindow()) noteRendererUnavailable()
+    })
+    value.on("close", event => {
+      if (exiting) return
+      event.preventDefault()
+      value.hide()
+      setMainWindowOpen(false)
+      if (isCurrentWindow()) noteRendererUnavailable()
+    })
     value.on("unresponsive", () => {
       if (exiting) return
       run(Effect.gen(function* () {
         yield* Effect.logWarning("Desktop window became unresponsive")
         if (!isCurrentWindow()) return
         yield* rendererRecovery.unresponsive
+        yield* SubscriptionRef.update(rendererLossEpoch, epoch => epoch + 1)
       }))
     })
     value.on("responsive", () => {
@@ -576,6 +686,7 @@ const program = Effect.scoped(Effect.gen(function* () {
         exitCode: details.exitCode,
       }))
       if (!isCurrentWindow()) return
+      yield* SubscriptionRef.update(rendererLossEpoch, epoch => epoch + 1)
       yield* Ref.set(model, unavailableModel("Model status unavailable"))
       const current = yield* Ref.get(state)
       if (exiting || current?._tag === "Stopping" || current?._tag === "Stopped") return
@@ -594,12 +705,14 @@ const program = Effect.scoped(Effect.gen(function* () {
         }))
         if (!isCurrentWindow()) return
         yield* rendererRecovery.loadFailed
+        yield* SubscriptionRef.update(rendererLossEpoch, epoch => epoch + 1)
         yield* Ref.set(model, unavailableModel("Window unavailable · Open Magnitude to retry"))
         yield* refreshTray
       }))
     })
     value.webContents.on("did-finish-load", () => {
       if (!isCurrentWindow() || exiting) return
+      applyWindowZoom(value, Runtime.runSync(runtime)(SubscriptionRef.get(currentZoom)))
       run(rendererRecovery.responsive)
     })
     value.webContents.session.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: {
@@ -669,7 +782,12 @@ const program = Effect.scoped(Effect.gen(function* () {
     Effect.catchAll(() => showNotice({ title: "Couldn’t install the command-line tool", description: "Magnitude couldn’t register its terminal command. Check that your application is installed in a writable location." })),
   )
   Menu.setApplicationMenu(Menu.buildFromTemplate(buildApplicationMenu(process.platform, {
-    open: page => run(show(page)), quit: requestQuit,
+    open: page => run(show(page)), quit: () => requestQuit("Quit"),
+    zoom: {
+      in: () => run(persistUiZoom(z => stepUiZoom(z, "in"), true).pipe(Effect.ignore)),
+      out: () => run(persistUiZoom(z => stepUiZoom(z, "out"), true).pipe(Effect.ignore)),
+      reset: () => run(persistUiZoom(() => DEFAULT_UI_ZOOM).pipe(Effect.ignore)),
+    },
     ...(cliLink ? { commandLine: {
       install: () => run(cliResult(Fiber.join(cliLink).pipe(Effect.flatMap(link => link.install)))),
       remove: () => run(cliResult(Fiber.join(cliLink).pipe(Effect.flatMap(link => link.remove)))),
@@ -686,32 +804,27 @@ const program = Effect.scoped(Effect.gen(function* () {
     Effect.catchAll(error => Effect.logWarning("Could not install the magnitude command", error.message)),
     Effect.forkScoped,
   )
-  for (;;) {
-    const intent = yield* Queue.take(quit)
-    reopenAfterUpdate = BrowserWindow.getAllWindows().some(window => window.isVisible())
-    yield* updates.close
-    if (!systemShutdownRequested && (yield* service.state)._tag === "Ready") {
-      const reason = intent === "Quit" ? "Desktop" : intent === "RestartUpdate" ? "Update" : "Restart"
-      yield* recordResidentModelsBestEffort(endpoint, stateDir, reason).pipe(Effect.provide(NodeContext.layer))
-    }
-    const stopped = yield* service.shutdown.pipe(Effect.either)
-    if (stopped._tag === "Right") {
-      if (systemShutdownRequested || intent === "Quit") return "Quit" as const
-      if (intent === "RestartUpdate" && process.platform === "darwin") return "InstallMacUpdate" as const
-      if (intent === "Relaunch" || !restartPreparedUpdate) return "Relaunch" as const
-      const installation = yield* restartPreparedUpdate({ continuation: { _tag: "Desktop", showWindow: reopenAfterUpdate }, allowAuthorizationPrompt: true }).pipe(Effect.either)
-      if (installation._tag === "Left") yield* Effect.logError(installation.left.message)
-      return installation._tag === "Right" && installation.right === "Started" ? "RestartUpdate" as const : "Relaunch" as const
-    }
-    if (systemShutdownRequested) yield* Effect.logError(stopped.left.message)
-    else {
-      const retry = yield* resolveQuitFailure(stopped.left.message, {
-        decide: decideQuitFailure,
-        forceQuit: () => { exiting = true; app.exit(1) },
-      })
-      if (retry) yield* Queue.offer(quit, "Quit")
-    }
-  }
+  const intent = yield* waitForDesktopQuit(quit, {
+    beforeShutdown: intent => Effect.gen(function* () {
+      reopenAfterUpdate = BrowserWindow.getAllWindows().some(window => window.isVisible())
+      if (!systemShutdownRequested && intent !== "Terminate" && (yield* service.state)._tag === "Ready") {
+        const reason = intent === "Quit" ? "Desktop" : intent === "RestartUpdate" ? "Update" : "Restart"
+        yield* recordResidentModelsBestEffort(endpoint, stateDir, reason).pipe(Effect.provide(NodeContext.layer))
+      }
+    }),
+    shutdown: service.shutdown,
+    closeUpdates: updates.close,
+    isSystemShutdown: () => systemShutdownRequested,
+    decide: quitFailureDecider.decide,
+    onRepeatQuit: quitFailureDecider.onRepeatQuit,
+    forceQuit: () => { exiting = true; app.exit(1) },
+  })
+  if (systemShutdownRequested || intent === "Quit" || intent === "Terminate") return "Quit" as const
+  if (intent === "RestartUpdate" && process.platform === "darwin") return "InstallMacUpdate" as const
+  if (intent === "Relaunch" || !restartPreparedUpdate) return "Relaunch" as const
+  const installation = yield* restartPreparedUpdate({ continuation: { _tag: "Desktop", showWindow: reopenAfterUpdate }, allowAuthorizationPrompt: true }).pipe(Effect.either)
+  if (installation._tag === "Left") yield* Effect.logError(installation.left.message)
+  return installation._tag === "Right" && installation.right === "Started" ? "RestartUpdate" as const : "Relaunch" as const
 })).pipe(Effect.provide(nativeHostLayer(addonPath)), Effect.provideService(ProcessGroupController, ProcessGroupControllerLive))
 if (installPreparedUpdateOnly) {
   app.dock?.hide()
@@ -756,7 +869,7 @@ Effect.runPromiseExit(program.pipe(
       void Effect.runPromiseExit(install).then(result => {
         if (Exit.isFailure(result)) {
           console.error(Cause.pretty(result.cause))
-          if (reopenAfterUpdate) dialog.showErrorBox("Magnitude could not install the update", "The update remains pending. Open Magnitude and try again.")
+          if (reopenAfterUpdate) showFatalErrorBox("Magnitude could not install the update", "The update remains pending. Open Magnitude and try again.")
         }
         app.quit()
       })
@@ -770,7 +883,7 @@ Effect.runPromiseExit(program.pipe(
     if (!canPresentErrors) { exiting = true; app.exit(1); return }
     const detail = startupFailureDetail(cause, process.platform === "darwin" && app.isPackaged && runsFromDiskImage(app.getPath("exe")))
     void app.whenReady().then(() => {
-      if (!background && !systemShutdownRequested) dialog.showErrorBox("Magnitude couldn’t continue", detail)
+      if (!launchedInBackground() && !systemShutdownRequested) showFatalErrorBox("Magnitude couldn’t continue", detail)
       exiting = true
       app.exit(1)
     })

@@ -31,9 +31,9 @@ describe("inference compilation", () => {
   })
 
   test("omits lld on linux-arm64 release builds to avoid LLVM #138254 AArch64 GOT relaxation SIGILL", () => {
-    expect(linuxReleaseRustflags("linux-x64-gnu", true)).toEqual(["-C", "strip=debuginfo", "-C", "link-arg=-fuse-ld=lld"])
-    expect(linuxReleaseRustflags("linux-x64-gnu", false)).toEqual(["-C", "strip=debuginfo"])
-    expect(linuxReleaseRustflags("linux-arm64-gnu", true)).toEqual(["-C", "strip=debuginfo"])
+    expect(linuxReleaseRustflags("linux-x64-gnu", true)).toEqual(["-C", "debuginfo=0", "-C", "strip=debuginfo", "-C", "link-arg=-fuse-ld=lld"])
+    expect(linuxReleaseRustflags("linux-x64-gnu", false)).toEqual(["-C", "debuginfo=0", "-C", "strip=debuginfo"])
+    expect(linuxReleaseRustflags("linux-arm64-gnu", true)).toEqual(["-C", "debuginfo=0", "-C", "strip=debuginfo"])
     expect(linuxReleaseRustflags("darwin-arm64", true)).toEqual([])
     expect(linuxReleaseRustflags("windows-x64-msvc", true)).toEqual([])
   })

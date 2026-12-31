@@ -257,26 +257,40 @@ impl Format {
                     *field = (exponent << 3) | (rng.next() % 8) as u8;
                 }
             }
-            // Elastic 1..4 & Unified V3 Elastic 6/8: UE4M3 block scale for 256 weights
-            // (plus relative UE4M3 scale at byte 68 for Elastic6 / byte 134 for Elastic8).
+            // Elastic 1..4, Dual-Bank Elastic 5..8, and legacy V3 Elastic 6/8:
+            // UE4M3 Bank-0 block scale at byte 0 (plus relative UE4M3 Bank-1 scale
+            // at byte 134 for Dual-Bank EQ5..EQ8 / EQ8_LEGACY, or byte 68 for EQ6_LEGACY).
             Encoding::Elastic1
             | Encoding::Elastic2
             | Encoding::Elastic3
             | Encoding::Elastic4
+            | Encoding::Elastic5
             | Encoding::Elastic6
-            | Encoding::Elastic8 => {
+            | Encoding::Elastic7
+            | Encoding::Elastic8
+            | Encoding::Elastic6Legacy
+            | Encoding::Elastic8Legacy => {
                 let max_code = match self.encoding {
                     Encoding::Elastic1 => 8.0f32,
-                    Encoding::Elastic2 | Encoding::Elastic6 => 24.0,
+                    Encoding::Elastic2 | Encoding::Elastic6Legacy => 24.0,
                     Encoding::Elastic3 => 56.0,
-                    Encoding::Elastic4 | Encoding::Elastic8 => 120.0,
+                    Encoding::Elastic4
+                    | Encoding::Elastic5
+                    | Encoding::Elastic6
+                    | Encoding::Elastic7
+                    | Encoding::Elastic8
+                    | Encoding::Elastic8Legacy => 120.0,
                     _ => unreachable!(),
                 };
                 let exponent = ((factor / max_code).log2().floor() as i32 + 7).clamp(1, 14) as u8;
                 block[0] = (exponent << 3) | (rng.next() % 8) as u8;
                 if let Some(rel_off) = match self.encoding {
-                    Encoding::Elastic6 => Some(68usize),
-                    Encoding::Elastic8 => Some(134usize),
+                    Encoding::Elastic6Legacy => Some(68usize),
+                    Encoding::Elastic5
+                    | Encoding::Elastic6
+                    | Encoding::Elastic7
+                    | Encoding::Elastic8
+                    | Encoding::Elastic8Legacy => Some(134usize),
                     _ => None,
                 } {
                     // Valid finite UE4M3 relative scale in [0.125 .. 4.0] (e in 4..9).

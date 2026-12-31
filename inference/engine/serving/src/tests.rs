@@ -34,8 +34,8 @@ use crate::source::{
     ModelLoadProgress, ModelLoadStage, ModelLookup, ServedModels,
 };
 use crate::{
-    MAX_CONCURRENT_INFERENCE_REQUESTS, STREAM_KEEPALIVE_INTERVAL, Serving, anthropic, responses,
-    router,
+    MAX_CONCURRENT_INFERENCE_REQUESTS, STREAM_KEEPALIVE_INTERVAL, SamplingDefaults, Serving,
+    anthropic, responses, router,
 };
 
 // ---------------------------------------------------------------------------
@@ -137,6 +137,7 @@ struct Scripted {
     /// Binding never completes (models a load in progress).
     pending: bool,
     binding_failure: Option<ServingError>,
+    sampling_defaults: SamplingDefaults,
     observed: Arc<Observed>,
 }
 
@@ -147,8 +148,14 @@ impl Scripted {
             model: "test-model",
             pending: false,
             binding_failure: None,
+            sampling_defaults: SamplingDefaults::default(),
             observed: Arc::default(),
         }
+    }
+
+    fn with_sampling_defaults(mut self, sampling_defaults: SamplingDefaults) -> Self {
+        self.sampling_defaults = sampling_defaults;
+        self
     }
 }
 
@@ -284,6 +291,7 @@ impl ServedModels for Scripted {
                     model: resolved,
                     observed: self.observed.clone(),
                 }) as Box<dyn ModelInvocation>,
+                sampling_defaults: self.sampling_defaults,
             })
         })
     }
@@ -439,7 +447,8 @@ fn request_from_json(value: Value) -> ChatCompletionRequest {
 }
 
 fn chat_request(value: Value) -> Result<GenerationRequest, crate::ApiError> {
-    adapt_request(request_from_json(value)).map(|adapted| adapted.request)
+    adapt_request(request_from_json(value))
+        .map(|adapted| adapted.request.into_generation_request(SamplingDefaults::default()))
 }
 
 fn stream_json(body: &str) -> Vec<Value> {
@@ -500,7 +509,8 @@ fn equivalent_wire_dialects_construct_equal_canonical_requests() {
         .unwrap(),
     )
     .unwrap()
-    .request;
+    .request
+    .into_generation_request(SamplingDefaults::default());
     let anthropic = anthropic::adapt(
         serde_json::from_value(json!({
             "model": "test-model",
@@ -514,7 +524,8 @@ fn equivalent_wire_dialects_construct_equal_canonical_requests() {
         .unwrap(),
     )
     .unwrap()
-    .request;
+    .request
+    .into_generation_request(SamplingDefaults::default());
     assert_eq!(chat, responses);
     assert_eq!(responses, anthropic);
 }
@@ -527,7 +538,8 @@ fn openai_adapters_do_not_invent_output_token_limits() {
         serde_json::from_value(json!({ "model": "test-model", "input": "hello" })).unwrap(),
     )
     .unwrap()
-    .request;
+    .request
+    .into_generation_request(SamplingDefaults::default());
     assert_eq!(responses.controls.max_output_tokens, None);
 }
 
@@ -830,12 +842,12 @@ fn chat_combines_leading_system_and_developer_instructions() {
 
 fn responses_request(value: Value) -> Result<GenerationRequest, crate::ApiError> {
     responses::adapt(serde_json::from_value(value).expect("request must decode"))
-        .map(|adapted| adapted.request)
+        .map(|adapted| adapted.request.into_generation_request(SamplingDefaults::default()))
 }
 
 fn anthropic_request(value: Value) -> Result<GenerationRequest, crate::ApiError> {
     anthropic::adapt(serde_json::from_value(value).expect("request must decode"))
-        .map(|adapted| adapted.request)
+        .map(|adapted| adapted.request.into_generation_request(SamplingDefaults::default()))
 }
 
 #[test]
@@ -963,14 +975,17 @@ fn responses_output_items_replay_as_input() {
     )
     .unwrap()
     .projection;
-    let emitted = serde_json::to_value(responses::from_result(
-        "resp_test",
-        1,
-        "test-model",
-        &projection,
-        &output,
-        &completion,
-    ))
+    let emitted = serde_json::to_value(
+        responses::from_result(
+            "resp_test",
+            1,
+            "test-model",
+            &projection,
+            &output,
+            &completion,
+        )
+        .unwrap(),
+    )
     .unwrap();
     let mut input = emitted["output"].as_array().unwrap().clone();
     input.push(json!({ "type": "function_call_output", "call_id": "call_1", "output": "result" }));
@@ -1427,14 +1442,17 @@ fn empty_canonical_output_uses_each_protocols_native_empty_shape() {
     )
     .unwrap()
     .projection;
-    let responses = serde_json::to_value(responses::from_result(
-        "resp_test",
-        1,
-        "test-model",
-        &projection,
-        &output,
-        &completion,
-    ))
+    let responses = serde_json::to_value(
+        responses::from_result(
+            "resp_test",
+            1,
+            "test-model",
+            &projection,
+            &output,
+            &completion,
+        )
+        .unwrap(),
+    )
     .unwrap();
     assert_eq!(responses["output"], json!([]));
     let anthropic =
@@ -1510,7 +1528,9 @@ fn maps_the_complete_chat_request_contract() {
             include_usage: true,
         })
     );
-    let request = adapted.request;
+    let request = adapted
+        .request
+        .into_generation_request(SamplingDefaults::default());
     assert_eq!(request.input.conversation.system(), Some("system"));
     assert_eq!(request.input.conversation.entries().len(), 2);
     assert!(matches!(
@@ -1565,7 +1585,9 @@ fn preserves_model_defaults_when_optional_controls_are_omitted() {
             include_usage: false,
         })
     );
-    let request = adapted.request;
+    let request = adapted
+        .request
+        .into_generation_request(SamplingDefaults::default());
     assert_eq!(request.input.tools.choice(), &ToolChoice::Auto);
     assert!(request.input.tools.parallel());
     assert_eq!(request.input.reasoning, ReasoningIntent::ModelDefault);
@@ -1649,6 +1671,7 @@ fn every_protocol_samples_with_the_same_defaults() {
         responses::adapt(serde_json::from_value(body).unwrap())
             .unwrap()
             .request
+            .into_generation_request(SamplingDefaults::default())
             .controls
             .sampling
     };
@@ -1662,6 +1685,7 @@ fn every_protocol_samples_with_the_same_defaults() {
         anthropic::adapt(serde_json::from_value(body).unwrap())
             .unwrap()
             .request
+            .into_generation_request(SamplingDefaults::default())
             .controls
             .sampling
     };
@@ -1704,6 +1728,7 @@ fn an_omitted_seed_is_fresh_per_request_and_an_explicit_seed_is_kept() {
         responses::adapt(serde_json::from_value(body).unwrap())
             .unwrap()
             .request
+            .into_generation_request(SamplingDefaults::default())
             .controls
             .sampling
             .seed
@@ -1720,6 +1745,7 @@ fn an_omitted_seed_is_fresh_per_request_and_an_explicit_seed_is_kept() {
         anthropic::adapt(serde_json::from_value(body).unwrap())
             .unwrap()
             .request
+            .into_generation_request(SamplingDefaults::default())
             .controls
             .sampling
             .seed
@@ -2095,7 +2121,9 @@ fn chat_accepts_qoder_and_go_sdk_compat_payload() {
     .unwrap();
 
     assert_eq!(adapted.delivery, ChatDelivery::Complete);
-    let request = adapted.request;
+    let request = adapted
+        .request
+        .into_generation_request(SamplingDefaults::default());
     assert_eq!(request.input.reasoning, ReasoningIntent::Disabled);
     assert_eq!(
         request.controls.prompt_cache,
@@ -2197,15 +2225,18 @@ fn responses_accepts_optional_parameters_nullable_defaults_text_without_format_a
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(adapted.request.input.output, OutputFormat::Text);
-    assert_eq!(adapted.request.input.tools.definitions().len(), 2);
-    assert!(adapted.request.input.tools.definitions()[0]
+    let request = adapted
+        .request
+        .into_generation_request(SamplingDefaults::default());
+    assert_eq!(request.input.output, OutputFormat::Text);
+    assert_eq!(request.input.tools.definitions().len(), 2);
+    assert!(request.input.tools.definitions()[0]
         .parameters
         .source()
         .is_empty());
-    assert_eq!(adapted.request.input.conversation.entries().len(), 4);
+    assert_eq!(request.input.conversation.entries().len(), 4);
     assert_eq!(
-        user(&adapted.request, 2),
+        user(&request, 2),
         [UserPart::Text("mid-turn rule".into())]
     );
 
@@ -3558,6 +3589,86 @@ async fn responses_end_a_call_cut_off_by_the_output_limit_incomplete_in_both_mod
     );
 }
 
+// Replay closure for streams: clients resend a cut-off call with the partial
+// arguments they received.
+#[tokio::test]
+async fn a_streamed_call_cut_off_by_the_output_limit_replays_as_input() {
+    let expected = [
+        json!({}),
+        json!({ "INVALID_JSON": "{\"path\":\"story.txt\",\"content\":\"Once" }),
+    ];
+    let replayed = |request: &GenerationRequest, index: usize| {
+        assistant(request, index)
+            .tool_calls
+            .iter()
+            .map(|exchange| Value::Object(exchange.call.arguments.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let (status, body) = post_chat(Scripted::new(cut_off_tool_call()), minimal_request()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut arguments = [String::new(), String::new()];
+    for chunk in stream_json(&body) {
+        let call = &chunk["choices"][0]["delta"]["tool_calls"][0];
+        if let Some(fragment) = call["function"]["arguments"].as_str() {
+            arguments[call["index"].as_u64().unwrap() as usize].push_str(fragment);
+        }
+    }
+    let request = chat_request(json!({
+        "model": "test-model",
+        "messages": [
+            { "role": "user", "content": "hi" },
+            {
+                "role": "assistant",
+                "content": "writing",
+                "tool_calls": [
+                    { "id": "call-1", "type": "function",
+                      "function": { "name": "lookup", "arguments": arguments[0] } },
+                    { "id": "call-2", "type": "function",
+                      "function": { "name": "write_file", "arguments": arguments[1] } }
+                ]
+            },
+            { "role": "tool", "tool_call_id": "call-1", "content": "found" },
+            { "role": "tool", "tool_call_id": "call-2", "content": "arguments are not valid JSON" }
+        ]
+    }))
+    .unwrap_or_else(|error| panic!("{}", error.body.message));
+    assert_eq!(replayed(&request, 1), expected);
+
+    let mut stream = start_response(cut_off_tool_call()).await;
+    let mut input = Vec::new();
+    while let Some(event) = stream.events.recv().await {
+        if event["type"] == "response.output_item.done" {
+            input.push(event["item"].clone());
+        }
+    }
+    input.push(json!({ "type": "function_call_output", "call_id": "call-1", "output": "found" }));
+    input.push(json!({
+        "type": "function_call_output", "call_id": "call-2", "output": "arguments are not valid JSON"
+    }));
+    let request = responses_request(json!({ "model": "test-model", "input": input }))
+        .unwrap_or_else(|error| panic!("{}", error.body.message));
+    assert_eq!(replayed(&request, 1), expected);
+}
+
+#[test]
+fn replayed_arguments_are_always_an_object() {
+    for (text, expected) in [
+        ("{\"q\":\"x\"}", json!({ "q": "x" })),
+        ("", json!({})),
+        (" \n", json!({})),
+        ("{\"q\":", json!({ "INVALID_JSON": "{\"q\":" })),
+        ("[1]", json!({ "INVALID_JSON": "[1]" })),
+        ("null", json!({ "INVALID_JSON": "null" })),
+    ] {
+        assert_eq!(
+            Value::Object(crate::chat::replayed_arguments(text)),
+            expected,
+            "{text:?}"
+        );
+    }
+}
+
 /// A model source that resolves omitted or non-canonical model names to its canonical model ID
 /// for inference requests while keeping `ModelLookup::Exact` strict.
 struct ResolvingSource {
@@ -3601,6 +3712,7 @@ impl ServedModels for ResolvingSource {
                     model: self.canonical.clone(),
                     observed: self.observed.clone(),
                 }) as Box<dyn ModelInvocation>,
+                sampling_defaults: SamplingDefaults::default(),
             })
         })
     }
@@ -4434,6 +4546,7 @@ mod issue_520_qwen_vision_http {
                     invocation: Box::new(HostBackedInvocation {
                         host: Arc::clone(&self.host),
                     }) as Box<dyn ModelInvocation>,
+                    sampling_defaults: SamplingDefaults::default(),
                 })
             } else {
                 Err(ServingError::Model(ModelUnavailable::NotFound("missing".into())))
@@ -4716,4 +4829,232 @@ mod issue_520_qwen_vision_http {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn per_model_sampling_defaults_apply_across_all_protocols_with_request_override_precedence() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let defaults = SamplingDefaults {
+        temperature: Some(0.6),
+        top_p: Some(0.85),
+        top_k: Some(40),
+        min_p: Some(0.05),
+        repetition_penalty: Some(1.15),
+        presence_penalty: Some(0.4),
+        frequency_penalty: Some(-0.2),
+    };
+    let source = Scripted::new(Script::text("ok")).with_sampling_defaults(defaults);
+    let observed = source.observed.clone();
+    let router = app(source);
+
+    // 1. /v1/chat/completions (non-stream) — inherits all per-model defaults.
+    let reply = send(
+        router.clone(),
+        "/v1/chat/completions",
+        &[],
+        json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": "hello" }]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 2. /v1/chat/completions (stream with progress + explicit temperature override).
+    let reply = send(
+        router.clone(),
+        "/v1/chat/completions",
+        &[("Magnitude-Include-Progress", "true")],
+        json!({
+            "model": "test-model",
+            "stream": true,
+            "temperature": 0.2,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 3. /anthropic/v1/messages (non-stream) — inherits repetition_penalty, min_p, etc.
+    let reply = send(
+        router.clone(),
+        "/anthropic/v1/messages",
+        &[],
+        json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 4. /anthropic/v1/messages with explicit top_k override.
+    let reply = send(
+        router.clone(),
+        "/anthropic/v1/messages",
+        &[],
+        json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "top_k": 7,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 5. /v1/responses (HTTP non-stream) — inherits all defaults including repetition_penalty.
+    let reply = send(
+        router.clone(),
+        "/v1/responses",
+        &[],
+        json!({
+            "model": "test-model",
+            "input": "hello"
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 6. /v1/responses (HTTP SSE with explicit top_p override).
+    let reply = send(
+        router.clone(),
+        "/v1/responses",
+        &[],
+        json!({
+            "model": "test-model",
+            "stream": true,
+            "top_p": 0.5,
+            "input": "hello"
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 7. /v1/responses (WebSocket) — inherits per-model defaults.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_router = router.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, ws_router).await.unwrap();
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+        .await
+        .expect("websocket upgrade");
+    ws.send(Message::Text(
+        json!({
+            "type": "response.create",
+            "model": "test-model",
+            "input": "hello ws"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    while let Some(Ok(Message::Text(text))) = ws.next().await {
+        let event: Value = serde_json::from_str(&text).unwrap();
+        if event["type"] == "response.completed" {
+            break;
+        }
+    }
+    let _ = ws.close(None).await;
+
+    let requests = observed.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+
+    let assert_all_defaults = |sampling: &SamplingControls| {
+        assert_eq!(sampling.temperature, 0.6);
+        assert_eq!(sampling.top_p, 0.85);
+        assert_eq!(sampling.top_k, 40);
+        assert_eq!(sampling.min_p, 0.05);
+        assert_eq!(sampling.repetition_penalty, 1.15);
+        assert_eq!(sampling.presence_penalty, 0.4);
+        assert_eq!(sampling.frequency_penalty, -0.2);
+    };
+
+    // 1. Chat non-stream
+    assert_all_defaults(&requests[0].1.controls.sampling);
+    // 2. Chat stream with explicit temperature=0.2, others from model defaults
+    assert_eq!(requests[1].1.controls.sampling.temperature, 0.2);
+    assert_eq!(requests[1].1.controls.sampling.repetition_penalty, 1.15);
+    assert_eq!(requests[1].1.controls.sampling.top_p, 0.85);
+    // 3. Anthropic non-stream
+    assert_all_defaults(&requests[2].1.controls.sampling);
+    // 4. Anthropic with explicit top_k=7
+    assert_eq!(requests[3].1.controls.sampling.top_k, 7);
+    assert_eq!(requests[3].1.controls.sampling.temperature, 0.6);
+    assert_eq!(requests[3].1.controls.sampling.repetition_penalty, 1.15);
+    // 5. Responses HTTP non-stream
+    assert_all_defaults(&requests[4].1.controls.sampling);
+    // 6. Responses HTTP SSE with explicit top_p=0.5
+    assert_eq!(requests[5].1.controls.sampling.top_p, 0.5);
+    assert_eq!(requests[5].1.controls.sampling.temperature, 0.6);
+    assert_eq!(requests[5].1.controls.sampling.repetition_penalty, 1.15);
+    // 7. Responses WebSocket
+    assert_all_defaults(&requests[6].1.controls.sampling);
+}
+
+#[tokio::test]
+async fn invalid_sampling_parameters_return_400_before_invoking_model() {
+    let source = Scripted::new(Script::text("ok")).with_sampling_defaults(SamplingDefaults {
+        temperature: Some(0.7),
+        ..SamplingDefaults::default()
+    });
+    let observed = source.observed.clone();
+    let router = app(source);
+
+    let cases = [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "test-model",
+                "temperature": 3.0,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "test-model",
+                "repetition_penalty": 0.0,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+        ),
+        (
+            "/anthropic/v1/messages",
+            json!({
+                "model": "test-model",
+                "max_tokens": 16,
+                "top_p": 0.0,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "test-model",
+                "temperature": -0.5,
+                "input": "hi"
+            }),
+        ),
+    ];
+
+    for (path, body) in cases {
+        let reply = send(router.clone(), path, &[], body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{path} should return 400: {}",
+            reply.body
+        );
+    }
+    assert_eq!(
+        observed.invocations.load(Ordering::Relaxed),
+        0,
+        "invalid sampling parameters must fail before model invoke/load"
+    );
 }

@@ -47,7 +47,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     const projection::Plain<activation_element, projection::AllRows> raw{source         \
         + ulong(group) * k * SEISMIC_SOURCE_STRIDE_1 * sizeof(typename activation_element::storage), \
         SEISMIC_SOURCE_STRIDE_0, SEISMIC_SOURCE_STRIDE_1, k, {}};                       \
-    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0) \
+    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0 || SEISMIC_STATIC_RHT != 0) \
         ? projection::Plain<activation_element, projection::AllRows>{staged, k, 1, k, {}}       \
         : raw;                                                                          \
     const auto out = projection::scaling<(SEISMIC_DIM_WS != 0), (SEISMIC_DIM_WS > 1), false>::wrap( \
@@ -58,14 +58,14 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         projection::ScaleRef<false>{1.0f});                                             \
     projection::Weights<packets::W0> w{{weight, KERNEL_W0_LAYOUT(k), k}, nullptr, ulong(group) * n}
 
-#define PROJECTION_GEMV_INPUT(x) const auto x = raw
+#define PROJECTION_GEMV_INPUT(x) const auto x = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw)
 #define PROJECTION_FACTORS factors
 #define PROJECTION_SCALES scales
 #define PROJECTION_BOUNDS                                                               \
     constexpr uint BOUNDS = SEISMIC_DIM_WB != 0 ? 1 : 0;                                \
     const projection::packing_bounds<BOUNDS> bounds{{weight_bound}}
 
-// The source rows as NVFP4 operands into `staged`, one row a threadgroup.
+// The source rows as NVFP4 or RHT operands into `staged`, one row a threadgroup.
 #ifdef SEISMIC_FORMING_PROJECT_ROWS_STAGE
 template <uint MATRIX_FROM>
 kernel void project_rows_stage(PROJECTION_ARGUMENTS,
@@ -73,7 +73,8 @@ kernel void project_rows_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(maxima);
     PROJECTION_OPERANDS(0u);
-    projection::operands<OPERAND_RECIPE>::form<256>(raw, item, staged, k, maxima, thread_index);
+    projection::operands<OPERAND_RECIPE>::form<256>(
+        projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, staged, k, maxima, thread_index);
 }
 #endif
 

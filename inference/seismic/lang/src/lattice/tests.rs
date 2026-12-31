@@ -175,7 +175,7 @@ fn plane_value(encoding: &PlaneEncoding, raw: u32) -> f64 {
 fn vector_codes(name: &str, encoding: &PlaneEncoding) -> bool {
     matches!(
         name,
-        "trellis_init" | "trellis_residual" | "trellis_residual_scale"
+        "trellis_init" | "trellis_bank1_init" | "trellis_residual" | "trellis_residual_scale"
     ) || matches!(
         encoding,
         PlaneEncoding::Grid(_) | PlaneEncoding::Trellis(_)

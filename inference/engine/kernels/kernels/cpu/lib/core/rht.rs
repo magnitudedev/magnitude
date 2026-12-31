@@ -301,6 +301,45 @@ pub fn transform_row_mode_f32(row: &mut [f32], mode: u32) {
     }
 }
 
+/// Apply exact inverse static basis mode in-place to a single 256-element FP32 block:
+/// - `mode == 0`: identity
+/// - `mode == 1`: `x = ((y @ H_256) * (1/16)) * D` (inverse universal fixed `RHT256_NEG_MASK`)
+/// - `mode == 2`: `x = (y @ H_256) * (1/16)` (self-inverse `WHT256`, `D = +1`)
+#[inline(always)]
+pub fn inverse_transform_block_mode_f32(buf: &mut [f32; BLOCK_SIZE], mode: u32) {
+    match mode {
+        0 => {}
+        1 => {
+            fwht256_butterfly_and_scale(buf);
+            for i in 0..BLOCK_SIZE {
+                buf[i] = f32::from_bits(buf[i].to_bits() ^ RHT256_SIGN_XOR[i]);
+            }
+        }
+        2 => {
+            fwht256_butterfly_and_scale(buf);
+        }
+        other => panic!("unsupported inverse static RHT mode {other}"),
+    }
+}
+
+/// Apply exact inverse static basis mode (`0`: identity, `1`: inverse fixed RHT256,
+/// `2`: WHT256) in-place to an F32 row whose width is divisible by 256.
+#[inline(always)]
+pub fn inverse_transform_row_mode_f32(row: &mut [f32], mode: u32) {
+    if mode == 0 {
+        return;
+    }
+    assert_eq!(
+        row.len() % BLOCK_SIZE,
+        0,
+        "inverse block_fwht_256 requires width divisible by 256"
+    );
+    for chunk in row.chunks_exact_mut(BLOCK_SIZE) {
+        let block: &mut [f32; BLOCK_SIZE] = chunk.try_into().expect("256-element chunk");
+        inverse_transform_block_mode_f32(block, mode);
+    }
+}
+
 /// Apply static basis mode in-place and re-round every value to activation element `A`
 /// (matching `block_fwht_256` output publication bit-for-bit).
 #[inline(always)]

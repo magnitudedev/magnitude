@@ -25,7 +25,7 @@ use magnitude_service_contracts::models::{
     ModelInstallationOwnership, ModelPackage, ModelPackageId, ModelPackageInstallationOrigin,
     ModelServingConfiguration, PackageRemover, PackageValidation, ResolvedModelInstallation,
     ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeMethod,
-    UnsupportedLocalModel, UnsupportedReason,
+    UnsupportedLocalModel, UnsupportedReason, VisionChoice,
 };
 use magnitude_service_contracts::{
     ExternalOrigin, HubFile, InventoryError, ModelLocation, ModelSource,
@@ -60,6 +60,7 @@ pub struct CustomModelFacts<'a> {
     pub architecture: Option<&'a str>,
     pub base_models: &'a [GgufBaseModel],
     pub context_choice: ContextChoice,
+    pub vision_choice: VisionChoice,
 }
 
 /// A local model's lineage hint, license, its automatic drafter candidates (every candidate the
@@ -104,6 +105,15 @@ impl CustomModelEnrichmentResult {
     }
 }
 
+/// The bundle and configured choices projected from the same local-models settings.
+pub struct ServingModelSnapshot {
+    pub configuration: ModelServingConfiguration,
+    pub drafter_choice: DrafterChoice,
+    pub context_choice: ContextChoice,
+    pub vision_choice: VisionChoice,
+    pub hidden: bool,
+}
+
 /// Lineage and drafter recommendation for local models. It is called while the local-models
 /// list is projected, so it answers from what it already knows and does no I/O; when its
 /// knowledge changes it calls [`ModelDomainResolver::custom_model_enrichment_changed`]. A model
@@ -115,14 +125,15 @@ pub trait CustomModelEnrichment: Send + Sync + 'static {
     fn knows(&self, _model: &CustomModelFacts<'_>) -> bool {
         true
     }
-    /// Whether the local automatic-drafter fit for `(model_id, target_id, context_choice)` has
+    /// Whether the local automatic-drafter fit for `(model_id, target_id, context_choice, vision_choice)` has
     /// been evaluated (or failed evaluation) so assessment will not read a stale `Auto` drafter
-    /// decision from another context choice.
+    /// decision from another context or vision choice.
     fn knows_local_drafter_fit(
         &self,
         _model_id: &ModelId,
         _target_id: &str,
         _context_choice: ContextChoice,
+        _vision_choice: VisionChoice,
     ) -> bool {
         true
     }
@@ -132,30 +143,33 @@ pub trait CustomModelEnrichment: Send + Sync + 'static {
         None
     }
     /// Why a not-yet-installed Explore model's recommended drafter is withheld on this machine at
-    /// `context_choice`, when withheld.
+    /// `(context_choice, vision_choice)`, when withheld.
     fn explore_drafter_withheld_reason(
         &self,
         _model_id: &ModelId,
         _context_choice: ContextChoice,
+        _vision_choice: VisionChoice,
     ) -> Option<DrafterWithheldReason> {
         None
     }
     /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine at
-    /// `context_choice`.
+    /// `(context_choice, vision_choice)`.
     fn explore_drafter_withheld(
         &self,
         model_id: &ModelId,
         context_choice: ContextChoice,
+        vision_choice: VisionChoice,
     ) -> bool {
-        self.explore_drafter_withheld_reason(model_id, context_choice)
+        self.explore_drafter_withheld_reason(model_id, context_choice, vision_choice)
             .is_some()
     }
-    /// Whether `explore_drafter_withheld` answers from knowledge at `context_choice` rather than
-    /// before fit completed.
+    /// Whether `explore_drafter_withheld` answers from knowledge at `(context_choice, vision_choice)`
+    /// rather than before fit completed.
     fn knows_explore_drafter_fit(
         &self,
         _model_id: &ModelId,
         _context_choice: ContextChoice,
+        _vision_choice: VisionChoice,
     ) -> bool {
         true
     }
@@ -288,11 +302,14 @@ impl ModelDomainResolver {
         model_id: &ModelId,
     ) -> Option<DrafterWithheldReason> {
         let context_choice = self.model_context_choice(model_id);
+        let vision_choice = self.model_vision_choice(model_id);
         self.local
             .enrichment
             .read()
             .ok()
-            .and_then(|enrichment| enrichment.explore_drafter_withheld_reason(model_id, context_choice))
+            .and_then(|enrichment| {
+                enrichment.explore_drafter_withheld_reason(model_id, context_choice, vision_choice)
+            })
     }
 
     /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine.
@@ -301,27 +318,39 @@ impl ModelDomainResolver {
     }
 
     /// Whether a not-yet-installed Explore model's drafter fit is known yet for its current
-    /// configured context choice.
+    /// configured context and vision choices.
     pub fn knows_explore_drafter_fit(&self, model_id: &ModelId) -> bool {
         let context_choice = self.model_context_choice(model_id);
+        let vision_choice = self.model_vision_choice(model_id);
         self.local
             .enrichment
             .read()
-            .map(|enrichment| enrichment.knows_explore_drafter_fit(model_id, context_choice))
+            .map(|enrichment| {
+                enrichment.knows_explore_drafter_fit(model_id, context_choice, vision_choice)
+            })
             .unwrap_or(true)
     }
 
-    /// Whether an installed model's local automatic-drafter fit is known for `(target_id, context_choice)`.
+    /// Whether an installed model's local automatic-drafter fit is known for
+    /// `(target_id, context_choice, vision_choice)`.
     pub fn knows_local_drafter_fit(
         &self,
         model_id: &ModelId,
         target_id: &str,
         context_choice: ContextChoice,
+        vision_choice: VisionChoice,
     ) -> bool {
         self.local
             .enrichment
             .read()
-            .map(|enrichment| enrichment.knows_local_drafter_fit(model_id, target_id, context_choice))
+            .map(|enrichment| {
+                enrichment.knows_local_drafter_fit(
+                    model_id,
+                    target_id,
+                    context_choice,
+                    vision_choice,
+                )
+            })
             .unwrap_or(true)
     }
 
@@ -364,14 +393,28 @@ impl ModelDomainResolver {
         self.custom_serving_configuration(model_id)
     }
 
+    /// Run a serving selection against one settings revision. If settings change while projecting
+    /// the model or selecting its profile, discard the outcome and try again. The callback may
+    /// run more than once and must not commit the selection itself.
+    pub fn with_current_serving_model<T>(
+        &self,
+        model_id: &ModelId,
+        mut select: impl FnMut(ServingModelSnapshot) -> T,
+    ) -> Result<T, InventoryError> {
+        loop {
+            let revision = self.inventory.local_models_configuration_snapshot()?;
+            let selected = self.serving_model_in(model_id, &revision).map(&mut select);
+            let current = self.inventory.local_models_configuration_snapshot()?;
+            if Arc::ptr_eq(&revision, &current) {
+                return selected;
+            }
+        }
+    }
+
     /// The configured drafter choice for `model_id` (`DrafterChoice::Auto` when unconfigured).
     pub fn drafter_choice(&self, model_id: &ModelId) -> Result<DrafterChoice, InventoryError> {
-        let configuration = self.inventory.local_models_configuration()?;
-        Ok(configuration
-            .drafters
-            .iter()
-            .find(|attachment| attachment.model_id == *model_id)
-            .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone()))
+        let configuration = self.inventory.local_models_configuration_snapshot()?;
+        Ok(configured_drafter_choice(&configuration, model_id))
     }
 
     /// The configuration to assess for `subject`: the local model's serving configuration if
@@ -392,10 +435,15 @@ impl ModelDomainResolver {
             .find(|definition| explore_model_id(definition) == *model_id)
         {
             let mut configuration = definition.configuration.clone();
+            let vision_choice = self.model_vision_choice(model_id);
             if self.explore_drafter_withheld(model_id) {
                 let target = catalog_target(definition).clone();
-                configuration.bundle = ServableModelBundle::Standalone { package: target };
+                configuration.bundle = ServableModelBundle::Standalone {
+                    package: target,
+                    vision: VisionChoice::Auto,
+                };
             }
+            configuration.bundle = configuration.bundle.with_vision(vision_choice);
             return Ok(configuration);
         }
         Err(InventoryError::NotFound(model_id.to_string()))
@@ -429,12 +477,15 @@ impl ModelDomainResolver {
             if self.drafter_choice(model_id).ok() != Some(DrafterChoice::Auto) {
                 return false;
             }
-            let target_id = match &configuration.bundle {
-                ServableModelBundle::Standalone { package }
-                | ServableModelBundle::SpeculativeDecoding { target: package, .. } => &package.id.0,
-            };
+            let target_id = &configuration.bundle.target_package().id.0;
             let context_choice = self.model_context_choice(model_id);
-            return !self.knows_local_drafter_fit(model_id, target_id, context_choice);
+            let vision_choice = self.model_vision_choice(model_id);
+            return !self.knows_local_drafter_fit(
+                model_id,
+                target_id,
+                context_choice,
+                vision_choice,
+            );
         }
         self.awaits_explore_drafter_fit(subject)
     }
@@ -484,6 +535,21 @@ impl ModelDomainResolver {
             .unwrap_or(ContextChoice::Auto)
     }
 
+    /// The vision choice configured for `model_id` (`Auto` when none is configured).
+    pub fn model_vision_choice(&self, model_id: &ModelId) -> VisionChoice {
+        self.inventory
+            .local_models_configuration()
+            .ok()
+            .and_then(|configuration| {
+                configuration
+                    .vision
+                    .iter()
+                    .find(|attachment| attachment.model_id == *model_id)
+                    .map(|attachment| attachment.vision)
+            })
+            .unwrap_or(VisionChoice::Auto)
+    }
+
     /// Whether `model_id` is currently hidden from selection (and excluded from background assessments).
     pub fn is_model_hidden(&self, model_id: &ModelId) -> bool {
         self.local_projection()
@@ -524,8 +590,15 @@ impl ModelDomainResolver {
     }
 
     pub(crate) fn local_projection(&self) -> Result<LocalProjection, InventoryError> {
+        let configuration = self.inventory.local_models_configuration_snapshot()?;
+        self.local_projection_in(&configuration)
+    }
+
+    fn local_projection_in(
+        &self,
+        configuration: &LocalModelsConfiguration,
+    ) -> Result<LocalProjection, InventoryError> {
         let installed = self.inventory.installed_packages_response()?;
-        let configuration = self.inventory.local_models_configuration()?;
         let enrichment = self
             .local
             .enrichment
@@ -538,7 +611,7 @@ impl ModelDomainResolver {
             })?;
         let mut projection = project(
             &records,
-            &configuration,
+            configuration,
             &self.catalog,
             enrichment.as_ref(),
             &self.inventory,
@@ -749,12 +822,21 @@ impl ModelDomainResolver {
         &self,
         model_id: &ModelId,
     ) -> Result<ModelServingConfiguration, InventoryError> {
-        let projection = self.local_projection()?;
-        let projected = projection
+        self.with_current_serving_model(model_id, |model| model.configuration)
+    }
+
+    fn serving_model_in(
+        &self,
+        model_id: &ModelId,
+        configuration: &LocalModelsConfiguration,
+    ) -> Result<ServingModelSnapshot, InventoryError> {
+        let projection = self.local_projection_in(configuration)?;
+        let (hidden, projected) = projection
             .models
             .into_iter()
-            .chain(projection.hidden)
-            .find(|projected| projected.model.model_id == *model_id)
+            .map(|model| (false, model))
+            .chain(projection.hidden.into_iter().map(|model| (true, model)))
+            .find(|(_, projected)| projected.model.model_id == *model_id)
             .ok_or_else(|| InventoryError::NotFound(model_id.to_string()))?;
         if let Some(Withheld { architecture, reason }) = projected.withheld {
             return Err(InventoryError::ModelUnsupported {
@@ -764,13 +846,20 @@ impl ModelDomainResolver {
                 })],
             });
         }
-        projected
+        let bundle = projected
             .configuration
             .map_err(|failure| InventoryError::ModelOperation {
                 code: failure.code,
                 message: failure.message,
                 retryable: failure.retryable,
-            })
+            })?;
+        Ok(ServingModelSnapshot {
+            configuration: bundle,
+            drafter_choice: configured_drafter_choice(configuration, model_id),
+            context_choice: projected.model.context_choice,
+            vision_choice: projected.model.vision_choice,
+            hidden,
+        })
     }
 }
 
@@ -1241,7 +1330,7 @@ fn project(
         let hidden_copy = group
             .occurrences
             .iter()
-            .any(|occurrence| inventory.hidden_occurrence(occurrence.record));
+            .any(|occurrence| inventory.hidden_occurrence_in(occurrence.record, configuration));
         let Some(projected) = context.model(model_id, added, &group) else {
             continue;
         };
@@ -1338,6 +1427,17 @@ struct ModelContext<'a> {
     present: &'a BTreeMap<ModelPackageId, &'a InstalledModelPackage>,
 }
 
+fn configured_drafter_choice(
+    configuration: &LocalModelsConfiguration,
+    model_id: &ModelId,
+) -> DrafterChoice {
+    configuration
+        .drafters
+        .iter()
+        .find(|attachment| attachment.model_id == *model_id)
+        .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone())
+}
+
 impl ModelContext<'_> {
     fn model(
         &self,
@@ -1402,6 +1502,7 @@ impl ModelContext<'_> {
             .or_else(|| inspected.as_ref().map(|known| Some(known.variant_label.clone())))
             .unwrap_or(variant_label);
         let context_choice = self.context_choice(&model_id);
+        let vision_choice = self.vision_choice(&model_id);
         let facts = CustomModelFacts {
             model_id: &model_id,
             origin: &origin,
@@ -1416,6 +1517,7 @@ impl ModelContext<'_> {
             architecture: evidence.architecture.as_deref(),
             base_models: &evidence.base_models,
             context_choice,
+            vision_choice,
         };
         let enriched = enrichment.enrich(&facts);
         let enrichment_known = enrichment.knows(&facts);
@@ -1527,11 +1629,14 @@ impl ModelContext<'_> {
                 target: installed.package.clone(),
                 draft_source,
                 method,
+                vision: VisionChoice::Auto,
             },
             None => ServableModelBundle::Standalone {
                 package: installed.package.clone(),
+                vision: VisionChoice::Auto,
             },
-        };
+        }
+        .with_vision(vision_choice);
         let serving = ModelServingConfiguration {
             bundle,
             profile: profile.clone(),
@@ -1633,6 +1738,7 @@ impl ModelContext<'_> {
                     .cloned()
                     .unwrap_or_default(),
                 context_choice: self.context_choice(&model_id),
+                vision_choice,
                 model_id,
                 origin,
                 display_name,
@@ -1668,11 +1774,7 @@ impl ModelContext<'_> {
 impl ModelContext<'_> {
     /// The drafter choice the configuration makes for a model; none is automatic.
     fn choice(&self, model_id: &ModelId) -> DrafterChoice {
-        self.configuration
-            .drafters
-            .iter()
-            .find(|attachment| attachment.model_id == *model_id)
-            .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone())
+        configured_drafter_choice(self.configuration, model_id)
     }
 
     /// The context choice the configuration makes for a model; none is automatic.
@@ -1682,6 +1784,15 @@ impl ModelContext<'_> {
             .iter()
             .find(|attachment| attachment.model_id == *model_id)
             .map_or(ContextChoice::Auto, |attachment| attachment.context)
+    }
+
+    /// The vision choice the configuration makes for a model; none is automatic.
+    fn vision_choice(&self, model_id: &ModelId) -> VisionChoice {
+        self.configuration
+            .vision
+            .iter()
+            .find(|attachment| attachment.model_id == *model_id)
+            .map_or(VisionChoice::Auto, |attachment| attachment.vision)
     }
 
     /// An added model whose target is not in the store yet: its row exists from the configuration,
@@ -1739,10 +1850,7 @@ impl ModelContext<'_> {
             });
         let pending_files = explore_match
             .map(|definition| {
-                let target = match &definition.configuration.bundle {
-                    ServableModelBundle::Standalone { package } => package,
-                    ServableModelBundle::SpeculativeDecoding { target, .. } => target,
-                };
+                let target = definition.configuration.bundle.target_package();
                 let mut weight_files = target
                     .files
                     .iter()
@@ -1816,6 +1924,7 @@ impl ModelContext<'_> {
                         context_length: DEFAULT_EXTERNAL_CONTEXT,
                     }),
                 context_choice: self.context_choice(&model_id),
+                vision_choice: self.vision_choice(&model_id),
                 state: LocalModelState::NotInstalled,
                 update_commit: None,
                 legacy_aliases: self
@@ -2362,9 +2471,9 @@ mod tests {
         RecommendableModelCatalog,
     };
     use magnitude_service_contracts::models::{
-        DrafterAttachment, DrafterCategory, DrafterLineage, DrafterVerdict, LocalModel,
-        LocalModelLabel, LocalModelOrigin, LocalModelState, ModelAssessmentSubject, ModelRoot,
-        ModelRootKind, ParsedModelId,
+        ContextAttachment, DrafterAttachment, DrafterCategory, DrafterLineage, DrafterVerdict,
+        LocalModel, LocalModelLabel, LocalModelOrigin, LocalModelState, ModelAssessmentSubject,
+        ModelRoot, ModelRootKind, ParsedModelId,
     };
     use magnitude_service_contracts::{ContentIdentity, ModelInventory as _};
     use sha2::{Digest, Sha256};
@@ -4207,7 +4316,10 @@ mod tests {
             model_id: CatalogBaseId::new("model").unwrap(),
             variant_id: CatalogVariantId::new("gguf:q4").unwrap(),
             configuration: ModelServingConfiguration {
-                bundle: ServableModelBundle::Standalone { package: target },
+                bundle: ServableModelBundle::Standalone {
+                    package: target,
+                    vision: VisionChoice::Auto,
+                },
                 profile: ServingProfile {
                     context_length: 4_096,
                 },
@@ -4479,13 +4591,15 @@ mod tests {
             package_id: package.id.clone(),
         };
         match bundle {
-            ServableModelBundle::Standalone { package } => ModelBundleInput::Standalone {
+            ServableModelBundle::Standalone { package, vision } => ModelBundleInput::Standalone {
                 package: installed(package),
+                vision: *vision,
             },
             ServableModelBundle::SpeculativeDecoding {
                 target,
                 draft_source,
                 method,
+                vision,
             } => ModelBundleInput::SpeculativeDecoding {
                 target: installed(target),
                 draft_source: match draft_source {
@@ -4497,6 +4611,7 @@ mod tests {
                     }
                 },
                 method: method.clone(),
+                vision: *vision,
             },
         }
     }
@@ -4612,6 +4727,7 @@ mod tests {
                     draft: draft.clone(),
                 },
                 method: SpeculativeMethod::DFlash,
+                vision: VisionChoice::Auto,
             };
             let catalog = vec![definition];
             let model_id = explore_id(&catalog[0]);
@@ -4694,7 +4810,12 @@ mod tests {
                 }
                 _ => self.draft.clone(),
             };
-            Box::pin(async move { Ok(Some(ServableModelBundle::Standalone { package })) })
+            Box::pin(async move {
+                Ok(Some(ServableModelBundle::Standalone {
+                    package,
+                    vision: VisionChoice::Auto,
+                }))
+            })
         }
     }
 
@@ -4728,7 +4849,7 @@ mod tests {
         let listed = downloads.list().await.unwrap().downloads;
         assert!(
             matches!(listed.as_slice(), [download]
-                if download.bundle == ServableModelBundle::Standalone { package: found.draft.clone() }
+                if download.bundle == ServableModelBundle::Standalone { package: found.draft.clone(), vision: VisionChoice::Auto }
                     && download.for_model == model_id
                     && queued(&download.state)),
             "the drafter is downloading again: {listed:?}"
@@ -4759,7 +4880,7 @@ mod tests {
         let listed = downloads.list().await.unwrap().downloads;
         assert!(
             matches!(listed.as_slice(), [download]
-                if download.bundle == ServableModelBundle::Standalone { package: found.target.clone() }
+                if download.bundle == ServableModelBundle::Standalone { package: found.target.clone(), vision: VisionChoice::Auto }
                     && download.for_model == found.model_id
                     && queued(&download.state)),
             "only the projector's package is fetched, never the whole model: {listed:?}"
@@ -6413,6 +6534,7 @@ mod tests {
                 target: target.clone(),
                 draft_source: SpeculativeDraftSource::Separate { draft },
                 method: SpeculativeMethod::DSpark,
+                vision: VisionChoice::Auto,
             };
             definition
         };
@@ -6438,6 +6560,7 @@ mod tests {
             &self,
             _model_id: &ModelId,
             _context_choice: ContextChoice,
+            _vision_choice: VisionChoice,
         ) -> bool {
             false
         }
@@ -6486,6 +6609,7 @@ mod tests {
             target: drafted_package.clone(),
             draft_source: SpeculativeDraftSource::Separate { draft: drafted_package },
             method: SpeculativeMethod::Mtp,
+            vision: VisionChoice::Auto,
         };
         let (plain_id, drafted_id) = (explore_id(&plain), explore_id(&drafted));
         let fixture = fixture.restart(vec![plain, drafted]).await;
@@ -6589,6 +6713,7 @@ mod tests {
             target,
             draft_source: SpeculativeDraftSource::Separate { draft },
             method: SpeculativeMethod::Mtp,
+            vision: VisionChoice::Auto,
         };
         let catalog_model = explore_id(&definition);
         let curated_ref = DrafterReference::HuggingFace {
@@ -6769,6 +6894,7 @@ mod tests {
                 draft: draft.clone(),
             },
             method: SpeculativeMethod::DFlash,
+            vision: VisionChoice::Auto,
         };
         let catalog_model = explore_id(&definition);
 
@@ -8367,6 +8493,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serving_selection_retries_when_the_drafter_changes_during_the_verdict() {
+        let fixture = Fixture::new().await;
+        let folder = fixture.root.join("models");
+        let target = folder.join("target.gguf");
+        let drafter = folder.join("drafter.gguf");
+        write_model(&target, "target");
+        write_dflash_drafter(&drafter, "drafter");
+        let model_id = local_id(&target);
+        let reference = DrafterReference::Local { path: drafter };
+        fixture
+            .resolver
+            .set_custom_model_enrichment(judges(reference.clone(), SpeculativeMethod::DFlash2));
+
+        let mut configuration = roots(vec![root(ModelRootKind::Folder, &folder)]);
+        let manual_drafter = DrafterChoice::Reference { reference };
+        configuration.drafters.push(DrafterAttachment {
+            model_id: model_id.clone(),
+            drafter: manual_drafter.clone(),
+        });
+        fixture.apply(configuration.clone()).await;
+        configuration.drafters[0].drafter = DrafterChoice::None;
+        let fixed_context = ContextChoice::Fixed { tokens: 32_768 };
+        configuration.contexts.push(ContextAttachment {
+            model_id: model_id.clone(),
+            context: fixed_context,
+        });
+
+        let resolver = Arc::clone(&fixture.resolver);
+        let runtime = tokio::runtime::Handle::current();
+        let selected = tokio::task::spawn_blocking(move || {
+            let mut next_configuration = Some(configuration);
+            resolver.with_current_serving_model(&model_id, |snapshot| {
+                if let Some(configuration) = next_configuration.take() {
+                    assert!(matches!(
+                        snapshot.configuration.bundle,
+                        ServableModelBundle::SpeculativeDecoding { .. }
+                    ));
+                    assert_eq!(snapshot.drafter_choice, manual_drafter);
+                    assert_eq!(snapshot.context_choice, ContextChoice::Auto);
+                    // The settings are already visible to requests, before local-model listeners
+                    // are notified through the resolver. A matching old verdict must be discarded.
+                    assert!(
+                        runtime
+                            .block_on(resolver.inventory.configure_local_models(configuration))
+                            .unwrap()
+                    );
+                }
+                snapshot
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(matches!(
+            selected.configuration.bundle,
+            ServableModelBundle::Standalone { .. }
+        ));
+        assert_eq!(selected.drafter_choice, DrafterChoice::None);
+        assert_eq!(selected.context_choice, fixed_context);
+    }
+
+    #[tokio::test]
     async fn not_installed_added_explore_model_falls_through_to_explore_drafter_withheld_reason() {
         struct ExploreWithheld(ModelId);
         impl CustomModelEnrichment for ExploreWithheld {
@@ -8378,6 +8567,7 @@ mod tests {
                 &self,
                 model_id: &ModelId,
                 _context_choice: ContextChoice,
+                _vision_choice: VisionChoice,
             ) -> Option<DrafterWithheldReason> {
                 (*model_id == self.0).then_some(DrafterWithheldReason::DoesNotFit)
             }

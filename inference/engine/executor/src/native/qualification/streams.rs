@@ -371,6 +371,7 @@ impl<'a> QualificationView<'a> {
                         "project_rows",
                         label,
                     )?,
+                    rht: &rht_mode_tag(charges, kernel, "RHT", "project_rows", label)?,
                 })
                 .map_err(|error| qualification_dynamic("project_rows", label, error))?
                 .value;
@@ -553,6 +554,7 @@ fn qualify_stream_binding(
                         weight: &down,
                         weight_scale: &down_scale,
                         weight_bound: &down_bound,
+                        rht: &rht_mode_tag(charges, down_kernel, "RHT", "project_rows", &label)?,
                     })
                     .map_err(|error| qualification_dynamic("project_rows", &label, error))?
                     .value;
@@ -567,6 +569,7 @@ fn qualify_stream_binding(
                                 weight: &inject,
                                 weight_scale: &inj_scale,
                                 weight_bound: &inj_bound,
+                                rht: &rht_mode_tag(charges, inj_kernel, "RHT", "project_rows", &label)?,
                             })
                             .map_err(|error| qualification_dynamic("project_rows", &label, error))?
                             .value
@@ -645,6 +648,7 @@ fn qualify_stream_binding(
                         weight: &up,
                         weight_scale: &up_scale,
                         weight_bound: &up_bound,
+                        rht: &rht_mode_tag(charges, up_kernel, "RHT", "project_rows", &label)?,
                     })
                     .map_err(|error| qualification_dynamic("project_rows", &label, error))?
                     .value;

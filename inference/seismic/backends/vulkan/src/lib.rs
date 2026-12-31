@@ -36,6 +36,7 @@ pub use device_info::{
     DeviceType, FormationTarget, Limits, MemoryHeap, MemoryLayout, MemoryType, Probed, Properties,
     SUBGROUP_WIDTH,
 };
+pub use seal::InlineCalls;
 pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
 pub use watchdog::WatchdogBudget;
 
@@ -60,11 +61,18 @@ pub(crate) fn discover_reported() -> Result<(Vec<Description>, Vec<String>), Loa
     discover_with(instance::instance()?)
 }
 
+/// Re-enumerate every Vulkan 1.3+ physical device alongside diagnostic
+/// messages on a freshly created Vulkan instance, bypassing any cached
+/// instance that may have been poisoned by a live driver upgrade or TDR.
+pub(crate) fn discover_reported_fresh() -> Result<(Vec<Description>, Vec<String>), LoaderError> {
+    discover_with(instance::fresh()?)
+}
+
 /// Re-enumerate physical devices on a freshly created Vulkan instance,
 /// bypassing any cached instance that may have been poisoned by a GPU driver
 /// timeout / TDR.
 pub(crate) fn discover_fresh() -> Result<Vec<Description>, LoaderError> {
-    discover_with(instance::fresh()?).map(|(descriptions, _)| descriptions)
+    discover_reported_fresh().map(|(descriptions, _)| descriptions)
 }
 
 fn discover_with(
@@ -222,7 +230,7 @@ mod tests {
             subgroup_uniform_control_flow: true,
             maximal_reconvergence: true,
             merge_maximal_reconvergence_returns: false,
-            inline_calls: false,
+            inline_calls: InlineCalls::None,
         };
         // Sealed as for a module that relies on its selections rejoining.
         let sealed = seal::seal(&compiled, declared, true, false).expect("seal");
@@ -317,7 +325,7 @@ mod tests {
             subgroup_uniform_control_flow: true,
             maximal_reconvergence: false,
             merge_maximal_reconvergence_returns: false,
-            inline_calls: false,
+            inline_calls: InlineCalls::None,
         };
         // Each invocation starts at its lane: they leave at different
         // iterations.

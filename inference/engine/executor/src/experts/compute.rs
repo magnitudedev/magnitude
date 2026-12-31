@@ -852,6 +852,76 @@ impl Compute {
     }
 }
 
+/// Noticer spin-then-yield windows on non-macOS hosts:
+/// - Spin tightly for 50 µs to catch back-to-back site requests with zero
+///   scheduler overhead.
+/// - Yield up to 2 ms so inter-layer GPU gaps (~100–400 µs) never fall into
+///   `Condvar::wait_timeout` (which quantizes to 1.5–2 ms on Windows WDDM
+///   where `DecodeReactor` is disabled and nothing calls `wake_noticer()`).
+/// - Park via `wait_timeout(NOTICER_PARK_INTERVAL)` once idle exceeds 2 ms so
+///   long prefill / non-site flights release the CPU cleanly.
+#[cfg(any(not(target_os = "macos"), test))]
+const NOTICER_SPIN_WINDOW: Duration = Duration::from_micros(50);
+#[cfg(any(not(target_os = "macos"), test))]
+const NOTICER_YIELD_WINDOW: Duration = Duration::from_millis(2);
+/// Sibling worker spin-then-yield windows on non-macOS hosts:
+/// - When waiting on sibling units (`WorkerTurn::Waiting`), spin 50 µs then
+///   yield up to 500 µs before parking on `wait_timeout(WORKER_WAIT_INTERVAL)`,
+///   preventing 1.5 ms Windows timer stalls on small intra-layer worker skew.
+/// - When idle during a flight (`!noticing`), spin 50 µs before parking on
+///   indefinite `wait_while` (woken immediately by `notify_all` on `site.take()`).
+#[cfg(any(not(target_os = "macos"), test))]
+const WORKER_SPIN_WINDOW: Duration = Duration::from_micros(50);
+#[cfg(any(not(target_os = "macos"), test))]
+const WORKER_YIELD_WINDOW: Duration = Duration::from_micros(500);
+const NOTICER_PARK_INTERVAL: Duration = Duration::from_micros(100);
+const WORKER_WAIT_INTERVAL: Duration = Duration::from_micros(50);
+
+/// Next idle action chosen by [`AdaptiveIdle`].
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleStep {
+    Spin,
+    Yield,
+    Park,
+}
+
+/// Time-bounded adaptive spin-then-yield state for non-macOS workers.
+///
+/// Tracks the timestamp of the first consecutive idle turn so busy turns incur
+/// zero clock reads (`since` stays `None`), and once `yield_window` elapses,
+/// subsequent timeouts stay in [`IdleStep::Park`] without re-spinning until
+/// real work or an explicit wake calls [`Self::reset`].
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Default)]
+struct AdaptiveIdle {
+    since: Option<Instant>,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl AdaptiveIdle {
+    fn reset(&mut self) {
+        self.since = None;
+    }
+
+    fn step_at(&mut self, now: Instant, spin_window: Duration, yield_window: Duration) -> IdleStep {
+        let since = *self.since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < spin_window {
+            IdleStep::Spin
+        } else if elapsed < yield_window {
+            IdleStep::Yield
+        } else {
+            IdleStep::Park
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn step(&mut self, spin_window: Duration, yield_window: Duration) -> IdleStep {
+        self.step_at(Instant::now(), spin_window, yield_window)
+    }
+}
+
 /// Worker `worker`: a unit of an issued site request first (one issued in a
 /// flight is served even should the flight end before), waiting only on a
 /// request's units in progress elsewhere; else, in a flight and as the one
@@ -868,16 +938,11 @@ fn work(inner: &Inner, worker: usize) {
     // On Apple Silicon UMA (macOS), CPU cores share the SoC power and thermal
     // budget with the Metal GPU; active CPU busy-spinning steals GPU power, so
     // park passively via condvar instead of spinning.
-    #[cfg(not(target_os = "macos"))]
-    const NOTICER_SPIN_LIMIT: u32 = 64;
-    #[cfg(not(target_os = "macos"))]
-    const NOTICER_YIELD_LIMIT: u32 = 128;
-    #[cfg(not(target_os = "macos"))]
-    const WORKER_SPIN_LIMIT: u32 = 32;
-    const NOTICER_PARK_INTERVAL: std::time::Duration = std::time::Duration::from_micros(100);
     let mut seen = 0;
     #[cfg(not(target_os = "macos"))]
-    let mut idle_spins: u32 = 0;
+    let mut flight_idle = AdaptiveIdle::default();
+    #[cfg(not(target_os = "macos"))]
+    let mut wait_idle = AdaptiveIdle::default();
     loop {
         let stopping = inner.stop.load(Ordering::Acquire);
         let served = inner.site.serve(worker, &mut seen);
@@ -885,7 +950,8 @@ fn work(inner: &Inner, worker: usize) {
             WorkerTurn::Ran => {
                 #[cfg(not(target_os = "macos"))]
                 {
-                    idle_spins = 0;
+                    flight_idle.reset();
+                    wait_idle.reset();
                 }
                 continue;
             }
@@ -893,14 +959,24 @@ fn work(inner: &Inner, worker: usize) {
                 inner.site.release(worker);
                 return;
             }
-            WorkerTurn::Idle | WorkerTurn::Waiting => {}
+            WorkerTurn::Idle => {
+                #[cfg(not(target_os = "macos"))]
+                wait_idle.reset();
+            }
+            WorkerTurn::Waiting => {
+                // A site request is actively being served; keep the inter-layer
+                // flight idle window fresh once the request completes.
+                #[cfg(not(target_os = "macos"))]
+                flight_idle.reset();
+            }
         }
         let flying = inner.flights.load(Ordering::Acquire) > 0;
         let noticing = flying && inner.site.notice(worker);
         if noticing && inner.site.take() {
             #[cfg(not(target_os = "macos"))]
             {
-                idle_spins = 0;
+                flight_idle.reset();
+                wait_idle.reset();
             }
             // Wake parked sibling workers now that an actual CPU-site request
             // has been taken (`inner.site.busy()` is true).
@@ -912,25 +988,15 @@ fn work(inner: &Inner, worker: usize) {
             #[cfg(target_os = "macos")]
             {
                 let rest = inner.rest.lock().expect("compute rest");
-                let _ = inner
-                    .wake
-                    .wait_timeout(rest, std::time::Duration::from_micros(50))
-                    .expect("compute rest");
+                let _ = inner.wake.wait_timeout(rest, WORKER_WAIT_INTERVAL).expect("compute rest");
             }
             #[cfg(not(target_os = "macos"))]
-            {
-                const WORKER_YIELD_LIMIT: u32 = 64;
-                idle_spins = idle_spins.saturating_add(1);
-                if idle_spins <= WORKER_SPIN_LIMIT {
-                    std::hint::spin_loop();
-                } else if idle_spins <= WORKER_SPIN_LIMIT + WORKER_YIELD_LIMIT {
-                    std::thread::yield_now();
-                } else {
+            match wait_idle.step(WORKER_SPIN_WINDOW, WORKER_YIELD_WINDOW) {
+                IdleStep::Spin => std::hint::spin_loop(),
+                IdleStep::Yield => std::thread::yield_now(),
+                IdleStep::Park => {
                     let rest = inner.rest.lock().expect("compute rest");
-                    let _ = inner
-                        .wake
-                        .wait_timeout(rest, std::time::Duration::from_micros(50))
-                        .expect("compute rest");
+                    let _ = inner.wake.wait_timeout(rest, WORKER_WAIT_INTERVAL).expect("compute rest");
                 }
             }
             continue;
@@ -944,31 +1010,27 @@ fn work(inner: &Inner, worker: usize) {
         }
         if piece(inner) {
             #[cfg(not(target_os = "macos"))]
-            {
-                idle_spins = 0;
-            }
+            flight_idle.reset();
             continue;
         }
         if flying {
-            #[cfg(not(target_os = "macos"))]
-            {
-                idle_spins = idle_spins.saturating_add(1);
-            }
             if noticing {
                 #[cfg(not(target_os = "macos"))]
-                {
-                    if idle_spins <= NOTICER_SPIN_LIMIT {
+                match flight_idle.step(NOTICER_SPIN_WINDOW, NOTICER_YIELD_WINDOW) {
+                    IdleStep::Spin => {
                         std::hint::spin_loop();
                         continue;
                     }
-                    if idle_spins <= NOTICER_YIELD_LIMIT {
+                    IdleStep::Yield => {
                         std::thread::yield_now();
                         continue;
                     }
+                    IdleStep::Park => {}
                 }
                 let rest = inner.rest.lock().expect("compute rest");
                 inner.noticer_parked.store(true, Ordering::Release);
-                if !inner.noticer_woken.swap(false, Ordering::AcqRel)
+                let woken = inner.noticer_woken.swap(false, Ordering::AcqRel);
+                if !woken
                     && !inner.stop.load(Ordering::Acquire)
                     && inner.queued.load(Ordering::Acquire) == 0
                     && !inner.site.busy()
@@ -977,10 +1039,14 @@ fn work(inner: &Inner, worker: usize) {
                     let _ = inner.wake.wait_timeout(rest, NOTICER_PARK_INTERVAL).expect("compute rest");
                 }
                 inner.noticer_parked.store(false, Ordering::Release);
+                #[cfg(not(target_os = "macos"))]
+                if woken || inner.noticer_woken.swap(false, Ordering::AcqRel) {
+                    flight_idle.reset();
+                }
                 continue;
             }
             #[cfg(not(target_os = "macos"))]
-            if idle_spins <= WORKER_SPIN_LIMIT {
+            if flight_idle.step(WORKER_SPIN_WINDOW, WORKER_SPIN_WINDOW) == IdleStep::Spin {
                 std::hint::spin_loop();
                 continue;
             }
@@ -993,15 +1059,11 @@ fn work(inner: &Inner, worker: usize) {
             };
             drop(inner.wake.wait_while(rest, idle).expect("compute rest"));
             #[cfg(not(target_os = "macos"))]
-            {
-                idle_spins = 0;
-            }
+            flight_idle.reset();
             continue;
         }
         #[cfg(not(target_os = "macos"))]
-        {
-            idle_spins = 0;
-        }
+        flight_idle.reset();
         inner.site.release(worker);
         let rest = inner.rest.lock().expect("compute rest");
         let idle = |_: &mut ()| {

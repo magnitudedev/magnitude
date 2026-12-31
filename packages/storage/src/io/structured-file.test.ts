@@ -2,13 +2,14 @@ import { describe, expect, it } from "vitest";
 import * as FileSystem from "@effect/platform/FileSystem";
 import { BunFileSystem } from "@effect/platform-bun";
 import { Effect, Schema } from "effect";
-import { mkdtemp } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, mkdtemp, readdir, readlink, symlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   readStructuredFile,
   readRecoverableStructuredFile,
   writeStructuredFileAtomic,
+  writeTextFileAtomic,
 } from "./structured-file";
 
 const run = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
@@ -155,5 +156,95 @@ describe("structured file", () => {
     expect(result._tag).toBe("Left");
     if (result._tag === "Left") expect(result.left._tag).toBe("StructuredFileEncodeFailed");
     expect(await Bun.file(path).exists()).toBe(false);
+  });
+
+  it("preserves a dangling relative symlink and creates missing target parent directories", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "magnitude-structured-"));
+    const linkPath = join(dir, "config.json");
+    const targetPath = join(dir, "dotfiles", "config.json");
+    await symlink("./dotfiles/config.json", linkPath);
+
+    const payload = JSON.stringify({ theme: "dark" }) + "\n";
+    await run(writeTextFileAtomic(linkPath, payload));
+
+    expect((await lstat(linkPath)).isSymbolicLink()).toBe(true);
+    expect(await readlink(linkPath)).toBe("./dotfiles/config.json");
+    expect(await Bun.file(targetPath).text()).toBe(payload);
+    expect(await Bun.file(linkPath).text()).toBe(payload);
+    expect(await readdir(dirname(targetPath))).toEqual(["config.json"]);
+  });
+
+  it("preserves a dangling relative symlink when the target parent directory already exists", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "magnitude-structured-"));
+    const dotfilesDir = join(dir, "dotfiles");
+    await mkdir(dotfilesDir, { recursive: true });
+    const linkPath = join(dir, "config.json");
+    const targetPath = join(dotfilesDir, "config.json");
+    await symlink("./dotfiles/config.json", linkPath);
+
+    const payload = JSON.stringify({ theme: "light" }) + "\n";
+    await run(writeTextFileAtomic(linkPath, payload));
+
+    expect((await lstat(linkPath)).isSymbolicLink()).toBe(true);
+    expect(await readlink(linkPath)).toBe("./dotfiles/config.json");
+    expect(await Bun.file(targetPath).text()).toBe(payload);
+    expect(await Bun.file(linkPath).text()).toBe(payload);
+  });
+
+  it("preserves chained dangling symlinks and creates the final target", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "magnitude-structured-"));
+    const link1 = join(dir, "link1.json");
+    const link2 = join(dir, "links", "link2.json");
+    const target = join(dir, "dotfiles", "missing-target.json");
+    await mkdir(dirname(link2), { recursive: true });
+    await symlink("./links/link2.json", link1);
+    await symlink("../dotfiles/missing-target.json", link2);
+
+    const payload = JSON.stringify({ chained: true }) + "\n";
+    await run(writeTextFileAtomic(link1, payload));
+
+    expect((await lstat(link1)).isSymbolicLink()).toBe(true);
+    expect((await lstat(link2)).isSymbolicLink()).toBe(true);
+    expect(await readlink(link1)).toBe("./links/link2.json");
+    expect(await readlink(link2)).toBe("../dotfiles/missing-target.json");
+    expect(await Bun.file(target).text()).toBe(payload);
+    expect(await Bun.file(link1).text()).toBe(payload);
+  });
+
+  it("writes through an existing symlink and creates regular non-existent files", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "magnitude-structured-"));
+    const existingTarget = join(dir, "dotfiles", "existing.json");
+    const existingLink = join(dir, "existing-link.json");
+    await Bun.write(existingTarget, JSON.stringify({ v: 1 }) + "\n");
+    await symlink(existingTarget, existingLink);
+
+    const updated = JSON.stringify({ v: 2 }) + "\n";
+    await run(writeTextFileAtomic(existingLink, updated));
+
+    expect((await lstat(existingLink)).isSymbolicLink()).toBe(true);
+    expect(await readlink(existingLink)).toBe(existingTarget);
+    expect(await Bun.file(existingTarget).text()).toBe(updated);
+
+    const regularMissing = join(dir, "nested", "new-file.json");
+    const fresh = JSON.stringify({ fresh: true }) + "\n";
+    await run(writeTextFileAtomic(regularMissing, fresh));
+
+    expect((await lstat(regularMissing)).isFile()).toBe(true);
+    expect((await lstat(regularMissing)).isSymbolicLink()).toBe(false);
+    expect(await Bun.file(regularMissing).text()).toBe(fresh);
+  });
+
+  it("fails instead of overwriting a symlink loop", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "magnitude-structured-"));
+    const loopA = join(dir, "loop-a.json");
+    const loopB = join(dir, "loop-b.json");
+    await symlink(loopB, loopA);
+    await symlink(loopA, loopB);
+
+    const result = await run(Effect.either(writeTextFileAtomic(loopA, "{}\n")));
+
+    expect(result._tag).toBe("Left");
+    expect((await lstat(loopA)).isSymbolicLink()).toBe(true);
+    expect((await lstat(loopB)).isSymbolicLink()).toBe(true);
   });
 });

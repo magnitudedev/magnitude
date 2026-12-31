@@ -54,6 +54,8 @@ import {
   type ModelId,
   type ModelLocation,
   type ModelLocationError,
+  type SamplingDefaults,
+  type VisionChoice,
 } from "@magnitudedev/acn-protocol"
 import { formatContextArgument } from "@magnitudedev/utils"
 import {
@@ -70,6 +72,8 @@ import {
   addedModel,
   configuredContextChoice,
   configuredDrafter,
+  configuredSamplingDefaults,
+  configuredVisionChoice,
   CustomModels,
   drafterSettingReference,
   isHidden,
@@ -77,6 +81,8 @@ import {
   withContextChoice,
   withDrafterChoice,
   withLocationEnabled,
+  withSamplingDefaults,
+  withVisionChoice,
 } from "./custom-models"
 import { CustomModelReconciler } from "./custom-model-reconciler"
 import {
@@ -150,6 +156,7 @@ export interface CustomModelCommandsApi {
     readonly version: Option.Option<string>
     readonly drafter: DrafterChoice
     readonly context?: Option.Option<ContextChoice>
+    readonly vision?: Option.Option<VisionChoice>
     readonly force: boolean
   }) => Effect.Effect<AddedModel, CustomModelMutationError>
   readonly setModelDrafter: (
@@ -160,6 +167,17 @@ export interface CustomModelCommandsApi {
     modelId: ModelId,
     context: ContextChoice,
   ) => Effect.Effect<{ readonly context: ContextChoice }, CustomModelMutationError>
+  readonly setModelVision: (
+    modelId: ModelId,
+    vision: VisionChoice,
+  ) => Effect.Effect<{ readonly vision: VisionChoice; readonly projectorDownloadStarted: boolean }, CustomModelMutationError>
+  readonly getModelSampling: (
+    modelId: ModelId,
+  ) => Effect.Effect<{ readonly sampling: SamplingDefaults }, CustomModelMutationError>
+  readonly setModelSampling: (
+    modelId: ModelId,
+    sampling: SamplingDefaults,
+  ) => Effect.Effect<{ readonly sampling: SamplingDefaults }, CustomModelMutationError>
   readonly hide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
   readonly unhide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
   readonly addFolder: (path: string) => Effect.Effect<void, ModelLocationError>
@@ -173,6 +191,7 @@ export interface CustomModelCommandsApi {
   readonly sync: (
     modelId: ModelId,
     context?: Option.Option<ContextChoice>,
+    vision?: Option.Option<VisionChoice>,
   ) => Effect.Effect<{ readonly outcome: LocalModelSyncOutcome }, LocalInferenceError | ModelVersionNotRunnable>
   readonly downloadPart: (modelId: ModelId, part: LocalModelPart) => Effect.Effect<{ readonly started: boolean }, LocalInferenceError>
   readonly cancelSync: (modelId: ModelId) => Effect.Effect<{}, LocalInferenceError>
@@ -473,7 +492,7 @@ export const makeCustomModelCommandsLive = (
 
   type ResolvedNativeTarget =
     | { readonly _tag: "Candidate"; readonly candidate: Native.ModelCandidate }
-    | { readonly _tag: "Model"; readonly modelId: ModelId }
+    | { readonly _tag: "Model"; readonly modelId: ModelId; readonly vision: Option.Option<Native.VisionChoice> }
 
   /**
    * Single owner converting a product `DrafterTarget` / `ContextTarget` into the native ICN
@@ -500,6 +519,7 @@ export const makeCustomModelCommandsLive = (
     }
     const [sourceState, config] = yield* Effect.all([sources.state, customModels.get])
     const local = sourceState.localModels.find(({ id }) => id === target.modelId)
+    const effectiveVision = target.vision ?? configuredVisionChoice(config, target.modelId)
     if (local?.source.state._tag === "NotInstalled" && local.source.origin._tag === "Added") {
       const configuredContext = configuredContextChoice(config, target.modelId)
       const context = Option.orElse(
@@ -523,13 +543,17 @@ export const makeCustomModelCommandsLive = (
             commit: local.source.origin.commit,
           } as Native.CandidateSource,
           target: local.source.files.map(({ path }) => path),
-          projector: local.source.projector,
+          projector: effectiveVision._tag === "Disabled" ? Option.none() : local.source.projector,
           drafter,
           context,
         },
       }
     }
-    return { _tag: "Model", modelId: target.modelId }
+    return {
+      _tag: "Model",
+      modelId: target.modelId,
+      vision: Option.fromNullable(target.vision) as Option.Option<Native.VisionChoice>,
+    }
   })
 
   const listNativeDrafterCandidates = (target: DrafterTarget, other: Option.Option<string>) => Effect.gen(function* () {
@@ -538,7 +562,7 @@ export const makeCustomModelCommandsLive = (
     const entered = Option.map(other, (input) => drafterInput(input, locations.environment))
     const request: Native.DrafterCandidatesRequest = resolvedTarget._tag === "Candidate"
       ? ({ _tag: "Candidate", candidate: resolvedTarget.candidate, other: entered } as Native.DrafterCandidatesRequest)
-      : ({ _tag: "Model", modelId: resolvedTarget.modelId, other: entered } as unknown as Native.DrafterCandidatesRequest)
+      : ({ _tag: "Model", modelId: resolvedTarget.modelId, other: entered, vision: resolvedTarget.vision } as unknown as Native.DrafterCandidatesRequest)
     const native = yield* icn.drafters(request).pipe(Effect.catchAll(candidateFailed(label)))
     const { exploreModels } = yield* sources.state
     const candidates = native.candidates.flatMap((candidate) => Option.toArray(productDrafterCandidate(candidate, exploreModels)))
@@ -599,7 +623,7 @@ export const makeCustomModelCommandsLive = (
       const resolvedTarget = yield* resolveNativeTarget(target)
       const request: Native.ContextCandidatesRequest = resolvedTarget._tag === "Candidate"
         ? ({ _tag: "Candidate", candidate: resolvedTarget.candidate } as unknown as Native.ContextCandidatesRequest)
-        : ({ _tag: "Model", modelId: resolvedTarget.modelId } as unknown as Native.ContextCandidatesRequest)
+        : ({ _tag: "Model", modelId: resolvedTarget.modelId, vision: resolvedTarget.vision } as unknown as Native.ContextCandidatesRequest)
       const [native, snapshot] = yield* Effect.all([
         icn.contexts(request).pipe(Effect.catchAll(candidateFailed(label))),
         assessmentsSnapshot,
@@ -774,6 +798,7 @@ export const makeCustomModelCommandsLive = (
     choice: DrafterChoice,
     context: Option.Option<ContextChoice>,
     added: Option.Option<readonly [HuggingFaceFormModelId, AddedModelSetting]>,
+    vision: Option.Option<VisionChoice> = Option.none(),
   ) =>
     customModels.modify((config) => {
       const withDrafter = withDrafterChoice(config, modelId, choice)
@@ -781,8 +806,12 @@ export const makeCustomModelCommandsLive = (
         onNone: () => withDrafter,
         onSome: (value) => withContextChoice(withDrafter, modelId, value),
       })
+      const withVision = Option.match(vision, {
+        onNone: () => withContext,
+        onSome: (value) => withVisionChoice(withContext, modelId, value),
+      })
       return Effect.succeed([undefined, {
-        ...withContext,
+        ...withVision,
         added: Option.match(added, {
           onNone: () => config.added,
           onSome: ([id, setting]) => ({ ...config.added, [id]: setting }),
@@ -848,7 +877,11 @@ export const makeCustomModelCommandsLive = (
       Effect.mapError(commandFailed("remove")),
     )
     yield* customModels.modify((current) => Effect.succeed([undefined, {
-      ...withContextChoice(withDrafterChoice(current, modelId, { _tag: "Auto" }), modelId, { _tag: "Auto" }),
+      ...withVisionChoice(
+        withContextChoice(withDrafterChoice(current, modelId, { _tag: "Auto" }), modelId, { _tag: "Auto" }),
+        modelId,
+        { _tag: "Auto" },
+      ),
       added: Option.match(addedId, {
         onNone: () => current.added,
         onSome: (id) => withoutKey(current.added, id),
@@ -953,7 +986,7 @@ export const makeCustomModelCommandsLive = (
 
     listContextRungs,
 
-    addHuggingFaceModel: ({ repository, revision, version, drafter, context = Option.none(), force }) => Effect.gen(function* () {
+    addHuggingFaceModel: ({ repository, revision, version, drafter, context = Option.none(), vision = Option.none(), force }) => Effect.gen(function* () {
       const reference = Option.match(version, { onNone: () => repository, onSome: (quant) => `${repository}:${quant}` })
       const native = yield* icn.inspect({ _tag: "HuggingFace", repository, revision: Option.getOrElse(revision, () => "main") })
         .pipe(Effect.catchAll(candidateFailed(reference)))
@@ -978,10 +1011,78 @@ export const makeCustomModelCommandsLive = (
         })
       }
       const requestedContext = Option.getOrElse(context, (): ContextChoice => ({ _tag: "Auto" }))
-      const candidateProjector = Option.isSome(inspection.projector) ? { projector: inspection.projector.value } : {}
+      const requestedVision = Option.getOrElse(vision, (): VisionChoice => ({ _tag: "Auto" }))
+      const includeProjector = requestedVision._tag !== "Disabled"
+      if (requestedContext._tag === "Auto" && includeProjector && !force) {
+        if (assessment === undefined) {
+          return yield* new LocalModelMutationFailed({
+            code: "assessment_failed",
+            message: `Magnitude couldn't assess ${selected.label} on this computer. Download it anyway with --force.`,
+            retryable: true,
+          })
+        }
+        if (assessment._tag === "DoesNotFit") {
+          return yield* new ModelVersionNotRunnable({
+            reference,
+            version: selected.label,
+            verdict: {
+              _tag: "DoesNotFit",
+              deficitBytes: assessment.deficitBytes,
+              tightFitContextTokens: Option.map(assessment.tightFitContext, ({ tokens }) => tokens),
+            },
+          })
+        }
+      }
+      const existing = Option.flatMap(selected.onThisComputer, Schema.decodeUnknownOption(ModelIdSchema))
+      const modelId = Option.getOrElse(existing, () => selected.modelId)
+      const hfId = Option.orElse(
+        Option.flatMap(existing, Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)),
+        () => Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)(selected.modelId),
+      )
+      if (Option.isNone(hfId)) {
+        return yield* new InvalidModelReference({ reference, message: "Selected version does not have a Hugging Face ID." })
+      }
+      const candidate = {
+        _tag: "Candidate",
+        source,
+        files: selected.files,
+        ...(includeProjector && Option.isSome(inspection.projector) ? { projector: inspection.projector.value } : {}),
+        ...(requestedContext._tag === "Fixed" ? { context: requestedContext } : {}),
+      } satisfies DrafterTarget
+      if (requestedContext._tag === "Auto" && !includeProjector && !force) {
+        const rungsResponse = yield* listContextRungs(candidate)
+        if (Option.isNone(rungsResponse.autoRung)) {
+          return yield* new ModelVersionNotRunnable({
+            reference,
+            version: selected.label,
+            verdict: {
+              _tag: "DoesNotFit",
+              deficitBytes: Option.getOrElse(rungsResponse.autoShortfallBytes, () => 0),
+              tightFitContextTokens: Option.fromNullable(rungsResponse.rungs.find((rung) => rung.fits)?.tokens),
+            },
+          })
+        }
+      }
+      const target: DrafterTarget = Option.isSome(existing)
+        ? { _tag: "Model", modelId, ...(requestedVision._tag === "Disabled" ? { vision: requestedVision } : {}) }
+        : candidate
+      const chosen = yield* (drafter._tag === "Auto" && force
+        ? chooseDrafter(target, drafter).pipe(
+            Effect.catchIf(
+              (error) => error._tag === "ModelSourceUnavailable" && error.reason !== "ServiceUnreachable",
+              (error) => Effect.logWarning(
+                `Skipping automatic drafter selection for ${reference} (--force): ${error.message}`,
+              ).pipe(Effect.as(Option.none<DrafterCandidate>())),
+            ),
+          )
+        : chooseDrafter(target, drafter))
       if (requestedContext._tag === "Fixed") {
+        const selectedDrafter = Option.getOrUndefined(chosen)
+        const candidateDrafter = selectedDrafter?.verdict._tag === "Bound"
+          ? { drafter: { reference: selectedDrafter.reference, method: selectedDrafter.verdict.method } }
+          : {}
         const { rungsResponse, matched } = yield* resolveContextRung(
-          { _tag: "Candidate", source, files: selected.files, ...candidateProjector },
+          { ...candidate, ...candidateDrafter },
           requestedContext.tokens,
           { allowUnfit: force },
         )
@@ -996,58 +1097,14 @@ export const makeCustomModelCommandsLive = (
             },
           })
         }
-      } else if (assessment === undefined && !force) {
-        return yield* new LocalModelMutationFailed({
-          code: "assessment_failed",
-          message: `Magnitude couldn't assess ${selected.label} on this computer. Download it anyway with --force.`,
-          retryable: true,
-        })
-      } else if (assessment?._tag === "DoesNotFit" && !force) {
-        return yield* new ModelVersionNotRunnable({
-          reference,
-          version: selected.label,
-          verdict: {
-            _tag: "DoesNotFit",
-            deficitBytes: assessment.deficitBytes,
-            tightFitContextTokens: Option.map(assessment.tightFitContext, ({ tokens }) => tokens),
-          },
-        })
       }
-      const existing = Option.flatMap(selected.onThisComputer, Schema.decodeUnknownOption(ModelIdSchema))
-      const modelId = Option.getOrElse(existing, () => selected.modelId)
-      const hfId = Option.orElse(
-        Option.flatMap(existing, Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)),
-        () => Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)(selected.modelId),
-      )
-      if (Option.isNone(hfId)) {
-        return yield* new InvalidModelReference({ reference, message: "Selected version does not have a Hugging Face ID." })
-      }
-      const target: DrafterTarget = Option.isSome(existing)
-        ? { _tag: "Model", modelId }
-        : {
-            _tag: "Candidate",
-            source,
-            files: selected.files,
-            ...candidateProjector,
-            ...(requestedContext._tag === "Fixed" ? { context: requestedContext } : {}),
-          }
-      const chosen = yield* (drafter._tag === "Auto" && force
-        ? chooseDrafter(target, drafter).pipe(
-            Effect.catchIf(
-              (error) => error._tag === "ModelSourceUnavailable" && error.reason !== "ServiceUnreachable",
-              (error) => Effect.logWarning(
-                `Skipping automatic drafter selection for ${reference} (--force): ${error.message}`,
-              ).pipe(Effect.as(Option.none<DrafterCandidate>())),
-            ),
-          )
-        : chooseDrafter(target, drafter))
       const added = Option.isSome(existing)
         ? Option.none()
         : Option.some([hfId.value, {
             revision: source.commit,
             projector: Option.map(inspection.projector, ({ path }) => path),
           } satisfies AddedModelSetting] as const)
-      yield* persistModelChoices(modelId, persistedChoice(drafter, chosen, Option.none()), context, added)
+      yield* persistModelChoices(modelId, persistedChoice(drafter, chosen, Option.none()), context, added, vision)
       yield* settle
       const drafterDownloadStarted = Option.isSome(added)
         ? yield* downloads.start(modelId, Option.none()).pipe(Effect.as(false))
@@ -1104,6 +1161,53 @@ export const makeCustomModelCommandsLive = (
         withContextChoice(config, modelId, context)] as const))
       yield* settle
       return { context }
+    }).pipe(Effect.catchAll(toMutation)),
+
+    /** Enables or disables a model's vision projector; fetches the projector on demand if skipped at download time. */
+    setModelVision: (requested, vision) => Effect.gen(function* () {
+      const row = yield* rowFor(requested)
+      if (Option.isNone(row)) return yield* notFound(requested)
+      const modelId = row.value.modelId
+      const { config, related } = yield* modelAcquisition(modelId)
+      if (vision._tag === "Disabled") {
+        const projectorDownload = currentDownload(related, "Projector")
+        if (Option.isSome(projectorDownload) && downloadIsActive(projectorDownload.value)) {
+          yield* downloads.cancel(projectorDownload.value.id).pipe(Effect.ignore)
+        }
+      }
+      yield* customModels.modify((current) => Effect.succeed([undefined,
+        withVisionChoice(current, modelId, vision)] as const))
+      yield* settle
+      let projectorDownloadStarted = false
+      if (vision._tag === "Auto" && Option.isNone(row.value.projectorBytes) && localModelIsInstalled(row.value)) {
+        const added = addedModel(config, modelId)
+        const hasDeclaredProjector = Option.exists(added, ([, setting]) => Option.isSome(setting.projector))
+          || Option.exists(row.value.explore, (e) => Option.isSome(e.projector))
+        if (hasDeclaredProjector) {
+          const started = yield* downloads.start(modelId, Option.some("Projector")).pipe(
+            Effect.catchAll(() => Effect.succeed(Option.none())),
+          )
+          projectorDownloadStarted = Option.isSome(started)
+        }
+      }
+      return { vision, projectorDownloadStarted }
+    }).pipe(Effect.catchAll(toMutation)),
+
+    getModelSampling: (requested) => Effect.gen(function* () {
+      const row = yield* rowFor(requested)
+      if (Option.isNone(row)) return yield* notFound(requested)
+      const config = yield* customModels.get
+      return { sampling: configuredSamplingDefaults(config, row.value.modelId) }
+    }).pipe(Effect.catchAll(toMutation)),
+
+    setModelSampling: (requested, sampling) => Effect.gen(function* () {
+      const row = yield* rowFor(requested)
+      if (Option.isNone(row)) return yield* notFound(requested)
+      const modelId = row.value.modelId
+      yield* customModels.modify((config) => Effect.succeed([undefined,
+        withSamplingDefaults(config, modelId, sampling)] as const))
+      yield* reconciler.push
+      return { sampling }
     }).pipe(Effect.catchAll(toMutation)),
 
     hide: (requested) => Effect.gen(function* () {
@@ -1167,19 +1271,25 @@ export const makeCustomModelCommandsLive = (
     }),
 
     /** Unified sync: installs uninstalled Explore models, resumes/retries added models, fetches updates or missing drafters. */
-    sync: (modelId, context = Option.none()) => Effect.gen(function* () {
+    sync: (modelId, context = Option.none(), vision = Option.none()) => Effect.gen(function* () {
       const row = yield* rowFor(modelId)
       const { config, related } = yield* modelAcquisition(modelId)
       const added = Option.isSome(addedModel(config, modelId))
       const sourceState = yield* sources.state
       const exploreEntry = sourceState.exploreModels.find(({ id }) => id === modelId)
 
-      // Uninstalled Explore model: validate optional context override or refuse if Auto DoesNotFit,
-      // then atomically persist added + context choice & start unified download.
+      // Uninstalled Explore model: validate optional context & vision override or refuse if Auto DoesNotFit,
+      // then atomically persist added + context + vision choices & start unified download.
       if (!added && Option.isSome(row) && Option.isNone(row.value.origin) && exploreEntry !== undefined) {
         const requestedContext = Option.getOrElse(context, (): ContextChoice => ({ _tag: "Auto" }))
+        const requestedVision = Option.getOrElse(vision, (): VisionChoice => ({ _tag: "Auto" }))
+        const modelTarget: ContextTarget = {
+          _tag: "Model",
+          modelId,
+          ...(requestedVision._tag === "Disabled" ? { vision: requestedVision } : {}),
+        }
         if (requestedContext._tag === "Fixed") {
-          const { rungsResponse, matched } = yield* resolveContextRung({ _tag: "Model", modelId }, requestedContext.tokens)
+          const { rungsResponse, matched } = yield* resolveContextRung(modelTarget, requestedContext.tokens)
           if (!matched.fits) {
             return yield* new ModelVersionNotRunnable({
               reference: modelId,
@@ -1187,6 +1297,23 @@ export const makeCustomModelCommandsLive = (
               verdict: {
                 _tag: "DoesNotFit",
                 deficitBytes: Option.getOrElse(matched.shortfallBytes, () => 0),
+                tightFitContextTokens: Option.fromNullable(rungsResponse.rungs.find((rung) => rung.fits)?.tokens),
+              },
+            })
+          }
+        } else if (requestedVision._tag === "Disabled") {
+          const rungsResponse = yield* listContextRungs(modelTarget).pipe(
+            Effect.mapError((error) => error._tag === "ModelSourceUnavailable"
+              ? new LocalModelMutationFailed({ code: "assessment_failed", message: error.message, retryable: true })
+              : new LocalModelMutationFailed({ code: "assessment_failed", message: "Could not assess model without vision.", retryable: true })),
+          )
+          if (Option.isNone(rungsResponse.autoRung)) {
+            return yield* new ModelVersionNotRunnable({
+              reference: modelId,
+              version: row.value.presentation.variantLabel,
+              verdict: {
+                _tag: "DoesNotFit",
+                deficitBytes: Option.getOrElse(rungsResponse.autoShortfallBytes, () => 0),
                 tightFitContextTokens: Option.fromNullable(rungsResponse.rungs.find((rung) => rung.fits)?.tokens),
               },
             })
@@ -1210,9 +1337,13 @@ export const makeCustomModelCommandsLive = (
           projector: Option.map(exploreEntry.source.quant.projector, ({ path }) => path),
         }
         yield* customModels.modify((current) => {
-          const updated = Option.match(context, {
+          const withCtx = Option.match(context, {
             onNone: () => current,
             onSome: (value) => withContextChoice(current, exploreEntry.id, value),
+          })
+          const updated = Option.match(vision, {
+            onNone: () => withCtx,
+            onSome: (value) => withVisionChoice(withCtx, exploreEntry.id, value),
           })
           return Effect.succeed([undefined, {
             ...updated,

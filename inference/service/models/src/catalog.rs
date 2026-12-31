@@ -16,7 +16,7 @@ use magnitude_service_contracts::models::{
     ModelFailure, ModelFamily, ModelFamilyStatus, ModelFileRole, ModelId, ModelMetadata,
     ModelPackage, ModelPackageId, ModelPackageSource, ModelParameterization, ModelReleaseDate,
     ModelServingConfiguration, PackageValidation, ReadyModel, ResolvedServableModelBundle,
-    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeMethod,
+    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeMethod, VisionChoice,
 };
 use magnitude_service_contracts::{
     ContentId, HuggingFaceRepositoryFile, HuggingFaceRepositoryRequest,
@@ -157,7 +157,7 @@ pub struct RecommendableModelCatalog {
 #[must_use]
 pub fn explore_model_id(definition: &RecommendableModel) -> ModelId {
     let target = match &definition.configuration.bundle {
-        ServableModelBundle::Standalone { package }
+        ServableModelBundle::Standalone { package, .. }
         | ServableModelBundle::SpeculativeDecoding { target: package, .. } => package,
     };
     let ModelPackageSource::HuggingFace { repository, .. } = &target.source else {
@@ -217,11 +217,12 @@ pub(crate) fn build_explore_response(
             legacy_aliases.insert(legacy.clone(), id.clone());
 
             let (target, drafter, speculative_method) = match &definition.configuration.bundle {
-                ServableModelBundle::Standalone { package } => (package, None, None),
+                ServableModelBundle::Standalone { package, .. } => (package, None, None),
                 ServableModelBundle::SpeculativeDecoding {
                     target,
                     draft_source,
                     method,
+                    ..
                 } => {
                     let explore_drafter = match draft_source {
                         SpeculativeDraftSource::Embedded => None,
@@ -1439,7 +1440,7 @@ fn validate_runtime_catalog(catalog: &RecommendableModelCatalog) -> Result<(), I
         .models
         .iter()
         .map(|model| match &model.configuration.bundle {
-            ServableModelBundle::Standalone { package } => package,
+            ServableModelBundle::Standalone { package, .. } => package,
             ServableModelBundle::SpeculativeDecoding { target, .. } => target,
         })
         .collect::<Vec<_>>();
@@ -1459,7 +1460,7 @@ fn validate_runtime_catalog(catalog: &RecommendableModelCatalog) -> Result<(), I
         || target_package_ids.len() != catalog.models.len()
         || catalog.models.iter().any(|model| {
             let target = match &model.configuration.bundle {
-                ServableModelBundle::Standalone { package } => package,
+                ServableModelBundle::Standalone { package, .. } => package,
                 ServableModelBundle::SpeculativeDecoding { target, .. } => target,
             };
             let projector_count = target
@@ -1493,7 +1494,7 @@ fn validate_runtime_catalog(catalog: &RecommendableModelCatalog) -> Result<(), I
 
 fn servable_bundle_packages(bundle: &ServableModelBundle) -> impl Iterator<Item = &ModelPackage> {
     let target = match bundle {
-        ServableModelBundle::Standalone { package } => package,
+        ServableModelBundle::Standalone { package, .. } => package,
         ServableModelBundle::SpeculativeDecoding { target, .. } => target,
     };
     let draft = match bundle {
@@ -1538,7 +1539,7 @@ fn validate_planner_inputs(
                 ))
             })?;
         let (target, draft) = match bundle {
-            ServableModelBundle::Standalone { package } => (package, None),
+            ServableModelBundle::Standalone { package, .. } => (package, None),
             ServableModelBundle::SpeculativeDecoding {
                 target,
                 draft_source,
@@ -1788,7 +1789,7 @@ impl ReleaseCatalog {
         bundle: &ServableModelBundle,
     ) -> Result<Option<ReleaseBundleHeaders>, InventoryError> {
         let (target_pkg, draft_pkg) = match bundle {
-            ServableModelBundle::Standalone { package } => (package, None),
+            ServableModelBundle::Standalone { package, .. } => (package, None),
             ServableModelBundle::SpeculativeDecoding {
                 target,
                 draft_source,
@@ -1801,7 +1802,8 @@ impl ReleaseCatalog {
                 },
             ),
         };
-        let bundle_key = servable_model_bundle_key_for_bundle(bundle);
+        let bundle_key =
+            servable_model_bundle_key_for_bundle(&bundle.clone().with_vision(VisionChoice::Auto));
         let (target_planner, draft_planner) = if let Some(artifact) =
             self.planner_inputs.get(&bundle_key)
         {
@@ -2059,7 +2061,7 @@ impl ReleaseCatalog {
         };
         let bundle = &model.configuration.bundle;
         let (target_pkg, draft_pkg) = match bundle {
-            ServableModelBundle::Standalone { package } => (package, None),
+            ServableModelBundle::Standalone { package, .. } => (package, None),
             ServableModelBundle::SpeculativeDecoding {
                 target,
                 draft_source,
@@ -2234,7 +2236,7 @@ fn materialize_planner_bundle(
     mut header_for: impl FnMut(&ReleasePlannerComponent) -> Result<Vec<u8>, InventoryError>,
 ) -> Result<ResolvedServableModelBundle, InventoryError> {
     let (target, draft) = match &bundle {
-        ServableModelBundle::Standalone { package } => (package, None),
+        ServableModelBundle::Standalone { package, .. } => (package, None),
         ServableModelBundle::SpeculativeDecoding {
             target,
             draft_source,
@@ -2411,11 +2413,12 @@ fn validate_resolved_catalog(
             })
         };
         let (target, draft_source, method) = match &model.configuration.bundle {
-            ServableModelBundle::Standalone { package } => (package, None, None),
+            ServableModelBundle::Standalone { package, .. } => (package, None, None),
             ServableModelBundle::SpeculativeDecoding {
                 target,
                 draft_source,
                 method,
+                ..
             } => (target, Some(draft_source), Some(method)),
         };
         let speculative_matches = match (&declaration.speculative_decoding, draft_source, method) {
@@ -2517,7 +2520,10 @@ fn recommendable_model(
     };
     let has_draft = draft.is_some();
     let bundle = match &declaration.speculative_decoding {
-        None => ServableModelBundle::Standalone { package: target },
+        None => ServableModelBundle::Standalone {
+            package: target,
+            vision: VisionChoice::Auto,
+        },
         Some(speculative) => {
             let draft_source = match speculative.draft {
                 CatalogSpeculativeDraftSource::Embedded => {
@@ -2552,6 +2558,7 @@ fn recommendable_model(
                 target,
                 draft_source,
                 method: speculative.method.into(),
+                vision: VisionChoice::Auto,
             }
         }
     };

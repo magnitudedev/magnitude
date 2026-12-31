@@ -674,11 +674,25 @@ impl State {
         };
         // With `HistoryState` and `RecurrentState` tracked in separate pool
         // slots, `spare_of(key)` holds only genuine free granules of `key`.
-        // When `exact_alloc` is `Some`, `policy.bytes` is already the net
-        // shortfall beyond existing pooled holdings for an exact new physical
-        // block allocation (`reserve_pool_alloc`), so existing spare does not
-        // reduce `external`.
-        let (own_spare, prefix_credit) = if policy.exact_alloc.is_some() {
+        // - For `PoolClass::Records(_)` with `Some(exact_alloc)` (exact new
+        //   physical block bytes across heterogeneous expert pools), only the
+        //   portion of `policy.bytes` NOT requiring new blocks can draw from
+        //   `own_spare` (`usable_spare = (bytes - exact_alloc).min(own_spare)`),
+        //   so non-fungible spare in pool A never masquerades as headroom for
+        //   pool B.
+        // - For state pools (`reserve_pool_alloc`) with `Some(exact_alloc)`,
+        //   `policy.bytes` is already the net shortfall beyond existing pooled
+        //   holdings, so existing spare does not reduce `external`.
+        let records_exact = match (holding, policy.exact_alloc) {
+            (Holding::Committed(CommittedKind::Backing(PoolClass::Records(_))), Some(exact)) => {
+                Some(exact)
+            }
+            _ => None,
+        };
+        let (own_spare, prefix_credit) = if let Some(exact) = records_exact {
+            let raw_spare = own_pool.map_or(0, |key| self.spare_of(key));
+            (policy.bytes.saturating_sub(exact).min(raw_spare), 0)
+        } else if policy.exact_alloc.is_some() {
             (0, 0)
         } else if policy.recurrent_bytes > 0 || policy.prefix_transfer != (0, 0) {
             let history_part = policy.bytes.saturating_sub(policy.recurrent_bytes);
@@ -699,7 +713,7 @@ impl State {
             (own_pool.map_or(0, |key| self.spare_of(key)), 0)
         };
         let external = policy.bytes.saturating_sub(own_spare.saturating_add(prefix_credit));
-        if external == 0 {
+        if external == 0 && records_exact.is_none_or(|exact| exact == 0) {
             let within_bank_ceiling = match policy.budget {
                 AdmitBudget::Store => true,
                 AdmitBudget::Reserve | AdmitBudget::Bank | AdmitBudget::Pinned => {
@@ -762,23 +776,52 @@ impl State {
                 raw
             }
         };
+        let limit = if policy.within_boundary {
+            estimate.cap().map_or(budget, |cap| budget.min(cap))
+        } else {
+            budget
+        };
         // Compute deficits without saturating away any over-budget overhang
         // (`held_now > budget` or `allocated + credited > budget`) so an
         // over-budget admission requests the full deficit in one reclaim call
         // (or fails fast with `Short`) instead of looping one slot at a time.
-        let need_alloc = estimate.allocated().saturating_add(estimate.credited()).saturating_add(alloc_needed).saturating_sub(budget);
+        let need_phys_limit = if records_exact.is_some() {
+            estimate
+                .physical_resident()
+                .saturating_add(alloc_needed)
+                .saturating_sub(limit)
+        } else {
+            0
+        };
+        let need_alloc = estimate
+            .allocated()
+            .saturating_add(estimate.credited())
+            .saturating_add(alloc_needed)
+            .saturating_sub(budget)
+            .max(need_phys_limit);
         let need_budget_ext = held_now.saturating_add(external).saturating_sub(budget);
-        // When `exact_alloc` is `Some`, `external` is already the exact
-        // shortfall (`pool_shortfall_for_alloc`); the rest of `alloc_needed`
-        // is already held in `held_now` (e.g. `RequestSlot`), so adding
-        // `alloc_needed` to `held_now` would double-count it.
-        let need_budget_alloc = if policy.exact_alloc.is_some() {
+        // When `exact_alloc` is `Some` for state pools (`reserve_pool_alloc`),
+        // `external` is already the exact shortfall (`pool_shortfall_for_alloc`);
+        // the rest of `alloc_needed` is already held in `held_now` (e.g.
+        // `RequestSlot`), so adding `alloc_needed` to `held_now` would
+        // double-count it. For `PoolClass::Records(_)` (`records_exact.is_some()`),
+        // `alloc_needed` is new physical block bytes not yet in `held_now`, so
+        // `held_now + alloc_needed` must fit within `limit = min(budget, cap)`
+        // matching `State::entry_take`.
+        let need_budget_alloc = if policy.exact_alloc.is_some() && records_exact.is_none() {
             need_budget_ext
         } else {
             held_now.saturating_add(alloc_needed).saturating_sub(budget)
         };
         let need_cap = if policy.within_boundary {
-            estimate.cap().map_or(0, |cap| held_now.saturating_add(external).saturating_sub(cap))
+            let cap_bytes = if records_exact.is_some() {
+                external.max(alloc_needed)
+            } else {
+                external
+            };
+            estimate
+                .cap()
+                .map_or(0, |cap| held_now.saturating_add(cap_bytes).saturating_sub(cap))
         } else {
             0
         };
