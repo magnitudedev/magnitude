@@ -166,6 +166,23 @@ __device__ __forceinline__ float row_squares(const float *row, u64 width, u32 fi
     return total;
 }
 
+constexpr u32 ROW_LANES = 256u;
+
+template <class Partial>
+__device__ __forceinline__ float row_total(const Partial &partial, float *scratch) {
+    __syncthreads();
+    for (u32 lane = threadIdx.x; lane < ROW_LANES; lane += blockDim.x) {
+        const float value = seismic_warp_sum_f32(partial(lane));
+        if (threadIdx.x % 32u == 0u)
+            scratch[lane / 32u] = value;
+    }
+    __syncthreads();
+    float total = 0.0f;
+    for (u32 warp = 0u; warp < ROW_LANES / 32u; ++warp)
+        total += scratch[warp];
+    return total;
+}
+
 // RMS normalization of an F32 residual: x = round_A(t * rsqrt(sum t^2 / K + eps) * w).
 template <class NORM, class Rows> struct Rms {
     const float *x;
@@ -183,7 +200,7 @@ template <class NORM, class Rows> struct Rms {
     }
     __device__ __forceinline__ float inverse(float total) const { return rsqrtf(total / (float)width + eps); }
     __device__ __forceinline__ void prepare_row(float *shared, u32 m, float *scratch) const {
-        const float total = reduce::group_sum(squares(m, threadIdx.x, blockDim.x), scratch);
+        const float total = row_total([&](u32 lane) { return squares(m, lane, ROW_LANES); }, scratch);
         if (threadIdx.x == 0)
             shared[0] = inverse(total);
     }
@@ -287,7 +304,7 @@ template <class NORM, class Rows, u32 STREAMS, u64 WIDTH = 0> struct GroupRms {
     __device__ __forceinline__ void prepare_row(float *shared, u32 m, float *scratch) const {
 #pragma unroll 1
         for (u32 stream = 0; stream < STREAMS; ++stream) {
-            const float total = reduce::group_sum(squares(m, stream, threadIdx.x, blockDim.x), scratch);
+            const float total = row_total([&](u32 lane) { return squares(m, stream, lane, ROW_LANES); }, scratch);
             if (threadIdx.x == 0)
                 shared[stream] = rsqrtf(total / (float)width + eps);
         }
@@ -1004,21 +1021,30 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
         if ((K & 3ull) == 0ull && K == pro.width && K <= (u64)REG_VECS * step4 && pro.can_vec4(m) &&
             (!sliced || ((store_lo & 3ull) == 0ull && (clipped_hi & 3ull) == 0ull))) {
             float4 cached[REG_VECS];
-            float total = 0.0f;
             const float *row_ptr = pro.x + pro.rows(m) * pro.stride;
 #pragma unroll
             for (unsigned i = 0; i < REG_VECS; ++i) {
                 const u64 k = (u64)threadIdx.x * 4ull + (u64)i * step4;
-                if (k < K) {
-                    const float4 v = *reinterpret_cast<const float4 *>(row_ptr + k);
-                    cached[i] = v;
-                    total = seismic_fma_rn(v.x, v.x, total);
-                    total = seismic_fma_rn(v.y, v.y, total);
-                    total = seismic_fma_rn(v.z, v.z, total);
-                    total = seismic_fma_rn(v.w, v.w, total);
-                }
+                if (k < K)
+                    cached[i] = *reinterpret_cast<const float4 *>(row_ptr + k);
             }
-            const float sum = reduce::group_sum(total, scratch);
+            const float sum = row_total(
+                [&](u32 lane) {
+                    float total = 0.0f;
+#pragma unroll
+                    for (unsigned i = 0; i < REG_VECS; ++i) {
+                        const u64 k = (u64)threadIdx.x * 4ull + (u64)i * step4;
+                        if (k < K && (k / 4ull) % ROW_LANES == lane) {
+                            const float4 v = cached[i];
+                            total = seismic_fma_rn(v.x, v.x, total);
+                            total = seismic_fma_rn(v.y, v.y, total);
+                            total = seismic_fma_rn(v.z, v.z, total);
+                            total = seismic_fma_rn(v.w, v.w, total);
+                        }
+                    }
+                    return total;
+                },
+                scratch);
             if (threadIdx.x == 0)
                 factors[0] = rsqrtf(sum / (float)pro.width + pro.eps);
             __syncthreads();

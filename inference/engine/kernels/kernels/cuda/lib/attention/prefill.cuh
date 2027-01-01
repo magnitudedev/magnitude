@@ -226,7 +226,15 @@ __device__ __forceinline__ void stage(u8 *tile, const u8 *base, int rows, Source
 template <bool F32_SOURCE, int ROW_CHUNKS, class Source>
 __device__ __forceinline__ void stage_slab(u8 *tile, int rows, Source source, int thread, int threads) {
     typedef Operands<DenseHistory> Ops;
-    const u8 *zero_row = F32_SOURCE || rows <= 0 ? nullptr : source(0);
+    // A zero row names the source of a row that has one: a tile's first or last.
+    const u8 *zero_row = nullptr;
+    if constexpr (!F32_SOURCE) {
+        if (rows > 0) {
+            const u8 *last_row = source(rows - 1);
+            zero_row = source(0);
+            if (zero_row == nullptr) zero_row = last_row;
+        }
+    }
     for (int base_idx = 0; base_idx < rows * ROW_CHUNKS; base_idx += threads) {
         const int index = base_idx + thread;
         const int row = min(index / ROW_CHUNKS, KEYS - 1);
@@ -454,7 +462,7 @@ struct PrefillRows {
     static constexpr bool MULTI_TILE = MULTI;
     static constexpr int H_TILE = HEAD_TILE;
     static constexpr int TILE_QT = ROWS / H_TILE;
-    static constexpr int MIN_TILES = DECODE ? ((H_TILE < G || !MULTI) ? 4 : 2) : 16;
+    static constexpr int MIN_TILES = DECODE ? 2 : 16;
     static_assert(G % H_TILE == 0 && TILE_QT >= 1, "head tile divides G and fits a block");
     const u8 *queries;
     const u8 *keys;
@@ -536,8 +544,8 @@ struct PrefillRows {
         }
     }
 
-    // The fresh tile's rows [r0, KEYS), row r the token first + r (zero at or
-    // past `limit`): the keys' piece, and with the last piece the values'
+    // The fresh tile's rows [r0, KEYS), row r the token first + r (zero below 0
+    // and from `limit`): the keys' piece, and with the last piece the values'
     // window from column0, by `threads` threads of which this is `thread`.
     template <class History>
     __device__ __forceinline__ void stage_fresh(const Inputs &, const History &, u8 *k_tile,
@@ -546,7 +554,7 @@ struct PrefillRows {
                                                 float *) const {
         auto row = [&](int r) -> long long {
             const int token = first + r;
-            return token < limit ? (static_cast<long long>(token) * KV + kv) * W : -1;
+            return token >= 0 && token < limit ? (static_cast<long long>(token) * KV + kv) * W : -1;
         };
         stage<false, PIECE_CHUNKS>(k_tile, keys, KEYS, [&](int r) -> long long {
             const long long at = row(r);
@@ -670,7 +678,7 @@ struct DecodeRows {
     }
 
     // Rows [r0, KEYS) of a key tile whose row r is fresh row `first` + r
-    // (zero at or past `limit`), prepared by the warps of `threads` threads
+    // (zero below 0 and from `limit`), prepared by the warps of `threads` threads
     // of which this is `thread`, a warp per row.
     template <class History>
     __device__ __forceinline__ void stage_fresh(const Inputs &in, const History &history,
@@ -684,7 +692,7 @@ struct DecodeRows {
             const int token = first + r;
             float k[DPL];
             float v[DPL];
-            if (token < limit) {
+            if (token >= 0 && token < limit) {
                 prepared_key(in, token, kv, k, own, lane, trained);
                 if constexpr (STORED_KEY) {
 #pragma unroll
@@ -949,51 +957,67 @@ struct SpanPlacement {
     int span_idx;
 };
 
-// Decode key ordinal `first` of row `row` placed on the span holding it
-// (`visible_locate`; the whole warp calls it).
-__device__ __forceinline__ SpanPlacement position_locate(const Inputs &in, int first, long long row, int spans,
+// The ordinal of the first of decode row `row`'s `keys` keys: its position in
+// the sequence modulo KEYS, so the rows a sliding window moves along with cut
+// their keys into the same tiles.
+__device__ __forceinline__ int position_lead(const Inputs &in, long long row, int keys) {
+    [[maybe_unused]] const seismic_words_t &seismic_words_value = *in.words;
+    const int position = in.coordinates[static_cast<u64>(row) * SEISMIC_COORDINATES_STRIDE_0];
+    return keys > 0 ? (position + 1 - keys) & (KEYS - 1) : 0;
+}
+
+// Decode key `key` of row `row` (its first at ordinal `lead`) placed on the
+// span holding it (`visible_locate`; the whole warp calls it).
+__device__ __forceinline__ SpanPlacement position_locate(const Inputs &in, int key, int lead, long long row, int spans,
                                                          int lane) {
-    const reduce::Located at = visible_locate(in, static_cast<u64>(row), static_cast<u64>(spans), first, lane);
+    const reduce::Located at = visible_locate(in, static_cast<u64>(row), static_cast<u64>(spans), key, lane);
     const Span s = span(in, static_cast<u64>(row), at.span, static_cast<u64>(spans));
-    const int base = static_cast<int>(at.offset);
+    const int base = lead + static_cast<int>(at.offset);
     return SpanPlacement{s.lo - base, base + max(s.hi - s.lo, 0),
                          static_cast<int>(min(at.span, static_cast<u64>(spans)))};
 }
 
 // Decode row `row`'s figures and the span placement of key ordinal
-// `at(total)`: in `total` its key count, in `historical` its history keys and
-// in `fresh` the fresh row of its ordinal 0. Where its spans fit one warp
+// `at(total)`, or of its first key's when that is later: in `lead` the
+// ordinal of its first key (`position_lead`), in `total` the ordinal past its
+// last, in `historical` the one past its history keys (0 without any) and in
+// `fresh` the fresh row of its ordinal 0. Where its spans fit one warp
 // (R < 32), one load of each span gives them all; else its count
 // (`visible_total`), its fresh span, then `position_locate`. An ordinal at or
 // past `total` is left unplaced (the whole warp calls it).
 template <class At>
 __device__ __forceinline__ SpanPlacement position_place(const Inputs &in, long long row, int spans, const At &at,
-                                                        int lane, int &total, int &historical, int &fresh) {
+                                                        int lane, int &lead, int &total, int &historical,
+                                                        int &fresh) {
+    const auto figures = [&](int keys, const Span &f) {
+        const int stored = keys - max(f.hi - f.lo, 0);
+        lead = position_lead(in, row, keys);
+        total = lead + keys;
+        historical = stored > 0 ? lead + stored : 0;
+        fresh = f.lo - lead - stored;
+    };
     if (spans < 32) {
         const Span own = lane <= spans ? span(in, static_cast<u64>(row), static_cast<u64>(lane), static_cast<u64>(spans))
                                        : Span{0, 0};
         const int length = max(own.hi - own.lo, 0);
         const int inclusive = reduce::lanes_inclusive_add(length, lane);
-        total = __shfl_sync(0xffffffffu, inclusive, 31);
-        historical = total - __shfl_sync(0xffffffffu, length, spans);
-        fresh = __shfl_sync(0xffffffffu, own.lo, spans) - historical;
-        const int tile_first = at(total);
-        const unsigned hits = __ballot_sync(0xffffffffu, lane <= spans && inclusive > tile_first);
+        figures(__shfl_sync(0xffffffffu, inclusive, 31),
+                Span{__shfl_sync(0xffffffffu, own.lo, spans), __shfl_sync(0xffffffffu, own.hi, spans)});
+        const int key = max(at(total) - lead, 0);
+        const unsigned hits = __ballot_sync(0xffffffffu, lane <= spans && inclusive > key);
         if (hits != 0u) {
             const int first = __ffs(hits) - 1;
-            const int base = __shfl_sync(0xffffffffu, inclusive - length, first);
+            const int base = lead + __shfl_sync(0xffffffffu, inclusive - length, first);
             return SpanPlacement{__shfl_sync(0xffffffffu, own.lo, first) - base,
-                                 __shfl_sync(0xffffffffu, inclusive, first),
+                                 lead + __shfl_sync(0xffffffffu, inclusive, first),
                                  min(first, spans)};
         }
         return SpanPlacement{0, 0, 0};
     }
-    total = static_cast<int>(visible_total(in, static_cast<u64>(row), static_cast<u64>(spans), lane));
-    const Span f = span(in, static_cast<u64>(row), static_cast<u64>(spans), static_cast<u64>(spans));
-    historical = total - max(f.hi - f.lo, 0);
-    fresh = f.lo - historical;
-    const int tile_first = at(total);
-    return tile_first < total ? position_locate(in, tile_first, row, spans, lane) : SpanPlacement{0, 0, 0};
+    figures(static_cast<int>(visible_total(in, static_cast<u64>(row), static_cast<u64>(spans), lane)),
+            span(in, static_cast<u64>(row), static_cast<u64>(spans), static_cast<u64>(spans)));
+    const int key = max(at(total) - lead, 0);
+    return lead + key < total ? position_locate(in, key, lead, row, spans, lane) : SpanPlacement{0, 0, 0};
 }
 
 template <class History, class Rows>
@@ -1054,8 +1078,11 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     constexpr int POSITION_ROWS = static_cast<int>(SEISMIC_CONST_VERIFY_ROWS);
     static_assert(POSITION_ROWS <= 32, "a verify launch's rows fit one warp's lanes");
     constexpr int MAX_POSITION_WALKS = POSITION_ROWS * (PICKS ? 2 : 1);
+    // The tiles of rows [first_row, row] of the query tile, on the spans of
+    // the last, which holds every key of the others.
     struct PositionWalk {
-        u16 row;
+        u8 row;
+        u8 first_row;
         u16 span0_idx;
         int first;
         int end_key;
@@ -1073,18 +1100,9 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
         int active;
         int units;
         int walks;
-        int prefixed;
-        int full_start;
-        int full_end;
         int row_end[POSITION_ROWS];
-        union {
-            PositionWalk walk[MAX_POSITION_WALKS];
-            struct {
-                PositionWalk walk[1 + (PICKS ? POSITION_ROWS : 0)];
-                int row_start[POSITION_ROWS];
-                int tail_row;
-            } single;
-        };
+        u8 row_lead[POSITION_ROWS];
+        PositionWalk walk[MAX_POSITION_WALKS];
     };
     constexpr int PLAN_INTS = PICKS ? 256 : 144;
     static_assert(sizeof(PositionPlan) <= PLAN_INTS * 4, "PositionPlan fits the declared 16-byte slots");
@@ -1106,6 +1124,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     const int num_tiles = Rows::MULTI_TILE ? static_cast<int>((rows_total + TILE_QT - 1) / TILE_QT) : 1;
     bool cached_valid = false;
     PositionWalk cached_walk{};
+    int cached_lead = 0, cached_held = 0;
 
     for (int tile_idx = 0; tile_idx < num_tiles; ++tile_idx) {
     if constexpr (Rows::MULTI_TILE) block.tile = tile_idx;
@@ -1158,10 +1177,11 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     const int partition = block.partition;
     constexpr int PICK_TILES = PICKS ? (PICK_COUNT + KEYS - 1) / KEYS : 0;
     // Decode rows (POSITIONS) take their keys on a grid of positions in each
-    // row's own key sequence (its visible spans, then its fresh keys), the
-    // decode key rule (`attention.seismic`): warp 0 places the partition's
-    // walks once in shared `plan` so neither the producer warps nor the MMA
-    // loop carry per-row state or placement loops in registers.
+    // row's own key sequence (its visible spans, then its fresh keys, from
+    // `position_lead`), the decode key rule (`attention.seismic`): warp 0
+    // places the partition's walks once in shared `plan` so neither the
+    // producer warps nor the MMA loop carry per-row state or placement loops
+    // in registers.
     if constexpr (Rows::POSITIONS) {
         if (listing || rows_total > POSITION_ROWS) __trap();
         const auto tiles_of = [](int total) { return (total + KEYS - 1) / KEYS; };
@@ -1169,436 +1189,130 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
             return static_cast<int>(partition_run(tiles_of(total) + PICK_TILES, Rows::MIN_TILES, parts));
         };
         const int valid = max(0, static_cast<int>(min(static_cast<long long>(TILE_QT), rows_total - first_token)));
-        int *row_scratch = reinterpret_cast<int *>(exchange);  // [valid][8]
-        const bool parallel_place =
-            !(POSITION_ROWS <= 8 && spans < 4) && spans >= 32 && valid * 8 <= WARPS * COLUMNS * W;
+        const bool parallel_place = spans >= 32;
         if (parallel_place) {
             constexpr int TOTAL_WARPS = THREADS / 32;
             for (int i = warp; i < valid; i += TOTAL_WARPS) {
-                int total, historical, fresh;
+                int lead, total, historical, fresh;
                 const SpanPlacement p0 = position_place(
                     in, first_token + i, spans,
-                    [&](int rows) { return partition * run_of(rows) * KEYS; }, lane, total, historical, fresh);
+                    [&](int rows) { return partition * run_of(rows) * KEYS; }, lane, lead, total, historical, fresh);
                 if (lane == 0) {
-                    int *dst = row_scratch + i * 8;
-                    dst[0] = total;
-                    dst[1] = historical;
-                    dst[2] = fresh;
-                    dst[3] = run_of(total);
-                    dst[4] = p0.shift;
-                    dst[5] = p0.end;
-                    dst[6] = p0.span_idx;
+                    plan->row_lead[i] = static_cast<u8>(lead);
+                    plan->walk[i] = PositionWalk{static_cast<u8>(i), static_cast<u8>(i), static_cast<u16>(p0.span_idx),
+                                                 0, total, historical, fresh, p0.shift, p0.end};
                 }
             }
             __syncthreads();
         }
         if (warp == 0) {
-            int row_totals = 0, row_historicals = 0, row_freshes = 0, row_runs = 0;
+            int row_leads = 0, row_totals = 0, row_historicals = 0, row_freshes = 0, row_runs = 0;
             int row_shift0 = 0, row_end0 = 0, row_span0_idx = 0;
-            int row_starts = 0, row_ends = 0;
-            int row_hist_starts = 0, row_hist_ends = 0;
-            int u_total = 0, u_hist = 0, u_fresh = 0, u_run = 1;
-            int u_shift0 = 0, u_end0 = 0, u_span0_idx = 0;
-            int head_row = 0, tail_row = 0;
-            int hist_head_row = 0, hist_tail_row = 0;
-            int max_start = 0, min_end = valid > 0 ? 0x7fffffff : 0;
-            int max_hist_start = 0, min_hist_end = valid > 0 ? 0x7fffffff : 0;
             int active_parts = 0;
-            int pref_mode = 0;
-            if (POSITION_ROWS <= 8 && spans < 4) {
-                const int sub_r = lane >> 2;
-                const int sub_s = lane & 3;
-                const Span own = (sub_r < valid && sub_s <= spans)
-                    ? span(in, static_cast<u64>(first_token + sub_r), static_cast<u64>(sub_s), static_cast<u64>(spans))
-                    : Span{0, 0};
-                const int length = max(own.hi - own.lo, 0);
-                int inclusive = length;
-                int n = __shfl_up_sync(0xffffffffu, inclusive, 1, 4);
-                if (sub_s >= 1) inclusive += n;
-                n = __shfl_up_sync(0xffffffffu, inclusive, 2, 4);
-                if (sub_s >= 2) inclusive += n;
-                const int s_total = __shfl_sync(0xffffffffu, inclusive, 3, 4);
-                const int s_hist = s_total - __shfl_sync(0xffffffffu, length, spans, 4);
-                const int s_fresh = __shfl_sync(0xffffffffu, own.lo, spans, 4) - s_hist;
-                const int s_run = run_of(s_total);
-                const int s_first = partition * s_run * KEYS;
-                const u32 all_hits = __ballot_sync(0xffffffffu, sub_s <= spans && inclusive > s_first);
-                const u32 sub_hits = (all_hits >> (sub_r * 4)) & 0xfu;
-                const int hit = sub_hits != 0u ? (__ffs(sub_hits) - 1) : 0;
-                const int hit_shift = __shfl_sync(0xffffffffu, own.lo - (inclusive - length), hit, 4);
-                const int hit_end = __shfl_sync(0xffffffffu, inclusive, hit, 4);
-                const int s_shift0 = sub_hits != 0u ? hit_shift : 0;
-                const int s_end0 = sub_hits != 0u ? hit_end : 0;
-                const int s_span0_idx = sub_hits != 0u ? min(hit, spans) : 0;
-
-                // Union span [min_lo, max_hi) across all valid rows for each span index sub_s.
-                int u_lo = length > 0 ? own.lo : 0x7fffffff;
-                int u_hi = length > 0 ? own.hi : -0x7fffffff;
-                u_lo = min(u_lo, __shfl_xor_sync(0xffffffffu, u_lo, 4));
-                u_hi = max(u_hi, __shfl_xor_sync(0xffffffffu, u_hi, 4));
-                u_lo = min(u_lo, __shfl_xor_sync(0xffffffffu, u_lo, 8));
-                u_hi = max(u_hi, __shfl_xor_sync(0xffffffffu, u_hi, 8));
-                u_lo = min(u_lo, __shfl_xor_sync(0xffffffffu, u_lo, 16));
-                u_hi = max(u_hi, __shfl_xor_sync(0xffffffffu, u_hi, 16));
-                if (u_hi <= u_lo) u_lo = u_hi = 0;
-                const int u_len = max(u_hi - u_lo, 0);
-                int u_inc = u_len;
-                int un = __shfl_up_sync(0xffffffffu, u_inc, 1, 4);
-                if (sub_s >= 1) u_inc += un;
-                un = __shfl_up_sync(0xffffffffu, u_inc, 2, 4);
-                if (sub_s >= 2) u_inc += un;
-                const int u_base = u_inc - u_len;
-                u_total = __shfl_sync(0xffffffffu, u_inc, 3, 4);
-                u_hist = u_total - __shfl_sync(0xffffffffu, u_len, spans, 4);
-                u_fresh = __shfl_sync(0xffffffffu, u_lo, spans, 4) - u_hist;
-                u_run = run_of(u_total);
-                const int u_first = partition * u_run * KEYS;
-                const u32 u_hits = __ballot_sync(0xffffffffu, sub_r == 0 && sub_s <= spans && u_inc > u_first) & 0xfu;
-                const int u_hit = u_hits != 0u ? (__ffs(u_hits) - 1) : 0;
-                u_shift0 = u_hits != 0u ? __shfl_sync(0xffffffffu, u_lo - u_base, u_hit, 4) : 0;
-                u_end0 = u_hits != 0u ? __shfl_sync(0xffffffffu, u_inc, u_hit, 4) : 0;
-                u_span0_idx = u_hits != 0u ? min(u_hit, spans) : 0;
-
-                // Each row is a contiguous subsequence [s_start, s_end) of the union when its
-                // leading non-empty span reaches u_hi, its interior spans match the union, and
-                // its trailing non-empty span begins at u_lo. Check both all spans 0..=spans
-                // (standard causal) and history spans 0..spans + 1-token self fresh (cached causal).
-                const u32 all_ne = __ballot_sync(0xffffffffu, sub_r < valid && sub_s <= spans && length > 0);
-                const u32 sub_ne = (all_ne >> (sub_r * 4)) & 0xfu;
-                const int first_ne = sub_ne != 0u ? (__ffs(sub_ne) - 1) : -1;
-                const int last_ne = sub_ne != 0u ? (31 - __clz(sub_ne)) : -1;
-                const bool span_ok =
-                    sub_r >= valid || sub_s > spans || first_ne < 0 || sub_s < first_ne || sub_s > last_ne ||
-                    (first_ne == last_ne) ||
-                    (sub_s == first_ne ? own.hi == u_hi
-                                       : (sub_s == last_ne
-                                              ? own.lo == u_lo
-                                              : ((u_len == 0 && length == 0) ||
-                                                 (length > 0 && own.lo == u_lo && own.hi == u_hi))));
-                const bool spans_ok = __all_sync(0xffffffffu, span_ok) != 0;
-                const int first_offset = __shfl_sync(0xffffffffu, u_base + (own.lo - u_lo), max(first_ne, 0), 4);
-                const int s_start = first_ne >= 0 ? first_offset : 0;
-                const int s_end = s_start + s_total;
-
-                const u32 sub_hist_ne = sub_ne & ((1u << spans) - 1u);
-                const int first_hist_ne = sub_hist_ne != 0u ? (__ffs(sub_hist_ne) - 1) : -1;
-                const int last_hist_ne = sub_hist_ne != 0u ? (31 - __clz(sub_hist_ne)) : -1;
-                const bool hist_span_ok =
-                    sub_r >= valid || sub_s >= spans || first_hist_ne < 0 || sub_s < first_hist_ne ||
-                    sub_s > last_hist_ne || (first_hist_ne == last_hist_ne) ||
-                    (sub_s == first_hist_ne ? own.hi == u_hi
-                                            : (sub_s == last_hist_ne
-                                                   ? own.lo == u_lo
-                                                   : ((u_len == 0 && length == 0) ||
-                                                      (length > 0 && own.lo == u_lo && own.hi == u_hi))));
-                const bool hist_spans_ok = __all_sync(0xffffffffu, hist_span_ok) != 0;
-                const bool cached_fresh_ok =
-                    FRESH &&
-                    __all_sync(0xffffffffu, sub_r >= valid || sub_s != spans ||
-                                                (own.lo == u_lo + sub_r && own.hi == u_lo + sub_r + 1)) != 0;
-                const int first_hist_offset =
-                    __shfl_sync(0xffffffffu, u_base + (own.lo - u_lo), max(first_hist_ne, 0), 4);
-                const int s_hist_start = first_hist_ne >= 0 ? first_hist_offset : 0;
-                const int s_hist_end = s_hist_start + s_hist;
-
-                const int src = (lane & 7) * 4;
-                row_totals = __shfl_sync(0xffffffffu, s_total, src);
-                row_historicals = __shfl_sync(0xffffffffu, s_hist, src);
-                row_freshes = __shfl_sync(0xffffffffu, s_fresh, src);
-                row_runs = __shfl_sync(0xffffffffu, s_run, src);
-                row_shift0 = __shfl_sync(0xffffffffu, s_shift0, src);
-                row_end0 = __shfl_sync(0xffffffffu, s_end0, src);
-                row_span0_idx = __shfl_sync(0xffffffffu, s_span0_idx, src);
-                row_starts = __shfl_sync(0xffffffffu, s_start, src);
-                row_ends = __shfl_sync(0xffffffffu, s_end, src);
-                row_hist_starts = __shfl_sync(0xffffffffu, s_hist_start, src);
-                row_hist_ends = __shfl_sync(0xffffffffu, s_hist_end, src);
-
-                bool same_run = true;
-                for (int i = 0; i < valid; ++i) {
-                    const int total = __shfl_sync(0xffffffffu, row_totals, i);
-                    const int run = __shfl_sync(0xffffffffu, row_runs, i);
-                    const int r_start = __shfl_sync(0xffffffffu, row_starts, i);
-                    const int r_end = __shfl_sync(0xffffffffu, row_ends, i);
-                    const int r_hstart = __shfl_sync(0xffffffffu, row_hist_starts, i);
-                    const int r_hend = __shfl_sync(0xffffffffu, row_hist_ends, i);
-                    if (r_start == 0) head_row = i;
-                    if (r_end == u_total) tail_row = i;
-                    if (r_hstart == 0) hist_head_row = i;
-                    if (r_hend == u_hist) hist_tail_row = i;
-                    max_start = max(max_start, r_start);
-                    min_end = min(min_end, r_end);
-                    max_hist_start = max(max_hist_start, r_hstart);
-                    min_hist_end = min(min_hist_end, r_hend);
-                    if (run != u_run) same_run = false;
-                    active_parts = max(active_parts, (tiles_of(total) + PICK_TILES + run - 1) / run);
-                }
-                const bool std_pref =
-                    valid > 0 && spans_ok && max_start < min_end && (same_run || (!PICKS && max_start > 0));
-                const bool cached_pref =
-                    !std_pref && valid > 0 && hist_spans_ok && cached_fresh_ok &&
-                    max_hist_start < min_hist_end && (!PICKS || same_run);
-                pref_mode = std_pref ? 1 : (cached_pref ? 2 : 0);
-            } else {
+            for (int i = 0; i < valid; ++i) {
+                int lead, total, historical, fresh;
+                SpanPlacement p0;
                 if (parallel_place) {
-                    if (lane < valid) {
-                        const int *src = row_scratch + lane * 8;
-                        row_totals = src[0];
-                        row_historicals = src[1];
-                        row_freshes = src[2];
-                        row_runs = src[3];
-                        row_shift0 = src[4];
-                        row_end0 = src[5];
-                        row_span0_idx = src[6];
-                    }
-                    for (int i = 0; i < valid; ++i) {
-                        const int total = __shfl_sync(0xffffffffu, row_totals, i);
-                        const int run = __shfl_sync(0xffffffffu, row_runs, i);
-                        active_parts = max(active_parts, (tiles_of(total) + PICK_TILES + run - 1) / run);
-                    }
+                    const PositionWalk &placed = plan->walk[i];
+                    lead = plan->row_lead[i];
+                    total = placed.end_key;
+                    historical = placed.historical;
+                    fresh = placed.fresh;
+                    p0 = SpanPlacement{placed.shift0, placed.span0_end, placed.span0_idx};
                 } else {
-                    for (int i = 0; i < valid; ++i) {
-                        int total, historical, fresh;
-                        const SpanPlacement p0 = position_place(
-                            in, first_token + i, spans,
-                            [&](int rows) { return partition * run_of(rows) * KEYS; }, lane, total, historical, fresh);
-                        const int run = run_of(total);
-                        if (lane == i) {
-                            row_totals = total;
-                            row_historicals = historical;
-                            row_freshes = fresh;
-                            row_runs = run;
-                            row_shift0 = p0.shift;
-                            row_end0 = p0.end;
-                            row_span0_idx = p0.span_idx;
-                        }
-                        active_parts = max(active_parts, (tiles_of(total) + PICK_TILES + run - 1) / run);
-                    }
+                    p0 = position_place(
+                        in, first_token + i, spans,
+                        [&](int rows) { return partition * run_of(rows) * KEYS; }, lane, lead, total, historical,
+                        fresh);
                 }
-                // The union of the rows' spans and each row's place in it, 32
-                // spans a round (lanes over spans), the rows in order inside a
-                // round. A row is a contiguous part of the union's key
-                // sequence while each non-empty span after its first starts
-                // at the union's, and no non-empty span follows its end (a
-                // non-empty span ending short of the union's, or an empty one
-                // where the union is not). Lane `r` holds row r's state
-                // (started, ended, ok, start) between rounds. The history
-                // spans come first and the fresh span (index `spans`) is the
-                // last round, so the history figures are the state before it.
-                int u_base = 0;
-                bool started = false, ended = false, row_ok = true;
-                int r_start_lane = 0;
-                bool hist_row_ok = true, hist_started = false;
-                int r_hist_start_lane = 0;
-                bool cached_fresh_lane = true;
-                // Spans [base, base + count) (count <= 32; the fresh span alone
-                // when base is `spans`); returns the union's start of the
-                // round's first span.
-                auto union_round = [&](int base, int count) {
-                    const u64 index = static_cast<u64>(base + lane);
-                    const bool inside = lane < count;
-                    auto own_span = [&](int r) {
-                        return inside ? span(in, static_cast<u64>(first_token + r), index, static_cast<u64>(spans))
-                                      : Span{0, 0};
-                    };
-                    int u_lo = 0x7fffffff, u_hi = -0x7fffffff;
-                    for (int r = 0; r < valid; ++r) {
-                        const Span s = own_span(r);
-                        if (s.hi > s.lo) {
-                            u_lo = min(u_lo, s.lo);
-                            u_hi = max(u_hi, s.hi);
-                        }
-                    }
-                    if (u_hi <= u_lo) u_lo = u_hi = 0;
-                    const int u_len = u_hi - u_lo;
-                    const int u_inclusive = reduce::lanes_inclusive_add(u_len, lane);
-                    // The union ordinal of this lane's span's first key.
-                    const int u_at = u_base + u_inclusive - u_len;
-                    for (int r = 0; r < valid; ++r) {
-                        const Span own = own_span(r);
-                        const int len = max(own.hi - own.lo, 0);
-                        const unsigned filled = __ballot_sync(0xffffffffu, len > 0);
-                        const unsigned short_end = __ballot_sync(0xffffffffu, len > 0 && own.hi < u_hi);
-                        const unsigned gap = __ballot_sync(0xffffffffu, len == 0 && u_len > 0);
-                        const unsigned moved = __ballot_sync(0xffffffffu, len > 0 && own.lo != u_lo);
-                        bool r_started = __shfl_sync(0xffffffffu, started ? 1 : 0, r) != 0;
-                        bool r_ended = __shfl_sync(0xffffffffu, ended ? 1 : 0, r) != 0;
-                        bool r_ok = __shfl_sync(0xffffffffu, row_ok ? 1 : 0, r) != 0;
-                        int r_start = __shfl_sync(0xffffffffu, r_start_lane, r);
-                        // The lanes after the row's first non-empty span: all
-                        // of them once it started in an earlier round.
-                        unsigned after = 0xffffffffu;
-                        if (!r_started && filled != 0u) {
-                            const int first = __ffs(filled) - 1;
-                            r_started = true;
-                            r_start = __shfl_sync(0xffffffffu, u_at + (own.lo - u_lo), first);
-                            after = first == 31 ? 0u : 0xffffffffu << (first + 1);
-                        }
-                        if (r_started) {
-                            if ((moved & after) != 0u) r_ok = false;
-                            const unsigned events = short_end | (gap & after);
-                            if (r_ended) {
-                                if ((filled & after) != 0u) r_ok = false;
-                            } else if (events != 0u) {
-                                const int e = __ffs(events) - 1;
-                                if (e < 31 && (filled & (0xffffffffu << (e + 1))) != 0u) r_ok = false;
-                                r_ended = true;
-                            }
-                        }
-                        if (lane == r) {
-                            started = r_started;
-                            ended = r_ended;
-                            row_ok = r_ok;
-                            r_start_lane = r_start;
-                        }
-                        // The fresh round: whether the row's fresh span is its
-                        // own key, the union's r-th.
-                        if (base == spans) {
-                            const bool own_fresh =
-                                __shfl_sync(0xffffffffu, own.lo == u_lo + r && own.hi == u_lo + r + 1 ? 1 : 0, 0) != 0;
-                            if (lane == r) cached_fresh_lane = own_fresh;
-                        }
-                    }
-                    u_base += __shfl_sync(0xffffffffu, u_inclusive, 31);
-                    return __shfl_sync(0xffffffffu, u_lo, 0);
-                };
-                bool hist_all_ok = true;
-                for (int base = 0; base < spans; base += 32) {
-                    union_round(base, min(32, spans - base));
-                    if (__all_sync(0xffffffffu, lane >= valid || row_ok) == 0) {
-                        hist_all_ok = false;
-                        break;
-                    }
+                const int run = run_of(total);
+                if (lane == i) {
+                    row_leads = lead;
+                    row_totals = total;
+                    row_historicals = historical;
+                    row_freshes = fresh;
+                    row_runs = run;
+                    row_shift0 = p0.shift;
+                    row_end0 = p0.end;
+                    row_span0_idx = p0.span_idx;
                 }
-                if (hist_all_ok) {
-                    hist_row_ok = row_ok;
-                    hist_started = started;
-                    r_hist_start_lane = r_start_lane;
-                    u_hist = u_base;
-                    u_fresh = union_round(spans, 1) - u_hist;
-                    u_total = u_base;
-                    u_run = run_of(u_total);
-                    row_starts = r_start_lane;
-                    row_ends = started ? r_start_lane + row_totals : 0;
-                    row_hist_starts = r_hist_start_lane;
-                    row_hist_ends = hist_started ? r_hist_start_lane + row_historicals : 0;
-                    const bool spans_ok = __all_sync(0xffffffffu, lane >= valid || row_ok) != 0;
-                    const bool hist_spans_ok = __all_sync(0xffffffffu, lane >= valid || hist_row_ok) != 0;
-                    const bool cached_fresh_ok = FRESH && __all_sync(0xffffffffu, lane >= valid || cached_fresh_lane) != 0;
-                    bool same_run = true;
-                    for (int i = 0; i < valid; ++i) {
-                        const int run = __shfl_sync(0xffffffffu, row_runs, i);
-                        const int r_start = __shfl_sync(0xffffffffu, row_starts, i);
-                        const int r_end = __shfl_sync(0xffffffffu, row_ends, i);
-                        const int r_hstart = __shfl_sync(0xffffffffu, row_hist_starts, i);
-                        const int r_hend = __shfl_sync(0xffffffffu, row_hist_ends, i);
-                        if (r_start == 0) head_row = i;
-                        if (r_end == u_total) tail_row = i;
-                        if (r_hstart == 0) hist_head_row = i;
-                        if (r_hend == u_hist) hist_tail_row = i;
-                        max_start = max(max_start, r_start);
-                        min_end = min(min_end, r_end);
-                        max_hist_start = max(max_hist_start, r_hstart);
-                        min_hist_end = min(min_hist_end, r_hend);
-                        if (run != u_run) same_run = false;
-                    }
-                    const bool std_pref =
-                        valid > 0 && spans_ok && max_start < min_end && (same_run || (!PICKS && max_start > 0));
-                    const bool cached_pref =
-                        !std_pref && valid > 0 && hist_spans_ok && cached_fresh_ok &&
-                        max_hist_start < min_hist_end && (!PICKS || same_run);
-                    pref_mode = std_pref ? 1 : (cached_pref ? 2 : 0);
-                }
-                if (pref_mode != 0) {
-                    const int u_head = pref_mode == 2 ? hist_head_row : head_row;
-                    const int u_tail = pref_mode == 2 ? hist_tail_row : tail_row;
-                    const int u_first = partition * u_run * KEYS;
-                    if (u_first < u_total) {
-                        // The first span of the head and tail rows' union
-                        // ending past `u_first` (`reduce::span_locate`).
-                        const auto merged = [&](u64 index) {
-                            Span s = span(in, static_cast<u64>(first_token + u_head), index, static_cast<u64>(spans));
-                            if (u_tail != u_head) {
-                                const Span s1 =
-                                    span(in, static_cast<u64>(first_token + u_tail), index, static_cast<u64>(spans));
-                                if (s1.hi > s1.lo) {
-                                    if (s.hi > s.lo) {
-                                        s.lo = min(s.lo, s1.lo);
-                                        s.hi = max(s.hi, s1.hi);
-                                    } else {
-                                        s = s1;
-                                    }
-                                }
-                            }
-                            return s;
-                        };
-                        const reduce::Located at = reduce::span_locate(
-                            static_cast<u64>(spans) + 1, u_first,
-                            [&](u64 index) {
-                                const Span s = merged(index);
-                                return max(s.hi - s.lo, 0);
-                            },
-                            lane);
-                        if (at.span <= static_cast<u64>(spans)) {
-                            const Span s = merged(at.span);
-                            const int base = static_cast<int>(at.offset);
-                            u_shift0 = s.lo - base;
-                            u_end0 = base + max(s.hi - s.lo, 0);
-                            u_span0_idx = static_cast<int>(min(at.span, static_cast<u64>(spans)));
-                        }
-                    }
-                }
+                active_parts = max(active_parts, (tiles_of(total) + PICK_TILES + run - 1) / run);
             }
-            const bool pref = pref_mode != 0;
-            const bool cached_fresh = pref_mode == 2;
-            const int u_head = cached_fresh ? hist_head_row : head_row;
-            const int u_tail = cached_fresh ? hist_tail_row : tail_row;
-            if (pref) {
-                const int u_parts = (tiles_of(u_total) + u_run - 1) / u_run;
-                if constexpr (!PICKS) {
-                    active_parts = u_parts;
-                } else {
-                    active_parts = max(active_parts, u_parts);
+            // Bit r: row r walks the tiles of row r - 1, every key of which it
+            // holds at the same ordinal. Their runs are equal, and each of
+            // that row's spans starts where this row's does (its first no
+            // later) and ends no later.
+            unsigned joined = 0u;
+            for (int r = 1; r < valid; ++r)
+                if (__shfl_sync(0xffffffffu, row_runs, r) == __shfl_sync(0xffffffffu, row_runs, r - 1) &&
+                    __shfl_sync(0xffffffffu, row_leads, r) >= __shfl_sync(0xffffffffu, row_leads, r - 1))
+                    joined |= 1u << r;
+            int row_base = row_leads;
+            for (int base = 0; joined != 0u && base <= spans; base += 32) {
+                const int index = base + lane;
+                Span above{0, 0};
+                int above_first = 0;
+                for (int r = 0; r < valid; ++r) {
+                    const Span own = index <= spans ? span(in, static_cast<u64>(first_token + r), static_cast<u64>(index),
+                                                           static_cast<u64>(spans))
+                                                    : Span{0, 0};
+                    const int length = max(own.hi - own.lo, 0);
+                    const int first =
+                        __shfl_sync(0xffffffffu, row_base, r) + reduce::lanes_inclusive_add(length, lane) - length;
+                    const int lead = __shfl_sync(0xffffffffu, row_leads, r);
+                    const int above_lead = __shfl_sync(0xffffffffu, row_leads, max(r - 1, 0));
+                    const bool heads = first == lead && above_first == above_lead;
+                    if (__any_sync(0xffffffffu, above.hi > above.lo &&
+                                                    (length == 0 || own.hi < above.hi ||
+                                                     own.lo - first != above.lo - above_first ||
+                                                     (heads ? own.lo < above.lo : own.lo != above.lo))))
+                        joined &= ~(1u << r);
+                    const int next_base = __shfl_sync(0xffffffffu, first + length, 31);
+                    if (lane == r) row_base = next_base;
+                    above = own;
+                    above_first = first;
                 }
             }
             if (lane < POSITION_ROWS) {
-                plan->row_end[lane] = lane < valid ? (cached_fresh ? row_hist_ends : (pref ? row_ends : row_totals)) : 0;
-                if (pref) plan->single.row_start[lane] = lane < valid ? (cached_fresh ? row_hist_starts : row_starts) : 0;
+                plan->row_end[lane] = lane < valid ? row_totals : 0;
+                plan->row_lead[lane] = static_cast<u8>(lane < valid ? row_leads : 0);
             }
-            if (lane == 0 && pref) plan->single.tail_row = u_tail;
-            const int vis_walks = pref ? 1 : valid;
-            const int all_walks = vis_walks + (PICKS ? valid : 0);
+            int first_row = 0;
             int out_walks = 0;
             int units_sum = 0;
+            __syncwarp();
             if (partition < active_parts) {
-                for (int w = 0; w < all_walks; ++w) {
-                    const bool is_union = pref && w == 0;
-                    const int r = w < vis_walks ? (pref ? u_head : w) : w - vis_walks;
-                    const int r_total = is_union ? u_total : __shfl_sync(0xffffffffu, row_totals, r);
-                    const int r_hist = is_union ? u_hist : __shfl_sync(0xffffffffu, row_historicals, r);
-                    const int r_fresh = is_union ? u_fresh : __shfl_sync(0xffffffffu, row_freshes, r);
-                    const int r_run = is_union ? u_run : __shfl_sync(0xffffffffu, row_runs, r);
-                    const int r_shift0 = is_union ? u_shift0 : __shfl_sync(0xffffffffu, row_shift0, r);
-                    const int r_end0 = is_union ? u_end0 : __shfl_sync(0xffffffffu, row_end0, r);
-                    const int r_span0_idx = is_union ? u_span0_idx : __shfl_sync(0xffffffffu, row_span0_idx, r);
+                for (int w = 0; w < (PICKS ? 2 : 1) * valid; ++w) {
+                    const bool picked_row = w >= valid;
+                    const int r = picked_row ? w - valid : w;
+                    if (!picked_row && ((joined >> r >> 1) & 1u) != 0u) continue;
+                    const int walk_row = picked_row ? r : first_row;
+                    first_row = r + 1;
+                    const int r_total = __shfl_sync(0xffffffffu, row_totals, r);
+                    const int r_hist = __shfl_sync(0xffffffffu, row_historicals, r);
+                    const int r_fresh = __shfl_sync(0xffffffffu, row_freshes, r);
+                    const int r_run = __shfl_sync(0xffffffffu, row_runs, r);
+                    const int r_shift0 = __shfl_sync(0xffffffffu, row_shift0, r);
+                    const int r_end0 = __shfl_sync(0xffffffffu, row_end0, r);
+                    const int r_span0_idx = __shfl_sync(0xffffffffu, row_span0_idx, r);
                     const int lo = partition * r_run;
                     const int vis = tiles_of(r_total);
-                    const int2 tiles = w < vis_walks ? int2{lo, min(lo + r_run, vis)}
-                                                     : int2{max(lo, vis), min(lo + r_run, vis + PICK_TILES)};
+                    const int2 tiles = picked_row ? int2{max(lo, vis), min(lo + r_run, vis + PICK_TILES)}
+                                                  : int2{lo, min(lo + r_run, vis)};
                     if (tiles.x >= tiles.y) continue;
                     units_sum += tiles.y - tiles.x;
                     if (lane == 0) {
-                        if (PICKS && w >= vis_walks) {
+                        if (picked_row) {
                             const int base = r * PICK_COUNT;
                             plan->walk[out_walks] = PositionWalk{
-                                static_cast<u16>(r), 0u, base + (tiles.x - vis) * KEYS, base + (tiles.y - vis) * KEYS,
-                                -1, 0, 0, 0};
+                                static_cast<u8>(r), static_cast<u8>(walk_row), 0u, base + (tiles.x - vis) * KEYS,
+                                base + (tiles.y - vis) * KEYS, -1, 0, 0, 0};
                         } else {
                             const int walk_first = tiles.x * KEYS;
                             const int walk_end = min(tiles.y * KEYS, r_total);
                             plan->walk[out_walks] = PositionWalk{
-                                static_cast<u16>(r), static_cast<u16>(r_span0_idx), walk_first, walk_end,
-                                r_hist, r_fresh, r_shift0, r_end0};
+                                static_cast<u8>(r), static_cast<u8>(walk_row), static_cast<u16>(r_span0_idx), walk_first,
+                                walk_end, r_hist, r_fresh, r_shift0, r_end0};
                         }
                     }
                     ++out_walks;
@@ -1613,9 +1327,6 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                 plan->active = active_parts;
                 plan->units = units_sum * PIECES;
                 plan->walks = out_walks;
-                plan->prefixed = pref_mode;
-                plan->full_start = pref ? (cached_fresh ? max_hist_start : max_start) : 1;
-                plan->full_end = pref ? (cached_fresh ? min_hist_end : min_end) : 0;
             }
         }
     }
@@ -1731,16 +1442,13 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                 : min(max(plan->walk[step.index].historical - step.first, 0), KEYS);
         else return step.span < spans ? KEYS : 0;
     };
-    // A straddling history tile (`step.first + held > w.span0_end`: rare in
-    // dense history, every tile past a walk's first span in selected
-    // history): lane r places key `s_first` + r of the walk's sequence (its
-    // row's spans, or prefixed the union of its head and tail rows'). The
-    // warp takes the spans 32 a round, an inclusive prefix of their lengths
-    // per round, and each lane finds its key's span by a binary search of the
-    // round's prefix, so no lane walks the spans one by one. The plan is read
-    // behind a value barrier so the hot loop carries no span state. The whole
-    // warp calls it (`lane_r` its lane).
     static_assert(KEYS <= 32, "a key tile's rows fit one warp's lanes");
+    // Whether a tile's `held` history rows are other than one run of the
+    // walk's first span: they pass its end, or start before the rows' first key.
+    auto is_cold = [&](const PositionStep &step, int held) -> bool {
+        const PositionWalk &w = plan->walk[step.index];
+        return held > 0 && (step.first + held > w.span0_end || step.first < plan->row_lead[w.first_row]);
+    };
     auto cold_lane_token = [&](int s_idx, int s_first, int &s_held, int lane_r,
                                int &cur_walk, int &cur_span, int &cur_base) -> int {
         u8 *p_base = reinterpret_cast<u8 *>(plan);
@@ -1753,14 +1461,12 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
             cur_base = w.span0_end;
         }
         const int ordinal = s_first + lane_r;
-        const bool wanted = lane_r < s_held;
+        const bool wanted = lane_r < s_held && ordinal >= lp->row_lead[w.first_row];
         int st = wanted && ordinal < w.span0_end ? ordinal + w.shift0 : -1;
         const int *vis = lp->visible;
         const u64 s0 = lp->vis_s0;
         const u64 s1 = lp->vis_s1;
-        const int *vis_head = vis + static_cast<u64>(lp->first_token + w.row) * s0;
-        const int tail_row = lp->prefixed ? lp->single.tail_row : w.row;
-        const int *vis_tail = vis + static_cast<u64>(lp->first_token + tail_row) * s0;
+        const int *vis_row = vis + static_cast<u64>(lp->first_token + w.row) * s0;
         const int nspans = lp->spans;
         int carried = cur_base;
         int next_span = cur_span;
@@ -1770,24 +1476,9 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
             const int index = base + lane_r;
             int lo = 0, length = 0;
             if (index < nspans) {
-                const int *sp0 = vis_head + static_cast<u64>(index) * s1;
-                lo = sp0[0];
-                int hi = sp0[SEISMIC_VISIBLE_STRIDE_2];
-                if (tail_row != w.row) {
-                    const int *sp1 = vis_tail + static_cast<u64>(index) * s1;
-                    const int lo1 = sp1[0];
-                    const int hi1 = sp1[SEISMIC_VISIBLE_STRIDE_2];
-                    if (hi1 > lo1) {
-                        if (hi > lo) {
-                            lo = min(lo, lo1);
-                            hi = max(hi, hi1);
-                        } else {
-                            lo = lo1;
-                            hi = hi1;
-                        }
-                    }
-                }
-                length = max(hi - lo, 0);
+                const int *at_span = vis_row + static_cast<u64>(index) * s1;
+                lo = at_span[0];
+                length = max(at_span[SEISMIC_VISIBLE_STRIDE_2] - lo, 0);
             }
             const int end = carried + reduce::lanes_inclusive_add(length, lane_r);
             // The round's first span ending past this lane's key (ends ascend).
@@ -1865,14 +1556,10 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     if constexpr (PRODUCED) {
         if (warp >= WARPS * COLUMNS) {
             const int thread = threadIdx.x - MMA_THREADS;
-            auto is_straddle = [&](const Step &s, int held) -> bool {
-                if constexpr (Rows::POSITIONS) return held > 0 && s.first + held > plan->walk[s.index].span0_end;
-                else return false;
-            };
             int cur_walk = -1, cur_span = 0, cur_base = 0;
             auto issue_fetch = [&](const Step &s, int s_piece, int held, int column0) {
                 if constexpr (Rows::POSITIONS) {
-                    if (is_straddle(s, held)) {
+                    if (is_cold(s, held)) {
                         int s_held = held;
                         const int st = cold_lane_token(s.index, s.first, s_held, thread & 31,
                                                        cur_walk, cur_span, cur_base);
@@ -1963,6 +1650,9 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     Span interval_a{0, 0}, interval_b{0, 0};
     // The rows' raw span bounds and key ordinals, for a WorkList mask.
     Span raw_a{0, 0}, raw_b{0, 0};
+    constexpr int WARP_TOKENS = H_TILE % 16 == 0 ? 1 : 16 % H_TILE == 0 ? 16 / H_TILE : 15 / H_TILE + 2;
+    const int warp_tile = row_block * 16 / H_TILE;
+    bool read = true;
     // A key tile's scores, accumulated over its pieces.
     float s[KEYS / 8][4];
     // Split scores: this warp's column, the key piece and first 16-column step
@@ -1976,6 +1666,13 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     // columns; after the tile's last piece, the score exchange, the softmax
     // and O += P V.
     auto absorb_unit = [&](const Step &current, int piece, const u8 *k_base, const u8 *v_base) {
+        if constexpr (Rows::POSITIONS) {
+            if (piece == 0) {
+                const PositionWalk &w = plan->walk[current.index];
+                read = computes && w.row >= warp_tile && w.first_row < warp_tile + WARP_TOKENS;
+            }
+            if (!read) return;
+        }
         if (piece == 0) {
 #pragma unroll
             for (int n = 0; n < KEYS / 8; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
@@ -2038,8 +1735,24 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
 
         const bool picks = is_picks(current);
         bool full;
+        int row_a = -1, row_b = -1, start_a = 0, start_b = 0, end_a = 0, end_b = 0;
         if constexpr (Rows::POSITIONS) {
-            full = !picks && current.first >= plan->full_start && current.first + KEYS <= plan->full_end;
+            // Each row's own keys of a walk it is in, none of another.
+            const PositionWalk &w = plan->walk[current.index];
+            const int ra = static_cast<int>(token_a - first_token);
+            const int rb = static_cast<int>(token_b - first_token);
+            if (valid_a && ra >= w.first_row && ra <= w.row) {
+                row_a = ra;
+                start_a = plan->row_lead[ra];
+                end_a = plan->row_end[ra];
+            }
+            if (valid_b && rb >= w.first_row && rb <= w.row) {
+                row_b = rb;
+                start_b = plan->row_lead[rb];
+                end_b = plan->row_end[rb];
+            }
+            full = !picks && (!valid_a || (current.first >= start_a && current.first + KEYS <= end_a)) &&
+                   (!valid_b || (current.first >= start_b && current.first + KEYS <= end_b));
         } else {
             if (current.span != cached_span) {
                 cached_span = current.span;
@@ -2064,29 +1777,6 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
 #pragma unroll
             for (int e = 0; e < 4; ++e) s[n][e] *= query_scale;
         if (!full) {
-            int walked_row = 0, start_a = 0, start_b = 0, end_a = 0, end_b = 0;
-            int row_a = -1, row_b = -1, hist_limit = 0;
-            bool cached_fresh = false;
-            if constexpr (Rows::POSITIONS) {
-                const PositionWalk &w = plan->walk[current.index];
-                walked_row = w.row;
-                const int pref_mode = plan->prefixed;
-                const bool pref = pref_mode != 0;
-                cached_fresh = pref_mode == 2;
-                hist_limit = w.historical;
-                const int ra = static_cast<int>(token_a - first_token);
-                const int rb = static_cast<int>(token_b - first_token);
-                if (valid_a && (pref || ra == walked_row)) {
-                    row_a = ra;
-                    start_a = pref ? plan->single.row_start[ra] : 0;
-                    end_a = plan->row_end[ra];
-                }
-                if (valid_b && (pref || rb == walked_row)) {
-                    row_b = rb;
-                    start_b = pref ? plan->single.row_start[rb] : 0;
-                    end_b = plan->row_end[rb];
-                }
-            }
 #pragma unroll
             for (int n = 0; n < KEYS / 8; ++n) {
 #pragma unroll
@@ -2095,18 +1785,12 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                     if constexpr (Rows::POSITIONS) {
                         if constexpr (PICKS) {
                             if (picks) {
-                                if ((e < 2 ? token_a : token_b) != first_token + walked_row ||
-                                    key >= (walked_row + 1) * PICK_COUNT ||
-                                    pick_row(key) < 0)
-                                    s[n][e] = NEG_INF;
+                                const int row = e < 2 ? row_a : row_b;
+                                if (row < 0 || key >= (row + 1) * PICK_COUNT || pick_row(key) < 0) s[n][e] = NEG_INF;
                                 continue;
                             }
                         }
-                        if (cached_fresh && key >= hist_limit) {
-                            if (key != hist_limit + (e < 2 ? row_a : row_b)) s[n][e] = NEG_INF;
-                        } else if (key < (e < 2 ? start_a : start_b) || key >= (e < 2 ? end_a : end_b)) {
-                            s[n][e] = NEG_INF;
-                        }
+                        if (key < (e < 2 ? start_a : start_b) || key >= (e < 2 ? end_a : end_b)) s[n][e] = NEG_INF;
                     } else {
                         const Span &interval = e < 2 ? interval_a : interval_b;
                         if (key < interval.lo || key >= interval.hi) {
@@ -2202,13 +1886,13 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
             auto issue = [&](const Step &step, int tile_piece, int buffer) {
                 const int held = history_rows(step);
                 if (held > 0) {
-                    bool straddle = false;
+                    bool cold = false;
                     int f0 = 0, lim = 0, st = -1;
                     if constexpr (Rows::POSITIONS) {
                         const PositionWalk &w = plan->walk[step.index];
-                        straddle = step.first + held > w.span0_end;
+                        cold = is_cold(step, held);
                         int cur_walk = -1, cur_span = 0, cur_base = 0;
-                        if (straddle) {
+                        if (cold) {
                             int s_held = held;
                             st = cold_lane_token(step.index, step.first, s_held, lane,
                                                  cur_walk, cur_span, cur_base);
@@ -2221,7 +1905,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                     }
 #ifdef ATTENTION_AFFINE_HISTORY
                     if constexpr (INLINE) {
-                        if (Rows::POSITIONS && straddle) {
+                        if (cold) {
                             Affine::stage_codes(history, code_tile(buffer), tokens_at(st), held, kv, tile_piece, column0,
                                         threadIdx.x, MMA_THREADS);
                         } else {
@@ -2231,7 +1915,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                     } else
 #endif
                     {
-                        if (Rows::POSITIONS && straddle) {
+                        if (cold) {
                             stage_history(history, k_tile(buffer), v_tile(buffer), tokens_at(st), held, kv,
                                           tile_piece, column0);
                         } else {
@@ -2284,19 +1968,20 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
             {
                 bool can_cache = false;
                 bool reuse_kv = false;
+                int held_hist = 0;
                 if constexpr (Rows::MULTI_TILE && !PRODUCED && !INLINE && WINDOWS == 1 && !PICKS) {
                     if (units > 0 && units <= STAGES && plan->walks == 1) {
                         const PositionWalk &w = plan->walk[0];
-                        const int max_hist = min(max(w.historical - w.first, 0), KEYS * units);
-                        const bool no_straddle = (max_hist == 0) || (w.first + max_hist <= w.span0_end);
-                        can_cache = no_straddle;
+                        held_hist = min(max(w.historical - w.first, 0), KEYS * units);
+                        const int lead = plan->row_lead[w.first_row];
+                        can_cache = held_hist == 0 || w.first + held_hist <= w.span0_end;
                         if (can_cache && cached_valid &&
                             w.first == cached_walk.first &&
                             w.end_key == cached_walk.end_key &&
-                            w.historical == cached_walk.historical &&
-                            w.fresh == cached_walk.fresh &&
-                            w.shift0 == cached_walk.shift0 &&
-                            w.span0_end == cached_walk.span0_end) {
+                            held_hist == cached_held &&
+                            (held_hist == KEYS * units || w.fresh == cached_walk.fresh) &&
+                            (held_hist == 0 || w.shift0 == cached_walk.shift0) &&
+                            (w.first >= cached_lead || cached_lead <= lead)) {
                             reuse_kv = true;
                         }
                     }
@@ -2350,7 +2035,11 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                     }
                     if constexpr (Rows::MULTI_TILE && !PRODUCED && !INLINE && WINDOWS == 1 && !PICKS) {
                         cached_valid = can_cache;
-                        if (can_cache) cached_walk = plan->walk[0];
+                        if (can_cache) {
+                            cached_walk = plan->walk[0];
+                            cached_lead = plan->row_lead[cached_walk.first_row];
+                            cached_held = held_hist;
+                        }
                     }
                 }
             }

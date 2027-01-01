@@ -1628,7 +1628,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 advance,
                 &appends,
                 index,
-                0,
+                0..tokens.len(),
                 span_end(index),
                 &bidirectional,
             )?;
@@ -1695,17 +1695,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 /// `bidirectional`, through its media span's end `span_end`), and the row's
 /// destination. A Shared source domain's (`shared_read_history`) follow.
 /// `appends` is the advance's (`SlotAppends::of`), formed once for its rows.
-///
-/// `pass_start` is the advance row that starts the launch the row belongs to
-/// (0 for a target launch, whose rows are its advance's; a draft head's
-/// chained row is a launch of its own): the advance's rows before it are
-/// stored history, not the launch's fresh rows.
 pub(super) fn row_histories(
     store: &StateStore,
     advance: &TentativeAdvance,
     appends: &SlotAppends,
     index: usize,
-    pass_start: usize,
+    pass: std::ops::Range<usize>,
     span_end: Option<usize>,
     bidirectional: &[bool],
 ) -> Result<Vec<RowHistory>, String> {
@@ -1716,7 +1711,7 @@ pub(super) fn row_histories(
             let appended = appends.causal[domain.0]
                 .as_ref()
                 .ok_or("an indexer domain has no appended rows")?;
-            return indexer_history(store, advance, appended, domain, index, pass_start);
+            return indexer_history(store, advance, appended, domain, index, pass.start);
         }
         let (mut visible, mut fresh_start) = accepted_history(store, advance, domain, index)?;
         // Policy comes from this target row's declared causal/media behavior,
@@ -1728,8 +1723,8 @@ pub(super) fn row_histories(
             .filter(|_| end(domain.0).is_none())
         {
             let stored = match cached_causal_domain(store, domain) {
-                true => index,
-                false => pass_start,
+                true => stored_rows(index, pass.len(), selected_domain(store, domain)),
+                false => pass.start,
             };
             if stored > fresh_start {
                 visible.extend(appended.causal_prior(fresh_start, stored)?);
@@ -1737,7 +1732,7 @@ pub(super) fn row_histories(
             }
         }
         let fresh_start = fresh_start
-            .checked_sub(pass_start)
+            .checked_sub(pass.start)
             .ok_or("a row's fresh span starts before its launch")?;
         let destination = binding.destinations[domain.0]
             .get(index)
@@ -1849,15 +1844,30 @@ pub(crate) fn cached_causal_domain(
     store: &StateStore,
     domain: magnitude_state::HistoryDomainId,
 ) -> bool {
+    selected_domain(store, domain)
+        || store
+            .history_components(domain)
+            .iter()
+            .any(|component| component.causal_rows_use_cache())
+}
+
+pub(crate) fn selected_domain(
+    store: &StateStore,
+    domain: magnitude_state::HistoryDomainId,
+) -> bool {
     use magnitude_state::LayerRef;
     store.history_components(domain).iter().any(|component| {
         let keys = match component.layer {
             LayerRef::Target(block) => LayerRef::IndexKeys { block, part: 0 },
             LayerRef::Head(block) => LayerRef::HeadIndexKeys { block, part: 0 },
-            _ => return component.causal_rows_use_cache(),
+            _ => return false,
         };
-        component.causal_rows_use_cache() || store.produced_domains(keys).is_some()
+        store.produced_domains(keys).is_some()
     })
+}
+
+pub(crate) fn stored_rows(index: usize, launch_rows: usize, selected: bool) -> usize {
+    index + usize::from(launch_rows > 1 && !selected)
 }
 
 /// The rows one advance appends to one stored history domain, in slot order,
@@ -2314,21 +2324,21 @@ mod causal_cache_tests {
                     .unwrap(),
             );
             let appends = SlotAppends::of(&store, &advance);
-            let causal = row_histories(&store, &advance, &appends, 1, 0, None, &[true]).unwrap();
-            let media = row_histories(&store, &advance, &appends, 1, 0, Some(3), &[true]).unwrap();
+            let causal = row_histories(&store, &advance, &appends, 1, 0..3, None, &[true]).unwrap();
+            let media = row_histories(&store, &advance, &appends, 1, 0..3, Some(3), &[true]).unwrap();
             assert_eq!(media[0].fresh_start, 0);
             assert_eq!(media[0].bidirectional_end, Some(3));
             assert!(media[0].visible.is_empty());
             if codec == KvCodec::AffineK8V4 {
                 let prior = advance.bindings().destinations[domain.0][0] as i32;
-                assert_eq!(causal[0].visible, vec![[prior, prior + 1]]);
-                assert_eq!(causal[0].fresh_start, 1);
+                assert_eq!(causal[0].visible, vec![[prior, prior + 2]]);
+                assert_eq!(causal[0].fresh_start, 2);
             } else {
                 assert!(causal[0].visible.is_empty());
                 assert_eq!(causal[0].fresh_start, 0);
             }
             assert_eq!(causal[0].bidirectional_end, None);
-            let first = row_histories(&store, &advance, &appends, 0, 0, None, &[false]).unwrap();
+            let first = row_histories(&store, &advance, &appends, 0, 0..1, None, &[false]).unwrap();
             assert!(first[0].visible.is_empty());
             assert_eq!(first[0].fresh_start, 0);
         }

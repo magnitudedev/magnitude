@@ -2762,16 +2762,12 @@ fn decode_specialization<E: seismic::Entry>(
         .unwrap();
     let statics = single_stream_statics(&implementation.statics, statics);
     // The per-choice decode expansion, for an entry with a gathered form
-    // the mapping does not name (`GATHERED`, `MATRIX`, `GATHER_TPW`, `GATHER_KSPLIT`).
+    // the mapping does not name (`GATHERED`, `MATRIX`, `GATHER_TPW`).
     let gather_tpw = mapping
         .iter()
         .find(|(name, _)| *name == "TPW")
         .map_or(1, |(_, value)| *value);
-    let gather_ksplit = mapping
-        .iter()
-        .find(|(name, _)| *name == "KSPLIT")
-        .map_or(1, |(_, value)| *value);
-    let forms = [("GATHERED", 0), ("MATRIX", 0), ("GATHER_TPW", gather_tpw), ("GATHER_KSPLIT", gather_ksplit)]
+    let forms = [("GATHERED", 0), ("MATRIX", 0), ("GATHER_TPW", gather_tpw)]
         .into_iter()
         .filter(|(name, _)| {
         implementation.params.iter().any(|parameter| parameter.name == *name)
@@ -8101,6 +8097,15 @@ impl StreamedKind {
         })
     }
 
+    fn gemma26b(device: &seismic::Device) -> [Self; 3] {
+        let (h, f) = (2816, 704);
+        [[f, h], [f, h], [h, f]].map(|matrix| Self {
+            source: seismic::Element::named("gguf_q4_0").unwrap(),
+            resident: element_in("q4g32s", resident_layout(device)),
+            matrix,
+        })
+    }
+
     /// DeepSeek V4.1's MXFP4 gate (and up, the same form) and down, at its
     /// shape: gate [F 2304, H 5120], rows of 160 packets of 17 bytes (2720),
     /// and down [H 5120, F 2304], rows of 72 (1224). A landing converts an
@@ -8883,6 +8888,141 @@ fn streaming_tier_records_serve_as_bank_records() {
             }
         }
     }
+}
+
+#[test]
+fn a_rounds_rows_take_the_bits_of_one_row_steps() {
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let bf16 = seismic::Element::bf16();
+    let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+    let decode = decode_mappings(&device);
+    macro_rules! forms {
+        ($entry:ident) => {{
+            let info = $entry::native_implementation(&device).unwrap().expect("a streaming backend implements the pass");
+            let has = |name: &str| {
+                info.params.iter().chain(info.launches.iter().flat_map(|launch| &launch.params)).any(|parameter| parameter.name == name)
+            };
+            let gathered: &[u64] = if has("GATHERED") { &[0, 1] } else { &[0] };
+            [&decode[0], &decode[decode.len() - 1]]
+                .into_iter()
+                .flat_map(|mapping| {
+                    gathered.iter().map(|&form| {
+                        let mut mapping = mapping.iter().copied().filter(|(name, _)| has(name)).collect::<Vec<_>>();
+                        if gathered.len() > 1 {
+                            mapping.push(("GATHERED", form));
+                        }
+                        mapping
+                    })
+                })
+                .collect::<Vec<_>>()
+        }};
+    }
+    let most = constants::VERIFY_ROWS;
+    let step = shared_i32(&device, &[constants::STEP_WORDS], &step_words(3));
+    let mut cases = 0usize;
+    let mut parted = Vec::new();
+    for (model, kinds, activation) in [
+        ("35B", StreamedKind::qwen35b(&device), 0),
+        ("Gemma 4 26B-A4B", StreamedKind::gemma26b(&device), 1),
+    ] {
+        let ([f, h], k, e) = (kinds[0].matrix, 8u64, 32u64);
+        let serving = TierServing::new(&device, &kinds, e);
+        let [(gate, tier_gate), (up, tier_up), (down, tier_down)] = [0, 1, 2].map(|index| serving.stores(index, Served::Bank));
+        let statics = [("H", h), ("K", k), ("F", f)];
+        let normalized = pattern((most * h) as usize, 73, 1.0);
+        let product = pattern((most * k * f) as usize, 41, 1.0);
+        let sharing = [("the same experts", 0), ("some experts", 5)].map(|(label, stride)| (label, shared_routes(most, k, e, stride)));
+        let named = |routes: &[i32], m: u64| {
+            let records = routes.iter().map(|&expert| serving.bank_record(expert as u64) as i32).collect::<Vec<_>>();
+            let choices = m * k;
+            let mut ring = vec![0; constants::ROUTING_WORDS(choices) as usize];
+            for (choice, &record) in records.iter().enumerate() {
+                ring[constants::ROUTING_SOURCE(choices, choice as u64) as usize] = record;
+            }
+            (i32_tensor(&device, &[m, k], routes), decode_sources(&device, m, k, &records), shared_i32(&device, &[1, ring.len() as u64], &ring))
+        };
+        let rows = |first: u64, m: u64, row: u64| (first * row) as usize..((first + m) * row) as usize;
+        let mut compare = |name: &str, mapping: &[(&'static str, u64)], row: u64, run: &dyn Fn(&[i32], u64, u64) -> Vec<u32>| {
+            for (label, routes) in &sharing {
+                let alone = (0..most).flat_map(|at| run(&routes[rows(at, 1, k)], at, 1)).collect::<Vec<_>>();
+                assert!(alone.iter().any(|&bits| bits != 0), "{model} {name} {mapping:?}: a value");
+                for m in 2..=most {
+                    let round = run(&routes[rows(0, m, k)], 0, m);
+                    for at in 0..m {
+                        let apart = round[rows(at, 1, row)].iter().zip(&alone[rows(at, 1, row)]).filter(|(round, alone)| round != alone).count();
+                        if apart > 0 {
+                            parted.push(format!("{model} {name} {mapping:?}, rows of {label}: row {at} of {m}, {apart} values"));
+                        }
+                    }
+                    cases += 1;
+                }
+            }
+        };
+        for mapping in forms!(routed_gate_up_part) {
+            let part = routed_gate_up_part::native_for_device_with(
+                &device,
+                routed_gate_up_part::Elements { A: bf16, EGW: kinds[0].resident, EUW: kinds[1].resident },
+                &decode_specialization::<routed_gate_up_part::Entry>(&device, &statics, &mapping),
+            )
+            .unwrap();
+            compare("gate/up", &mapping, k * f, &|routes, first, m| {
+                let (routes, sources, routing) = named(routes, m);
+                let mut formed = bf16_tensor(&device, &[m, k, f], &vec![0.375; (m * k * f) as usize]);
+                part.call(&charges, routed_gate_up_part::Args {
+                    normalized: &bf16_tensor(&device, &[m, h], &normalized[rows(first, m, h)]),
+                    routes: &routes,
+                    sources: &sources,
+                    expert_gate: gate,
+                    expert_up: up,
+                    tier_gate,
+                    tier_up,
+                    activation,
+                    glu_limit: &no_limit(&device),
+                    gate_scale: &absent_2d(&device),
+                    up_scale: &absent_2d(&device),
+                    routing: &routing,
+                    step: &step,
+                    late: 0,
+                    rht: &no_limit(&device),
+                    product: &mut formed,
+                })
+                .unwrap();
+                bits(&read_bf16(&formed))
+            });
+        }
+        for mapping in forms!(routed_down_project) {
+            let project = routed_down_project::native_for_device_with(
+                &device,
+                routed_down_project::Elements { A: bf16, EDW: kinds[2].resident },
+                &decode_specialization::<routed_down_project::Entry>(&device, &statics, &mapping),
+            )
+            .unwrap();
+            compare("down", &mapping, k * h, &|routes, first, m| {
+                let (routes, sources, routing) = named(routes, m);
+                let mut published = bf16_tensor(&device, &[m, k, h], &vec![0.375; (m * k * h) as usize]);
+                project
+                    .call(&charges, routed_down_project::Args {
+                        product: &bf16_tensor(&device, &[m, k, f], &product[rows(first, m, k * f)]),
+                        routes: &routes,
+                        sources: &sources,
+                        expert_down: down,
+                        tier_down,
+                        down_scale: &absent_2d(&device),
+                        routing: &routing,
+                        step: &step,
+                        mode: 0,
+                        published: &mut published,
+                    })
+                    .unwrap();
+                bits(&read_bf16(&published))
+            });
+        }
+    }
+    assert!(parted.is_empty(), "{} rows apart from the row alone:\n{}", parted.len(), parted.join("\n"));
+    println!("rounds on {:?}: {cases} against one-row steps", device.backend());
 }
 
 /// `routed_scratch_request` counts every choice of every row at the shapes

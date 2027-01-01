@@ -5139,10 +5139,10 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
         case
     };
 
-    // 1. Narrow-only binding (`1..9`): zero tuning units or compiles for M >= 65
-    //    (in fact zero for M >= 9).
+    // 1. Narrow-only binding (`1..33`): zero tuning units or compiles for M >= 65
+    //    (in fact zero for M >= 33).
     let narrow_only = make_case("draft-narrow-only");
-    let narrow_entries = run_walk(&[(1..9, narrow_only.clone())], None);
+    let narrow_entries = run_walk(&[(1..33, narrow_only.clone())], None);
     let mut narrow_bindings: Vec<&str> = narrow_entries
         .iter()
         .map(|entry| entry.bindings.as_str())
@@ -5150,13 +5150,8 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
     narrow_bindings.sort();
     assert_eq!(
         narrow_bindings,
-        vec![
-            "draft-narrow-only,M=1..2",
-            "draft-narrow-only,M=2..3",
-            "draft-narrow-only,M=3..5",
-            "draft-narrow-only,M=5..9",
-        ],
-        "narrow-only binding must only tune reachable ranges inside 1..9"
+        vec!["draft-narrow-only,M=1..17", "draft-narrow-only,M=17..33"],
+        "narrow-only binding must only tune reachable ranges inside 1..33"
     );
     assert!(
         narrow_bindings
@@ -5166,16 +5161,16 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
     );
     assert_eq!(
         narrow_only.formations.get(),
-        4,
-        "only the 4 reachable narrow units should be formed"
+        2,
+        "only the 2 reachable narrow units should be formed"
     );
     assert!(
         narrow_only
             .seen
             .borrow()
             .iter()
-            .all(|(label, _, _)| matches!(label.as_str(), "m1" | "m2" | "m4" | "m8")),
-        "no unreachable M >= 16 point may be built or timed: {:?}",
+            .all(|(label, _, _)| matches!(label.as_str(), "m1" | "m2" | "m4" | "m8" | "m16" | "m32")),
+        "no unreachable M >= 64 point may be built or timed: {:?}",
         *narrow_only.seen.borrow()
     );
 
@@ -5183,7 +5178,7 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
     let shared_narrow = make_case("shared-key");
     let shared_wide = make_case("shared-key");
     let shared_entries = run_walk(
-        &[(1..9, shared_narrow.clone()), (EVERY_ROW, shared_wide.clone())],
+        &[(1..33, shared_narrow.clone()), (EVERY_ROW, shared_wide.clone())],
         None,
     );
     let shared_bindings: Vec<&str> = shared_entries
@@ -5198,11 +5193,11 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
     );
     assert_eq!(
         shared_entries.len(),
-        10,
-        "full 1..=512 CPU partition has 10 ranges without duplicate narrow splits: {shared_bindings:?}"
+        6,
+        "full 1..=512 CPU partition has 6 ranges without duplicate narrow splits: {shared_bindings:?}"
     );
 
-    // 3. Cache-hit safety: a cache hit under a narrow domain (1..9) must NOT
+    // 3. Cache-hit safety: a cache hit under a narrow domain (1..33) must NOT
     //    suppress later wider coverage (EVERY_ROW) on the same base tuning key.
     let root = std::env::temp_dir().join(format!(
         "magnitude-tuning-served-range-cache-{}",
@@ -5212,16 +5207,16 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
     let cache = KernelCache::open(root.clone(), crate::DEFAULT_KERNEL_CACHE_BYTES).unwrap();
 
     let first_narrow = make_case("cache-safety");
-    let first_entries = run_walk(&[(1..9, first_narrow)], Some(&cache));
-    assert_eq!(first_entries.len(), 4);
+    let first_entries = run_walk(&[(1..33, first_narrow)], Some(&cache));
+    assert_eq!(first_entries.len(), 2);
     assert!(first_entries.iter().all(|e| e.origin == TuningOrigin::Searched));
 
     let later_wide = make_case("cache-safety");
     let wide_entries = run_walk(&[(EVERY_ROW, later_wide)], Some(&cache));
     assert_eq!(
         wide_entries.len(),
-        10,
-        "wide caller after narrow cache hit must still cover all 10 ranges"
+        6,
+        "wide caller after narrow cache hit must still cover all 6 ranges"
     );
     let mut stored_ranges: Vec<&str> = wide_entries
         .iter()
@@ -5236,16 +5231,11 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
         .collect();
     assert_eq!(
         stored_ranges,
-        vec![
-            "cache-safety,M=1..2",
-            "cache-safety,M=2..3",
-            "cache-safety,M=3..5",
-            "cache-safety,M=5..9",
-        ],
+        vec!["cache-safety,M=1..17", "cache-safety,M=17..33"],
         "narrow ranges may reuse their cached records"
     );
     assert!(
-        searched_ranges.contains(&"cache-safety,M=9..17")
+        searched_ranges.contains(&"cache-safety,M=33..65")
             && searched_ranges.contains(&"cache-safety,M=65..129")
             && searched_ranges.contains(&"cache-safety,M=129..257")
             && searched_ranges.contains(&"cache-safety,M=257.."),

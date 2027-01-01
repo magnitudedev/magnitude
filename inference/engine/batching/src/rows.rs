@@ -507,7 +507,9 @@ impl PackedRowTables {
                     let end = usize::try_from(fresh_end);
                     if !matches!(
                         (start, end),
-                        (Ok(start), Ok(end)) if start <= offset && offset < end && end <= slot.rows.len()
+                        (Ok(start), Ok(end)) if offset < end
+                            && end <= slot.rows.len()
+                            && (start <= offset || (start == end && history.destination >= 0))
                     ) {
                         return Err(PackError::InvalidFreshSpan {
                             row: index,
@@ -903,10 +905,16 @@ mod tests {
         ));
         let mut early = slots.clone();
         early[0].rows[1].histories[1].fresh_start = 2;
-        assert!(matches!(
-            PackedRowTables::pack(&early, 33, LIMITS),
-            Err(PackError::InvalidFreshSpan { row: 1, .. })
-        ));
+        let stored = PackedRowTables::pack(&early, 33, LIMITS).unwrap();
+        assert_eq!(&stored.histories[1].fresh[..3], &[[0, 1], [2, 2], [1, 3]]);
+        for (fresh_start, destination) in [(2, -1), (3, 43)] {
+            let history = &mut early[0].rows[1].histories[1];
+            (history.fresh_start, history.destination) = (fresh_start, destination);
+            assert!(matches!(
+                PackedRowTables::pack(&early, 33, LIMITS),
+                Err(PackError::InvalidFreshSpan { row: 1, .. })
+            ));
+        }
         // A media span's rows read every fresh row of the span; a span end
         // beyond the slot is rejected.
         let mut media = slots.clone();

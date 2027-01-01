@@ -774,7 +774,7 @@ pub(crate) fn build_head_slot(
     let last_written = written
         .checked_sub(1)
         .expect("a head advance carries its entry rows");
-    let row = |index: usize, token: i32, pass_start: usize| -> Result<Row, String> {
+    let row = |index: usize, token: i32, pass: std::ops::Range<usize>| -> Result<Row, String> {
         // A chained row past the request's own proposals appends nowhere
         // and its selection is discarded: it reads as the last written
         // row does, appending nothing.
@@ -785,7 +785,7 @@ pub(crate) fn build_head_slot(
             advance,
             &appends,
             at,
-            pass_start.min(at),
+            pass.start.min(at)..pass.end.min(written),
             None,
             &reads,
         )?;
@@ -810,13 +810,13 @@ pub(crate) fn build_head_slot(
         .iter()
         .enumerate()
         .map(|(index, token)| {
-            row(index, i32::try_from(token.0).map_err(|_| "head token exceeds i32")?, 0)
+            row(index, i32::try_from(token.0).map_err(|_| "head token exceeds i32")?, 0..tokens.len())
         })
         .collect::<Result<Vec<_>, String>>()?;
     let chain = (1..steps)
         .map(|step| {
             let index = tokens.len() + step - 1;
-            row(index, 0, index)
+            row(index, 0, index..index + 1)
         })
         .collect::<Result<Vec<_>, String>>()?;
     let last = proposals.last();

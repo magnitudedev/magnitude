@@ -90,7 +90,7 @@ __global__ void routed_up_part_stage(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_UP_PART_GATHERED
-template <int GATHER_KSPLIT, int GATHER_TPW>
+template <int KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<1, GATHER_TPW, packets::W0>())
 __global__ void routed_up_part_gathered(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_wait();
@@ -101,7 +101,7 @@ __global__ void routed_up_part_gathered(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_UP_PART_GATHERED8
-template <int GATHER_KSPLIT, int GATHER_TPW>
+template <int KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<1, GATHER_TPW, packets::W0>())
 __global__ void routed_up_part_gathered8(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_wait();
@@ -112,7 +112,7 @@ __global__ void routed_up_part_gathered8(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_UP_PART_GATHERED16
-template <int GATHER_KSPLIT, int GATHER_TPW>
+template <int KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<routed::DECODE_BATCHES, GATHER_TPW, packets::W0>())
 __global__ void routed_up_part_gathered16(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_wait();

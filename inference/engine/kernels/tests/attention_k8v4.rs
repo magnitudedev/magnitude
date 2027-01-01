@@ -569,21 +569,25 @@ fn cuda_matrix_configs(
         })
         .filter(|&(_, warps, stages, columns, qreg)| {
             // The declaration's shared bound: the query tile, STAGES K-piece +
-            // V-window stages (16-key tiles above W = 256), the exchange.
+            // V-window stages (16-key tiles above W = 256), the exchange and a
+            // split head's score exchange.
             let w = geometry.w() as u64;
             let keys = if w > 256 { 16 } else { 32 };
             let query = warps * 16 * w;
-            let operands = stages * keys * (w.min(256) + w.min(256 * columns));
+            let split = w > 256 && columns >= 2;
+            let piece = if split { w } else { w.min(256) };
+            let scores = if split { 2 * columns * warps * 1024 } else { 0 };
+            let operands = stages * keys * (piece + w.min(256 * columns));
             let region = if qreg == 1 {
                 query.max(operands)
             } else {
                 query + operands
             };
             geometry.g as u64 <= warps * 16
-                && (qreg == 0 || w <= 256)
+                && (qreg == 0 || w <= 256 || split)
                 && (w <= 256 || w % 256 == 0)
                 && w.min(256 * columns) % (16 * columns) == 0
-                && region * 2 + warps * columns * w * 4 <= 98304
+                && region * 2 + warps * columns * w * 4 + scores + 576 <= 101376
         })
         .map(|(parts, warps, stages, columns, qreg)| {
             vec![
@@ -720,7 +724,7 @@ fn decode_configs(backend: BackendName, geometry: Geometry) -> Vec<Vec<(&'static
                 .collect::<Vec<_>>();
             configs.extend(cuda_matrix_configs(
                 geometry,
-                &[(12, 1, 2, 4), (48, 2, 3, 2), (24, 4, 4, 1)],
+                &[(12, 1, 2, 4), (24, 2, 2, 4), (48, 2, 3, 2), (24, 4, 4, 1)],
             ));
             configs
         }
@@ -2106,6 +2110,24 @@ fn decode_matches_portable_body_on(device: &Device, encoded: &Encoded) {
     }
 }
 
+fn cached_rows(spans: &[(i32, i32)], rows: std::ops::Range<usize>, own: bool) -> Vec<Row> {
+    let mut launch = verify_rows(spans, rows);
+    for (i, row) in launch.iter_mut().enumerate() {
+        let (i, own) = (i as i32, i32::from(own));
+        row.spans.last_mut().unwrap().1 += i + own;
+        row.fresh = (i + own, i + 1);
+        row.destination = -1;
+    }
+    launch
+}
+
+fn sliding_rows(mut launch: Vec<Row>, first: usize) -> Vec<Row> {
+    for (i, row) in launch.iter_mut().enumerate() {
+        row.spans[0].0 += (first + i) as i32;
+    }
+    launch
+}
+
 /// Every row of a verify block, at every verify width, attends its own
 /// affine history within the host model's bound (`check`), under every
 /// configuration the other tests sweep, on every backend: the same row over
@@ -2122,47 +2144,62 @@ fn decode_matches_portable_body_on(device: &Device, encoded: &Encoded) {
 /// slab edge at position 123 (history row 128), both inside a 4-key batch,
 /// before the block's rows, so at every width some batch straddles each; and
 /// 2100 rows, past every swept configuration's PARTS x SPAN keys (at most
-/// 2048), so each partition holds several chunks of a row's keys.
+/// 2048), so each partition holds several chunks of a row's keys; and sliding
+/// windows, each block row's keys starting one after the row's before it:
+/// inside one key tile, over a tile's edge, and past the end of their first
+/// span.
 #[test]
 fn verify_rows_attend_their_history_at_every_width() {
     // (label, history spans, store rows, rows per slab)
     // Store rows are sized from each history's end + `VERIFY_ROWS` so the
     // widest verify block's destinations always fit in the backing slabs.
-    let histories: [(&str, &[(i32, i32)], usize, usize); 5] = [
-        ("8 history rows", &[(0, 8)], 8 + VERIFY_ROWS, 8 + VERIFY_ROWS),
-        ("20 history rows", &[(0, 20)], 20 + VERIFY_ROWS, 20 + VERIFY_ROWS),
-        ("28 history rows", &[(0, 28)], 28 + VERIFY_ROWS, 28 + VERIFY_ROWS),
+    let histories: [(&str, &[(i32, i32)], usize, usize, bool); 9] = [
+        ("58 history rows", &[(0, 58)], 58 + VERIFY_ROWS, 58 + VERIFY_ROWS, false),
+        ("8 history rows", &[(0, 8)], 8 + VERIFY_ROWS, 8 + VERIFY_ROWS, false),
+        ("20 history rows", &[(0, 20)], 20 + VERIFY_ROWS, 20 + VERIFY_ROWS, false),
+        ("28 history rows", &[(0, 28)], 28 + VERIFY_ROWS, 28 + VERIFY_ROWS, false),
         (
             "two spans over 64-row slabs",
             &[(0, 70), (75, 150)],
             (150 + VERIFY_ROWS).next_multiple_of(64),
             64,
+            false,
         ),
         (
             "2100 history rows",
             &[(0, 2100)],
             (2100 + VERIFY_ROWS).next_multiple_of(64),
             64,
+            false,
         ),
+        ("a 300-row window", &[(0, 300)], 300 + VERIFY_ROWS, 300 + VERIFY_ROWS, true),
+        ("a window over a tile's edge", &[(20, 300)], 300 + VERIFY_ROWS, 300 + VERIFY_ROWS, true),
+        ("a window past its first span", &[(4, 12), (75, 300)], 300 + VERIFY_ROWS, 300 + VERIFY_ROWS, true),
     ];
     // Every configuration where other tests sweep them, one per form at
     // Qwen3.6 35B's geometry.
     type Configs = fn(BackendName, Geometry) -> Vec<Vec<(&'static str, u64)>>;
-    let geometries: [(&str, Geometry, u64, Configs); 3] = [
+    let geometries: [(&str, Geometry, u64, Configs); 5] = [
         ("grouped", GROUPED, 120, decode_configs),
         ("qwen35b", QWEN35B, 121, decode_forms),
         ("sliced", SLICED, 122, decode_configs),
+        ("gemma sliding", GEMMA26_SLIDING, 123, decode_configs),
+        ("gemma full", GEMMA26_FULL, 124, decode_configs),
     ];
     let mut failures = Vec::new();
     for device in seismic_native_tests::every_device() {
         for (name, geometry, seed, configs) in geometries {
             let row = geometry.kv * geometry.g * geometry.w();
-            for (history, spans, store, slab_rows) in histories {
+            for (history, spans, store, slab_rows, slides) in histories {
+                let slid = |launch: Vec<Row>, first: usize| match slides {
+                    true => sliding_rows(launch, first),
+                    false => launch,
+                };
                 let widest = Encoded::new(Case::new(
                     geometry,
                     store,
                     spans.len(),
-                    &verify_rows(spans, 0..VERIFY_ROWS),
+                    &slid(verify_rows(spans, 0..VERIFY_ROWS), 0),
                     seed,
                 ));
                 let expected = widest.expected();
@@ -2172,7 +2209,7 @@ fn verify_rows_attend_their_history_at_every_width() {
                         let kernel = decode_kernel(&device, geometry, &config);
                         // Each launch against the widest block's host model
                         // (its rows `rows`), its appended vectors among the
-                        // widest block's; the planes it leaves.
+                        // widest block's; the planes and the bits it leaves.
                         let run = |encoded: &Encoded, label: &str, rows: std::ops::Range<usize>| {
                             let mut bound =
                                 Bound::new_with_slab_rows(&device, encoded, slab_rows, false);
@@ -2185,15 +2222,26 @@ fn verify_rows_attend_their_history_at_every_width() {
                                 expected.1.clone(),
                             );
                             check(label, &widest, &gated, &bound, &block);
-                            bound.planes()
+                            let bits = bf16_values(&gated).iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+                            (bound.planes(), bits)
                         };
-                        let planes = run(&widest, &format!("{label} width {VERIFY_ROWS}"), 0..VERIFY_ROWS);
-                        for block in verify_blocks() {
+                        let (planes, widest_bits) =
+                            run(&widest, &format!("{label} width {VERIFY_ROWS}"), 0..VERIFY_ROWS);
+                        let launches = verify_blocks()
+                            .into_iter()
+                            .map(|block| ("fresh", verify_rows(spans, block.clone()), block))
+                            .chain([2, 5, VERIFY_ROWS].into_iter().flat_map(|width| {
+                                [("own fresh", false), ("own stored", true)].map(|(form, own)| {
+                                    let block = VERIFY_ROWS - width..VERIFY_ROWS;
+                                    (form, cached_rows(spans, block.clone(), own), block)
+                                })
+                            }));
+                        for (form, launch, block) in launches {
                             let mut case = Case::new(
                                 geometry,
                                 store,
                                 spans.len(),
-                                &verify_rows(spans, block.clone()),
+                                &slid(launch, block.start),
                                 seed,
                             );
                             let rows = |values: &[f32]| {
@@ -2207,7 +2255,11 @@ fn verify_rows_attend_their_history_at_every_width() {
                                 case,
                                 planes: planes.clone(),
                             };
-                            run(&narrow, &format!("{label} rows {block:?}"), block.clone());
+                            let (_, bits) = run(&narrow, &format!("{label} {form} rows {block:?}"), block.clone());
+                            assert!(
+                                bits == widest_bits[block.start * row..block.end * row],
+                                "{label} {form} rows {block:?}: bits differ from the same rows at width {VERIFY_ROWS}"
+                            );
                         }
                     }));
                     if outcome.is_err() {
