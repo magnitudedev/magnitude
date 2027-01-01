@@ -1016,6 +1016,10 @@ impl OpenedKind {
             Self::Cpu(_) => {}
             #[cfg(target_os = "macos")]
             Self::Metal(_) => {}
+            Self::Cuda(_) => {
+                driver::typed_buffer::<seismic_cuda::Cuda, seismic_cuda::Executor>(&allocation)
+                    .zero_bytes(bytes)?;
+            }
             _ => driver::write_zeros(allocation.storage(), 0, bytes)?,
         }
         Ok(allocation)

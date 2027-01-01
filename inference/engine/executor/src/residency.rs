@@ -2048,10 +2048,14 @@ impl ResidencyStore {
             }
             return Ok(ImportPreparation::Resident(weight));
         }
-        let tensor = if self.device.backend() == seismic::BackendName::Metal {
+        let tensor = if matches!(
+            self.device.backend(),
+            seismic::BackendName::Metal | seismic::BackendName::Cuda
+        ) {
             // SAFETY: the attested import's only result is this tensor. Both
-            // Metal import kernels write every physical byte, including the
-            // packed layout's row and plane padding, before submission returns.
+            // Metal and CUDA import kernels (`import_dense`, `repack_weight`)
+            // write every physical byte, including the packed layout's row,
+            // plane, and packet padding, before submission returns.
             unsafe { Tensor::uninitialized(charges, planned.resident, &planned.shape) }
         } else {
             Tensor::zeros(charges, planned.resident, &planned.shape)

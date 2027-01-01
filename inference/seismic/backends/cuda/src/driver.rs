@@ -328,6 +328,7 @@ driver! {
         graph_add_dependencies: unsafe extern "system" fn(Handle, *const Handle, *const Handle, *const EdgeData, usize) -> ResultCode => "cuGraphAddDependencies_v2",
         // Driver API 8.0+: managed memory placement and page-table hints.
         memory_advise: unsafe extern "system" fn(u64, usize, c_int, c_int) -> ResultCode => "cuMemAdvise",
+        memory_prefetch_async: unsafe extern "system" fn(u64, usize, c_int, Handle) -> ResultCode => "cuMemPrefetchAsync",
         // Driver API 10.2+: virtual memory management and host-NUMA physical blocks (CUDA 12.2+).
         memory_granularity: unsafe extern "system" fn(*mut usize, *const AllocationProperties, c_uint) -> ResultCode => "cuMemGetAllocationGranularity",
         address_reserve: unsafe extern "system" fn(*mut u64, usize, usize, u64, u64) -> ResultCode => "cuMemAddressReserve",
@@ -1789,6 +1790,7 @@ impl ManagedBlock {
         context: &Arc<Context>,
         entry: &Arc<dyn Entry>,
         bytes: u64,
+        fill: seismic_memory::SlabFill,
     ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
         use seismic_compiler::errors::{ExecutionError, RefusalReading};
         let failed = |error: DriverError| crate::executor::allocation_error(bytes, || RefusalReading::Host)(error);
@@ -1829,7 +1831,14 @@ impl ManagedBlock {
                 }
                 managed
             };
-            zero(context, managed.base, managed.bytes).map_err(failed)?;
+            let backed = if fill == seismic_memory::SlabFill::Unwritten {
+                prefetch_managed(context, managed.base, managed.bytes).map_err(failed)?
+            } else {
+                false
+            };
+            if !backed {
+                zero(context, managed.base, managed.bytes).map_err(failed)?;
+            }
             Ok::<_, ExecutionError>(managed)
         })
         .map(Self)
@@ -1940,6 +1949,7 @@ impl HostNodeBlock {
         context: &Arc<Context>,
         entry: &Arc<dyn Entry>,
         bytes: u64,
+        fill: seismic_memory::SlabFill,
     ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
         use seismic_compiler::errors::{ExecutionError, RefusalReading};
         let failed = |error: DriverError| crate::executor::allocation_error(bytes, || RefusalReading::Host)(error);
@@ -2008,7 +2018,9 @@ impl HostNodeBlock {
                     context: context.clone(),
                 }
             };
-            zero(context, node.base, node.bytes).map_err(failed)?;
+            if fill == seismic_memory::SlabFill::Zeroed {
+                zero(context, node.base, node.bytes).map_err(failed)?;
+            }
             Ok::<_, ExecutionError>(node)
         })
         .map(Self)
@@ -2213,6 +2225,35 @@ pub(crate) fn zero(context: &Context, pointer: u64, bytes: usize) -> Result<(), 
             .enqueue()
             .memset_d8_async(pointer, 0, bytes, context.transfer)
     })
+}
+
+/// Synchronously prefetch a freshly allocated managed block onto `context`'s
+/// device via `cuMemPrefetchAsync`, physically backing its pages and mapping
+/// its GPU page-table entries without triggering per-page UVM faults from
+/// `cuMemsetD8Async`. Returns `Ok(false)` when the driver lacks
+/// `cuMemPrefetchAsync` or reports `CUDA_ERROR_NOT_SUPPORTED` so the caller
+/// falls back to [`zero`].
+fn prefetch_managed(context: &Context, pointer: u64, bytes: usize) -> Result<bool, DriverError> {
+    const NOT_SUPPORTED: ResultCode = 801;
+    if bytes == 0 {
+        return Ok(true);
+    }
+    let Some(prefetch) = context.driver.memory_prefetch_async else {
+        return Ok(false);
+    };
+    let _current = context.enter()?;
+    let code = unsafe { prefetch(pointer, bytes, context.ordinal(), context.transfer) };
+    if code == NOT_SUPPORTED {
+        return Ok(false);
+    }
+    context.driver.check(code, "managed memory prefetch")?;
+    unsafe {
+        context.driver.check(
+            (context.driver.stream_synchronize)(context.transfer),
+            "managed memory prefetch synchronization",
+        )?;
+    }
+    Ok(true)
 }
 
 /// Synchronous device-to-host copy from `pointer`, on the context's

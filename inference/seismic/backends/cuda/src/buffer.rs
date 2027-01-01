@@ -155,6 +155,52 @@ impl Buffer {
             }
         }
     }
+
+    /// Zero the leading `bytes` of this buffer using device `cuMemsetD8Async`
+    /// for device-only storage or direct host `write_bytes` for host-mapped
+    /// storage, avoiding host-buffer chunked H2D copies.
+    pub fn zero_bytes(&self, bytes: u64) -> Result<(), seismic_compiler::errors::ExecutionError> {
+        let len = usize::try_from(bytes).map_err(|_| {
+            seismic_compiler::errors::ExecutionError::AllocationFailed(
+                "CUDA zero length exceeds host address space".into(),
+            )
+        })?;
+        if len == 0 {
+            return Ok(());
+        }
+        match &*self.memory {
+            Memory::Device(range) => range
+                .zero_bytes(len)
+                .map_err(|error| seismic_compiler::errors::ExecutionError::SubmissionFailed(error.to_string())),
+            Memory::Block(block) => block
+                .zero_bytes(len)
+                .map_err(|error| seismic_compiler::errors::ExecutionError::SubmissionFailed(error.to_string())),
+            Memory::Mapped(mapped) => {
+                assert_within(0, len, mapped.bytes, "zero_bytes");
+                // SAFETY: within the mapped allocation, exclusively owned at initialization.
+                unsafe { std::ptr::write_bytes(mapped.host(), 0, len) };
+                Ok(())
+            }
+            Memory::Managed(block) => {
+                assert_within(0, len, block.bytes(), "zero_bytes");
+                // SAFETY: within the managed allocation, exclusively owned at initialization.
+                unsafe { std::ptr::write_bytes(block.host().as_ptr(), 0, len) };
+                Ok(())
+            }
+            Memory::HostNode(block) => {
+                assert_within(0, len, block.bytes(), "zero_bytes");
+                // SAFETY: within the host-node allocation, exclusively owned at initialization.
+                unsafe { std::ptr::write_bytes(block.host().as_ptr(), 0, len) };
+                Ok(())
+            }
+            Memory::Registered(block) => {
+                assert_within(0, len, block.bytes(), "zero_bytes");
+                // SAFETY: within the registered allocation, exclusively owned at initialization.
+                unsafe { std::ptr::write_bytes(block.host().as_ptr(), 0, len) };
+                Ok(())
+            }
+        }
+    }
 }
 
 /// This crate's own precondition: host access stays within the block.
