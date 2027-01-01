@@ -669,8 +669,10 @@ template <class Tile> struct AffineTiles {
         const int raw = keys(min(r, Tile::KEYS - 1));
         const int token = r < rows ? raw : -1;
         const bool live = token >= 0;
-        // A dead row still names a valid source (the tile's first row).
-        const int zero = keys(0);
+        // A dead row still names a valid source (the tile's first live row, or
+        // its last).
+        const int first = keys(0), last = keys(rows - 1);
+        const int zero = first >= 0 ? first : last;
         const AffineReads::Vectors v = history.vectors(live ? token : zero, kv);
         const u32 bytes = live ? 16u : 0u;
         const u8 *key_codes = reinterpret_cast<const u8 *>(v.key_codes) + piece * Tile::PIECE;

@@ -690,8 +690,10 @@ fn block_read[B](bitmap: &tensor[B] u32, ordinal: i32, block_rows: i32) -> bool:
 # decode entries' and the prefill entries' decode row classes): a row's key
 # sequence is its visible spans in order, its fresh span, then its picks
 # (KS). A form reads it in units at fixed positions of that sequence (keys,
-# or tiles of KEYS keys: unit u is positions [u KEYS, (u + 1) KEYS)). Of a
-# row's N units, partition p takes the contiguous run [p run, min((p + 1)
+# or tiles of KEYS keys: unit u is positions [u KEYS, (u + 1) KEYS)),
+# counted from the row's first key, or in the CUDA matrix forms from its
+# position in the sequence modulo KEYS, so rows of a sliding window share
+# tiles. Of a row's N units, partition p takes the contiguous run [p run, min((p + 1)
 # run, N)), run = max(floor, ceil(N / parts)), the floor a form's declared
 # fewest units (SPAN keys, or SPAN / KEYS tiles; the CUDA prefill entry's 16
 # tiles), so a short row still spreads over several partitions and a long
@@ -700,8 +702,8 @@ fn block_read[B](bitmap: &tensor[B] u32, ordinal: i32, block_rows: i32) -> bool:
 # publishes them empty, adding nothing). A partition absorbs its keys in
 # position order, in batches at fixed positions, fresh keys read as history
 # will hold them. Rows of a launch share a unit only where it is the same
-# positions of both sequences (one a prefix of the other) and their runs are
-# equal. So a row's partitions, batches and reduction order are its own:
+# positions of both sequences and their runs are equal, each masking the
+# keys it does not hold. So a row's partitions, batches and reduction order are its own:
 # under one specialization its result is bit for bit the same whatever rows
 # of its request share its launch, and whichever of its keys are still
 # fresh.

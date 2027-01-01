@@ -2144,13 +2144,16 @@ fn sliding_rows(mut launch: Vec<Row>, first: usize) -> Vec<Row> {
 /// slab edge at position 123 (history row 128), both inside a 4-key batch,
 /// before the block's rows, so at every width some batch straddles each; and
 /// 2100 rows, past every swept configuration's PARTS x SPAN keys (at most
-/// 2048), so each partition holds several chunks of a row's keys.
+/// 2048), so each partition holds several chunks of a row's keys; and sliding
+/// windows, each block row's keys starting one after the row's before it:
+/// inside one key tile, over a tile's edge, and past the end of their first
+/// span.
 #[test]
 fn verify_rows_attend_their_history_at_every_width() {
     // (label, history spans, store rows, rows per slab)
     // Store rows are sized from each history's end + `VERIFY_ROWS` so the
     // widest verify block's destinations always fit in the backing slabs.
-    let histories: [(&str, &[(i32, i32)], usize, usize, bool); 7] = [
+    let histories: [(&str, &[(i32, i32)], usize, usize, bool); 9] = [
         ("58 history rows", &[(0, 58)], 58 + VERIFY_ROWS, 58 + VERIFY_ROWS, false),
         ("8 history rows", &[(0, 8)], 8 + VERIFY_ROWS, 8 + VERIFY_ROWS, false),
         ("20 history rows", &[(0, 20)], 20 + VERIFY_ROWS, 20 + VERIFY_ROWS, false),
@@ -2170,6 +2173,8 @@ fn verify_rows_attend_their_history_at_every_width() {
             false,
         ),
         ("a 300-row window", &[(0, 300)], 300 + VERIFY_ROWS, 300 + VERIFY_ROWS, true),
+        ("a window over a tile's edge", &[(20, 300)], 300 + VERIFY_ROWS, 300 + VERIFY_ROWS, true),
+        ("a window past its first span", &[(4, 12), (75, 300)], 300 + VERIFY_ROWS, 300 + VERIFY_ROWS, true),
     ];
     // Every configuration where other tests sweep them, one per form at
     // Qwen3.6 35B's geometry.
