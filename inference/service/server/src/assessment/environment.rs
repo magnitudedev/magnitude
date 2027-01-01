@@ -5,6 +5,7 @@ use magnitude_engine::assessment::{AssessmentSetup, AssessmentStructure, Measure
 use magnitude_engine::options::{DeviceSelection, ModelPolicy, standard_service_limits};
 use magnitude_engine::worker::protocol::EngineBuild;
 use magnitude_executor::ExecutionPath;
+use magnitude_executor::NumericalProfile;
 use magnitude_executor::platform::{
     AUTOMATIC_BACKEND_ORDER, DeviceRequest, ReleaseRate, SelectionError, select, unusable_reason,
 };
@@ -21,6 +22,14 @@ use std::sync::Arc;
 /// The engine configuration the service loads and assesses every model with.
 pub fn serving_policy() -> ModelPolicy {
     ModelPolicy::default()
+}
+
+pub fn owner_policy(cpu_experts: bool) -> ModelPolicy {
+    ModelPolicy {
+        numerical_profile: (!cpu_experts)
+            .then(|| NumericalProfile { cpu_sites: false, ..NumericalProfile::standard() }),
+        ..serving_policy()
+    }
 }
 
 /// The request the service's primary device is selected by: the engine's automatic selection.
@@ -335,6 +344,7 @@ pub fn assessment_structure(
     devices: &Devices,
     serving: &ServingDevice,
     kernels: Option<&std::path::Path>,
+    policy: ModelPolicy,
 ) -> anyhow::Result<AssessmentStructure> {
     tracing::debug!(
         device = %serving.selector(),
@@ -346,7 +356,7 @@ pub fn assessment_structure(
         serving.device_selection(),
         kernels,
         ReleaseRate::of_machine(kernels.zip(Some(&*devices.topology()))),
-        serving_policy(),
+        policy,
         standard_service_limits(),
     )?;
     tracing::info!(
@@ -462,6 +472,7 @@ mod tests {
             &seismic::Devices::discover(&[]).expect("device catalog"),
             &ServingDevice::of(ExecutorSelector::HostCpu),
             None,
+            serving_policy(),
         )
         .expect("the host CPU is usable")
     }
@@ -482,7 +493,7 @@ mod tests {
             .filter(|executor| magnitude_executor::platform::unusable_reason(executor).is_none())
         {
             let serving = ServingDevice::of(executor.selector());
-            let structure = assessment_structure(&devices, &serving, None).unwrap();
+            let structure = assessment_structure(&devices, &serving, None, serving_policy()).unwrap();
             assert_eq!(structure.selected.info.selector(), serving.selector());
             assert_eq!(structure.device, serving.request());
         }

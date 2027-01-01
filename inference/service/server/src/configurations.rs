@@ -84,6 +84,7 @@ pub struct ResolvedConfigurations {
     kernel_directory: PathBuf,
     release: ReleaseRate,
     serving: ServingDevice,
+    policy: ModelPolicy,
     bounds: LoadBounds,
     memory_limits: seismic::MemoryLimits,
     cache: ResolutionCache<ResolvedConfiguration>,
@@ -102,10 +103,16 @@ impl ResolvedConfigurations {
             kernel_directory,
             release,
             serving,
+            policy: serving_policy(),
             bounds,
             memory_limits: seismic::MemoryLimits::default(),
             cache: ResolutionCache::new(RETAINED_CONFIGURATIONS),
         }
+    }
+
+    pub fn with_policy(mut self, policy: ModelPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Attach configured [`seismic::MemoryLimits`] stamped onto every resolved
@@ -165,6 +172,7 @@ impl ResolvedConfigurations {
             self.kernel_directory.clone(),
             self.release,
             &self.serving,
+            self.policy.clone(),
             self.bounds,
             context_tokens,
         );
@@ -213,6 +221,7 @@ fn engine_configuration(
     kernel_directory: PathBuf,
     release: ReleaseRate,
     serving: &ServingDevice,
+    policy: ModelPolicy,
     bounds: LoadBounds,
     served: u32,
 ) -> EngineConfiguration {
@@ -228,7 +237,7 @@ fn engine_configuration(
         model: ModelPolicy {
             method: if bounds.plain { ModelMethod::Plain } else { package.method },
             weight_bound: bounds.weight_bound,
-            ..serving_policy()
+            ..policy
         },
         context_tokens: bounds
             .context_tokens
@@ -420,6 +429,7 @@ impl<T, K: Clone + Ord> ResolutionCache<T, K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assessment::environment::owner_policy;
     use magnitude_engine::options::{ModelMethod, ResolvedMethod};
 
     fn material(method: ModelMethod) -> ModelPackagePaths {
@@ -447,6 +457,7 @@ mod tests {
             kernels.clone(),
             ReleaseRate::of_machine(None),
             &serving,
+            serving_policy(),
             LoadBounds::default(),
             0,
         )
@@ -470,6 +481,7 @@ mod tests {
                 kernels.clone(),
                 ReleaseRate::of_machine(None),
                 &serving,
+                serving_policy(),
                 LoadBounds::default(),
                 0,
             )
@@ -499,10 +511,12 @@ mod tests {
             std::env::temp_dir(),
             ReleaseRate::of_machine(None),
             &serving,
+            owner_policy(false),
             LoadBounds::default(),
             0,
         );
         assert_eq!(configuration.device, serving.request());
+        assert!(configuration.model.numerical_profile.is_some_and(|profile| !profile.cpu_sites));
     }
 
     fn key(index: usize) -> ServableModelBundleKey {

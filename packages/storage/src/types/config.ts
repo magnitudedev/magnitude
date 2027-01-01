@@ -195,6 +195,7 @@ const SemverVersionSchema = Schema.String.pipe(
 
 export const InferenceConfigSchema = Schema.Struct({
   enginePort: Schema.optional(Schema.Int.pipe(Schema.between(1, 65535))),
+  cpuExperts: Schema.optional(Schema.Boolean),
 })
 export type InferenceConfig = Schema.Schema.Type<typeof InferenceConfigSchema>
 

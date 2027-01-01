@@ -19,6 +19,7 @@ use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use magnitude_engine::assessment::{AssessmentSetup, AssessmentStructure, Measurements};
+use magnitude_engine::options::ModelPolicy;
 use magnitude_executor::platform::ReleaseRate;
 use magnitude_service_api::ModelInstanceController;
 use magnitude_service_contracts::models::{
@@ -77,6 +78,7 @@ pub struct StoreRuntimeConfig {
     pub cache_root: PathBuf,
     pub release_catalog: Arc<ReleaseCatalog>,
     pub worker_launcher: WorkerLauncher,
+    pub policy: ModelPolicy,
     pub bounds: LoadBounds,
     pub instance_id: String,
     /// Initial duration a ready instance with no lease stays resident; `None` disables idle unloading.
@@ -128,6 +130,7 @@ type SettledMeasurementKey = (seismic::Revision, seismic::ExecutorSelector, Path
 
 impl PreparedStructure {
     async fn build(
+        config: &StoreRuntimeConfig,
         served: ServedStore,
         existing_downloads: Option<Arc<ManagedModelDownloads>>,
         hub_token: Option<String>,
@@ -150,6 +153,7 @@ impl PreparedStructure {
         let (serving_device, structure) = {
             let catalog = Arc::clone(&catalog);
             let kernels = kernels.clone();
+            let policy = config.policy.clone();
             magnitude_service_utils::blocking::run(move || {
                 let serving_device =
                     ServingDevice::select_with(&catalog, device_preference.as_ref())?;
@@ -157,6 +161,7 @@ impl PreparedStructure {
                     &catalog,
                     &serving_device,
                     Some(kernels.as_path()),
+                    policy,
                 )?);
                 anyhow::Ok((serving_device, structure))
             })
@@ -264,6 +269,7 @@ impl PreparedStructure {
                         serving_device.clone(),
                         config.bounds,
                     )
+                    .with_policy(config.policy.clone())
                     .with_memory_limits((**catalog.memory_limits()).clone()),
                 ),
                 assessor: Some(assessor.clone()),
@@ -450,6 +456,7 @@ impl StoreRuntime {
         limit_diagnostics: Vec<HardwareBackendDiagnostic>,
     ) -> anyhow::Result<Self> {
         PreparedStructure::build(
+            config,
             served,
             existing_downloads,
             hub_token,
@@ -735,6 +742,7 @@ impl SwappableRuntime {
         }
         let preference = old.serving_device.as_preference();
         let prepared = match PreparedStructure::build(
+            &self.0.config,
             old.served_store(),
             Some(Arc::clone(&old.model_downloads)),
             None,
@@ -987,6 +995,7 @@ impl SwappableRuntime {
                 );
                 let fallback_downloads = reuse_downloads.then(|| Arc::clone(&old.model_downloads));
                 match PreparedStructure::build(
+                    &self.0.config,
                     old.served_store(),
                     fallback_downloads,
                     fallback_hub_token,
@@ -1256,6 +1265,7 @@ impl ModelStoreController for SwappableRuntime {
                 served.devices = Arc::new(seismic::Devices::new(next_inventory));
             }
             let prepared = PreparedStructure::build(
+                &runtime.0.config,
                 served,
                 None,
                 hub_token.clone(),
@@ -1356,6 +1366,7 @@ impl HardwareDeviceController for SwappableRuntime {
             let served = old.served_store();
             let downloads = Arc::clone(&old.model_downloads);
             let prepared = PreparedStructure::build(
+                &runtime.0.config,
                 served,
                 Some(downloads),
                 None,
@@ -1739,6 +1750,7 @@ impl HardwareMemoryLimitsController for SwappableRuntime {
             let downloads = Arc::clone(&old.model_downloads);
             let device_preference = old.serving_device.as_preference();
             let prepared = PreparedStructure::build(
+                &runtime.0.config,
                 served,
                 Some(downloads),
                 None,
@@ -2265,6 +2277,7 @@ impl ServedModels for SwappableRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assessment::environment::serving_policy;
 
     #[test]
     fn resolve_requested_root_rejects_relative_and_file_paths() {
@@ -2309,6 +2322,7 @@ mod tests {
             cache_root: cache,
             release_catalog,
             worker_launcher: WorkerLauncher::current().expect("worker launcher"),
+            policy: serving_policy(),
             bounds: LoadBounds::default(),
             instance_id: "test-swappable-runtime".to_owned(),
             idle_timeout: Some(std::time::Duration::from_secs(60 * 60)),

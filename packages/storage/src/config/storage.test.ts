@@ -132,6 +132,16 @@ describe("authored configuration boundary", () => {
     }
   })
 
+  it("decodes inference.cpuExperts beside the engine port", async () => {
+    const paths = makeGlobalStoragePaths(root)
+    await Bun.write(paths.configFile, JSON.stringify({ inference: { enginePort: 10101, cpuExperts: false } }))
+    const loaded = await Effect.runPromise(Effect.gen(function* () {
+      const config = yield* makeConfigStorage()
+      return yield* config.load()
+    }).pipe(Effect.provide(dependencies())))
+    expect(loaded.inference).toEqual(Option.some({ enginePort: 10101, cpuExperts: false }))
+  })
+
   it("decodes maxToolCallsPerTurn and recovers from invalid values", async () => {
     const paths = makeGlobalStoragePaths(root)
     const load = () => Effect.runPromise(Effect.gen(function* () {

@@ -26,7 +26,7 @@ use magnitude_service_models::{
 };
 use magnitude_service_server::assessment::assessor::ModelAssessor;
 use magnitude_service_server::assessment::environment::{
-    AssessmentEnvironment, ServingDevice, assessment_structure,
+    AssessmentEnvironment, ServingDevice, assessment_structure, serving_policy,
 };
 use magnitude_service_server::assessment::measurement::MeasurementStatus;
 use magnitude_service_server::assessment::{HostDevice, ManagedModelAssessments};
@@ -128,6 +128,7 @@ async fn assess_catalog(arguments: Vec<String>, process_started: Instant) -> any
         &catalog,
         &serving,
         Some(kernels.as_path()),
+        serving_policy(),
     )?);
     let stored = structure.stored(&kernels, inventory.root());
     let environment = Arc::new(AssessmentEnvironment::new(

@@ -231,6 +231,19 @@ const resolveEnginePort = Effect.gen(function* () {
   return yield* resolveEnginePortFrom(configured);
 });
 
+const resolveCpuExperts = Effect.gen(function* () {
+  const storage = yield* MagnitudeStorage;
+  return yield* storage.config.load().pipe(
+    Effect.map((loaded) => Option.getOrUndefined(loaded.inference)?.cpuExperts ?? true),
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not read inference.cpuExperts from config.json; letting the CPU compute experts").pipe(
+        Effect.annotateLogs({ cause: error.message }),
+      ),
+    ),
+    Effect.orElseSucceed(() => true),
+  );
+});
+
 const resolveModelIdleTimeout = Effect.gen(function* () {
   const storage = yield* MagnitudeStorage;
   return yield* storage.config.load().pipe(
@@ -313,6 +326,7 @@ const makeProcess = (
   localModels: LocalModelsConfiguration,
   devices: Option.Option<{ readonly mode: "automatic" | "custom"; readonly deviceIds: readonly string[] }>,
   enginePort: number,
+  cpuExperts: boolean,
   modelIdleTimeoutMinutes: Option.Option<number | null>,
   memoryLimits: Option.Option<MemoryLimitsConfig>,
   container: boolean,
@@ -354,6 +368,7 @@ const makeProcess = (
           : {}),
       }),
       modelIdleTimeoutMinutes,
+      cpuExperts,
       host: "127.0.0.1",
       port: enginePort,
       startupTimeout: Duration.seconds(150),
@@ -486,12 +501,13 @@ export const makeAcnIcn = (dataDir: string = defaultDataDir()) => {
       resolveLocalModelsSnapshot,
       resolveDevicePreference,
       resolveEnginePort,
+      resolveCpuExperts,
       resolveModelIdleTimeout,
       resolveMemoryLimits,
       isContainerInstallation(),
     ]).pipe(
-      Effect.map(([modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, memoryLimits, container]) =>
-        makeProcess(dataDir, modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, memoryLimits, container).pipe(Layer.provide(preparation)))
+      Effect.map(([modelStore, localModels, devices, enginePort, cpuExperts, modelIdleTimeoutMinutes, memoryLimits, container]) =>
+        makeProcess(dataDir, modelStore, localModels, devices, enginePort, cpuExperts, modelIdleTimeoutMinutes, memoryLimits, container).pipe(Layer.provide(preparation)))
     )
   );
   const supervisedProcess = Layer.provideMerge(makeSupervision(), process);

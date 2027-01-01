@@ -19,6 +19,7 @@ use magnitude_service_contracts::bootstrap_protocol::{
 use magnitude_service_contracts::models::LocalModelsConfiguration;
 use magnitude_service_models::InventoryConfig;
 use magnitude_service_server::allocator;
+use magnitude_service_server::assessment::environment::owner_policy;
 use magnitude_service_server::build_identity;
 use magnitude_service_server::configurations::LoadBounds;
 use magnitude_service_server::machine_budget::{Duty, MachineBudget};
@@ -125,6 +126,8 @@ enum Command {
         /// Minutes a loaded model stays resident without requests before it is unloaded (`0` or `never` disables idle unloading).
         #[arg(long, default_value = "60")]
         model_idle_timeout_minutes: ModelIdleTimeoutArg,
+        #[arg(long, help = "Compute every expert a streamed model misses on the GPU, none on the CPU")]
+        no_cpu_experts: bool,
         /// Evaluation: the ceiling on every load's weights.
         #[arg(long, hide = true)]
         weight_cap: Option<u64>,
@@ -265,6 +268,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             memory_limits_config,
             installation,
             model_idle_timeout_minutes,
+            no_cpu_experts,
             weight_cap,
             context_tokens,
             plain,
@@ -326,6 +330,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                     cache_root,
                     release_catalog,
                     worker_launcher,
+                    policy: owner_policy(!no_cpu_experts),
                     bounds,
                     instance_id: instance_id.clone(),
                     idle_timeout: model_idle_timeout_minutes.as_duration(),
