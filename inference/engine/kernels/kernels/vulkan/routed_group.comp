@@ -16,6 +16,11 @@ REQUIRE_DIVISOR_BELOW_2_16(group_choices_below_2_16, SEISMIC_CONST_VULKAN_GROUP_
 #define GROUP_THREADS 256u
 #define GROUP_CHUNK uint(SEISMIC_CONST_VULKAN_GROUP_CHOICES)
 
+// Sum four byte counts, with the caller bounding their sum to at most 255.
+uint group_sum_bytes(uint counts) {
+    return (counts * 0x01010101u) >> 24u;
+}
+
 // The (row, choice) of flat choice `index`.
 void group_split(uint64_t index, out uint64_t row, out uint64_t choice) {
     uint rest;
@@ -127,7 +132,7 @@ void routed_group_place() {
     // Shared u32 layout:
     //   Phase 1 (tile scan): scan_a [E] at 0, scan_b [E] at E, bases [E] at 2*E.
     //   Phase 2 (E <= 256):  bases [E] at 0, warp_hist [8*E] at E, sg_ex [256] at 9*E.
-    //   Phase 2 (E > 256):   bases [E] at 0, batch_cnt [E] at E, batch_routes [256] at 2*E.
+    //   Phase 2 (E > 256):   bases [E] at 0, batch_cnt [2*E] at E, batch_routes [256] at 3*E.
     // During Phase 1 we compute inclusive tile sums in scan_a/scan_b (at offsets E and 2*E)
     // and write final per-expert bases into offset 0 (`bases`), so `bases` stays at 0
     // untouched into Phase 2.
@@ -273,10 +278,15 @@ void routed_group_place() {
         return;
     }
 
-    // Fallback (E > 256): cooperative batched deterministic scatter.
+    // For E > 256, count each expert in eight consecutive runs of 32
+    // choices. Each byte holds at most 32, so atomic adds never carry.
+    // The two words per expert reuse the tile scan's shared storage.
     const uint batch_cnt = experts;
-    const uint batch_routes = 2u * experts;
-    for (uint e = tid; e < experts; e += GROUP_THREADS)
+    const uint batch_routes = 3u * experts;
+    const uint word = tid >> 7u;
+    const uint shift = ((tid >> 5u) & 3u) * 8u;
+    const uint increment = 1u << shift;
+    for (uint e = tid; e < 2u * experts; e += GROUP_THREADS)
         seismic_shared_u32[batch_cnt + e] = 0u;
     barrier();
 
@@ -294,15 +304,19 @@ void routed_group_place() {
             valid = raw >= 0 && uint(raw) < experts;
             if (valid) {
                 r = uint(raw);
-                atomicAdd(seismic_shared_u32[batch_cnt + r], 1u);
+                atomicAdd(seismic_shared_u32[batch_cnt + word * experts + r], increment);
             }
             seismic_shared_u32[batch_routes + tid] = r;
         }
         barrier();
         if (valid) {
-            uint rank = 0u;
-            if (seismic_shared_u32[batch_cnt + r] > 1u) {
-                for (uint j = 0u; j < tid; ++j)
+            // At most 224 choices precede this run. Only duplicates in
+            // this run need a direct scan, of at most 31 earlier choices.
+            const uint counts = seismic_shared_u32[batch_cnt + word * experts + r];
+            const uint earlier = word == 0u ? 0u : seismic_shared_u32[batch_cnt + r];
+            uint rank = group_sum_bytes(earlier + (counts & (increment - 1u)));
+            if (((counts >> shift) & 255u) > 1u) {
+                for (uint j = tid & ~31u; j < tid; ++j)
                     if (seismic_shared_u32[batch_routes + j] == r)
                         ++rank;
             }
@@ -315,12 +329,17 @@ void routed_group_place() {
                     + (row * SEISMIC_INVERSE_STRIDE_0 + ch * SEISMIC_INVERSE_STRIDE_1) * 4ul,
                 int(pos));
         }
+        if (choices - b <= GROUP_THREADS)
+            break;
         barrier();
         for (uint e = tid; e < experts; e += GROUP_THREADS) {
-            const uint added = seismic_shared_u32[batch_cnt + e];
+            // Sum each half separately, since a whole batch can total 256.
+            const uint added = group_sum_bytes(seismic_shared_u32[batch_cnt + e])
+                + group_sum_bytes(seismic_shared_u32[batch_cnt + experts + e]);
             if (added != 0u) {
                 seismic_shared_u32[bases + e] += added;
                 seismic_shared_u32[batch_cnt + e] = 0u;
+                seismic_shared_u32[batch_cnt + experts + e] = 0u;
             }
         }
         barrier();
