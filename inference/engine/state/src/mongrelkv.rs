@@ -1661,9 +1661,17 @@ impl<'a> MkkvWireView<'a> {
             Self::resolve_limit_env("MONGRELKV_MAX_BLOB_BYTES", default_blob, hard_blob)?;
         let max_decoded_bytes =
             Self::resolve_limit_env("MONGRELKV_MAX_DECODED_BYTES", default_decoded, hard_decoded)?;
+        let format_cap_hint = |var_name: &str, required: usize, hard_max: usize| -> String {
+            if required > hard_max {
+                format!("exceeds hard maximum {hard_max} bytes")
+            } else {
+                format!("set {var_name} to at least {required} to override")
+            }
+        };
         if bytes.len() > max_blob_bytes {
+            let hint = format_cap_hint("MONGRELKV_MAX_BLOB_BYTES", bytes.len(), hard_blob);
             return Err(MongrelKvError::Validation(format!(
-                "MKKV blob length {} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES to override)",
+                "MKKV blob length {} exceeds limit {max_blob_bytes} ({hint})",
                 bytes.len()
             )));
         }
@@ -1735,8 +1743,8 @@ impl<'a> MkkvWireView<'a> {
                 Ok(slice)
             };
 
-        let check_expanded_budget = |expanded_fp32_bytes: &mut usize,
-                                     head_dim: u16|
+        let accumulate_expanded_budget = |expanded_fp32_bytes: &mut usize,
+                                          head_dim: u16|
          -> Result<(), MongrelKvError> {
             let n_el = (n_tokens as usize)
                 .checked_mul(n_kv_heads as usize)
@@ -1749,12 +1757,6 @@ impl<'a> MkkvWireView<'a> {
                 expanded_fp32_bytes.checked_add(layer_fp32).ok_or_else(|| {
                     MongrelKvError::Validation("MKKV total expanded FP32 overflow".into())
                 })?;
-            if *expanded_fp32_bytes > max_decoded_bytes {
-                return Err(MongrelKvError::Validation(format!(
-                    "MKKV expanded FP32 size {} exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES to override)",
-                    *expanded_fp32_bytes
-                )));
-            }
             Ok(())
         };
 
@@ -1849,7 +1851,7 @@ impl<'a> MkkvWireView<'a> {
                             "MKKV layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_dlen}/{exp_slen}/{exp_slen})"
                         )));
                     }
-                    check_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
+                    accumulate_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
                     pos = desc_end;
                     let k_data = advance_slice(&mut pos, k_len, "k_data")?;
                     let v_data = advance_slice(&mut pos, v_len, "v_data")?;
@@ -1870,6 +1872,16 @@ impl<'a> MkkvWireView<'a> {
                     return Err(MongrelKvError::Validation(format!(
                         "MKKV trailing bytes after payload: {} unexpected byte(s)",
                         bytes.len() - pos
+                    )));
+                }
+                if expanded_fp32_bytes > max_decoded_bytes {
+                    let hint = format_cap_hint(
+                        "MONGRELKV_MAX_DECODED_BYTES",
+                        expanded_fp32_bytes,
+                        hard_decoded,
+                    );
+                    return Err(MongrelKvError::Validation(format!(
+                        "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} ({hint})"
                     )));
                 }
                 Ok(Self {
@@ -1969,7 +1981,7 @@ impl<'a> MkkvWireView<'a> {
                             "MKKV v2 layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_dlen}/{exp_slen}/{exp_slen})"
                         )));
                     }
-                    check_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
+                    accumulate_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
                     pos = desc_end;
                     let k_data = advance_slice(&mut pos, k_len, "k_data")?;
                     let v_data = advance_slice(&mut pos, v_len, "v_data")?;
@@ -1990,6 +2002,16 @@ impl<'a> MkkvWireView<'a> {
                     return Err(MongrelKvError::Validation(format!(
                         "MKKV v2 trailing bytes after payload: {} unexpected byte(s)",
                         bytes.len() - pos
+                    )));
+                }
+                if expanded_fp32_bytes > max_decoded_bytes {
+                    let hint = format_cap_hint(
+                        "MONGRELKV_MAX_DECODED_BYTES",
+                        expanded_fp32_bytes,
+                        hard_decoded,
+                    );
+                    return Err(MongrelKvError::Validation(format!(
+                        "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} ({hint})"
                     )));
                 }
                 Ok(Self {
