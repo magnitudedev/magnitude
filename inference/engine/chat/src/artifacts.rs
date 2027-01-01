@@ -259,11 +259,12 @@ impl Profile {
                 default_space_prefix: false,
             },
             // SentencePiece (`LLAMA_VOCAB_TYPE_SPM`) as written by llama.cpp
-            // (including `ggml-org/Ergo-GGUF` and community Ergo GGUFs):
-            // spaces become U+2581, byte fallback, merges come from
+            // (including `ggml-org/Ergo-GGUF`, community Ergo GGUFs, and
+            // Nanbeige): spaces become U+2581, byte fallback, merges come from
             // `tokenizer.ggml.merges` when present or are reconstructed from
             // `tokenizer.ggml.scores`, BOS defaults to true, and whole headers
-            // must declare `tokenizer.ggml.add_space_prefix = false`.
+            // must declare `tokenizer.ggml.add_space_prefix` (`false`, or
+            // `true` with `tokenizer.ggml.metaspace.prepend_scheme = "first"`).
             ("llama", None | Some("default")) => Self {
                 normalization: Normalization::Metaspace,
                 splits: &[],
@@ -304,6 +305,7 @@ const INTERPRETED_KEYS: &[&str] = &[
     // sequence.
     "tokenizer.ggml.add_sep_token",
     "tokenizer.ggml.add_space_prefix",
+    "tokenizer.ggml.metaspace.prepend_scheme",
     // Decoding emits every piece's bytes as they are: it never cleans up the
     // spaces before punctuation.
     "tokenizer.ggml.clean_spaces",
@@ -423,7 +425,6 @@ fn tokenizer_header(payload: &TokenizerPayload) -> Result<(Profile, usize), Toke
     );
     for key in [
         "tokenizer.ggml.add_eos_token",
-        "tokenizer.ggml.add_space_prefix",
         "tokenizer.ggml.clean_spaces",
     ] {
         if flag(payload, key)? == Some(true) {
@@ -435,6 +436,26 @@ fn tokenizer_header(payload: &TokenizerPayload) -> Result<(Profile, usize), Toke
         if nfc != (profile.normalization == Normalization::Nfc) {
             unsupported.push(UnsupportedReason::UnrecognizedMetadata {
                 key: "tokenizer.ggml.normalizer.nfc".into(),
+            });
+        }
+    }
+    let mut profile = profile;
+    let space_prefix = flag(payload, "tokenizer.ggml.add_space_prefix")?;
+    let scheme = text("tokenizer.ggml.metaspace.prepend_scheme")?;
+    if let Ok(p) = &mut profile {
+        if p.default_space_prefix {
+            match (space_prefix, scheme) {
+                (Some(true), Some("first")) => {
+                    p.normalization = Normalization::MetaspacePrefixed;
+                }
+                (Some(false) | None, None) => {}
+                _ => unsupported.push(UnsupportedReason::UnrecognizedMetadata {
+                    key: "tokenizer.ggml.add_space_prefix".into(),
+                }),
+            }
+        } else if space_prefix == Some(true) || scheme.is_some() {
+            unsupported.push(UnsupportedReason::UnrecognizedMetadata {
+                key: "tokenizer.ggml.add_space_prefix".into(),
             });
         }
     }
@@ -456,11 +477,9 @@ fn tokenizer_header(payload: &TokenizerPayload) -> Result<(Profile, usize), Toke
     }
     // Check SPM's default-true `add_space_prefix` only once `tokens` is
     // present (a whole header), so a leading metadata prefix that stops before
-    // `tokens` never refuses a file whose `add_space_prefix = false` follows
-    // the vocabulary arrays.
-    if profile.default_space_prefix
-        && flag(payload, "tokenizer.ggml.add_space_prefix")? != Some(false)
-    {
+    // `tokens` never refuses a file whose `add_space_prefix` follows the
+    // vocabulary arrays.
+    if profile.default_space_prefix && space_prefix.is_none() {
         return Err(TokenizerError::Unsupported(vec![
             UnsupportedReason::UnrecognizedMetadata {
                 key: "tokenizer.ggml.add_space_prefix".into(),
@@ -865,6 +884,36 @@ mod normalization_tests {
         };
         let bundle = gguf_templates(&templates, &tokenizer).unwrap();
         assert_eq!(bundle.special_token("sep_token"), Some("<sep>"));
+    }
+
+    #[test]
+    fn sentencepiece_prefixed_profile_accepts_add_space_prefix_with_prepend_first() {
+        let text = |value: &str| GgufValue::Scalar(Scalar::String(value.into()));
+        let flag = |value: bool| GgufValue::Scalar(Scalar::Bool(value));
+        let pieces = ["<unk>", "<s>", "</s>", "\u{2581}hello", "\u{2581}", "h", "e", "l", "o", "he", "ll", "lo", "hel", "hell", "hello"]
+            .map(String::from)
+            .to_vec();
+        let scores: Vec<f64> = (0..pieces.len()).map(|i| -(i as f64)).collect();
+        let kinds = vec![PieceKind::Normal; pieces.len()];
+        let merges = reconstruct_spm_merges(&pieces, &scores, &kinds).unwrap();
+        assert!(!merges.is_empty());
+
+        let token_refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let payload = TokenizerPayload {
+            metadata: vec![
+                Metadata { name: "tokenizer.ggml.model".into(), value: text("llama") },
+                Metadata { name: "tokenizer.ggml.pre".into(), value: text("default") },
+                Metadata { name: "tokenizer.ggml.tokens".into(), value: GgufValue::Array(Array::from(token_refs.into_iter().collect::<Strings>())) },
+                Metadata { name: "tokenizer.ggml.token_type".into(), value: GgufValue::Array(Array::from(vec![1u64; pieces.len()])) },
+                Metadata { name: "tokenizer.ggml.scores".into(), value: GgufValue::Array(Array::from(scores)) },
+                Metadata { name: "tokenizer.ggml.bos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(1)) },
+                Metadata { name: "tokenizer.ggml.eos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(2)) },
+                Metadata { name: "tokenizer.ggml.add_space_prefix".into(), value: flag(true) },
+                Metadata { name: "tokenizer.ggml.metaspace.prepend_scheme".into(), value: text("first") },
+            ],
+        };
+        let config = gguf_byte_bpe(&payload, "test".into()).unwrap();
+        assert_eq!(config.normalization, Normalization::MetaspacePrefixed);
     }
 
     #[test]
