@@ -83,7 +83,7 @@ export const makeUsageObservation = (options: {
   }
   return {
     push,
-    progress: () => ({ input, output, outputEvents, firstOutputMs: firstOutputAt === null ? null : Math.max(0, firstOutputAt - options.startedAt) }),
+    progress: () => ({ input, cached, output, outputEvents, firstOutputMs: firstOutputAt === null ? null : Math.max(0, firstOutputAt - options.startedAt) }),
     pushJson: (text: string) => { const decoded = json(text); if (Option.isSome(decoded)) push(decoded.value) },
     finish: (): Option.Option<ServingUsageRecord> => {
       if (finished) return Option.none()

@@ -29,6 +29,12 @@ describe("local inference debug", () => {
     controller!.enqueue(encoder.encode('data: {"progress":{"phase":"prefill","completed_tokens":5,"total_tokens":10}}\n\n'))
     await reader.read()
     expect(debug.snapshot().activeRequests[0]!.progress).toMatchObject({phase:"prefill",completed_tokens:5})
+    controller!.enqueue(encoder.encode('data: {"choices":[],"progress":{"phase":"generating"}}\n\n'))
+    await reader.read()
+    expect(debug.snapshot().activeRequests[0]).toMatchObject({phase:"generating",outputEvents:0,firstTokenMs:null})
+    controller!.enqueue(encoder.encode('data: {"choices":[{"delta":{"role":"assistant"}}],"timings":{"predicted_n":1,"time_to_first_token_ms":20}}\n\n'))
+    await reader.read()
+    expect(debug.snapshot().activeRequests[0]).toMatchObject({phase:"generating",outputEvents:0,outputTokens:1,firstTokenMs:20})
     controller!.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"private response"}}]}\n\n'))
     await reader.read()
     expect(debug.snapshot().activeRequests[0]!.phase).toBe("generating")
@@ -111,6 +117,53 @@ describe("local inference debug", () => {
       expect(debug.snapshot().requests.filter(value => debug.body(value.id) !== null)).toHaveLength(8)
       expect(debug.body(row.id)).toBeNull()
     } finally { debug.stop() }
+  })
+  it.each([40, 0])("keeps Responses cached usage (%i tokens) in both live and completed rows", async cached => {
+    const debug = makeInferenceDebug()
+    debug.start()
+    try {
+      const req = new Request("http://localhost/inference/v1/responses", {method:"POST",body:'{"input":"test","stream":true}'})
+      const observer = debug.begin(req)!
+      await req.text()
+      const usage = {input_tokens:100,input_tokens_details:{cached_tokens:cached},output_tokens:20,output_tokens_details:{reasoning_tokens:0},total_tokens:120}
+      const frame = "data: "+JSON.stringify({type:"response.completed",response:{model:"model-a",usage}})+"\n\n"
+      let controller: ReadableStreamDefaultController<Uint8Array>
+      const response = observer.observe(new Response(new ReadableStream<Uint8Array>({start(c){controller=c}}),{headers:{"content-type":"text/event-stream"}}))
+      const reader = response.body!.getReader()
+      controller!.enqueue(new TextEncoder().encode(frame))
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe(frame)
+      expect(debug.snapshot().activeRequests[0]).toMatchObject({inputTokens:100,cachedTokens:cached,outputTokens:20})
+      controller!.close()
+      expect((await reader.read()).done).toBe(true)
+      expect(debug.snapshot().requests[0]).toMatchObject({phase:"complete",inputTokens:100,cachedTokens:cached,outputTokens:20})
+    } finally {debug.stop()}
+  })
+  it("preserves measured Anthropic cached tokens but does not invent a cache miss on message_start", async () => {
+    const debug = makeInferenceDebug()
+    debug.start()
+    try {
+      const req = new Request("http://localhost/inference/anthropic/v1/messages",{method:"POST",body:'{"messages":[],"stream":true}'})
+      const observer = debug.begin(req)!
+      await req.text()
+      const usage = {input_tokens:60,cache_creation_input_tokens:0,cache_read_input_tokens:40,output_tokens:20}
+      let controller: ReadableStreamDefaultController<Uint8Array>
+      const response = observer.observe(new Response(new ReadableStream<Uint8Array>({start(c){controller=c}}),{headers:{"content-type":"text/event-stream"}}))
+      const reader = response.body!.getReader()
+      const frame = (v:unknown) => "data: "+JSON.stringify(v)+"\n\n"
+      const push = async (v:unknown) => {
+        const data=frame(v)
+        controller!.enqueue(new TextEncoder().encode(data))
+        expect(new TextDecoder().decode((await reader.read()).value)).toBe(data)
+      }
+      await push({type:"message_start",message:{model:"model-a",usage:{...usage,input_tokens:100,cache_read_input_tokens:0,output_tokens:0}}})
+      expect(debug.snapshot().activeRequests[0]!.cachedTokens ?? null).toBeNull()
+      await push({type:"message_delta",delta:{stop_reason:"end_turn",stop_sequence:null},usage})
+      expect(debug.snapshot().activeRequests[0]).toMatchObject({inputTokens:100,cachedTokens:40,outputTokens:20})
+      await push({type:"message_stop"})
+      controller!.close()
+      expect((await reader.read()).done).toBe(true)
+      expect(debug.snapshot().requests[0]).toMatchObject({phase:"complete",inputTokens:100,cachedTokens:40,outputTokens:20})
+    } finally {debug.stop()}
   })
   it("records errors and cancellation, without keeping capture after stop", async () => {
     const debug = makeInferenceDebug()

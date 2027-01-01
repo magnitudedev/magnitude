@@ -226,6 +226,7 @@ export const makeInferenceDebug = () => {
         if (p.firstOutputMs !== null) { row.phase = "generating"; row.firstTokenMs = p.firstOutputMs }
         row.outputEvents = p.outputEvents
         row.inputTokens = p.input ?? row.inputTokens
+        row.cachedTokens = p.cached ?? row.cachedTokens
         row.outputTokens = p.output ?? row.outputTokens
         try {
           const value = JSON.parse(text)
@@ -234,6 +235,9 @@ export const makeInferenceDebug = () => {
           if (value.error || value.type === "error" || value.type === "response.failed") streamError = true
           if (value.progress !== undefined && JSON.stringify(value.progress).length <= 4096) {
             row.progress = value.progress
+            // The native engine starts generating before parser output is
+            // necessarily visible to the client (e.g. buffered reasoning).
+            if (value.progress?.phase === "generating") row.phase = "generating"
             if (value.progress?.phase === "prefill") {
               if (Number.isSafeInteger(value.progress.total_tokens)) row.inputTokens = value.progress.total_tokens
               if (Number.isSafeInteger(value.progress.cached_tokens)) row.cachedTokens = value.progress.cached_tokens
@@ -263,6 +267,7 @@ export const makeInferenceDebug = () => {
         const result = observation.finish()
         if (result._tag === "Some") {
           row.inputTokens = result.value.input ?? row.inputTokens
+          row.cachedTokens = result.value.cached ?? row.cachedTokens
           row.outputTokens = result.value.output ?? row.outputTokens
           row.firstTokenMs = result.value.firstTokenMs ?? row.firstTokenMs
           row.generationMs = result.value.generationMs ?? row.generationMs
