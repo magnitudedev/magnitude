@@ -2380,6 +2380,66 @@ fn decode_reads_scattered_selected_runs() {
     scattered_selected_runs(GROUPED, false);
 }
 
+/// A fresh key can finish a 32-key partition or start the next one. Neither
+/// an interior empty span nor a long padded tail changes the sequence.
+#[test]
+fn metal_decode_preserves_fresh_keys_after_span_padding() {
+    let Some(device) = metal_device() else {
+        return;
+    };
+    let rows = [
+        Row {
+            spans: vec![(0, 15), (0, 0), (32, 48)],
+            fresh: (0, 1),
+            destination: 64,
+            position: 64,
+        },
+        Row {
+            spans: vec![(0, 16), (0, 0), (32, 48)],
+            fresh: (0, 2),
+            destination: 65,
+            position: 65,
+        },
+        Row {
+            spans: vec![],
+            fresh: (2, 3),
+            destination: 66,
+            position: 66,
+        },
+    ];
+    let compact = Encoded::new(Case::new(QWEN35B, 96, 3, &rows, 83));
+    let padded = Encoded::new(Case::new(QWEN35B, 96, 2065, &rows, 83));
+    let expected = compact.expected();
+    for (matrix, simds, slices) in [(0, 4, 4), (1, 2, 1)] {
+        let config = [
+            ("SPAN", 32),
+            ("PARTS", 16),
+            ("SIMDS", simds),
+            ("SLICES", slices),
+            ("MATRIX", matrix),
+            ("KEYS", 16),
+            ("TOKENS", 1),
+        ];
+        let kernel = decode_kernel(&device, QWEN35B, &config);
+        let run = |encoded: &Encoded| {
+            let mut bound = Bound::new_with_slab_rows(&device, encoded, 32, false);
+            let gated = kernel
+                .call(
+                    &bound.charges,
+                    args!(attention_decode_k8v4, bound, encoded.case),
+                )
+                .unwrap()
+                .value;
+            check("fresh boundary", encoded, &gated, &bound, &expected);
+            gated.read_to_host().unwrap()
+        };
+        assert!(
+            run(&compact) == run(&padded),
+            "span padding changed Metal decode at {config:?}"
+        );
+    }
+}
+
 /// A selected read at Flash Next's attention geometry (12 query heads a kv
 /// head, 256 columns): its matrix decode slices the columns four ways, so
 /// one team and two teams of slices each gather the runs' keys into tiles.

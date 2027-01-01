@@ -235,10 +235,10 @@ kernel void attention_decode_k8v4_partial(
             pending = 0;
         }
     };
-    const attention::span_start start = attention::form_locate(visible, fresh, row, R, first, lane);
+    const attention::span_start start = attention::form_locate(visible, fresh, row, R, total, first, lane);
     uint offset = start.offset;
     uint position = first;
-    for (ulong span = start.span; span <= R && offset < last; ++span) {
+    for (ulong span = start.span; span <= R && offset < last;) {
         const attention::key_span keys = attention::form_span(visible, fresh, row, R, span);
         const int lo = keys.lo;
         const uint length = uint(metal::max(keys.hi - keys.lo, 0));
@@ -316,6 +316,7 @@ kernel void attention_decode_k8v4_partial(
             }
         }
         offset += length;
+        span = offset == start.fresh_offset ? R : span + 1;
     }
     ATTENTION_UNROLL
     for (uint h = 0; h < H; ++h) {
