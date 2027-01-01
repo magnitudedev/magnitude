@@ -25,6 +25,29 @@ it("defaults to System and persists appearance without replacing other configura
   } finally { await rm(directory, { recursive: true, force: true }) }
 })
 
+it("persists the accent hue and removes it for the default color", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "magnitude-appearance-"))
+  const path = join(directory, "config.json")
+  try {
+    const preferences = await Effect.runPromise(makeAppearancePreferences(directory).pipe(Effect.provide(NodeContext.layer)))
+    expect(await Effect.runPromise(preferences.readAccent)).toBe(null)
+    await writeFile(path, JSON.stringify({ appearance: "dark", extra: { value: 42 } }))
+    for (const accentHue of [0, 145, 359]) {
+      await Effect.runPromise(preferences.writeAccent(accentHue))
+      expect(await Effect.runPromise(preferences.readAccent)).toBe(accentHue)
+      expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({ accentHue, appearance: "dark", extra: { value: 42 } })
+    }
+    await Effect.runPromise(preferences.writeAccent(null))
+    expect(await Effect.runPromise(preferences.readAccent)).toBe(null)
+    expect(JSON.parse(await readFile(path, "utf8"))).toEqual({ appearance: "dark", extra: { value: 42 } })
+    for (const accentHue of [360, -1, 1.5, "blue"]) {
+      await writeFile(path, JSON.stringify({ appearance: "dark", accentHue }))
+      expect((await Effect.runPromise(preferences.readAccent.pipe(Effect.either)))._tag).toBe("Left")
+      expect(await Effect.runPromise(preferences.read)).toBe("dark")
+    }
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
 it("reports invalid settings and failed saves without modifying configuration on read", async () => {
   const directory = await mkdtemp(join(tmpdir(), "magnitude-appearance-"))
   const path = join(directory, "config.json")

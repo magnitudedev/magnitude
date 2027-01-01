@@ -12,7 +12,7 @@ import {
 } from "@magnitudedev/client-common"
 import { initializeAppearance } from "./stores/appearance-store"
 import { initializeUiZoom, setUiZoom } from "./stores/ui-zoom-store"
-import { appearanceReadError, uiZoomReadError } from "./appearance"
+import { accentReadError, appearanceReadError, uiZoomReadError } from "./appearance"
 import { SessionProvider } from "./session"
 import { ServiceConnectionProvider } from "./service-view"
 import { App, AppShell } from "./app"
@@ -71,7 +71,8 @@ export const renderApplication = <E,>(entry: ApplicationEntry<E>) => {
   if (platform !== undefined) document.documentElement.dataset.desktopPlatform = platform
   const boot = Effect.gen(function* () {
     const appearance = yield* entry.host.appearance.read.pipe(Effect.either)
-    initializeAppearance(Either.isRight(appearance) ? appearance.right : "system")
+    const accent = yield* entry.host.appearance.readAccent.pipe(Effect.either)
+    initializeAppearance(Either.isRight(appearance) ? appearance.right : "system", Either.isRight(accent) ? accent.right : null)
     const zoom = Option.isSome(entry.host.zoom)
       ? yield* entry.host.zoom.value.read.pipe(Effect.either)
       : Either.right(DEFAULT_UI_ZOOM)
@@ -102,8 +103,9 @@ export const renderApplication = <E,>(entry: ApplicationEntry<E>) => {
     const connection = yield* makeFirstPartyConnection(applicationClientLayer({ origin, host: entry.host, reconnect: entry.reconnect }).pipe(Layer.provide(FetchHttpClient.layer))).pipe(Effect.provideService(Scope.Scope, scope))
     const client = createAgentClient(connection.client, { host: entry.host, navigation: entry.navigation })
     const readError = Either.isLeft(appearance) ? "The saved appearance could not be read. Using System appearance." : null
+    const accentError = Either.isLeft(accent) ? "The saved accent color could not be read. Using the default color." : null
     const zoomError = Option.isSome(entry.host.zoom) && Either.isLeft(zoom) ? "The saved interface zoom could not be read. Using 100%." : null
-    renderWithBoundary(<RegistryProvider initialValues={[[appearanceReadError, readError], [uiZoomReadError, zoomError]]}><AgentClientProvider tag={client}><ServiceConnectionProvider connection={connection.client.connection}><RemoteAccessProvider access={{ origin, canSignIn: entry.canSignIn, remote }}><SessionGate platform={platform} /></RemoteAccessProvider></ServiceConnectionProvider></AgentClientProvider></RegistryProvider>)
+    renderWithBoundary(<RegistryProvider initialValues={[[appearanceReadError, readError], [accentReadError, accentError], [uiZoomReadError, zoomError]]}><AgentClientProvider tag={client}><ServiceConnectionProvider connection={connection.client.connection}><RemoteAccessProvider access={{ origin, canSignIn: entry.canSignIn, remote }}><SessionGate platform={platform} /></RemoteAccessProvider></ServiceConnectionProvider></AgentClientProvider></RegistryProvider>)
   })
   Effect.runPromise(boot).catch(error => {
     console.error(error)

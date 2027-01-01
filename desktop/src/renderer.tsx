@@ -27,6 +27,8 @@ const host: ApplicationHost = {
   appearance: {
     read: call(() => bridge.getAppearance()),
     save: preference => call(() => bridge.setAppearance(preference)),
+    readAccent: call(() => bridge.getAccent()),
+    saveAccent: accent => call(() => bridge.setAccent(accent)),
   },
   zoom: Option.some({
     read: call(() => bridge.getUiZoom()),

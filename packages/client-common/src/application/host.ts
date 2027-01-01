@@ -1,5 +1,5 @@
 import { Context, Schema, type Effect, type Option, type Stream } from "effect"
-import type { AppearancePreference, ApplicationSnapshot, UiZoom } from "@magnitudedev/sdk/desktop-host"
+import type { AccentPreference, AppearancePreference, ApplicationSnapshot, UiZoom } from "@magnitudedev/sdk/desktop-host"
 import type { HostAction, HostNotification, ModelTrayPresentation, QuitFailureDecision } from "./contracts"
 
 export class ApplicationHostFailed extends Schema.TaggedError<ApplicationHostFailed>()("ApplicationHostFailed", {
@@ -11,10 +11,12 @@ export interface HostWindow {
   readonly platform: string
 }
 
-/** Where the viewer's appearance preference is kept: Electron main, or the browser. */
+/** Where the viewer's theme and accent color are kept: Electron main, or the browser. */
 export interface HostAppearance {
   readonly read: Effect.Effect<AppearancePreference, ApplicationHostFailed>
   readonly save: (preference: AppearancePreference) => Effect.Effect<void, ApplicationHostFailed>
+  readonly readAccent: Effect.Effect<AccentPreference, ApplicationHostFailed>
+  readonly saveAccent: (accent: AccentPreference) => Effect.Effect<void, ApplicationHostFailed>
 }
 
 /** Desktop interface zoom factor, owned by Electron main and kept in sync with menu shortcuts. */

@@ -7,7 +7,7 @@ import coverage from "../../../assets/hardware/coverage.json"
 import facts from "../../../assets/hardware/facts.json"
 import "../../src/styles/tailwind.css"
 import { injectPaletteCssVars } from "../../src/styles/palette-css-vars"
-injectPaletteCssVars()
+injectPaletteCssVars(null)
 const dark = new URLSearchParams(location.search).has("dark")
 document.documentElement.dataset.theme = dark ? "dark" : "light"
 const unknowns = [

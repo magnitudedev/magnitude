@@ -82,6 +82,14 @@ describe("Tailwind styling boundary", () => {
     expect(stylesheet).toContain('@source "../"')
   })
 
+  it("colors neutral text from the text scale, which the accent tints more than backgrounds", () => {
+    const stylesheet = readFileSync(join(sourceRoot, "styles/tailwind.css"), "utf8")
+    expect(stylesheet).not.toMatch(/(?<![\w-])color:\s*var\(--magnitude-slate-/)
+    for (const shade of Object.keys(slate)) {
+      expect(stylesheet).toContain(`--text-color-slate-${shade}: var(--magnitude-text-${shade});`)
+    }
+  })
+
   it("gates chat status shimmer gradients behind prefers-reduced-motion: no-preference", () => {
     const stylesheet = readFileSync(
       join(sourceRoot, "styles/tailwind.css"),

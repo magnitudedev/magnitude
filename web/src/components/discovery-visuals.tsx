@@ -49,8 +49,8 @@ export function ModelRadar({ model }: { model: LocalModel }) {
             ? <foreignObject x={x - 70} y={y - 11} width="140" height="14">
                 <div className="flex h-full items-center justify-center gap-1 text-[11px] leading-none text-slate-500 dark:text-slate-400">{info}</div>
               </foreignObject>
-            : <text x={x} y={y} textAnchor="middle" className="fill-slate-500 dark:fill-slate-400" fontSize="11">{label}</text>}
-          <text x={x} y={y + 18} textAnchor="middle" className="fill-slate-800 dark:fill-slate-200" fontSize="13" fontWeight="500">{axis.detail}</text>
+            : <text x={x} y={y} textAnchor="middle" className="fill-current text-slate-500 dark:text-slate-400" fontSize="11">{label}</text>}
+          <text x={x} y={y + 18} textAnchor="middle" className="fill-current text-slate-800 dark:text-slate-200" fontSize="13" fontWeight="500">{axis.detail}</text>
         </g>
       })}
     </svg>
