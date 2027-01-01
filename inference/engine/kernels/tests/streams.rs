@@ -2504,7 +2504,7 @@ fn cuda_stream_mix_down_quantized_and_dense_concat_parity() {
     }
 
     let cases = [
-        CaseSpec { name: "q8g32s+q8g32s C=1", dw: WeightKind::Q8, iw: WeightKind::Q8, c: 1, row_counts: &[1, 2, 17, 70], f32_weights: false },
+        CaseSpec { name: "q8g32s+q8g32s C=1", dw: WeightKind::Q8, iw: WeightKind::Q8, c: 1, row_counts: &[1, 2, 17, 70, 200], f32_weights: false },
         CaseSpec { name: "q8g32s+q8g32s C=0", dw: WeightKind::Q8, iw: WeightKind::Q8, c: 0, row_counts: &[17], f32_weights: false },
         CaseSpec { name: "q4g32s+q8g32s C=1", dw: WeightKind::Q4, iw: WeightKind::Q8, c: 1, row_counts: &[2, 17, 70], f32_weights: false },
         CaseSpec { name: "q8g32s+bf16 C=1", dw: WeightKind::Q8, iw: WeightKind::Bf16, c: 1, row_counts: &[17], f32_weights: false },
