@@ -545,6 +545,7 @@ struct SlotStagingBuffer {
     /// Per-rank staging slices for this slot: `[sub][rank][..slot_stride_bytes]`.
     rank_stage: Vec<u8>,
     /// Reduced output slices for this slot: `[sub][..slot_stride_bytes]`.
+    /// Slot 0 can also hold a larger synchronous host reduction while idle.
     reduced_stage: Vec<u8>,
     #[cfg(test)]
     drop_witness: Option<DropWitness>,
@@ -1157,12 +1158,24 @@ impl HostStagedCollectiveGroup {
             return Ok(());
         }
 
-        // Ensure all in-flight DMA slots are quiescent before reusing or
-        // growing the shared staging buffer.
+        // Preserve ordering with prior DMA, including quarantine failures.
         self.drain_all()?;
-        self.staging.ensure_capacity(payload_bytes);
+        if mode == ReduceWriteMode::OverwriteDst {
+            let (first, peers) = dsts.split_first_mut().expect("a group has at least two ranks");
+            reduce_allreduce_sum_into(dtype, partials, first);
+            for peer in peers {
+                peer.copy_from_slice(first);
+            }
+            return Ok(());
+        }
 
-        let reduced = &mut self.staging.slots[0].reduced_stage[..payload_bytes];
+        // Inputs are already on the host. A large prefill needs just one
+        // result buffer, independent of the rank count and DMA ring depth.
+        let scratch = &mut self.staging.slots[0].reduced_stage;
+        if scratch.len() < payload_bytes {
+            scratch.resize(payload_bytes, 0);
+        }
+        let reduced = &mut scratch[..payload_bytes];
         reduce_allreduce_sum_into(dtype, partials, reduced);
         for dst in dsts.iter_mut() {
             apply_reduce_write_mode(dtype, reduced, dst, mode);
@@ -2306,6 +2319,53 @@ mod tests {
                 "Uncertain slot backing MUST be retained on drop"
             );
         }
+    }
+
+    #[test]
+    fn host_staged_slices_large_prefill_preserves_decode_ring() {
+        let mut cfg = HostStagedConfig::new();
+        cfg.ring_slots = 2;
+        cfg.max_decode_bytes = 64;
+        let (e0, mem0) = MockEndpoint::new(HostStagedParticipantInfo::vulkan("vk-0"), 64);
+        let (e1, mem1) = MockEndpoint::new(HostStagedParticipantInfo::vulkan("vk-1"), 64);
+        let mut group =
+            HostStagedCollectiveGroup::vulkan_only(cfg, vec![Box::new(e0), Box::new(e1)]).unwrap();
+        let dtype = CollectiveDType::F32;
+        let count = 1024;
+        let a = fill_pattern(dtype, count, 0);
+        let b = fill_pattern(dtype, count, 1);
+        let partials = [a.as_slice(), b.as_slice()];
+        let expected = reference_allreduce_sum(dtype, &partials);
+        for mode in [ReduceWriteMode::OverwriteDst, ReduceWriteMode::AddResidual] {
+            let mut left = vec![0u8; expected.len()];
+            let mut right = left.clone();
+            group
+                .all_reduce_slices_with_mode(
+                    dtype,
+                    count,
+                    &partials,
+                    &mut [&mut left, &mut right],
+                    mode,
+                )
+                .unwrap();
+            assert_eq!(left, expected);
+            assert_eq!(right, expected);
+            assert_eq!(group.staging.slot_stride_bytes, 64);
+            for (slot, backing) in group.staging.slots.iter().enumerate() {
+                assert_eq!(backing.rank_stage.len(), PING_PONG_SUBSLOTS * 2 * 64);
+                let scratch = slot == 0 && mode == ReduceWriteMode::AddResidual;
+                let len = if scratch { expected.len() } else { PING_PONG_SUBSLOTS * 64 };
+                assert_eq!(backing.reduced_stage.len(), len);
+            }
+        }
+
+        // A regular endpoint transfer can still use the original decode slots.
+        mem0.lock().unwrap().copy_from_slice(&a[..64]);
+        mem1.lock().unwrap().copy_from_slice(&b[..64]);
+        let flight = group.all_reduce_sum(dtype, 16, &[0, 0]).unwrap();
+        group.drain(flight).unwrap();
+        assert_eq!(&mem0.lock().unwrap()[..], &expected[..64]);
+        assert_eq!(&mem1.lock().unwrap()[..], &expected[..64]);
     }
 
     #[test]
