@@ -549,11 +549,9 @@ pub(super) enum YieldReason {
 /// bank-ceiling relief, capacity shortfalls, and pre-claim eviction guards.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BankReclaimNeed {
-    /// Reclaim the exact byte amount (capacity shortfall or bank hold-ceiling excess).
+    /// Reclaim the exact byte amount (capacity shortfall, bank hold-ceiling
+    /// excess, or what an upcoming claim would itself reclaim).
     Exact(u64),
-    /// Reclaim enough elastic bank bytes to clear an upcoming `addition`-byte device
-    /// claim against both `budget()` and `admission_reserve_ceiling()`.
-    ForClaim(u64),
     /// Reclaim the excess of `held()` above `cap()` when standing under OS
     /// `Cause::Pressure` (0 otherwise).
     PressureShortage,
@@ -3576,18 +3574,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     fn elastic_bank_reclaim_bytes(&self, need: BankReclaimNeed) -> u64 {
         match need {
             BankReclaimNeed::Exact(bytes) => bytes,
-            BankReclaimNeed::ForClaim(addition) => {
-                let est = self.resources.ledgers().device().estimate();
-                let over_budget = est
-                    .held_now()
-                    .saturating_add(addition)
-                    .saturating_sub(est.budget());
-                let over_reserve = est
-                    .physical_resident()
-                    .saturating_add(addition)
-                    .saturating_sub(est.admission_reserve_ceiling());
-                addition.max(over_budget).max(over_reserve)
-            }
             BankReclaimNeed::PressureShortage => {
                 let device = self.resources.ledgers().device();
                 match device.standing() {
