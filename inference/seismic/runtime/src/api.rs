@@ -1111,10 +1111,17 @@ pub mod device {
         pub fn fills_beside_compute(&self) -> bool {
             self.info.backend().fills_beside_compute() && self.has_side_queue()
         }
-        /// Whether this opened device runs under Windows WDDM
+        /// Whether this opened device participates in native Windows DXGI /
+        /// VidMm WDDM memory management
         /// ([`seismic_topology::Executor::is_wddm`]).
         pub fn is_wddm(&self) -> bool {
             self.info.is_wddm()
+        }
+        /// Whether this opened device's GPU submissions are scheduled by
+        /// Windows WDDM VidSch (native Windows WDDM and WSL2 `/dev/dxg`,
+        /// [`seismic_topology::Executor::uses_wddm_scheduler`]).
+        pub fn uses_wddm_scheduler(&self) -> bool {
+            self.info.uses_wddm_scheduler()
         }
         /// Whether this opened logical device has observed a terminal device
         /// loss (e.g. `VK_ERROR_DEVICE_LOST` from a GPU driver timeout / TDR).

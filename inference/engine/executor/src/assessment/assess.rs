@@ -5042,6 +5042,10 @@ pub(crate) mod tests {
             .context_bounds(&definition, &draft, 262_144)
             .expect("262K probe reusing 32K ContextBoundsCacheScope must not fail with missing layout");
 
+        assert!(
+            std::sync::Arc::ptr_eq(&bounds_262k.graph().readout_census, &structure.graph().readout_census),
+            "a context rung copies the readout's calls"
+        );
         assert_eq!(bounds_262k.graph().target.charge.workspace_bytes, cold_262k.0);
         assert_eq!(bounds_262k.graph().target.prefill_arena, cold_262k.1);
         assert!(

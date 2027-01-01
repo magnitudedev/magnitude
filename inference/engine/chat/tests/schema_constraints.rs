@@ -963,6 +963,56 @@ fn output_schemas_validate_both_tools_and_json_schema_simultaneously() {
     ));
 }
 
+#[test]
+fn gemma4_constrained_replies_open_no_thought_after_the_prompt_closed_it() {
+    use magnitude_chat::ReasoningIntent;
+
+    let (_, source) = ASSETS.iter().find(|(name, _)| *name == "Gemma 4").unwrap();
+    let mut output = JsonOutput {
+        bundle: bundle(source),
+        ..JsonOutput::new()
+    };
+    let json = "```json\n{\"key\":\"a\"}\n```";
+    let call = "<|tool_call>call:lookup{key:<|\"|>a<|\"|>}<tool_call|>";
+    let schema = json!({
+        "type": "object",
+        "properties": {"key": {"type": "string"}},
+        "required": ["key"]
+    });
+    for (tools, choice, replies) in [
+        (false, ToolChoice::Auto, vec![json]),
+        (true, ToolChoice::Auto, vec![json, call]),
+        (true, ToolChoice::Required, vec![call]),
+    ] {
+        let mut request = ChatRequest::new(
+            vec![json!({"role":"user","content":"Look it up."})],
+            946684800,
+        );
+        request.reasoning = ReasoningIntent::Disabled;
+        request.json_schema = Some(schema.clone());
+        if tools {
+            request.tools = vec![json!({"type":"function","function":{
+                "name":"lookup","description":"Lookup","parameters":schema
+            }})];
+        }
+        request.tool_choice = choice.clone();
+        let prepared = PreparedChat::prepare(
+            &output.bundle,
+            &output.tokenizer,
+            &request,
+            &TemplateSelection::default(),
+        )
+        .unwrap();
+        for reply in replies {
+            assert!(output.accepts(&prepared, reply), "{choice:?}: {reply}");
+            for thought in ["<|channel>thought\n<channel|>", "<|channel>thought\nPlan.<channel|>"] {
+                let text = format!("{thought}{reply}");
+                assert!(!output.accepts(&prepared, &text), "{choice:?}: {text}");
+            }
+        }
+    }
+}
+
 /// Exponential `allOf` × `anyOf` products and diamond `$ref` DAGs must hit the
 /// schema-intersection budget, record an `allOf` relaxation, and finish cleanly
 /// in bounded memory rather than expanding combinatorially (#892).

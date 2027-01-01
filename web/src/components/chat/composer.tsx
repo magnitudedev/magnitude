@@ -1,16 +1,16 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { Option } from "effect"
-import { Atom, Result, useAtomValue } from "@effect-atom/atom-react"
-import { isViewableImageMediaType, VIEWABLE_IMAGE_MEDIA_TYPES, type ContextUsage, type MentionCandidate, type PendingMessage, type RawMentionOccurrence, type RawMessageUpload, type Skill } from "@magnitudedev/sdk"
-import { type PendingUpload, type SessionDraft, uploadProblem, useAgentClient } from "@magnitudedev/client-common"
+import { Atom, type Registry, Result, useAtomValue } from "@effect-atom/atom-react"
+import { isViewableImageMediaType, VIEWABLE_IMAGE_MEDIA_TYPES, type ContextUsage, type MentionCandidate, type PendingMessage, type RawMentionOccurrence, type RawMessageUpload, type SessionId, type Skill } from "@magnitudedev/sdk"
+import { draftSendable, type PendingUpload, type PreparingUpload, preparingUploads, type SessionDraft, sessionDraft, uploadProblem, useAgentClient } from "@magnitudedev/client-common"
 import { ArrowLeftIcon, ArrowsInSimpleIcon, ArrowsOutSimpleIcon, ArrowUpIcon, CircleNotchIcon, FileIcon, FolderIcon, LightningIcon, MagnifyingGlassIcon, PaperPlaneRightIcon, PencilSimpleIcon, PlusIcon, SquareIcon } from "@phosphor-icons/react"
 import { Popover } from "@base-ui/react/popover"
 import { FolderPicker, choosePath, useNativeOpenPath } from "../folder-picker"
 import { Button } from "../ui/button"
 import { ActionTooltip } from "../ui/tooltip"
 import { contextLabel } from "./shared"
-import { submitsChatMessage } from "./keyboard"
+import { composingKey, submitsChatMessage } from "./keyboard"
 import { SavedFileChip, userPartsText } from "./transcript"
 import { useOpenInPanel } from "../panel/state"
 import { matchingSkills, usePickableSkills } from "./skills"
@@ -55,6 +55,52 @@ export const fileToUpload = async (file: File, pasted = false): Promise<PendingU
     return { key, name: file.name, upload: { type: "raw_text_file", data, filename: file.name }, previewUrl: Option.none() }
   }
   return { key, name: file.name, upload: { type: "raw_file", data, filename: file.name, mediaType: file.type || "application/octet-stream" }, previewUrl: Option.none() }
+}
+
+/** Stops waiting for a file being read, which then does not join the draft. */
+export const removePreparing = (registry: Registry.Registry, id: SessionId | null, item: PreparingUpload) =>
+  registry.update(preparingUploads(id), (items) => items.filter((other) => other !== item))
+
+/**
+ * Adds files to a conversation's draft. Each is listed as being read until it joins, so the message waits for it;
+ * one the user removes meanwhile does not join.
+ */
+export const attachFiles = async (registry: Registry.Registry, id: SessionId | null, files: FileList | ReadonlyArray<File>, pasted: boolean, notify: (text: string) => void) => {
+  const draft = sessionDraft(id)
+  const preparing = preparingUploads(id)
+  const reading = [...files].flatMap((file) => {
+    const problem = uploadProblem([...registry.get(draft).uploads, ...registry.get(preparing)], { name: pasted ? "The pasted image" : file.name, size: file.size, image: isViewableImageMediaType(file.type) })
+    if (Option.isSome(problem)) {
+      notify(problem.value)
+      return []
+    }
+    const item: PreparingUpload = { key: `${Date.now()}-${Math.random()}`, name: pasted ? "Pasted image" : file.name, size: file.size }
+    registry.set(preparing, [...registry.get(preparing), item])
+    return [{ file, item }]
+  })
+  // Read side by side, so one that never ends holds up only itself.
+  await Promise.all(reading.map(async ({ file, item }, index) => {
+    // A dropped folder arrives as a File that cannot be read; the files beside it are still added.
+    const upload = await fileToUpload(file, pasted).catch(() => undefined)
+    if (!registry.get(preparing).includes(item)) {
+      if (upload !== undefined && Option.isSome(upload.previewUrl)) URL.revokeObjectURL(upload.previewUrl.value)
+      return
+    }
+    if (upload === undefined) notify(`${file.name} could not be added. To include a folder, use + and choose it.`)
+    else {
+      // Files chosen together keep the order they were chosen in, whichever is read first.
+      const uploads = registry.get(draft).uploads
+      const later = uploads.findIndex((other) => reading.slice(index + 1).some((next) => next.item.key === other.key))
+      registry.set(draft, { ...registry.get(draft), uploads: uploads.toSpliced(later === -1 ? uploads.length : later, 0, { ...upload, key: item.key }) })
+    }
+    removePreparing(registry, id, item)
+  }))
+}
+
+/** The conversation's draft if it can be sent as it is now, which may be newer than what was last rendered. */
+export const draftToSend = (registry: Registry.Registry, id: SessionId | null): SessionDraft | undefined => {
+  const draft = registry.get(sessionDraft(id))
+  return draftSendable(draft, registry.get(preparingUploads(id))) ? draft : undefined
 }
 
 /** The `@query` the caret is in, if any: an @ at the start or after a space, then no spaces. */
@@ -158,6 +204,9 @@ export function Composer({
   cwd,
   draft,
   setDraft,
+  preparing,
+  onRemovePreparing,
+  onAttach,
   pending,
   running,
   canSend,
@@ -178,7 +227,10 @@ export function Composer({
 }: {
   cwd: string
   draft: SessionDraft
-  setDraft: (next: SessionDraft) => void
+  setDraft: (next: SessionDraft | ((current: SessionDraft) => SessionDraft)) => void
+  preparing: ReadonlyArray<PreparingUpload>
+  onRemovePreparing: (item: PreparingUpload) => void
+  onAttach: (files: FileList | ReadonlyArray<File>, pasted: boolean) => void
   pending: ReadonlyArray<PendingMessage>
   running: boolean
   canSend: boolean
@@ -215,30 +267,11 @@ export function Composer({
   ).result
   const candidates: ReadonlyArray<MentionCandidate> = mention !== undefined && Result.isSuccess(candidatesResult) ? candidatesResult.value.candidates.slice(0, 8) : []
 
-  // Files are read one by one, which can take a moment; the draft they join is the one current when they are read.
-  const latest = useRef(draft)
-  latest.current = draft
-  const addFiles = async (list: FileList | ReadonlyArray<File>, pasted = false) => {
-    const added: Array<PendingUpload> = []
-    for (const file of [...list]) {
-      const problem = uploadProblem([...latest.current.uploads, ...added], { name: pasted ? "The pasted image" : file.name, size: file.size, image: isViewableImageMediaType(file.type) })
-      if (Option.isSome(problem)) {
-        notify(problem.value)
-        continue
-      }
-      // A dropped folder arrives as a File that cannot be read; the files beside it are still added.
-      const upload = await fileToUpload(file, pasted).catch(() => undefined)
-      if (upload === undefined) notify(`${file.name} could not be added. To include a folder, use + and choose it.`)
-      else added.push(upload)
-    }
-    if (added.length > 0) setDraft({ ...latest.current, uploads: [...latest.current.uploads, ...added] })
-  }
-
   // The new text is committed before the caret moves, in the same event, so nothing typed next lands where the
   // re-render would have left the caret.
-  const commitDraft = (next: SessionDraft, caret: number) => {
+  const commitDraft = (next: Pick<SessionDraft, "text" | "mentions">, caret: number) => {
     flushSync(() => {
-      setDraft(next)
+      setDraft((current) => ({ ...current, ...next }))
       setMention(undefined)
       setSkillQuery(undefined)
     })
@@ -255,7 +288,7 @@ export function Composer({
       occurrenceId: `${Date.now()}-${Math.random()}`,
       attachment: candidate.kind === "directory" ? { type: "mention_directory", path: candidate.path } : { type: "mention_file", path: candidate.path },
     })
-    commitDraft({ ...draft, text: inserted.text, mentions: [...shiftMentions(draft.text, inserted.text, draft.mentions), inserted.mention] }, inserted.caret)
+    commitDraft({ text: inserted.text, mentions: [...shiftMentions(draft.text, inserted.text, draft.mentions), inserted.mention] }, inserted.caret)
   }
 
   /** Completes a directory candidate as `@Folder/` and keeps the menu open to search inside it. */
@@ -267,7 +300,7 @@ export function Composer({
     const caret = mention.start + 1 + path.length
     const nextMentions = shiftMentions(draft.text, nextText, draft.mentions)
     flushSync(() => {
-      setDraft({ ...draft, text: nextText, mentions: nextMentions })
+      setDraft((current) => ({ ...current, text: nextText, mentions: nextMentions }))
       setMention({ start: mention.start, query: path })
       setHighlight(0)
     })
@@ -295,7 +328,7 @@ export function Composer({
       })
       text += inserted
     }
-    commitDraft({ ...draft, text: text + draft.text.slice(caret), mentions: [...mentionsAfterInsert(draft.mentions, caret, text.length - caret), ...occurrences] }, text.length)
+    commitDraft({ text: text + draft.text.slice(caret), mentions: [...mentionsAfterInsert(draft.mentions, caret, text.length - caret), ...occurrences] }, text.length)
   }
 
   // A skill picked after typing $ takes the place of what was typed; one picked from the + menu goes after the text.
@@ -304,7 +337,7 @@ export function Composer({
     const typed = skillQuery
     const base = typed === undefined ? appendPosition(draft.text) : { text: draft.text, at: typed.start }
     const inserted = insertMention(base.text, base.at, typed === undefined ? base.at : typed.start + 1 + typed.query.length, occurrence)
-    commitDraft({ ...draft, text: inserted.text, mentions: [...shiftMentions(draft.text, inserted.text, draft.mentions), inserted.mention] }, inserted.caret)
+    commitDraft({ text: inserted.text, mentions: [...shiftMentions(draft.text, inserted.text, draft.mentions), inserted.mention] }, inserted.caret)
   }
 
   // Auto-grow the textarea cleanly to fit content in normal mode, and fill the pane in expanded mode.
@@ -355,7 +388,7 @@ export function Composer({
           setDragging(false)
           if (shouldInterceptDrop(event.dataTransfer)) {
             event.preventDefault()
-            void addFiles(event.dataTransfer.files)
+            onAttach(event.dataTransfer.files, false)
           }
         }}
         data-dragging={dragging}
@@ -363,10 +396,10 @@ export function Composer({
         data-expanded={expanded || undefined}
         className="chat-composer rounded-xl border border-slate-300 bg-white p-3 transition-colors dark:border-slate-700 dark:bg-slate-850"
       >
-        {(draft.uploads.length > 0 || draft.saved.length > 0) && (
+        {(draft.uploads.length > 0 || draft.saved.length > 0 || preparing.length > 0) && (
           <div className="mb-2 flex flex-wrap gap-1.5">
             {draft.saved.map((file, index) => (
-              <SavedFileChip key={`saved-${file.id}-${index}`} file={file} onRemove={() => setDraft({ ...draft, saved: draft.saved.filter((_, i) => i !== index) })} />
+              <SavedFileChip key={`saved-${file.id}-${index}`} file={file} onRemove={() => setDraft((current) => ({ ...current, saved: current.saved.filter((_, i) => i !== index) }))} />
             ))}
             {draft.uploads.map((upload) => (
               <span key={upload.key} className="chat-chip">
@@ -377,7 +410,16 @@ export function Composer({
                   })}
                   <span className="truncate">{upload.name}</span>
                 </span>
-                <button type="button" aria-label={`Remove ${upload.name}`} className="chat-chip-remove" onClick={() => setDraft({ ...draft, uploads: draft.uploads.filter((item) => item.key !== upload.key) })}>×</button>
+                <button type="button" aria-label={`Remove ${upload.name}`} className="chat-chip-remove" onClick={() => setDraft((current) => ({ ...current, uploads: current.uploads.filter((item) => item.key !== upload.key) }))}>×</button>
+              </span>
+            ))}
+            {preparing.map((item) => (
+              <span key={item.key} className="chat-chip" aria-busy="true">
+                <span className="chat-chip-open">
+                  <CircleNotchIcon aria-hidden="true" className="shrink-0 motion-safe:animate-spin" />
+                  <span className="truncate">{item.name}</span>
+                </span>
+                <button type="button" aria-label={`Remove ${item.name}`} className="chat-chip-remove" onClick={() => onRemovePreparing(item)}>×</button>
               </span>
             ))}
           </div>
@@ -441,7 +483,8 @@ export function Composer({
             onChange={(event) => {
               const text = event.target.value
               const mentions = shiftMentions(draft.text, text, draft.mentions)
-              setDraft({ ...draft, text, mentions })
+              // A file may have joined the draft since this render.
+              setDraft((current) => ({ ...current, text, mentions }))
               setMention(mentionAt(text, event.target.selectionStart, mentions))
               setSkillQuery(skillQueryAt(text, event.target.selectionStart, mentions))
               setHighlight(0)
@@ -461,29 +504,30 @@ export function Composer({
               if (pasted.length > 0) return
               if (images.length > 0) {
                 event.preventDefault()
-                void addFiles(images, true)
+                onAttach(images, true)
               }
             }}
             onKeyDown={(event) => {
+              if (composingKey(event.nativeEvent.isComposing, event.keyCode)) return
               // A chip goes whole: Backspace after it or Delete before it removes the mention and its space.
               const node = event.currentTarget
-              if ((event.key === "Backspace" || event.key === "Delete") && node.selectionStart === node.selectionEnd && !event.nativeEvent.isComposing) {
+              if ((event.key === "Backspace" || event.key === "Delete") && node.selectionStart === node.selectionEnd) {
                 const hit = mentionAtCaret(draft.text, draft.mentions, node.selectionStart, event.key)
                 if (hit !== undefined) {
                   event.preventDefault()
                   const text = draft.text.slice(0, hit.from) + draft.text.slice(hit.to)
                   const others = draft.mentions.filter((occurrence) => occurrence.occurrenceId !== hit.occurrence.occurrenceId)
-                  commitDraft({ ...draft, text, mentions: shiftMentions(draft.text, text, others) }, hit.from)
+                  commitDraft({ text, mentions: shiftMentions(draft.text, text, others) }, hit.from)
                   return
                 }
               }
-              if (skillOptions.length > 0 && !event.nativeEvent.isComposing) {
+              if (skillOptions.length > 0) {
                 if (event.key === "ArrowDown") { event.preventDefault(); setHighlight((highlight + 1) % skillOptions.length); return }
                 if (event.key === "ArrowUp") { event.preventDefault(); setHighlight((highlight + skillOptions.length - 1) % skillOptions.length); return }
                 if (event.key === "Enter" || event.key === "Tab") { event.preventDefault(); chooseSkill(skillOptions[Math.min(highlight, skillOptions.length - 1)]!); return }
                 if (event.key === "Escape") { event.preventDefault(); setSkillQuery(undefined); return }
               }
-              if (mention !== undefined && candidates.length > 0 && !event.nativeEvent.isComposing) {
+              if (mention !== undefined && candidates.length > 0) {
                 const selected = candidates[Math.min(highlight, candidates.length - 1)]!
                 if (event.key === "ArrowDown") { event.preventDefault(); setHighlight((highlight + 1) % candidates.length); return }
                 if (event.key === "ArrowUp") { event.preventDefault(); setHighlight((highlight + candidates.length - 1) % candidates.length); return }
@@ -491,12 +535,12 @@ export function Composer({
                 if (event.key === "Enter" || event.key === "Tab") { event.preventDefault(); choose(selected); return }
                 if (event.key === "Escape") { event.preventDefault(); setMention(undefined); return }
               }
-              if (onToggleExpanded && (event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "e" && !event.nativeEvent.isComposing) {
+              if (onToggleExpanded && (event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "e") {
                 event.preventDefault()
                 onToggleExpanded()
                 return
               }
-              if (expanded && onToggleExpanded && event.key === "Escape" && !event.nativeEvent.isComposing) {
+              if (expanded && onToggleExpanded && event.key === "Escape") {
                 event.preventDefault()
                 onToggleExpanded()
                 return
@@ -533,7 +577,7 @@ export function Composer({
         <div className="mt-3 flex items-end justify-between gap-2">
           <div className="flex shrink-0 items-center">
             <input ref={files} type="file" multiple hidden onChange={(event) => {
-              if (event.target.files) void addFiles(event.target.files)
+              if (event.target.files) onAttach(event.target.files, false)
               event.target.value = ""
             }} />
             <AddMenu cwd={cwd} input={inputRef} onSkill={chooseSkill} onFiles={(paths) => mentionPaths(paths, "file")} onFolder={(path) => mentionPaths([path], "directory")} onUpload={() => files.current?.click()} />
@@ -602,7 +646,10 @@ function AddMenu({ cwd, onSkill, onFiles, onFolder, onUpload, input }: { cwd: st
                   <button type="button" aria-label="Back" className="chat-skill-back" onClick={() => { setChoosingSkill(false); setQuery("") }}><ArrowLeftIcon /></button>
                   <MagnifyingGlassIcon aria-hidden="true" className="size-4 shrink-0 opacity-60" />
                   <input autoFocus type="search" aria-label="Search skills" placeholder="Search skills" value={query} onChange={(event) => setQuery(event.target.value)}
-                    onKeyDown={(event) => { if (event.key === "Enter" && shown[0]) { event.preventDefault(); onSkill(shown[0]); changeOpen(false) } }} />
+                    onKeyDown={(event) => {
+                      if (composingKey(event.nativeEvent.isComposing, event.keyCode)) { event.stopPropagation(); return }
+                      if (event.key === "Enter" && shown[0]) { event.preventDefault(); onSkill(shown[0]); changeOpen(false) }
+                    }} />
                 </div>
                 <div className="chat-popover-list" role="listbox" aria-label="Skills">
                   {shown.map((skill) => (

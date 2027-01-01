@@ -1055,6 +1055,52 @@ fn poll_bounded_wait(
     }
 }
 
+/// Validate a timeline semaphore counter read from `vkGetSemaphoreCounterValue`.
+///
+/// On Windows WDDM, a silent `Kernel_141` TDR / GPU reset can leave
+/// `amdvlk64.dll` returning `VK_SUCCESS` with sentinel `u64::MAX`
+/// (`18446744073709551615`) or values above the highest value ever
+/// submitted/signalled on that semaphore without returning
+/// `VK_ERROR_DEVICE_LOST`. Reject any counter `== u64::MAX` or exceeding
+/// `bound` so every timeline read and wait immediately marks the logical
+/// device lost instead of poisoning completion retirement or fooling
+/// boundary-parked callers (e.g. `Parks`) into treating future parks as
+/// reached.
+fn validate_semaphore_counter(current: u64, bound: Option<u64>) -> Result<u64, String> {
+    if current == u64::MAX {
+        return Err(format!(
+            "vkGetSemaphoreCounterValue: timeline semaphore counter returned u64::MAX ({current}) (possible silent driver TDR / device reset)"
+        ));
+    }
+    if let Some(bound) = bound {
+        if current > bound {
+            return Err(format!(
+                "vkGetSemaphoreCounterValue: timeline semaphore counter {current} exceeded submitted bound {bound} (possible silent driver TDR / device reset)"
+            ));
+        }
+    }
+    Ok(current)
+}
+
+/// Validate a timeline semaphore counter read immediately after
+/// `vkWaitSemaphores` returned `VK_SUCCESS` for `target`: in addition to
+/// rejecting `u64::MAX` and counters above `bound`, a counter below `target`
+/// violates Vulkan's monotone timeline guarantee and indicates a silent driver
+/// TDR / reset.
+fn validate_waited_semaphore_counter(
+    current: u64,
+    target: u64,
+    bound: Option<u64>,
+) -> Result<u64, String> {
+    let current = validate_semaphore_counter(current, bound)?;
+    if current < target {
+        return Err(format!(
+            "vkWaitSemaphores: returned VK_SUCCESS for target {target} but vkGetSemaphoreCounterValue reported regressed counter {current} (possible silent driver TDR / device reset)"
+        ));
+    }
+    Ok(current)
+}
+
 impl Inner {
     /// Whether any Vulkan call on this logical device has observed
     /// `VK_ERROR_DEVICE_LOST`.
@@ -1216,14 +1262,56 @@ impl Inner {
         }
     }
 
+    /// Highest value submitted to be signalled on `self.timeline`.
+    pub(crate) fn submitted_timeline(&self) -> u64 {
+        self.submitted_timeline.load(Ordering::SeqCst)
+    }
+
+    /// Read timeline `semaphore`'s counter through the single silent-TDR
+    /// validator, evaluating `bound` **after** `vkGetSemaphoreCounterValue`
+    /// returns so concurrent signals that updated their atomic bound before
+    /// signalling can never false-positive. Marks this logical device lost on
+    /// `u64::MAX`, counter exceeding `bound`, or `VK_ERROR_DEVICE_LOST`.
+    /// Must not be called while holding `self.queue`.
+    pub(crate) fn semaphore_counter(
+        &self,
+        semaphore: vk::Semaphore,
+        bound: impl FnOnce() -> Option<u64>,
+    ) -> Result<u64, ExecutionError> {
+        let current = self.vk("vkGetSemaphoreCounterValue", |device| unsafe {
+            device.get_semaphore_counter_value(semaphore)
+        })?;
+        validate_semaphore_counter(current, bound())
+            .map_err(|reason| self.lose(ExecutionError::DeviceLost(reason)))
+    }
+
+    /// Variant of [`Self::semaphore_counter`] safe to call while `self.queue`
+    /// is already held (does not re-lock `self.queue`; callers route the
+    /// returned `ExecutionError::DeviceLost` to [`Self::refuse`] /
+    /// [`Self::lose_locked`]).
+    fn semaphore_counter_locked(
+        &self,
+        semaphore: vk::Semaphore,
+        bound: impl FnOnce() -> Option<u64>,
+    ) -> Result<u64, ExecutionError> {
+        let current = self.vk_locked("vkGetSemaphoreCounterValue", |device| unsafe {
+            device.get_semaphore_counter_value(semaphore)
+        })?;
+        validate_semaphore_counter(current, bound()).map_err(ExecutionError::DeviceLost)
+    }
+
     /// Wait at most `timeout` for timeline `semaphore` to reach `value`,
     /// enforcing the single device-wide lost state before, after timeout,
-    /// and on error. Must not be called while holding `self.queue`.
+    /// on error, and via counter validation on `VK_SUCCESS` so a silent
+    /// driver TDR that jumps the counter to `u64::MAX` or resets it to `0`
+    /// cannot make `vkWaitSemaphores` return `Ok(true)`.
+    /// Must not be called while holding `self.queue`.
     pub(crate) fn wait_semaphore(
         &self,
         semaphore: vk::Semaphore,
         value: u64,
         timeout: std::time::Duration,
+        bound: impl FnOnce() -> Option<u64>,
     ) -> Result<bool, ExecutionError> {
         self.check_lost()?;
         let semaphores = [semaphore];
@@ -1233,7 +1321,12 @@ impl Inner {
             .values(&values);
         let nanoseconds = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         match unsafe { self.device.wait_semaphores(&info, nanoseconds) } {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                let current = self.semaphore_counter(semaphore, bound)?;
+                validate_waited_semaphore_counter(current, value, None)
+                    .map_err(|reason| self.lose(ExecutionError::DeviceLost(reason)))?;
+                Ok(true)
+            }
             Err(vk::Result::TIMEOUT) => {
                 self.check_lost()?;
                 Ok(false)
@@ -1259,23 +1352,21 @@ impl Inner {
         semaphore: vk::Semaphore,
         target: u64,
         may_park_on_host: bool,
-        mut max_submitted: impl FnMut() -> u64,
+        max_submitted: impl Fn() -> u64,
     ) -> Result<(), ExecutionError> {
         poll_bounded_wait(
             WAIT_POLL_CHUNK,
             WAIT_STALL_LIMIT,
             || self.check_lost(),
-            |timeout| self.wait_semaphore(semaphore, target, timeout),
+            |timeout| {
+                self.wait_semaphore(semaphore, target, timeout, || {
+                    Some(max_submitted().max(target))
+                })
+            },
             || {
-                let current = self.vk("vkGetSemaphoreCounterValue", |device| unsafe {
-                    device.get_semaphore_counter_value(semaphore)
+                let current = self.semaphore_counter(semaphore, || {
+                    Some(max_submitted().max(target))
                 })?;
-                let bound = max_submitted().max(target);
-                if current > bound {
-                    return Err(self.lose(ExecutionError::DeviceLost(format!(
-                        "vkGetSemaphoreCounterValue: timeline semaphore counter {current} exceeded submitted bound {bound} (possible silent driver TDR / device reset)"
-                    ))));
-                }
                 Ok(Some(current))
             },
             || {
@@ -1366,13 +1457,7 @@ impl Inner {
         if target == 0 {
             return Ok(());
         }
-        self.wait_timeline_bounded(self.timeline, target, true, || {
-            self.queue
-                .lock()
-                .expect("queue lock is never poisoned")
-                .next
-                .saturating_sub(1)
-        })
+        self.wait_timeline_bounded(self.timeline, target, true, || self.submitted_timeline())
     }
 
     /// Give the queue every held submission, in order, up to and including
@@ -1400,9 +1485,7 @@ impl Inner {
             opening,
             |gates| {
                 for &(semaphore, value) in gates {
-                    let reached = self.vk_locked("vkGetSemaphoreCounterValue", |device| unsafe {
-                        device.get_semaphore_counter_value(semaphore)
-                    })?;
+                    let reached = self.semaphore_counter_locked(semaphore, || None)?;
                     if reached < value {
                         return Ok(false);
                     }
@@ -1448,6 +1531,8 @@ impl Inner {
             .wait_semaphore_infos(&wait)
             .signal_semaphore_infos(&signal);
         let handing = Instant::now();
+        self.submitted_timeline
+            .fetch_max(held.value, Ordering::SeqCst);
         self.vk_locked("vkQueueSubmit2", |device| unsafe {
             device.queue_submit2(raw, &[submit], vk::Fence::null())
         })?;
@@ -1497,6 +1582,7 @@ impl Inner {
             .value(last)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let submit = vk::SubmitInfo2::default().signal_semaphore_infos(&signal);
+        self.submitted_timeline.fetch_max(last, Ordering::SeqCst);
         match call(
             unsafe { self.device.queue_submit2(queue.raw, &[submit], vk::Fence::null()) },
             "vkQueueSubmit2",
@@ -1559,6 +1645,10 @@ pub(crate) struct Inner {
     pub(crate) executables: Option<ash::khr::pipeline_executable_properties::Device>,
     recording: Mutex<Recording>,
     /// Lock-free mirrors for diagnostics and fast-path in-flight throttling.
+    /// `submitted_timeline` is updated strictly before every `vkQueueSubmit2`
+    /// that signals `self.timeline`, serving as the monotone silent-TDR upper
+    /// bound for `semaphore_counter`.
+    submitted_timeline: AtomicU64,
     handed_value: AtomicU64,
     last_completed: AtomicU64,
     retired_len: AtomicUsize,
@@ -2335,9 +2425,9 @@ impl Device {
     /// The timeline value every completed submission has reached; the
     /// device's loss where it cannot say.
     fn completed(&self) -> Result<u64, ExecutionError> {
-        let value = self.inner.vk("vkGetSemaphoreCounterValue", |device| unsafe {
-            device.get_semaphore_counter_value(self.inner.timeline)
-        })?;
+        let value = self
+            .inner
+            .semaphore_counter(self.inner.timeline, || Some(self.inner.submitted_timeline()))?;
         self.inner.last_completed.fetch_max(value, Ordering::Relaxed);
         Ok(value)
     }
@@ -2425,7 +2515,7 @@ impl Device {
         }
         self.inner
             .wait_timeline_bounded(self.inner.timeline, target, false, || {
-                self.inner.handed_value.load(Ordering::Relaxed)
+                self.inner.submitted_timeline()
             })?;
         self.inner.last_completed.fetch_max(target, Ordering::Relaxed);
         Ok(())
@@ -3220,6 +3310,7 @@ impl Inner {
                 timestamp_slabs: TimestampSlabs::new(TIMESTAMP_SLAB_QUERIES),
                 retired: Vec::new(),
             }),
+            submitted_timeline: AtomicU64::new(0),
             handed_value: AtomicU64::new(0),
             last_completed: AtomicU64::new(0),
             retired_len: AtomicUsize::new(0),
@@ -3368,7 +3459,9 @@ impl Inner {
     }
 
     fn retire_completed_best_effort(&self) {
-        let Ok(completed) = (unsafe { self.device.get_semaphore_counter_value(self.timeline) }) else {
+        let Ok(completed) =
+            self.semaphore_counter(self.timeline, || Some(self.submitted_timeline()))
+        else {
             return;
         };
         let deferred = {
@@ -4854,5 +4947,90 @@ mod reconcile_tests {
             match_refreshed_identity(id, &[("pci", by_pci)], |x| x.1).map(|x| x.0),
             Some("pci")
         );
+    }
+
+    #[test]
+    fn semaphore_counter_validation_rejects_silent_tdr_u64_max_and_out_of_bound_values() {
+        // Valid counters within bound (and with no bound below u64::MAX).
+        assert_eq!(validate_semaphore_counter(0, Some(0)), Ok(0));
+        assert_eq!(validate_semaphore_counter(42, Some(42)), Ok(42));
+        assert_eq!(validate_semaphore_counter(42, Some(100)), Ok(42));
+        assert_eq!(validate_semaphore_counter(u64::MAX - 1, None), Ok(u64::MAX - 1));
+
+        // Silent AMD WDDM TDR sentinel u64::MAX is always rejected, with or without a bound.
+        let err_unbounded = validate_semaphore_counter(u64::MAX, None).unwrap_err();
+        assert!(err_unbounded.contains("u64::MAX"), "{err_unbounded}");
+        let err_bounded = validate_semaphore_counter(u64::MAX, Some(345)).unwrap_err();
+        assert!(err_bounded.contains("u64::MAX"), "{err_bounded}");
+
+        // Out-of-bound counter (even below u64::MAX) is rejected against submitted bound.
+        let err_over = validate_semaphore_counter(346, Some(345)).unwrap_err();
+        assert!(err_over.contains("exceeded submitted bound 345"), "{err_over}");
+
+        // Post-vkWaitSemaphores counter validation rejects u64::MAX, out-of-bound, and regressed (< target).
+        assert_eq!(validate_waited_semaphore_counter(10, 10, Some(12)), Ok(10));
+        assert_eq!(validate_waited_semaphore_counter(12, 10, Some(12)), Ok(12));
+        let err_wait_max = validate_waited_semaphore_counter(u64::MAX, 10, Some(12)).unwrap_err();
+        assert!(err_wait_max.contains("u64::MAX"), "{err_wait_max}");
+        let err_wait_over = validate_waited_semaphore_counter(13, 10, Some(12)).unwrap_err();
+        assert!(err_wait_over.contains("exceeded submitted bound 12"), "{err_wait_over}");
+        let err_wait_regressed = validate_waited_semaphore_counter(0, 10, Some(12)).unwrap_err();
+        assert!(err_wait_regressed.contains("regressed counter 0"), "{err_wait_regressed}");
+    }
+
+    #[test]
+    fn release_queue_treats_u64_max_silent_tdr_gate_query_as_device_loss() {
+        let gate = (vk::Semaphore::from_raw(0x8888), 346);
+        let mut queue = test_queue(vec![test_held(1, vec![gate]), test_held(2, Vec::new())]);
+        queue.waiting = Some((vec![gate], Handed::default(), 1));
+        queue.held.pop_front();
+
+        let mut refused_with: Option<(u64, ExecutionError)> = None;
+        release_queue(
+            &mut queue,
+            GateOpening::Signalled,
+            |_gates| {
+                // Simulate `semaphore_counter_locked` observing u64::MAX from
+                // `vkGetSemaphoreCounterValue` after a silent AMD WDDM TDR.
+                validate_semaphore_counter(u64::MAX, None)
+                    .map(|reached| reached >= 346)
+                    .map_err(ExecutionError::DeviceLost)
+            },
+            |_| panic!("submission must not be handed to driver after u64::MAX gate read"),
+            || {},
+            |queue, value, error| {
+                queue.held.clear();
+                queue.waiting = None;
+                refused_with = Some((value, error));
+            },
+        );
+        assert!(queue.waiting.is_none());
+        assert!(queue.held.is_empty());
+        let (value, error) = refused_with.expect("u64::MAX gate read must refuse the queue");
+        assert_eq!(value, 2);
+        assert!(matches!(error, ExecutionError::DeviceLost(_)), "{error:?}");
+    }
+
+    #[test]
+    fn poll_bounded_wait_surfaces_u64_max_device_loss_from_wait_chunk_immediately() {
+        let now = Instant::now();
+        let err = poll_bounded_wait(
+            Duration::from_millis(200),
+            Duration::from_secs(30),
+            || Ok(()),
+            |_timeout| {
+                // Simulate `wait_semaphore` seeing `VK_SUCCESS` followed by
+                // `vkGetSemaphoreCounterValue == u64::MAX`.
+                validate_waited_semaphore_counter(u64::MAX, 345, Some(345))
+                    .map(|_| true)
+                    .map_err(ExecutionError::DeviceLost)
+            },
+            || panic!("progress poll must not run after wait_chunk detects DeviceLost"),
+            || false,
+            || now,
+            |_| panic!("must not abort via stall/regress"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecutionError::DeviceLost(_)), "{err:?}");
     }
 }

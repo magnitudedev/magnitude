@@ -444,8 +444,10 @@ pub struct BankSubstrate {
     /// Whether the opened/target device exposes a distinct side queue for
     /// async transfers / fill DMA beside compute (`Executor::has_side_queue`).
     pub(in crate::planning) has_side_queue: bool,
-    /// Whether the target device runs under Windows WDDM (`Executor::is_wddm`).
-    pub wddm: bool,
+    /// Whether the target device is scheduled by Windows WDDM VidSch
+    /// (`Executor::uses_wddm_scheduler`: true on both native Windows WDDM and
+    /// WSL2 `/dev/dxg`).
+    pub wddm_scheduler: bool,
     /// Upper bound on CPU site worker threads on the target machine, derived
     /// from the target's `Machine::site_worker_bound` / `StoredCpuSite::workers`.
     pub(in crate::planning) site_workers: u64,
@@ -469,7 +471,7 @@ impl BankSubstrate {
             allocations,
             host,
             has_side_queue: backend.fills_beside_compute(),
-            wddm: false,
+            wddm_scheduler: false,
             site_workers: 1,
             mapped_bank: matches!(host, HostTier::Unified(_)),
             graph_cost: seismic::GraphCost::None,

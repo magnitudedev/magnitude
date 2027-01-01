@@ -1497,13 +1497,28 @@ impl Estimate {
         self.budget().saturating_sub(self.committed.saturating_add(self.guarantee()))
     }
 
+    /// Safe live resident ceiling on a Windows WDDM discrete store
+    /// (`headroom(false).resident_budget`), preserving
+    /// `wddm_local_resident_reserve` (384–512 MiB) below live `DXGI.Budget`
+    /// while bounding directly by `effective_user_cap` without double-taxing it.
+    pub fn wddm_resident_budget(&self) -> u64 {
+        self.headroom(false).resident_budget
+    }
+
+    /// Bytes by which physical resident holdings exceed the dense WDDM
+    /// resident ceiling (`min(wddm_resident_budget(), cap)`).
+    pub fn wddm_resident_reserve_excess(&self) -> u64 {
+        let ceiling = self.wddm_resident_budget();
+        let limit = self.cap().map_or(ceiling, |cap| ceiling.min(cap));
+        self.physical_resident().saturating_sub(limit)
+    }
+
     /// Room available for resident admission on a live Windows WDDM discrete
-    /// store (`headroom(false).resident_budget - committed - guarantee`),
-    /// preserving `wddm_local_cache_reserve` below live `DXGI.Budget` while
-    /// bounding directly by `effective_user_cap` without double-taxing it.
+    /// store (`wddm_resident_budget() - committed - guarantee`), preserving
+    /// `wddm_local_resident_reserve` below live `DXGI.Budget` while bounding
+    /// directly by `effective_user_cap` without double-taxing it.
     pub fn wddm_resident_room(&self) -> u64 {
-        self.headroom(false)
-            .resident_budget
+        self.wddm_resident_budget()
             .saturating_sub(self.committed.saturating_add(self.guarantee()))
     }
 
@@ -1662,6 +1677,10 @@ impl Estimate {
     /// bounded by full [`Self::budget`] once backed cache is exhausted.
     pub(crate) fn admission_reserve_ceiling(&self) -> u64 {
         match self.read.policy.kind {
+            StoreReserveKind::Discrete {
+                policy: crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal,
+                ..
+            } if self.cache_of(CacheKind::Bank) == 0 => self.wddm_resident_budget(),
             StoreReserveKind::Discrete { .. } => self.bank_hold_ceiling(),
             StoreReserveKind::UnwiredUnified { .. } if self.read.live_gpu_budget => {
                 self.bank_hold_ceiling()

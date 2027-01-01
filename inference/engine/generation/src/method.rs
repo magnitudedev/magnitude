@@ -1,6 +1,8 @@
+use std::{collections::VecDeque, sync::Arc};
+
 use crate::{DraftOutlook, DraftRuntimeStats, DraftSummary, TimedLaunch};
 use magnitude_executor::{
-    ChainEntry, Demand, FeatureReader, FeatureRef, FeatureRows, FrontGrant, Guess, LaunchDuration, Operation, Outcome,
+    ChainEntry, Demand, FeatureReader, FeatureRef, FeatureRows, FrontGrant, Guess, LaunchDuration, Operation, OperationError, Outcome,
     RequestId, SelectSpec, StreamedVerifyPrior, TokenId, WeakFeatureRef,
 };
 
@@ -181,7 +183,7 @@ impl DraftTail {
     pub(crate) fn rows(&self) -> usize {
         match self {
             Self::Trailing { pending, open } => {
-                pending.as_ref().map_or(0, |rows| rows.tokens.len()) + usize::from(open.is_some())
+                pending.as_ref().map_or(0, PendingRows::len) + usize::from(open.is_some())
             }
             Self::Entered(_) => 0,
         }
@@ -191,7 +193,7 @@ impl DraftTail {
     pub(crate) fn host_bytes(&self) -> usize {
         match self {
             Self::Trailing { pending, open } => {
-                pending.as_ref().map_or(0, |rows| rows.features.bytes().len())
+                pending.as_ref().map_or(0, PendingRows::host_bytes)
                     + open.as_ref().map_or(0, OpenFeature::host_bytes)
             }
             Self::Entered(_) => 0,
@@ -217,67 +219,132 @@ impl OpenFeature {
 }
 
 /// Complete head input pairs: each token with the target feature of the
-/// row before it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// row before it. A deferred prompt can contain many target chunks. A
+/// transition or checkpoint shares those chunks, and only the rows of an
+/// actual head operation need to be contiguous.
+#[derive(Clone, Debug)]
 pub(crate) struct PendingRows {
-    pub(crate) tokens: Vec<TokenId>,
-    pub(crate) features: FeatureRows,
+    chunks: VecDeque<Arc<PairChunk>>,
+    rows: usize,
 }
 
+#[derive(Clone, Debug)]
+struct PairChunk {
+    tokens: Vec<TokenId>,
+    features: FeatureRows,
+}
+
+impl PairChunk {
+    fn slice(&self, start: usize, count: usize) -> Self {
+        Self {
+            tokens: self.tokens[start..start + count].to_vec(),
+            features: self.features.slice(start, count).expect("pending row shape"),
+        }
+    }
+}
+
+// Checkpoint identity does not depend on target launch boundaries.
+impl PartialEq for PendingRows {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+            && self.row_bytes() == other.row_bytes()
+            && self.chunks.iter().flat_map(|c| &c.tokens).eq(other.chunks.iter().flat_map(|c| &c.tokens))
+            && self
+                .chunks
+                .iter()
+                .flat_map(|c| c.features.bytes())
+                .eq(other.chunks.iter().flat_map(|c| c.features.bytes()))
+    }
+}
+
+impl Eq for PendingRows {}
+
 impl PendingRows {
-    /// `pending` with the pairs of `tokens` and their `features` after it.
+    pub(crate) fn len(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn last(&self) -> Option<&TokenId> {
+        self.chunks.back()?.tokens.last()
+    }
+
+    fn row_bytes(&self) -> usize {
+        self.chunks[0].features.row_bytes()
+    }
+
+    pub(crate) fn host_bytes(&self) -> usize {
+        self.rows * self.row_bytes()
+    }
+
+    /// Append without copying the accumulated target features.
     pub(crate) fn joined(pending: Option<Self>, tokens: Vec<TokenId>, features: FeatureRows) -> Result<Self, String> {
         if tokens.len() != features.rows() {
             return Err("drafter pairs differ from their feature rows".into());
         }
-        Ok(match pending {
-            None => Self { tokens, features },
-            Some(mut pending) => {
-                pending.features = pending.features.concat(&features).map_err(|error| error.to_string())?;
-                pending.tokens.extend(tokens);
-                pending
+        let mut pairs = match pending {
+            Some(pairs) if pairs.row_bytes() != features.row_bytes() => {
+                return Err(
+                    OperationError::FeatureRows { bytes: features.bytes().len(), rows: features.rows() }.to_string()
+                );
             }
-        })
+            Some(pairs) => pairs,
+            None => Self { chunks: VecDeque::new(), rows: 0 },
+        };
+        pairs.rows += tokens.len();
+        pairs.chunks.push_back(Arc::new(PairChunk { tokens, features }));
+        Ok(pairs)
     }
 
-    /// Its pairs but the last, and the last pair's feature: the pairs of a
-    /// retained prefix whose last row's successor, the last pair's token,
-    /// lies past it.
+    /// Materialise just the rows addressed to this head transaction.
+    pub(crate) fn into_parts(mut self) -> (Vec<TokenId>, FeatureRows) {
+        if self.chunks.len() == 1 {
+            let only = Arc::unwrap_or_clone(self.chunks.pop_front().unwrap());
+            return (only.tokens, only.features);
+        }
+        let mut tokens = Vec::with_capacity(self.rows);
+        let mut bytes = Vec::with_capacity(self.host_bytes());
+        for chunk in self.chunks {
+            tokens.extend_from_slice(&chunk.tokens);
+            bytes.extend_from_slice(chunk.features.bytes());
+        }
+        (tokens, FeatureRows::new(bytes.into(), self.rows).expect("pending row shape"))
+    }
+
+    /// Its pairs but the last, and the last pair's feature. The successor
+    /// token of the final feature is outside the retained prefix.
     pub(crate) fn opened(self) -> (Option<Self>, FeatureRows) {
-        let last = self.tokens.len() - 1;
-        let open = self.features.slice(last, 1).expect("pending row shape");
-        let rest = (last > 0).then(|| Self {
-            tokens: self.tokens[..last].to_vec(),
-            features: self.features.slice(0, last).expect("pending row shape"),
-        });
-        (rest, open)
+        if self.rows == 1 {
+            return (None, self.into_parts().1);
+        }
+        let last = self.rows - 1;
+        let (prefix, rest) = self.split_prefix(last).expect("nonempty pending prefix");
+        (Some(prefix), rest.expect("last pending row").into_parts().1)
     }
 
-    /// Split off the leading `count` pairs (`1 <= count <= self.tokens.len()`),
-    /// returning the prefix and any remaining suffix.
-    pub(crate) fn split_prefix(self, count: usize) -> Result<(Self, Option<Self>), String> {
-        if count == 0 || count > self.tokens.len() {
+    /// Only a chunk straddling the cut is split. Each side owns exactly
+    /// its rows, so retaining a short tail cannot pin the whole allocation.
+    pub(crate) fn split_prefix(mut self, count: usize) -> Result<(Self, Option<Self>), String> {
+        if count == 0 || count > self.rows {
             return Err("invalid pending-row split boundary".into());
         }
-        if count == self.tokens.len() {
+        if count == self.rows {
             return Ok((self, None));
         }
-        let rest_len = self.tokens.len() - count;
-        let head = Self {
-            tokens: self.tokens[..count].to_vec(),
-            features: self
-                .features
-                .slice(0, count)
-                .map_err(|error| error.to_string())?,
-        };
-        let tail = Self {
-            tokens: self.tokens[count..].to_vec(),
-            features: self
-                .features
-                .slice(count, rest_len)
-                .map_err(|error| error.to_string())?,
-        };
-        Ok((head, Some(tail)))
+        let mut chunks = VecDeque::new();
+        let mut needed = count;
+        while needed > 0 {
+            let chunk = self.chunks.pop_front().expect("pending row count");
+            let n = chunk.tokens.len();
+            if n > needed {
+                chunks.push_back(Arc::new(chunk.slice(0, needed)));
+                self.chunks.push_front(Arc::new(chunk.slice(needed, n - needed)));
+                break;
+            }
+            chunks.push_back(chunk);
+            needed -= n;
+        }
+        self.rows -= count;
+        Ok((Self { chunks, rows: count }, Some(self)))
     }
 }
 
@@ -611,6 +678,53 @@ pub trait MethodState {
 #[cfg(test)]
 mod tests {
     use super::{DraftCheckpoint, DraftTail, MethodCheckpoint};
+
+    #[test]
+    fn pending_pairs_share_unchanged_feature_chunks() {
+        use super::{FeatureRows, PendingRows, TokenId};
+        use std::sync::Arc;
+
+        let chunks: [Arc<[u8]>; 3] = [Arc::from([1, 2]), Arc::from([3, 4]), Arc::from([5, 6])];
+        let mut pending = None;
+        for bytes in &chunks {
+            let tokens = bytes.iter().map(|&v| TokenId(u32::from(v))).collect();
+            let features = FeatureRows::new(bytes.clone(), 2).unwrap();
+            pending = Some(PendingRows::joined(pending, tokens, features).unwrap());
+        }
+        let all = pending.unwrap();
+        assert!(chunks.iter().all(|bytes| Arc::strong_count(bytes) > 1));
+        let (start, rest) = all.split_prefix(3).unwrap();
+        assert!(Arc::strong_count(&chunks[0]) > 1);
+        assert!(Arc::strong_count(&chunks[2]) > 1);
+        let (before, open) = rest.unwrap().opened();
+        assert_eq!(open.bytes(), &[6]);
+        let expected = |first: u8, last: u8| {
+            let bytes: Vec<_> = (first..=last).collect();
+            let tokens = bytes.iter().map(|&v| TokenId(u32::from(v))).collect();
+            let features = FeatureRows::new(bytes.into(), usize::from(last - first + 1)).unwrap();
+            PendingRows::joined(None, tokens, features).unwrap()
+        };
+        assert_eq!(start, expected(1, 3));
+        assert_eq!(before.unwrap(), expected(4, 5));
+        let (tokens, features) = start.into_parts();
+        assert_eq!(tokens, [TokenId(1), TokenId(2), TokenId(3)]);
+        assert_eq!(features.bytes(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn pending_pairs_reject_inconsistent_shapes() {
+        use super::{FeatureRows, PendingRows, TokenId};
+
+        let feature = |n| FeatureRows::new(vec![1; n].into(), 1).unwrap();
+        assert!(PendingRows::joined(None, vec![], feature(1)).is_err());
+        let pair = PendingRows::joined(None, vec![TokenId(0)], feature(2)).unwrap();
+        assert!(PendingRows::joined(Some(pair.clone()), vec![TokenId(1)], feature(1)).is_err());
+        assert!(pair.clone().split_prefix(0).is_err());
+        assert!(pair.clone().split_prefix(2).is_err());
+        let (prefix, rest) = pair.opened();
+        assert!(prefix.is_none());
+        assert_eq!(rest.bytes(), &[1, 1]);
+    }
 
     /// A drafter's checkpoint resumes only beside a target state of exactly
     /// the rows it accounts for (its entered rows and the rows it omits): a

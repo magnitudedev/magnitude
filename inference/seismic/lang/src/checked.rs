@@ -3342,6 +3342,16 @@ impl NativeImplementation {
             .find(|(ordinal, _)| *ordinal == launch)
             .map_or(&self.records, |(_, records)| records)
     }
+
+    pub fn declared_records(&self) -> Vec<&RecordPort> {
+        let mut declared = Vec::new();
+        for port in (0..self.launches.len()).flat_map(|launch| self.launch_records(launch)) {
+            if !declared.contains(&port) {
+                declared.push(port);
+            }
+        }
+        declared
+    }
 }
 
 impl NativeLaunch {
