@@ -1760,6 +1760,19 @@ impl Device {
     /// the measurement job stored for the device and driver version; each
     /// probe not run takes its safe value. Opening runs no probe.
     pub fn open(uuid: [u8; 16], stores: MemoryStores, probed: &Probed) -> Result<Self, OpenError> {
+        Self::open_with_heap_cap(uuid, stores, probed, None)
+    }
+
+    /// Like [`Self::open`], bounding aggregate unified-device heap headroom and
+    /// allocation admission by the topology-derived `unified_heap_cap` (e.g.
+    /// Windows WDDM `dedicated + min(shared, host_total / 2)` when
+    /// `VK_EXT_memory_budget` over-reports above the WDDM residency cliff).
+    pub fn open_with_heap_cap(
+        uuid: [u8; 16],
+        stores: MemoryStores,
+        probed: &Probed,
+        unified_heap_cap: Option<u64>,
+    ) -> Result<Self, OpenError> {
         let mut registry = loop {
             let mut registry = registry();
             let Some(index) = registry.opened.iter().position(|(opened, _, _)| *opened == uuid) else {
@@ -1767,6 +1780,9 @@ impl Device {
             };
             if let Some(inner) = registry.opened[index].1.upgrade() {
                 if !inner.is_lost() {
+                    if let Some(cap) = unified_heap_cap {
+                        inner.memory.tighten_unified_heap_cap(cap);
+                    }
                     drop(registry);
                     return Self::opening(inner, stores);
                 }
@@ -1781,7 +1797,7 @@ impl Device {
             drop(registry);
             destroyed.wait();
         };
-        let device = Self::create_device(uuid, stores, probed)?;
+        let device = Self::create_device(uuid, stores, probed, unified_heap_cap)?;
         registry.opened.push((uuid, Arc::downgrade(&device.inner), device.inner.destroyed.0.clone()));
         drop(registry);
         Ok(device)
@@ -1791,10 +1807,15 @@ impl Device {
     /// for tests that simulate device loss without affecting sibling tests.
     #[cfg(test)]
     pub(crate) fn open_isolated(uuid: [u8; 16], stores: MemoryStores, probed: &Probed) -> Result<Self, OpenError> {
-        Self::create_device(uuid, stores, probed)
+        Self::create_device(uuid, stores, probed, None)
     }
 
-    fn create_device(uuid: [u8; 16], stores: MemoryStores, probed: &Probed) -> Result<Self, OpenError> {
+    fn create_device(
+        uuid: [u8; 16],
+        stores: MemoryStores,
+        probed: &Probed,
+        unified_heap_cap: Option<u64>,
+    ) -> Result<Self, OpenError> {
         // Delays before each fresh-instance retry after `VK_ERROR_DEVICE_LOST`:
         // wait briefly before touching the driver again so a Windows WDDM
         // display-driver TDR reset is not hammered at +0 ms mid-reset (which
@@ -1808,7 +1829,7 @@ impl Device {
         ];
         recover_open_on_device_lost(
             &RETRY_DELAYS,
-            |fresh| Self::create_device_once(uuid, stores.clone(), probed, fresh),
+            |fresh| Self::create_device_once(uuid, stores.clone(), probed, fresh, unified_heap_cap),
             std::thread::sleep,
         )
     }
@@ -1818,6 +1839,7 @@ impl Device {
         stores: MemoryStores,
         probed: &Probed,
         fresh: bool,
+        unified_heap_cap: Option<u64>,
     ) -> Result<Self, OpenError> {
         let descriptions = if fresh {
             crate::discover_fresh()
@@ -1832,7 +1854,7 @@ impl Device {
         let properties = description.properties(probed).map_err(OpenError::Floor)?;
         let Description { handle, info, .. } = description;
         let (instance, physical) = handle.snapshot();
-        let inner = Arc::new(Inner::create(instance, physical, info, properties)?);
+        let inner = Arc::new(Inner::create(instance, physical, info, properties, unified_heap_cap)?);
         // The logical device's tables are written once, before it is
         // registered: no other open finds it until they are.
         let device = Self::opening(inner, stores)?;
@@ -3010,6 +3032,7 @@ impl Inner {
         physical: vk::PhysicalDevice,
         info: DeviceInfo,
         properties: Properties,
+        unified_heap_cap: Option<u64>,
     ) -> Result<Self, OpenError> {
         let target = info.formation(&properties);
         let budgets_before = heap_budgets(&instance, physical);
@@ -3144,7 +3167,14 @@ impl Inner {
             .then(|| ash::khr::pipeline_executable_properties::Device::new(raw, &device));
         // The tables: the device's own block on the device placement's
         // first kind, held as the driver's memory (`Inner::tables`).
-        let formed = Memory::new(&info, &device, instance.clone(), physical, &budgets_before)
+        let formed = Memory::new(
+            &info,
+            &device,
+            instance.clone(),
+            physical,
+            &budgets_before,
+            unified_heap_cap,
+        )
             .map_err(|reason| OpenError::Creation(reason.into()))
             .and_then(|memory| {
                 let tables = memory
