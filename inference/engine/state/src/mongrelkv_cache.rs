@@ -28,8 +28,8 @@ pub const DEFAULT_IMMUTABLE_PATH_CACHE_MAX_ENTRIES: usize = 256;
 pub const DEFAULT_IMMUTABLE_PATH_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Default max entries in the worker-side bounded device hydrated LRU cache.
 pub const DEFAULT_DEVICE_HYDRATED_CACHE_MAX_ENTRIES: usize = 8;
-/// Default max device bytes in the bounded device hydrated LRU cache (`256 MiB`).
-pub const DEFAULT_DEVICE_HYDRATED_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Default max device bytes in the bounded device hydrated LRU cache (`2 GiB`).
+pub const DEFAULT_DEVICE_HYDRATED_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// Default max bytes for the reusable pinned host staging slab (`64 MiB`).
 pub const DEFAULT_STAGING_SLAB_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Timeout waiting on a batched `seismic::Transfer` DMA submission.
@@ -171,6 +171,7 @@ struct BoundedLru<K, V> {
     max_entries: usize,
     max_bytes: usize,
     total_bytes: usize,
+    evictions: u64,
     entries: HashMap<K, (V, usize)>,
     order: VecDeque<K>,
 }
@@ -184,6 +185,7 @@ where
             max_entries,
             max_bytes,
             total_bytes: 0,
+            evictions: 0,
             entries: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -217,6 +219,7 @@ where
             };
             if let Some((_, evicted_bytes)) = self.entries.remove(&oldest) {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+                self.evictions += 1;
             }
         }
         self.entries.insert(key.clone(), (val, bytes));
@@ -655,6 +658,7 @@ pub(crate) fn materialize_verified_payload_from_cache(
 pub struct MongrelKvDeviceCacheStats {
     pub device_cache_hits: u64,
     pub device_cache_misses: u64,
+    pub device_cache_evictions: u64,
     pub device_cache_entries: usize,
     pub device_cache_bytes: usize,
     pub batched_transfer_batches: u64,
@@ -715,7 +719,7 @@ pub(crate) struct CachedHydratedDevicePage {
 }
 
 /// Per-`StateStore` lazy runtime holding the `seismic::Transfer` queue, reusable pinned host
-/// staging slab (`<= 64 MiB`), and bounded true-LRU device hydrated cache (`<= 256 MiB`).
+/// staging slab (`<= 64 MiB`), and bounded true-LRU device hydrated cache (`<= 2 GiB`).
 ///
 /// Allocates **0 bytes** on `StateStore::new` so standard non-MongrelKV stores and memory
 /// ledger tallies are 100% unaffected.
@@ -753,6 +757,7 @@ impl MongrelKvDeviceRuntime {
         MongrelKvDeviceCacheStats {
             device_cache_hits: self.device_cache_hits,
             device_cache_misses: self.device_cache_misses,
+            device_cache_evictions: self.device_cache.evictions,
             device_cache_entries: self.device_cache.len(),
             device_cache_bytes: self.device_cache.total_bytes,
             batched_transfer_batches: self.batched_transfer_batches,
@@ -1078,5 +1083,38 @@ impl MongrelKvDeviceRuntime {
         }
         let words = packed_bytes.next_multiple_of(4) / 4;
         Tensor::zeros(charges, Element::dense(DType::U32), &[words as u64]).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_hydrated_cache_2gib_default_and_eviction_counter() {
+        assert_eq!(
+            DEFAULT_DEVICE_HYDRATED_CACHE_MAX_BYTES,
+            2 * 1024 * 1024 * 1024
+        );
+        let rt = MongrelKvDeviceRuntime::new();
+        assert_eq!(rt.device_cache.max_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(
+            rt.device_cache.max_entries,
+            DEFAULT_DEVICE_HYDRATED_CACHE_MAX_ENTRIES
+        );
+        let st = rt.stats();
+        assert_eq!(st.device_cache_hits, 0);
+        assert_eq!(st.device_cache_misses, 0);
+        assert_eq!(st.device_cache_evictions, 0);
+
+        let mut lru: BoundedLru<&'static str, u32> = BoundedLru::new(2, 100);
+        lru.insert("a", 1, 60);
+        assert_eq!(lru.get_cloned(&"a"), Some(1));
+        lru.insert("b", 2, 60);
+        assert_eq!(lru.get_cloned(&"a"), None);
+        assert_eq!(lru.get_cloned(&"b"), Some(2));
+        assert_eq!(lru.len(), 1);
+        assert_eq!(lru.total_bytes, 60);
+        assert_eq!(lru.evictions, 1);
     }
 }
