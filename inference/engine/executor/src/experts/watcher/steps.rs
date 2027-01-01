@@ -599,13 +599,14 @@ impl State {
 pub(in crate::experts) struct Unresolved<'a> {
     state: &'a State,
     point: Point,
-    boundary_parked: bool,
+    maps_at_begin: bool,
 }
 
 impl Unresolved<'_> {
-    /// Whether these steps execute on a boundary-parked backend (Vulkan).
-    pub(in crate::experts) fn boundary_parked(&self) -> bool {
-        self.boundary_parked
+    /// Whether a step reads the maps as they held when it began
+    /// ([`Steps::maps_at_begin`]).
+    pub(in crate::experts) fn maps_at_begin(&self) -> bool {
+        self.maps_at_begin
     }
 
     /// Whether any running scratch-served group overlaps `[covered, until)`.
@@ -622,15 +623,17 @@ impl Unresolved<'_> {
     /// map, follows it: so no entry may start resolving for its steps.
     /// Never past the first step not yet begun.
     ///
-    /// On boundary-parked backends (`self.boundary_parked`, Vulkan),
-    /// already-submitted compute batches (`< unbegun`) have neither a
-    /// semaphore wait on a newly completed `side_family` DMA batch nor a
-    /// post-write `ALL_COMMANDS | HOST -> COMPUTE_SHADER` barrier, so newly
-    /// written records must only become visible starting strictly at `unbegun`.
+    /// Where a step reads the maps as they held when it began
+    /// (`self.maps_at_begin`), strictly `unbegun`. On boundary-parked
+    /// backends (Vulkan), already-submitted compute batches (`< unbegun`)
+    /// have neither a semaphore wait on a newly completed `side_family` DMA
+    /// batch nor a post-write `ALL_COMMANDS | HOST -> COMPUTE_SHADER` barrier;
+    /// through a `DeviceTableMirror`, they resolve the entries its last sync
+    /// copied.
     pub(in crate::experts) fn from(&self, layer: usize) -> MapFrom {
         let state = self.state;
         let unbegun = state.last + 1;
-        if self.boundary_parked {
+        if self.maps_at_begin {
             return MapFrom { step: unbegun, strict: true };
         }
         let mut from = state.first_unresolved(self.point, layer);
@@ -645,9 +648,10 @@ impl Unresolved<'_> {
 
 /// The step a map entry whose record is whole is stored from where the
 /// device may run anywhere ([`Unresolved::from`], its one maker): pushed
-/// past every running scratch-served group, and on boundary-parked backends
-/// (Vulkan) clamped strictly to `unbegun` (`strict == true`, forbidding
-/// `StampedMap::map_covering` from pulling `MAP_FROM` back below `unbegun`).
+/// past every running scratch-served group, and where a step reads the maps as
+/// they held when it began ([`Steps::maps_at_begin`]) clamped strictly to
+/// `unbegun` (`strict == true`, forbidding `StampedMap::map_covering` from
+/// pulling `MAP_FROM` back below `unbegun`).
 /// It reaches a mapping alone, as a [`MapStep`]: no [`UnmapStep`] is made of
 /// it, as an unmapping stored past the exact first step yet to resolve its
 /// layer leaves a step that resolves the layer after the unmapping reading a
@@ -661,7 +665,7 @@ pub(in crate::experts) struct MapFrom {
 impl MapFrom {
     /// Whether the mapping must be published strictly from `self.step` without
     /// pulling `MAP_FROM` back to an earlier `[covered, until)` range
-    /// (boundary-parked / Vulkan).
+    /// ([`Steps::maps_at_begin`]).
     pub(in crate::experts) fn is_strict(self) -> bool {
         self.strict
     }
@@ -689,7 +693,7 @@ pub(in crate::experts) struct Unbegun {
     next: Step,
     frontier: Step,
     lending: bool,
-    boundary_parked: bool,
+    maps_at_begin: bool,
     live_scratch: Option<(Step, Step)>,
     /// Whether every currently running step belongs to a scratch-served prompt
     /// group (zero decode steps in flight). On `tier_copy_dma`, no GPU kernel
@@ -699,14 +703,14 @@ pub(in crate::experts) struct Unbegun {
 }
 
 impl Unbegun {
-    fn of(state: &State, boundary_parked: bool) -> Self {
+    fn of(state: &State, maps_at_begin: bool) -> Self {
         // Admission keeps the step after the last one begun representable.
         let all_scratch = state.groups.values().all(|group| group.is_scratch() || group.ended >= group.steps);
         Self {
             next: state.last + 1,
             frontier: state.frontier,
             lending: state.lending(),
-            boundary_parked,
+            maps_at_begin,
             live_scratch: state.live_scratch_bounds(),
             all_scratch,
         }
@@ -720,8 +724,8 @@ impl Unbegun {
         self.frontier
     }
 
-    pub(in crate::experts) fn boundary_parked(&self) -> bool {
-        self.boundary_parked
+    pub(in crate::experts) fn maps_at_begin(&self) -> bool {
+        self.maps_at_begin
     }
 
     /// Whether any running scratch-served group overlaps `[covered, until)`.
@@ -748,14 +752,14 @@ impl Unbegun {
     /// test plays the steps.
     #[cfg(test)]
     pub(in crate::experts) fn at(next: Step) -> Self {
-        Self { next, frontier: next, lending: false, boundary_parked: false, live_scratch: None, all_scratch: false }
+        Self { next, frontier: next, lending: false, maps_at_begin: false, live_scratch: None, all_scratch: false }
     }
 
     /// The first step not yet begun at `next`, a scratch-served group's
     /// lease out, where a test plays the steps.
     #[cfg(test)]
     pub(in crate::experts) fn lending_at(next: Step) -> Self {
-        Self { next, frontier: next, lending: true, boundary_parked: false, live_scratch: None, all_scratch: false }
+        Self { next, frontier: next, lending: true, maps_at_begin: false, live_scratch: None, all_scratch: false }
     }
 }
 
@@ -922,6 +926,7 @@ pub(in crate::experts) struct Steps {
     /// The load's pulse, which every table of its exchange beats with
     /// (`exchange::Pulse`).
     pulse: crate::experts::exchange::Pulse,
+    mirrored_maps: bool,
     /// The steps the load interrupted (`StepFailure::Interrupted`), each re-run:
     /// reported with the load's end, so a host that interrupts every step
     /// shows as a count, not a silent slowdown.
@@ -963,11 +968,17 @@ impl Steps {
             events: Arc::default(),
             frontier: AtomicU64::new(1),
             pulse,
+            mirrored_maps: false,
             interrupted: AtomicU64::new(0),
             deferred_tier: Mutex::new(BTreeMap::new()),
             deferred_tier_pending: AtomicBool::new(false),
             next_tier_map_id: AtomicU64::new(1),
         }
+    }
+
+    pub(in crate::experts) fn with_mirrored_maps(mut self, mirrored: bool) -> Self {
+        self.mirrored_maps = mirrored;
+        self
     }
 
     /// How many of the load's steps were interrupted, and how many beats of
@@ -992,6 +1003,10 @@ impl Steps {
     /// address tables) are only visible to GPU batches opened after the write.
     pub(in crate::experts) fn boundary_parked(&self) -> bool {
         self.pulse.is_boundary_parked()
+    }
+
+    pub(in crate::experts) fn maps_at_begin(&self) -> bool {
+        self.mirrored_maps || self.boundary_parked()
     }
 
     /// Allocate a unique identifier for a `LandingMap::Tier` bound to these steps.
@@ -1246,7 +1261,7 @@ impl Steps {
     /// by every step that has yet to resolve its layer, begun or not.
     pub(in crate::experts) fn unresolved<T>(&self, progress: Point, write: impl FnOnce(&Unresolved) -> T) -> T {
         let state = self.lock();
-        write(&Unresolved { state: &state, point: progress, boundary_parked: self.boundary_parked() })
+        write(&Unresolved { state: &state, point: progress, maps_at_begin: self.maps_at_begin() })
     }
 
     /// The device parked at `point` (a decode request at its layer), of a
@@ -1285,7 +1300,7 @@ impl Steps {
         write: impl FnOnce(&Unbegun, &Park, &dyn Fn(Step, Step, usize, Point) -> bool) -> T,
     ) -> T {
         let state = self.lock();
-        let at = Unbegun::of(&state, self.boundary_parked());
+        let at = Unbegun::of(&state, self.maps_at_begin());
         let park = Park {
             point: progress,
             unresolved: (0..layers).map(|layer| ParkFrom(state.first_unresolved(progress, layer))).collect(),
@@ -1405,7 +1420,7 @@ impl Steps {
     /// that one on is queued after what it stores (a map entry's FROM or
     /// UNTIL, `experts::map`).
     pub(in crate::experts) fn unbegun<T>(&self, write: impl FnOnce(&Unbegun) -> T) -> T {
-        write(&Unbegun::of(&self.lock(), self.boundary_parked()))
+        write(&Unbegun::of(&self.lock(), self.maps_at_begin()))
     }
 
     /// `write` given the frontier and the first step not yet begun, read
@@ -1413,7 +1428,7 @@ impl Steps {
     /// in between is in flight, so they are at most the flight apart.
     pub(in crate::experts) fn unbegun_beside_frontier<T>(&self, write: impl FnOnce(Step, &Unbegun) -> T) -> T {
         let state = self.lock();
-        write(state.frontier, &Unbegun::of(&state, self.boundary_parked()))
+        write(state.frontier, &Unbegun::of(&state, self.maps_at_begin()))
     }
 
     /// Whether step `last` is the last begun: no group began after its own.

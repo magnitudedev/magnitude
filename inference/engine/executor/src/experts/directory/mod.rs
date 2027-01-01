@@ -2643,7 +2643,7 @@ impl Directory {
                     for &(_, layer, expert) in order.iter().rev() {
                         if self.wanted[layer].contains(&expert)
                             && self.in_tier(layer, expert)
-                            && !(at.boundary_parked()
+                            && !(at.maps_at_begin()
                                 && at.overlaps_live_scratch(
                                     self.bank.map_from(layer, expert),
                                     self.bank.map_until(layer, expert),
@@ -2664,7 +2664,7 @@ impl Directory {
                         .flat_map(|&layer| self.wanted[layer].iter().map(move |&expert| (layer, expert)))
                         .filter(|&(layer, expert)| {
                             self.in_tier(layer, expert)
-                                && !(at.boundary_parked()
+                                && !(at.maps_at_begin()
                                     && at.overlaps_live_scratch(
                                         self.bank.map_from(layer, expert),
                                         self.bank.map_until(layer, expert),
@@ -3935,7 +3935,7 @@ impl Directory {
                         let bank = &mut self.bank;
                         let last_visits = &self.last_visits;
                         let promoted = steps.unresolved(progress, |unresolved| {
-                            if unresolved.boundary_parked()
+                            if unresolved.maps_at_begin()
                                 && unresolved.overlaps_live_scratch(
                                     bank.map_from(layer, expert),
                                     bank.map_until(layer, expert),
@@ -3973,7 +3973,7 @@ impl Directory {
                             // and release `C` with `back: Some(..)` BEFORE promoting `B`.
                             let total_visits = self.last_visits.iter().copied().max().map_or(self.bank.layers(), |v| v + 1);
                             let swapped = steps.unbegun_with_served(progress, total_visits, |at, _park, is_served| {
-                                if at.boundary_parked()
+                                if at.maps_at_begin()
                                     && at.overlaps_live_scratch(
                                         self.bank.map_from(layer, expert),
                                         self.bank.map_until(layer, expert),
@@ -4027,7 +4027,7 @@ impl Directory {
                                 let bank = &mut self.bank;
                                 let last_visits = &self.last_visits;
                                 let promoted = steps.unresolved(progress, |unresolved| {
-                                    if unresolved.boundary_parked()
+                                    if unresolved.maps_at_begin()
                                         && unresolved.overlaps_live_scratch(
                                             bank.map_from(layer, expert),
                                             bank.map_until(layer, expert),
@@ -4054,7 +4054,7 @@ impl Directory {
                             let bank = &mut self.bank;
                             let last_visits = &self.last_visits;
                             let promoted = steps.unresolved(progress, |unresolved| {
-                                if unresolved.boundary_parked()
+                                if unresolved.maps_at_begin()
                                     && unresolved.overlaps_live_scratch(
                                         bank.map_from(layer, expert),
                                         bank.map_until(layer, expert),

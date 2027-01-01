@@ -1544,7 +1544,7 @@ impl BankRecords {
         }
         // The maps alone under the steps' lock.
         if !mapped.is_empty() {
-            let strict = steps.boundary_parked();
+            let strict = steps.maps_at_begin();
             steps.unbegun(|at| {
                 for &(staged, record) in &mapped {
                     if strict {

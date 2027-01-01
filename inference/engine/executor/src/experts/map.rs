@@ -15,7 +15,8 @@
 //!   unmapped entry's old record is reused only once every step it was
 //!   mapped for is past its layer) or reads a record that holds the
 //!   expert, old or new. So a mapping may take effect from a step already
-//!   begun that has not resolved the layer yet.
+//!   begun that has not resolved the layer yet, but where a step reads the
+//!   map as it held when it began ([`Steps::maps_at_begin`]).
 //! - Unmap: UNTIL alone. The record is reused only once every step of its
 //!   `[FROM, UNTIL)` has passed the map's layer in the device's order or
 //!   ended (`Steps::served`): a step before FROM never resolves the entry
