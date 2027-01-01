@@ -70,6 +70,7 @@ pub use state::{SlotRelease, StateShrink, StateYield};
 pub use target::TargetHostTiming;
 pub(crate) use target::{
     AppendedRuns, accepted_history, advance_blocks, cached_causal_domain, indexer_history,
+    selected_domain, stored_rows,
 };
 
 use std::{

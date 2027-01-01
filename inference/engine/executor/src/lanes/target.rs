@@ -412,20 +412,23 @@ impl TargetLaunchInputs {
                     // causal compressed rows may additionally see exactly
                     // their own earlier destinations, never a future row.
                     if supplied.clone().ne(expected.iter().copied()) {
-                        let causal_match = if packed.fresh[row][1] - packed.fresh[row][0] == 1 {
-                            if let Some(appended) = &appended {
+                        let stored = crate::domain::stored_rows(
+                            row,
+                            packed.visible.len(),
+                            crate::domain::selected_domain(store, domain),
+                        );
+                        let [fresh_lo, fresh_hi] = packed.fresh[row];
+                        let causal_match = match &appended {
+                            Some(appended) if usize::try_from(fresh_hi - fresh_lo) == Ok(row + 1 - stored) => {
                                 // The row's first fresh row in the slot, as
                                 // `accepted_history` reports it.
                                 let fresh_start = from.saturating_sub(advance.position());
                                 expected.extend(
-                                    appended.causal_prior(fresh_start, row).map_err(invalid)?,
+                                    appended.causal_prior(fresh_start, stored).map_err(invalid)?,
                                 );
                                 supplied.eq(expected.iter().copied())
-                            } else {
-                                false
                             }
-                        } else {
-                            false
+                            _ => false,
                         };
                         if !causal_match {
                             return Err(invalid(format!(

@@ -26416,9 +26416,7 @@ fn collect_slice_visible_ranges_from_runs(
 enum DomainControlMode {
     /// Standard Token / Window KV domain (reads current launch's earlier rows via `fresh`).
     FreshCausal,
-    /// Cached-causal KV domain (QSA Token domain or compressed K8V4): reads
-    /// current launch's earlier rows as stored history spans, `fresh = [i, i + 1)`.
-    CachedCausal { slab_rows: usize },
+    CachedCausal { slab_rows: usize, selected: bool },
     /// Produced QSA indexer domain (Window pending keys or Block unit keys):
     /// reads current launch's earlier rows/blocks as stored history spans, and
     /// for `Block` also emits `complete` (`[M]`) and `units` (`[M, 1, 2]`).
@@ -26445,6 +26443,7 @@ fn domain_control_mode(
     } else if crate::domain::cached_causal_domain(store, domain) {
         DomainControlMode::CachedCausal {
             slab_rows: store.history_slab_rows(domain),
+            selected: crate::domain::selected_domain(store, domain),
         }
     } else {
         DomainControlMode::FreshCausal
@@ -26521,14 +26520,14 @@ fn required_visible_segments_for_slice_with_mode(
                 max_spans = max_spans.max(spans);
             }
         }
-        DomainControlMode::CachedCausal { slab_rows } => {
+        DomainControlMode::CachedCausal { slab_rows, selected } => {
             let appended = crate::domain::AppendedRuns::new(dest_rows, slab_rows);
             for i in 0..row_count {
                 let row_pos = batch_pos + i;
                 let from = kind.visible_from(row_pos);
                 let base = rank_adv_visible(from).len();
                 let fresh_start = from.saturating_sub(position);
-                let stored = tok_start + i;
+                let stored = crate::domain::stored_rows(tok_start + i, row_count, selected);
                 let extra = if stored > fresh_start {
                     appended
                         .causal_prior(fresh_start, stored)
@@ -26715,7 +26714,7 @@ fn encode_attention_domain_controls_with_mode(
                 units: None,
             })
         }
-        DomainControlMode::CachedCausal { slab_rows } => {
+        DomainControlMode::CachedCausal { slab_rows, selected } => {
             let slice_end = tok_start
                 .checked_add(row_count)
                 .ok_or("control slice end overflow")?;
@@ -26741,12 +26740,12 @@ fn encode_attention_domain_controls_with_mode(
                 let from = kind.visible_from(row_pos);
                 let mut spans = accepted_ranges_i32(rank_adv_visible(from))?;
                 let fresh_start = from.saturating_sub(position);
-                let stored = tok_start + i;
+                let stored = crate::domain::stored_rows(tok_start + i, row_count, selected);
                 if stored > fresh_start {
                     spans.extend(appended.causal_prior(fresh_start, stored)?);
                 }
                 push_spans(&mut visible_bytes, &spans)?;
-                let fs = i32::try_from(i).map_err(|_| "fresh start exceeds i32")?;
+                let fs = i32::try_from(stored - tok_start).map_err(|_| "fresh start exceeds i32")?;
                 let fe = i32::try_from(i + 1).map_err(|_| "fresh end exceeds i32")?;
                 fresh_bytes.extend_from_slice(&fs.to_le_bytes());
                 fresh_bytes.extend_from_slice(&fe.to_le_bytes());

@@ -2110,6 +2110,24 @@ fn decode_matches_portable_body_on(device: &Device, encoded: &Encoded) {
     }
 }
 
+fn cached_rows(spans: &[(i32, i32)], rows: std::ops::Range<usize>, own: bool) -> Vec<Row> {
+    let mut launch = verify_rows(spans, rows);
+    for (i, row) in launch.iter_mut().enumerate() {
+        let (i, own) = (i as i32, i32::from(own));
+        row.spans.last_mut().unwrap().1 += i + own;
+        row.fresh = (i + own, i + 1);
+        row.destination = -1;
+    }
+    launch
+}
+
+fn sliding_rows(mut launch: Vec<Row>, first: usize) -> Vec<Row> {
+    for (i, row) in launch.iter_mut().enumerate() {
+        row.spans[0].0 += (first + i) as i32;
+    }
+    launch
+}
+
 /// Every row of a verify block, at every verify width, attends its own
 /// affine history within the host model's bound (`check`), under every
 /// configuration the other tests sweep, on every backend: the same row over
@@ -2132,23 +2150,26 @@ fn verify_rows_attend_their_history_at_every_width() {
     // (label, history spans, store rows, rows per slab)
     // Store rows are sized from each history's end + `VERIFY_ROWS` so the
     // widest verify block's destinations always fit in the backing slabs.
-    let histories: [(&str, &[(i32, i32)], usize, usize); 6] = [
-        ("58 history rows", &[(0, 58)], 58 + VERIFY_ROWS, 58 + VERIFY_ROWS),
-        ("8 history rows", &[(0, 8)], 8 + VERIFY_ROWS, 8 + VERIFY_ROWS),
-        ("20 history rows", &[(0, 20)], 20 + VERIFY_ROWS, 20 + VERIFY_ROWS),
-        ("28 history rows", &[(0, 28)], 28 + VERIFY_ROWS, 28 + VERIFY_ROWS),
+    let histories: [(&str, &[(i32, i32)], usize, usize, bool); 7] = [
+        ("58 history rows", &[(0, 58)], 58 + VERIFY_ROWS, 58 + VERIFY_ROWS, false),
+        ("8 history rows", &[(0, 8)], 8 + VERIFY_ROWS, 8 + VERIFY_ROWS, false),
+        ("20 history rows", &[(0, 20)], 20 + VERIFY_ROWS, 20 + VERIFY_ROWS, false),
+        ("28 history rows", &[(0, 28)], 28 + VERIFY_ROWS, 28 + VERIFY_ROWS, false),
         (
             "two spans over 64-row slabs",
             &[(0, 70), (75, 150)],
             (150 + VERIFY_ROWS).next_multiple_of(64),
             64,
+            false,
         ),
         (
             "2100 history rows",
             &[(0, 2100)],
             (2100 + VERIFY_ROWS).next_multiple_of(64),
             64,
+            false,
         ),
+        ("a 300-row window", &[(0, 300)], 300 + VERIFY_ROWS, 300 + VERIFY_ROWS, true),
     ];
     // Every configuration where other tests sweep them, one per form at
     // Qwen3.6 35B's geometry.
@@ -2164,12 +2185,16 @@ fn verify_rows_attend_their_history_at_every_width() {
     for device in seismic_native_tests::every_device() {
         for (name, geometry, seed, configs) in geometries {
             let row = geometry.kv * geometry.g * geometry.w();
-            for (history, spans, store, slab_rows) in histories {
+            for (history, spans, store, slab_rows, slides) in histories {
+                let slid = |launch: Vec<Row>, first: usize| match slides {
+                    true => sliding_rows(launch, first),
+                    false => launch,
+                };
                 let widest = Encoded::new(Case::new(
                     geometry,
                     store,
                     spans.len(),
-                    &verify_rows(spans, 0..VERIFY_ROWS),
+                    &slid(verify_rows(spans, 0..VERIFY_ROWS), 0),
                     seed,
                 ));
                 let expected = widest.expected();
@@ -2197,12 +2222,21 @@ fn verify_rows_attend_their_history_at_every_width() {
                         };
                         let (planes, widest_bits) =
                             run(&widest, &format!("{label} width {VERIFY_ROWS}"), 0..VERIFY_ROWS);
-                        for block in verify_blocks() {
+                        let launches = verify_blocks()
+                            .into_iter()
+                            .map(|block| ("fresh", verify_rows(spans, block.clone()), block))
+                            .chain([2, 5, VERIFY_ROWS].into_iter().flat_map(|width| {
+                                [("own fresh", false), ("own stored", true)].map(|(form, own)| {
+                                    let block = VERIFY_ROWS - width..VERIFY_ROWS;
+                                    (form, cached_rows(spans, block.clone(), own), block)
+                                })
+                            }));
+                        for (form, launch, block) in launches {
                             let mut case = Case::new(
                                 geometry,
                                 store,
                                 spans.len(),
-                                &verify_rows(spans, block.clone()),
+                                &slid(launch, block.start),
                                 seed,
                             );
                             let rows = |values: &[f32]| {
@@ -2216,10 +2250,10 @@ fn verify_rows_attend_their_history_at_every_width() {
                                 case,
                                 planes: planes.clone(),
                             };
-                            let (_, bits) = run(&narrow, &format!("{label} rows {block:?}"), block.clone());
+                            let (_, bits) = run(&narrow, &format!("{label} {form} rows {block:?}"), block.clone());
                             assert!(
                                 bits == widest_bits[block.start * row..block.end * row],
-                                "{label} rows {block:?}: bits differ from the same rows at width {VERIFY_ROWS}"
+                                "{label} {form} rows {block:?}: bits differ from the same rows at width {VERIFY_ROWS}"
                             );
                         }
                     }));
