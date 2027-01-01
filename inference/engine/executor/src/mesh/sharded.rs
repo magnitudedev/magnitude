@@ -25,6 +25,7 @@
 //!   and exact [`GlobalLogitReduction`].
 
 use crate::experts::ExpertBank;
+use crate::mesh::compact::{self, LogitRequest, SampleGraph, SampleLayout};
 use crate::mesh::{DeviceGroup, GlobalLogitReduction, LocalLogitSummary, MeshShardPlan};
 use crate::native::{AttestedFeedForward, AttestedMixer, AttestedPrograms, AttestedTarget};
 use crate::operators::{
@@ -631,10 +632,10 @@ pub struct MeshVerifyOutput {
     /// Exact global greedy argmax token ID for each output row (`len == out_rows`).
     pub argmax_tokens: Vec<u32>,
     /// Exact per-row online-softmax reductions across all ranks when
-    /// `collect_full_logits` was requested (`len == out_rows`).
+    /// `LogitRequest::Full` was requested (`len == out_rows`).
     pub reductions: Option<Vec<GlobalLogitReduction>>,
     /// Per-row full `[V]` logits assembled across ranks in order `0..P-1`
-    /// when `collect_full_logits` was requested (`len == out_rows`).
+    /// for `Scores`, `Full`, or a declined `Sample` request (`len == out_rows`).
     pub full_logits: Option<Vec<Vec<f32>>>,
     /// Optional Rank-0 target conditioning features (`M` rows) captured when
     /// `capture_features` was requested.
@@ -2857,6 +2858,7 @@ struct ShardedLayerGraphs<S = NativeGraphSlot> {
 #[derive(Clone, Debug)]
 struct WholeStepCacheKey {
     collect_full_logits: bool,
+    sample_layout: Option<SampleLayout>,
     wire_precision: CollectiveWirePrecision,
     kv_plane_addrs: Vec<u64>,
     rec_arena_addrs: Vec<u64>,
@@ -2867,6 +2869,7 @@ struct WholeStepCacheKey {
 impl PartialEq for WholeStepCacheKey {
     fn eq(&self, other: &Self) -> bool {
         self.collect_full_logits == other.collect_full_logits
+            && self.sample_layout == other.sample_layout
             && self.wire_precision == other.wire_precision
             && self.whole_step_addrs == other.whole_step_addrs
             && self.kv_plane_addrs == other.kv_plane_addrs
@@ -2996,6 +2999,7 @@ struct ShardedRowClassGraphs {
     /// `None` on plain decode/prefill so plain steps pay zero extra memory.
     verify_readout: Option<ShardedReadoutGraph>,
     verify_out_row_buf: Option<Tensor>,
+    sample: [Option<SampleGraph>; 2],
     has_attention: bool,
     has_recurrent: bool,
     has_streamed_bank: bool,
@@ -4155,6 +4159,7 @@ pub struct ShardedRank {
     /// limits and recurrent tape geometry).
     target_method: PlannedMethod,
     f32_copy_kernel: Option<seismic::NativeKernel<feature_copy::Entry>>,
+    sample_kernels: Option<compact::SampleKernels>,
     conditioning_overlays: BTreeMap<u64, ShardedOverlayGraph>,
     pub resident_weight_bytes: u64,
     pub vocab_start: u64,
@@ -5954,6 +5959,7 @@ impl ShardedRank {
             drafter: drafter.map(Box::new),
             target_method,
             f32_copy_kernel: None,
+            sample_kernels: None,
             conditioning_overlays: BTreeMap::new(),
             resident_weight_bytes,
             vocab_start,
@@ -12475,7 +12481,7 @@ impl ShardedRank {
         // Price and reserve ledger budget for this row class's whole-step
         // `DirectGraph` (SELECT + LOGITS variants, including embedded
         // `start_gate`, `3 * num_barriers` collective ops, upload mirror, and
-        // trailing `argmax`). Under insufficient capacity, hold is `None` and
+        // the largest readout). Under insufficient capacity, hold is `None` and
         // `issue_whole_sequence` falls back cleanly to direct stream launch.
         let mut whole_step_launches = entry.plan.recorded().launches + 1; // +1 upload mirror
         if let Some(widen) = &hc_widen {
@@ -12540,8 +12546,18 @@ impl ShardedRank {
         if let Some(readout) = &readout {
             whole_step_launches += readout.plan.recorded().launches;
         }
-        // +1 start_gate, +3 per barrier (copy + BatchMemOp + reduce_add), +1 argmax.
-        whole_step_launches += 1 + 3 * barrier_count + 1;
+        // The sampled readout replaces the single argmax launch. Budget
+        // each replay independently, even when two reservations overlap.
+        let readout_launches = if rows <= SampleGraph::MAX_ROWS
+            && self.vocab_len != 0
+            && self.device.backend() == seismic::BackendName::Cuda
+        {
+            SampleGraph::MAX_LAUNCHES
+        } else {
+            1
+        };
+        // One start gate and three ops per barrier (copy, BatchMemOp, reduce_add).
+        whole_step_launches += 1 + 3 * barrier_count + readout_launches;
         let whole_step_hold = if has_streamed_bank || submission == SubmissionMode::Direct {
             None
         } else {
@@ -12573,6 +12589,7 @@ impl ShardedRank {
             bar_row_class: None,
             readout,
             verify_readout: None,
+            sample: Default::default(),
             verify_out_row_buf: None,
             has_attention,
             has_recurrent,
@@ -16719,7 +16736,19 @@ impl ShardedMeshExecutor {
             .max(1);
         let effective_max_seq_len = max_seq_len.max(1).min(store_context_rows);
 
-        let (store_bindings, ranks) = load_sharded_ranks(rank_inits, &shard_plan)?;
+        let (store_bindings, mut ranks) = load_sharded_ranks(rank_inits, &shard_plan)?;
+        // The loader releases its formation cache and planning session after
+        // this call. Keep just the two prepared handles per participating rank.
+        // Row graphs, outputs and scratch are allocated only on first use.
+        if device_group.collectives().as_cuda().is_some() {
+            for rank in ranks.iter_mut().filter(|rank| rank.vocab_len != 0) {
+                rank.sample_kernels = compact::SampleKernels::prepare(&rank.device, rank.vocab_len)
+                    .inspect_err(|error| {
+                        tracing::debug!(%error, "using full scores on this mesh");
+                    })
+                    .ok();
+            }
+        }
         let mesh_state =
             MeshStateStore::new(store_bindings).map_err(|e| format!("create MeshStateStore: {e}"))?;
         let ngram_max_context = crate::operators::row_rules(&ranks[0].definition.decoder)
@@ -18665,7 +18694,7 @@ impl ShardedMeshExecutor {
     /// [`ConditioningOverlay`]s, explicit `out_rows` (`1` for feature-capturing
     /// prefill or `tokens.len()` for multi-row verify), and [`crate::operation::LaunchWork`].
     #[allow(clippy::too_many_arguments)]
-    pub fn step_verify_with_conditioning(
+    pub fn step_verify_with_conditioning<'a>(
         &mut self,
         seq: MeshSequenceState,
         tokens: &[i32],
@@ -18674,7 +18703,7 @@ impl ShardedMeshExecutor {
         committed: usize,
         acceptable: usize,
         out_rows: usize,
-        collect_full_logits: bool,
+        readout: impl Into<LogitRequest<'a>>,
         capture_features: bool,
         launch_work: crate::operation::LaunchWork,
     ) -> Result<(MeshVerifyAdvance, MeshVerifyOutput), (MeshSequenceState, String)> {
@@ -18701,7 +18730,7 @@ impl ShardedMeshExecutor {
             tokens,
             coords,
             conditioning,
-            collect_full_logits,
+            readout.into(),
             launch_work,
             StepAdvanceMode::Verify {
                 committed,
@@ -18769,13 +18798,13 @@ impl ShardedMeshExecutor {
     /// tails stay `LaunchWork::Prompt` and multi-row verify stays
     /// `LaunchWork::Generation`), and optional [`ConditioningOverlay`] slices
     /// injected onto the Layer-0 residual buffer on all `P` ranks.
-    pub fn step_tokens_with_work_recoverable(
+    pub fn step_tokens_with_work_recoverable<'a>(
         &mut self,
         seq: MeshSequenceState,
         tokens: &[i32],
         coords: Option<&[[i32; 3]]>,
         conditioning: Option<&[ConditioningOverlay<'_>]>,
-        collect_full_logits: bool,
+        readout: impl Into<LogitRequest<'a>>,
         launch_work: crate::operation::LaunchWork,
     ) -> Result<(MeshSequenceState, MeshStepOutput), (MeshSequenceState, String)> {
         match self.step_internal(
@@ -18783,7 +18812,7 @@ impl ShardedMeshExecutor {
             tokens,
             coords,
             conditioning,
-            collect_full_logits,
+            readout.into(),
             launch_work,
             StepAdvanceMode::CommitAll,
         )? {
@@ -18801,10 +18830,12 @@ impl ShardedMeshExecutor {
         tokens: &[i32],
         coords: Option<&[[i32; 3]]>,
         conditioning: Option<&[ConditioningOverlay<'_>]>,
-        collect_full_logits: bool,
+        readout: LogitRequest<'_>,
         launch_work: crate::operation::LaunchWork,
         advance_mode: StepAdvanceMode,
     ) -> Result<StepInternalOutput, (MeshSequenceState, String)> {
+        let collect_full_logits = !matches!(readout, LogitRequest::Argmax);
+        let want_summary = matches!(readout, LogitRequest::Full);
         let is_verify = matches!(advance_mode, StepAdvanceMode::Verify { .. });
         let (out_rows, capture_features) = match advance_mode {
             StepAdvanceMode::CommitAll => (1usize, false),
@@ -19203,6 +19234,43 @@ impl ShardedMeshExecutor {
             && !has_streamed_bank
             && !has_conditioning
             && self.router_probe.is_none();
+
+        // The layout is a graph input. Policy, masks, history and the RNG
+        // stay on the host.
+        // A final one-row prompt and a generated row can request the same
+        // sample. Keep the whole-step graph reusable across that boundary.
+        let consumer = match readout {
+            LogitRequest::Sample(consumer)
+                if (1..=SampleGraph::MAX_ROWS).contains(&class_key.rows)
+                    && out_rows as u64 == class_key.rows
+                    && self.device_group.collectives().as_cuda().is_some() =>
+            {
+                Some(consumer)
+            }
+            _ => None,
+        };
+        let sample_layout = consumer.as_deref().map(|c| c.layout()).filter(|&layout| {
+            // Reject unsupported geometries before allocating anything. Only
+            // vocabulary owners contribute a graph or a readback.
+            if self.ranks.iter().any(|rank| {
+                rank.vocab_len != 0
+                    && (rank.sample_kernels.is_none()
+                        || rank.vocab_len < layout.keep()
+                        || (use_whole_step && rank.graphs[&class_key].whole_step_hold.is_none()))
+            }) {
+                return false;
+            }
+            let shards = self.ranks.iter_mut().filter(|r| r.vocab_len != 0).map(|rank| {
+                let kernels = rank.sample_kernels.as_ref().expect("checked above");
+                let g = rank.graphs.get_mut(&class_key).expect("graphs ensured");
+                (&mut g.sample[layout.index()], g.charges.as_ref(), kernels)
+            });
+            SampleGraph::prepare_missing(class_key.rows, layout, shards)
+                .inspect_err(|error| {
+                    tracing::debug!(%error, "using full scores for this step");
+                })
+                .is_ok()
+        });
 
         // Collect per-rank raw CUDA compute stream handles when using CUDA
         // collectives (used for async VRAM control uploads on the whole-step
@@ -19650,6 +19718,7 @@ impl ShardedMeshExecutor {
                     .expect("whole_step_addrs available after prepare_whole_step");
                 let key = WholeStepCacheKey {
                     collect_full_logits,
+                    sample_layout,
                     wire_precision,
                     kv_plane_addrs: adv_bindings
                         .history
@@ -19797,6 +19866,11 @@ impl ShardedMeshExecutor {
                                 // logits buffer and `argmax_stage`, retaining
                                 // its PTX module via `Arc`.
                                 unsafe { seq.push_cuda_external_op(argmax_op) };
+                            } else if let Some(layout) = sample_layout {
+                                g.sample[layout.index()]
+                                    .as_mut()
+                                    .ok_or("missing prepared sample graph")?
+                                    .queue(&g.charges, &logits_t, &mut seq)?;
                             }
                             Some(logits_t)
                         } else {
@@ -20529,6 +20603,12 @@ impl ShardedMeshExecutor {
                             .exported(&readout.logits_out)
                             .ok_or("readout graph did not export logits")?;
                         readout.outputs = Some(out);
+                        if let Some(layout) = sample_layout {
+                            g.sample[layout.index()]
+                                .as_mut()
+                                .ok_or("missing prepared sample graph")?
+                                .queue(&g.charges, &logits_t, seq)?;
+                        }
                         logit_ptrs.push(Some(logits_t.device_address()));
                         logit_counts.push(rank.vocab_len as usize);
                         argmax_participated[r_idx] = true;
@@ -20714,6 +20794,10 @@ impl ShardedMeshExecutor {
             (logit_tensors, t2, t2, t3)
         };
 
+        // Sample returns only the argmax and the consumer's decision when
+        // every row is certified. Otherwise use Scores, which skips the
+        // optional summaries. The boolean interface below is unchanged.
+        //
         // 8. Readout BEFORE committing KV state so any fallible host readout or
         //    output-slot recycling failure aborts `advance` and returns the
         //    unadvanced sequence (a retry can never double-append input tokens).
@@ -20740,6 +20824,21 @@ impl ShardedMeshExecutor {
         } else {
             Ok(None)
         };
+        // All participating ranks have drained. A declined proof can still
+        // use the ordinary readback below, without another model step.
+        let compact_result = if let (Some(layout), Some(consumer)) = (sample_layout, consumer) {
+            let parts = self
+                .ranks
+                .iter()
+                .filter_map(|rank| {
+                    let graph = rank.graphs[&class_key].sample[layout.index()].as_ref()?;
+                    Some((rank.vocab_start as usize, graph))
+                })
+                .collect();
+            compact::consume(self.vocab as usize, out_rows, parts, consumer)
+        } else {
+            None
+        };
         let readout_res: Result<
             (
                 Vec<u32>,
@@ -20749,6 +20848,9 @@ impl ShardedMeshExecutor {
             String,
         > = if out_rows > 1 {
             (|| {
+                if let Some(winners) = compact_result {
+                    return Ok((winners, None, None));
+                }
                 let mut rank_raw: Vec<Option<Vec<u8>>> = Vec::with_capacity(p);
                 for (r_idx, logit_opt) in logit_tensors.iter().enumerate() {
                     if let Some(logit_t) = logit_opt.as_ref() {
@@ -20761,7 +20863,7 @@ impl ShardedMeshExecutor {
                     }
                 }
                 let mut argmax_tokens = Vec::with_capacity(out_rows);
-                let mut reductions = collect_full_logits.then(|| Vec::with_capacity(out_rows));
+                let mut reductions = want_summary.then(|| Vec::with_capacity(out_rows));
                 let mut full_rows = collect_full_logits.then(|| Vec::with_capacity(out_rows));
                 for row_idx in 0..out_rows {
                     if !collect_full_logits {
@@ -20783,6 +20885,35 @@ impl ShardedMeshExecutor {
                             ));
                         }
                         argmax_tokens.push(reduce_shard_argmax(&shards)?);
+                    } else if !want_summary {
+                        // Only the request's sampler uses these logits. Merge
+                        // and validate them once, without an extra softmax.
+                        let mut full = vec![0.0f32; self.vocab as usize];
+                        let mut best = (f32::NEG_INFINITY, u32::MAX);
+                        for (r_idx, raw) in rank_raw.iter().enumerate() {
+                            let Some(raw) = raw else { continue };
+                            let rank = &self.ranks[r_idx];
+                            let bytes = rank.vocab_len as usize * 4;
+                            let (value, local) = decode_rank_logits_into(
+                                r_idx,
+                                rank.vocab_start,
+                                rank.vocab_len,
+                                &raw[row_idx * bytes..][..bytes],
+                                &mut full,
+                            )?;
+                            let token = rank.vocab_start as u32 + local;
+                            // An individual shard may be all -inf on multi-row verify.
+                            if value.is_finite()
+                                && crate::mesh::readout::better_logit(value, token, best.0, best.1)
+                            {
+                                best = (value, token);
+                            }
+                        }
+                        if !best.0.is_finite() {
+                            return Err("GlobalLogitReduction produced no argmax token".into());
+                        }
+                        argmax_tokens.push(best.1);
+                        full_rows.as_mut().expect("scores requested").push(full);
                     } else {
                         let mut summaries = Vec::with_capacity(p);
                         let mut full = vec![0.0f32; self.vocab as usize];
@@ -20861,6 +20992,9 @@ impl ShardedMeshExecutor {
             })()
         } else {
             (|| {
+                if let Some(winners) = compact_result {
+                    return Ok((winners, None, None));
+                }
                 let mut shards = Vec::with_capacity(p);
                 let mut full = vec![0.0f32; self.vocab as usize];
                 for (r_idx, logit_opt) in logit_tensors.iter().enumerate() {
@@ -27463,6 +27597,9 @@ fn recycle_row_class_graphs(g: &mut ShardedRowClassGraphs) -> Result<(), String>
     if let Some(verify_readout) = &mut g.verify_readout {
         recycle_outputs(&mut verify_readout.outputs, &verify_readout.plan)?;
     }
+    for graph in g.sample.iter_mut().flatten() {
+        graph.recycle()?;
+    }
     Ok(())
 }
 
@@ -29527,6 +29664,7 @@ mod tests {
         // (start_gate = 0x1000, flags = 0x2000, staging = 0x4000).
         let before_grow = WholeStepCacheKey {
             collect_full_logits: false,
+            sample_layout: None,
             wire_precision: CollectiveWirePrecision::ExactF32,
             kv_plane_addrs: vec![0x8000],
             rec_arena_addrs: vec![0x9000],
@@ -29538,11 +29676,20 @@ mod tests {
         // and force recompile instead of replaying stale stride/peer tables.
         let after_grow_same_addrs = WholeStepCacheKey {
             collect_full_logits: false,
+            sample_layout: None,
             wire_precision: CollectiveWirePrecision::ExactF32,
             kv_plane_addrs: vec![0x8000],
             rec_arena_addrs: vec![0x9000],
             whole_step_addrs: (2, 0x1000, 0x2000, 0x4000),
         };
+        let mut full = before_grow.clone();
+        full.collect_full_logits = true;
+        let mut compact = full.clone();
+        compact.sample_layout = Some(SampleLayout::Shortlist);
+        let mut ordered = compact.clone();
+        ordered.sample_layout = Some(SampleLayout::Ordered);
+        assert_ne!(full, compact);
+        assert_ne!(compact, ordered);
         assert_ne!(
             before_grow, after_grow_same_addrs,
             "layout_generation mismatch must invalidate WholeStepCacheKey even when base addresses match"
