@@ -5026,20 +5026,20 @@ fn vulkan_wide_prefill_k8v4_large_context_completes_accurately() {
     );
 }
 
-/// Regression test for Gemma 4 12B's history-only (`F = 0, NV = 0, I = 0`)
-/// attention geometry (`KV = 8, G = 2, P = 128, S = 0`). Exercises every
-/// backend's canonical default for `attention_decode_k8v4` and
+/// Regression test for Gemma 4's history-only (`F = 0, NV = 0, I = 0`)
+/// attention geometries (`GEMMA26_SLIDING`, 12B's too, and `GEMMA26_FULL`).
+/// Exercises every backend's canonical default for `attention_decode_k8v4` and
 /// `attention_prefill_k8v4`, plus Vulkan's non-keywise (`KEYWISE = 0`) and
 /// matrix (`MATRIX = 1`, when admitted) decode forms, verifying numerical
 /// parity against the host model and that history planes remain untouched.
 #[test]
 fn gemma4_history_only_decode_and_prefill_match_host_model() {
-    let geometry = Geometry {
-        kv: 8,
-        g: 2,
-        p: 128,
-        s: 0,
-    };
+    for geometry in [GEMMA26_SLIDING, GEMMA26_FULL] {
+        history_only_decode_and_prefill_match_host_model(geometry);
+    }
+}
+
+fn history_only_decode_and_prefill_match_host_model(geometry: Geometry) {
     let w = geometry.w();
     let rows = [
         Row {
@@ -5099,7 +5099,7 @@ fn gemma4_history_only_decode_and_prefill_match_host_model() {
         {
             decode_specs.push(("default".into(), default_decode));
         }
-        if device.backend() == BackendName::Vulkan {
+        if device.backend() == BackendName::Vulkan && lane_admits(geometry, 1, 32) {
             let vector = [
                 ("PARTS", 16),
                 ("SPAN", 32),
