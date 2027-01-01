@@ -822,6 +822,14 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     }
                     _ => raw_total,
                 };
+                let bounded_total = match wddm_unified_memory_cap(
+                    &reports.adapters,
+                    heaps.luid,
+                    reports.host.value,
+                ) {
+                    Some(wddm_cap) => bounded_total.min(wddm_cap),
+                    None => bounded_total,
+                };
                 let total = Reported::new(bounded_total, ReportedBy::VulkanHeaps);
                 Some(host_class_paths(
                     &mut executor,
@@ -1133,6 +1141,31 @@ fn shared_system_memory(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Op
         .find(|adapter| adapter.luid == luid)
         .map(|adapter| adapter.shared)
         .filter(|bytes| *bytes > 0)
+}
+
+/// Static Windows WDDM ceiling for a unified (`DeviceMemory::Host`) GPU:
+/// `adapter.dedicated + min(adapter.shared, host_total / 2)` when the matched
+/// DXGI adapter reports non-zero `SharedSystemMemory`.
+///
+/// Preserves OS-unmanaged BIOS/VGM carve-outs (`adapter.dedicated`, e.g.
+/// Strix Halo 96 GiB + 16 GiB = 112 GiB) while capping unified iGPU drivers
+/// that advertise >50% `SharedSystemMemory` (such as Intel Core Ultra Series
+/// 2/3 Lunar Lake / Arrow Lake / Panther Lake default 57% Shared GPU Memory
+/// Override, where `igvk64.dll` / WDDM `dxgmms2.sys` hard-cliffs with
+/// `VK_ERROR_DEVICE_LOST` at `50% RAM + dedicated` even while
+/// `DXGI_ADAPTER_DESC1.SharedSystemMemory` and `VK_EXT_memory_budget` report
+/// 57%).
+fn wddm_unified_memory_cap(
+    adapters: &[AdapterReport],
+    luid: Option<[u8; 8]>,
+    host_total: u64,
+) -> Option<u64> {
+    let luid = luid?;
+    let adapter = adapters.iter().find(|adapter| adapter.luid == luid)?;
+    if adapter.shared == 0 {
+        return None;
+    }
+    Some(adapter.dedicated.saturating_add(adapter.shared.min(host_total / 2)))
 }
 
 /// The BIOS-carved VRAM (`mem_info_vram_total`) reported by the Linux DRM

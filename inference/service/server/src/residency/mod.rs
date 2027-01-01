@@ -2487,7 +2487,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             ModelInstanceLifecycle::Ready { .. } => (ModelLoadStage::Finalizing, 1.0),
             _ => return,
         };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(stage, fraction, details.cloned())));
+        let _ = seismic_threads::recoverable(|| observer(stage, fraction, details.cloned()));
     }
 
     fn inventory_failure(failure: &ModelOperationFailure) -> InventoryError {

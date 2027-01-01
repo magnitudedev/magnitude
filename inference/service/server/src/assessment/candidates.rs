@@ -6285,14 +6285,28 @@ impl ModelAcquisition for ManagedModelCandidates {
                 .iter()
                 .find(|added| added.model_id() == model_id)
                 .cloned();
+            let installed_local = if added.is_none() || matches!(part, Some(LocalModelPart::Projector))
+            {
+                self.local.list_local().await.ok().and_then(|listed| {
+                    listed
+                        .models
+                        .into_iter()
+                        .chain(listed.hidden)
+                        .find(|model| model.model_id == model_id)
+                        .map(|local| {
+                            (
+                                local.origin,
+                                matches!(local.state, LocalModelState::Ready { .. }),
+                                local.projector.map(|p| p.path),
+                            )
+                        })
+                })
+            } else {
+                None
+            };
             if added.is_none()
-                && let Ok(listed) = self.local.list_local().await
-                && let Some(local) = listed
-                    .models
-                    .iter()
-                    .chain(&listed.hidden)
-                    .find(|model| model.model_id == model_id)
-                && let LocalModelOrigin::Added { repository, commit } = &local.origin
+                && let Some((LocalModelOrigin::Added { repository, commit }, _, projector)) =
+                    installed_local.as_ref()
                 && let ParsedModelId::HuggingFace {
                     artifact_selector, ..
                 } = model_id.parsed()
@@ -6301,10 +6315,9 @@ impl ModelAcquisition for ManagedModelCandidates {
                     repository: repository.clone(),
                     path: artifact_selector,
                     revision: commit.clone(),
-                    projector: local
-                        .projector
+                    projector: projector
                         .as_ref()
-                        .and_then(|p| p.path.file_name())
+                        .and_then(|p| p.file_name())
                         .map(|n| n.to_string_lossy().into_owned()),
                 });
             }
@@ -6312,6 +6325,7 @@ impl ModelAcquisition for ManagedModelCandidates {
                 || InventoryError::NotFound(format!("{model_id} is not a model added from Hugging Face"));
             match part {
                 None => {
+                    drop(installed_local);
                     let added = added.as_ref().ok_or_else(not_added)?;
                     // Fast path for exact Explore variants at their locked revision on Auto:
                     // reuse the verified locked package definition (respecting drafter_withheld).
@@ -6382,6 +6396,19 @@ impl ModelAcquisition for ManagedModelCandidates {
                             .iter()
                             .find(|file| file.role == ModelFileRole::Projector)
                         {
+                            if let Some((origin, true, Some(installed_projector))) =
+                                installed_local.as_ref()
+                                && installed_projector.ends_with(&projector.path)
+                                && match (origin, &target.source) {
+                                    (
+                                        LocalModelOrigin::Added { commit, .. },
+                                        ModelPackageSource::HuggingFace { revision, .. },
+                                    ) => commit == revision,
+                                    _ => true,
+                                }
+                            {
+                                return Ok(None);
+                            }
                             let files = vec![projector.clone()];
                             let package = ModelPackage {
                                 id: magnitude_service_models::canonical_package_id(&files, &[]),
@@ -6400,6 +6427,17 @@ impl ModelAcquisition for ManagedModelCandidates {
                     let Some(projector_path) = &added.projector else {
                         return Ok(None);
                     };
+                    if let Some((origin, true, Some(installed_projector))) =
+                        installed_local.as_ref()
+                        && matches!(
+                            origin,
+                            LocalModelOrigin::Added { commit, .. } if commit == &added.revision
+                        )
+                        && installed_projector.ends_with(Path::new(projector_path))
+                    {
+                        return Ok(None);
+                    }
+                    drop(installed_local);
                     let bundle = self
                         .added_bundle(added, added.revision.clone(), &DrafterChoice::None, true)
                         .await?;

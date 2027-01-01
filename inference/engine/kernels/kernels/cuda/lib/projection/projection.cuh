@@ -2361,6 +2361,16 @@ __device__ __forceinline__ void gemv_entries_group(const Ready &ready, u32 M, u6
 // per row, so a row's bits do not depend on M. All threads in the block form
 // one shared copy of the representation's decode table (`W::Table`) while the
 // first record loads, synchronized once across the block.
+// One deduplicated shared-memory decode table per (Records weight, tile-group
+// count) in a block, so M == 1 vs M > 1 branches and multiple segments of the
+// same representation share a single static SMEM allocation.
+template <class W, int GROUPS>
+__device__ __forceinline__ typename W::Table *records_block_tables() {
+    constexpr bool PER_GROUP = sizeof(typename W::Table) <= 1024;
+    __shared__ typename W::Table tables[PER_GROUP ? GROUPS : 1];
+    return tables;
+}
+
 template <int TPW, int KSPLIT, int NB, class Ready, class WA, class WB, class Epi, class Barrier>
 __device__ __forceinline__ void gemv_records_group(const Ready &ready, u32 M, u64 kblocks, u64 tile0, u64 tiles,
                                                    u64 rows, const WA &wa, const WB &wb, const Epi &epi,
@@ -2371,7 +2381,7 @@ __device__ __forceinline__ void gemv_records_group(const Ready &ready, u32 M, u6
     // own named barrier with zero __syncthreads(); larger tables (iq2xs 2 KiB,
     // iq1m 4 KiB) share one block-wide copy to preserve SM occupancy.
     constexpr bool PER_GROUP_TABLE = sizeof(typename WA::Table) <= 1024;
-    __shared__ typename WA::Table tables[PER_GROUP_TABLE ? Barrier::GROUPS : 1];
+    typename WA::Table *tables = records_block_tables<WA, Barrier::GROUPS>();
     typename WA::Table &table = tables[(PER_GROUP_TABLE && Barrier::GROUPS > 1) ? barrier.group : 0];
     const u32 lane = threadIdx.x % 32;
     const u32 g = lane / 4, t = lane % 4;
@@ -6483,36 +6493,113 @@ template <class W> __host__ __device__ constexpr bool weight_has_bias() {
 template <class... Ws> __host__ __device__ constexpr u64 shared_row_pair_bytes() {
     return (weight_has_bias<Ws>() || ...) ? (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES : 4ull;
 }
-// Per-weight upper bound on static shared memory for non-Trellis GEMV decode
-// tables (`SHARED_ROW_TABLE_RESERVE` in `dense.seismic` and `routed.seismic`):
-// 8192 B for `GEMV_RECORDS`, 16384 B for non-records non-Trellis grid weights.
-// All Trellis weights share one deduplicated 8192 B `OpBlockPoints` table per block.
-template <class W> __host__ __device__ constexpr u64 shared_row_non_trellis_table_reserve() {
-    if constexpr (Same<W, NoWeight>::value || IsTrellisWeight<W>::value)
-        return 0ull;
-    else if constexpr (GemvRecords<W>::value)
-        return 8192ull;
-    else if constexpr (S8OrderOf<W>::value == 1)
-        return 16384ull;
-    else
-        return 0ull;
+// Deduplicated static SMEM decode-table slots for CUDA GEMV CTAs. Each bit
+// corresponds to one distinct __shared__ table (`block_points<GRID>`,
+// `op_block_points<Op, GRID>`, or `records_block_tables<W, GROUPS>`).
+// Mirrors `SHARED_ROW_TABLES_BYTES` / `SHARED_ROW_TABLE_RESERVE` in
+// `dense.seismic`, `routed.seismic`, `attention.seismic`, `draft.seismic`, and
+// `cuda_streaming.seismic` so host `SHARED_ROW_FITS` and device
+// `*_shared_row_fits` / `CTA_SMEM` agree bit-for-bit.
+enum SharedRowTableBit : u32 {
+    TABLE_TRELLIS_OP   = 1u << 0,  // 8192 B: op_block_points<Op, ELASTIC_OFF8> (el4p1)
+    TABLE_TRELLIS_RAW  = 1u << 1,  // 4096 B: block_points<ELASTIC_OFF8> (el4p2..4, el5..8, legacy)
+    TABLE_IQ3XXS       = 1u << 2,  // 2048 B: op_block_points<Op, IQ3XXS> (2 KiB; raw is 1 KiB)
+    TABLE_IQ3S         = 1u << 3,  // 4096 B: op_block_points<Op, IQ3S> (4 KiB; raw is 2 KiB)
+    TABLE_IQ2S         = 1u << 4,  // 8192 B: block_points<IQ2S> (8 KiB)
+    TABLE_IQ2XS_REC    = 1u << 5,  // 2048 B: Records<IQ2XS>::Table (2 KiB)
+    TABLE_IQ2XS_RAW    = 1u << 6,  // 4096 B: block_points<IQ2XS> (4 KiB, mixed-pair fallback)
+    TABLE_IQ2XXS_REC   = 1u << 7,  // GROUPS * 1024 B (<= 8192 B): Records<IQ2XXS>::Table[GROUPS]
+    TABLE_IQ2XXS_RAW   = 1u << 8,  // 2048 B: block_points<IQ2XXS> (2 KiB, mixed-pair fallback)
+    TABLE_IQ1M_REC     = 1u << 9,  // 4096 B: Records<IQ1M>::Table (4 KiB)
+    TABLE_IQ1S_RAW     = 1u << 10, // 16384 B: block_points<IQ1S> (16 KiB; iq1s or mixed-pair iq1m)
+    TABLE_UNKNOWN_GRID = 1u << 11, // 16384 B: conservative upper bound for any future grid
+};
+
+// Table bitmask for one weight W under pairing mode `MODE`:
+//   MODE == 0: unpaired or homogeneous pair (`GemvRecords` uses `Records::Table` only)
+//   MODE == 1: mixed pair (`GemvRecords` falls back to raw `block_points` only)
+//   MODE == 2: paired segment / routed pair where pair homogeneity is not tracked
+//              per-pair (`GemvRecords` reserves both `Records::Table` and raw `block_points`)
+//
+// Dispatches on `packets::op_grid_of<W>`, `packets::trellis_op_grid_of<W>`, and
+// `packets::detail::PointsTable<G>` byte size rather than naming `SEISMIC_GRID_*`
+// directly, because entries that never bind IQ/trellis grids (e.g. `stream_mix_*`,
+// `vision_linear`) do not emit those macros in their native ABI preamble.
+template <class W, int MODE = 0> __host__ __device__ constexpr u32 weight_table_mask() {
+    if constexpr (Same<W, NoWeight>::value) {
+        return 0u;
+    } else if constexpr (IsTrellisWeight<W>::value) {
+        return packets::trellis_op_grid_of<W> != 0 ? TABLE_TRELLIS_OP : TABLE_TRELLIS_RAW;
+    } else if constexpr (packets::grid_of<W> == 0) {
+        return 0u;
+    } else {
+        if constexpr (packets::op_grid_of<W> != 0) {
+            constexpr u64 op_bytes = packets::op_block_points_bytes_of<W>;
+            if constexpr (op_bytes == 2048ull) {
+                return TABLE_IQ3XXS;
+            } else if constexpr (op_bytes == 4096ull) {
+                return TABLE_IQ3S;
+            } else {
+                return TABLE_UNKNOWN_GRID;
+            }
+        } else {
+            constexpr u64 raw_bytes = packets::block_points_bytes_of<W>;
+            if constexpr (raw_bytes == 8192ull) {
+                return TABLE_IQ2S;
+            } else if constexpr (raw_bytes == 4096ull) {
+                if constexpr (GemvRecords<W>::value)
+                    return MODE == 0 ? TABLE_IQ2XS_REC : (MODE == 1 ? TABLE_IQ2XS_RAW : (TABLE_IQ2XS_REC | TABLE_IQ2XS_RAW));
+                else
+                    return TABLE_IQ2XS_RAW;
+            } else if constexpr (raw_bytes == 2048ull) {
+                if constexpr (GemvRecords<W>::value)
+                    return MODE == 0 ? TABLE_IQ2XXS_REC
+                                     : (MODE == 1 ? TABLE_IQ2XXS_RAW : (TABLE_IQ2XXS_REC | TABLE_IQ2XXS_RAW));
+                else
+                    return TABLE_IQ2XXS_RAW;
+            } else if constexpr (raw_bytes == 16384ull) {
+                if constexpr (GemvRecords<W>::value)
+                    return MODE == 0 ? TABLE_IQ1M_REC : (MODE == 1 ? TABLE_IQ1S_RAW : (TABLE_IQ1M_REC | TABLE_IQ1S_RAW));
+                else
+                    return TABLE_IQ1S_RAW;
+            } else {
+                return TABLE_UNKNOWN_GRID;
+            }
+        }
+    }
 }
-template <class W> __host__ __device__ constexpr bool is_trellis_op_weight() {
-    if constexpr (Same<W, NoWeight>::value)
-        return false;
-    else
-        return packets::trellis_op_grid_of<W> != 0;
+
+__host__ __device__ constexpr u64 table_mask_bytes(u32 mask, u32 groups = 8u) {
+    return ((mask & TABLE_TRELLIS_OP)   ? 8192ull : 0ull) +
+           ((mask & TABLE_TRELLIS_RAW)  ? 4096ull : 0ull) +
+           ((mask & TABLE_IQ3XXS)       ? 2048ull : 0ull) +
+           ((mask & TABLE_IQ3S)         ? 4096ull : 0ull) +
+           ((mask & TABLE_IQ2S)         ? 8192ull : 0ull) +
+           ((mask & TABLE_IQ2XS_REC)    ? 2048ull : 0ull) +
+           ((mask & TABLE_IQ2XS_RAW)    ? 4096ull : 0ull) +
+           ((mask & TABLE_IQ2XXS_REC)   ? (u64)groups * 1024ull : 0ull) +
+           ((mask & TABLE_IQ2XXS_RAW)   ? 2048ull : 0ull) +
+           ((mask & TABLE_IQ1M_REC)     ? 4096ull : 0ull) +
+           ((mask & TABLE_IQ1S_RAW)     ? 16384ull : 0ull) +
+           ((mask & TABLE_UNKNOWN_GRID) ? 16384ull : 0ull);
 }
-template <class W> __host__ __device__ constexpr bool is_trellis_raw_weight() {
-    if constexpr (Same<W, NoWeight>::value)
-        return false;
+
+template <class WA, class WB = NoWeight> __host__ __device__ constexpr u32 pair_table_mask() {
+    if constexpr (Same<WB, NoWeight>::value || Same<WA, WB>::value)
+        return weight_table_mask<WA, 0>();
     else
-        return IsTrellisWeight<W>::value && packets::trellis_op_grid_of<W> == 0;
+        return weight_table_mask<WA, 1>() | weight_table_mask<WB, 1>();
 }
+
 template <class... Ws> __host__ __device__ constexpr u64 shared_row_table_reserve() {
-    constexpr u64 trellis_op = (is_trellis_op_weight<Ws>() || ...) ? 8192ull : 0ull;
-    constexpr u64 trellis_raw = (is_trellis_raw_weight<Ws>() || ...) ? 4096ull : 0ull;
-    return trellis_op + trellis_raw + (0ull + ... + shared_row_non_trellis_table_reserve<Ws>());
+    return table_mask_bytes((0u | ... | weight_table_mask<Ws, 0>()));
+}
+template <class... Ws> __host__ __device__ constexpr u64 shared_row_paired_table_reserve() {
+    return table_mask_bytes((0u | ... | weight_table_mask<Ws, 2>()));
+}
+template <class WA, class WB = NoWeight, u32 GROUPS = 8u>
+__host__ __device__ constexpr u64 dense_shared_row_table_reserve() {
+    return table_mask_bytes(pair_table_mask<WA, WB>(), GROUPS);
 }
 // Whether a one-row GEMV block's `shared_row` (`K * PAIR_BYTES / 2` bytes of
 // dynamic shared memory) plus static shared memory fits inside `LIMIT`.
@@ -6527,6 +6614,9 @@ __host__ __device__ constexpr bool shared_row_fits_bytes() {
 template <u64 K, class... Ws> __host__ __device__ constexpr bool shared_row_fits() {
     return shared_row_fits_bytes<K, shared_row_table_reserve<Ws...>()>();
 }
+template <u64 K, class... Ws> __host__ __device__ constexpr bool shared_row_fits_paired() {
+    return shared_row_fits_bytes<K, shared_row_paired_table_reserve<Ws...>()>();
+}
 template <class Pro, bool HAS_BIAS> __host__ __device__ constexpr u64 dense_shared_row_limit() {
     constexpr u64 group = (u64)SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP;
     constexpr u64 half_sm = (u64)SEISMIC_DEVICE_SHARED_BYTES_PER_UNIT / 2ull;
@@ -6535,9 +6625,10 @@ template <class Pro, bool HAS_BIAS> __host__ __device__ constexpr u64 dense_shar
     else
         return group;
 }
-template <u64 K, class Pro, class... Ws> __host__ __device__ constexpr bool dense_shared_row_fits() {
-    constexpr bool HAS_BIAS = (weight_has_bias<Ws>() || ...);
-    return shared_row_fits_bytes<K, shared_row_table_reserve<Ws...>(), shared_row_pair_bytes<Ws...>(),
+template <u64 K, class Pro, class WA, class WB = NoWeight>
+__host__ __device__ constexpr bool dense_shared_row_fits() {
+    constexpr bool HAS_BIAS = weight_has_bias<WA>() || weight_has_bias<WB>();
+    return shared_row_fits_bytes<K, dense_shared_row_table_reserve<WA, WB>(), shared_row_pair_bytes<WA, WB>(),
                                  dense_shared_row_limit<Pro, HAS_BIAS>()>();
 }
 // A one-row GEMV block's source: `shared_row` in dynamic shared memory when

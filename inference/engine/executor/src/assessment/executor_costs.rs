@@ -676,13 +676,62 @@ impl ExecutorCosts {
         (activation.bytes_per_second.value, &costs.formats)
     }
 
+    /// Measured quantized fallback rate for an unmeasured quantized `format`
+    /// along a route whose activation streaming rate is `activation`: picks a
+    /// measured quantized reference (same class `is_trellis()` first, then
+    /// `q4k`, then any measured quantized format) from `route_formats` or,
+    /// where `route_formats` holds none (e.g. a host or secondary route), from
+    /// device storage's first route, scaling by bytes-per-weight ratio
+    /// (preserving decoded weights/s) and capping at `activation`.
+    fn quantized_fallback_rate(
+        &self,
+        route_formats: &[(Element, FormatRates)],
+        activation: f64,
+        format: Element,
+    ) -> Option<f64> {
+        fn pick(
+            list: &[(Element, FormatRates)],
+            is_trellis: bool,
+        ) -> Option<(Element, &FormatRates)> {
+            if is_trellis {
+                if let Some((f, r)) = list.iter().find(|(f, _)| f.is_trellis()) {
+                    return Some((*f, r));
+                }
+            }
+            if let Some((f, r)) = list.iter().find(|(f, _)| f.representation() == "q4k") {
+                return Some((*f, r));
+            }
+            list.iter()
+                .find(|(f, _)| f.logical_group().is_some())
+                .map(|(f, r)| (*f, r))
+        }
+        let is_trellis = format.is_trellis();
+        let (ref_fmt, ref_rates, ref_act) = if let Some((f, r)) = pick(route_formats, is_trellis) {
+            (f, r, activation)
+        } else {
+            let (f, r) = pick(&self.first.formats, is_trellis)?;
+            (f, r, self.first.activation.bytes_per_second.value)
+        };
+        let ref_rate = ref_rates.streamed.as_ref().map_or_else(
+            || ref_rates.pilot.bytes_per_second.value.min(ref_act),
+            |streamed| streamed.bytes_per_second.value,
+        );
+        let ratio = match (expand_weight_bytes(format, HIDDEN), expand_weight_bytes(ref_fmt, HIDDEN)) {
+            (Ok(fmt_bytes), Ok(ref_bytes)) if ref_bytes > 0 => fmt_bytes as f64 / ref_bytes as f64,
+            _ => 1.0,
+        };
+        Some((ref_rate * ratio).min(activation))
+    }
+
     /// The bytes per second of `format` along `route`: its rate streaming
     /// from memory; until a job reads it, the slower of its pilot's rate and
     /// the activation dtype's along the route, as a call takes at least its
     /// arithmetic (which its pilot reads from a cache) and at least its
-    /// bytes' time from memory. Where its pilot could not be read, the
-    /// activation dtype's alone, which streams the bytes at least as fast as
-    /// a format that decodes them.
+    /// bytes' time from memory. Where an unmeasured quantized format has no
+    /// pilot yet, it inherits a measured quantized reference (same class or
+    /// `Q4_K`, measured in `CostWalk::Required`) scaled by bytes-per-weight
+    /// rather than raw `BF16` bandwidth; dense floating-point formats without
+    /// a pilot fall back to the activation dtype's rate.
     pub fn route_rate(&self, route: NativeKind, format: Element) -> f64 {
         let (activation, formats) = self.route(route);
         if format == Element::bf16() {
@@ -693,6 +742,9 @@ impl ExecutorCosts {
                 || rates.pilot.bytes_per_second.value.min(activation),
                 |streamed| streamed.bytes_per_second.value,
             ),
+            None if format.logical_group().is_some() => {
+                self.quantized_fallback_rate(formats, activation, format).unwrap_or(activation)
+            }
             None => activation,
         }
     }
@@ -759,6 +811,47 @@ impl ExecutorCosts {
             Some((_, rates)) => {
                 let scale = activation / bf16_one_row;
                 (one_row_flops(format, &rates.pilot) * scale).min(activation)
+            }
+            None if format.logical_group().is_some() => {
+                let pick_matrix = || -> Option<f64> {
+                    if format.is_trellis() {
+                        if let Some((_, m)) = self.matrices.iter().find(|(f, _)| f.is_trellis()) {
+                            return Some(m.flops.value);
+                        }
+                    }
+                    if let Some((_, m)) = self.matrices.iter().find(|(f, _)| f.representation() == "q4k") {
+                        return Some(m.flops.value);
+                    }
+                    self.matrices
+                        .iter()
+                        .find(|(f, _)| f.logical_group().is_some())
+                        .map(|(_, m)| m.flops.value)
+                };
+                if let Some(ref_flops) = pick_matrix() {
+                    return ref_flops.min(activation);
+                }
+                let pick_pilot = || -> Option<(Element, &FormatRates)> {
+                    if format.is_trellis() {
+                        if let Some((f, r)) = self.first.formats.iter().find(|(f, _)| f.is_trellis()) {
+                            return Some((*f, r));
+                        }
+                    }
+                    if let Some((f, r)) = self.first.formats.iter().find(|(f, _)| f.representation() == "q4k") {
+                        return Some((*f, r));
+                    }
+                    self.first
+                        .formats
+                        .iter()
+                        .find(|(f, _)| f.logical_group().is_some())
+                        .map(|(f, r)| (*f, r))
+                };
+                match pick_pilot() {
+                    Some((ref_fmt, ref_rates)) => {
+                        let scale = activation / bf16_one_row;
+                        (one_row_flops(ref_fmt, &ref_rates.pilot) * scale).min(activation)
+                    }
+                    None => activation,
+                }
             }
             None => activation,
         }
@@ -864,13 +957,20 @@ impl ExecutorCosts {
                 history.push((layout, self.history_figure(layout)));
             }
         }
+        let decode = self.decode_line.map(|line| match chain_element(self.first.route.backend) {
+            Some(chain) => DecodeLine {
+                reference_flops: Some(self.matrix_flops(chain)),
+                ..line
+            },
+            None => line,
+        });
         Rates {
             activation,
             weights: Storage::ALL.iter().flat_map(|&storage| read.iter().map(move |&format| (storage, format, self.weight_rate(storage, element_of(format))))).collect(),
             flops: read.iter().map(|&format| (format, self.matrix_flops(element_of(format)))).collect(),
             history,
             launch: self.launch(),
-            decode: self.decode_line,
+            decode,
         }
     }
 
@@ -1643,12 +1743,12 @@ impl ProgramSet {
                         .expect("every measured format has a program")
                 };
                 let (activation, chain) = (index(Element::bf16()), index(walk.chain));
-                let others = (0..walk.expands.len()).filter(|&other| other != activation);
-                let decodes = others
-                    .clone()
-                    .filter(|&other| other != chain)
-                    .map(|other| Job::Expand(other, Rows::Decode));
-                let matrices = others.map(|other| Job::Expand(other, Rows::Matrix));
+                let mut others: Vec<usize> = (0..walk.expands.len())
+                    .filter(|&other| other != activation && other != chain)
+                    .collect();
+                others.sort_by_key(|&other| format_priority(walk.expands[other].0));
+                let decodes = others.iter().map(|&other| Job::Expand(other, Rows::Decode));
+                let matrices = others.iter().map(|&other| Job::Expand(other, Rows::Matrix));
                 // The probe's program comes first, so the probe waits on no
                 // other compile however few the host's threads; then every
                 // convert form the job will measure (compiling off the
@@ -1668,6 +1768,7 @@ impl ProgramSet {
                     Job::Copy,
                     Job::Output,
                     Job::Expand(activation, Rows::Matrix),
+                    Job::Expand(chain, Rows::Matrix),
                     Job::DecodeLine,
                 ]);
                 // The chain's format is a backend's resident form of Q4_K,
@@ -1728,7 +1829,8 @@ impl Programs {
                 }
             }
             Job::DecodeLine => {
-                let [low, high] = DECODE_LINE_ROWS;
+                let low = DECODE_LINE_ROWS[0];
+                let high = DECODE_LINE_ROWS[DECODE_LINE_ROWS.len() - 1];
                 self.walk()
                     .decode_line
                     .set(set.walk().output.form(device, Some((low, high))));
@@ -4302,13 +4404,41 @@ impl fmt::Display for Step {
 /// formats' matrix throughputs, which their pilots price within the 7 to
 /// 9.4 eighths of a row's time eight rows took on a 12-core M6's CPU, and
 /// which price a step only where arithmetic bounds it.
+/// Background-refinement measurement priority for non-activation weight
+/// formats: catalog and commonly served quantized formats (`Q4_K`, `Elastic1..4`,
+/// `Q8_0`, `NVFP4`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XXS`, `Q3_K`) run first
+/// in `CostWalk::Whole` rather than being starved behind rare legacy GGUF types.
+fn format_priority(format: Element) -> usize {
+    match format.representation() {
+        "q4k" => 0,
+        "el4p3" => 1,
+        "el4p4" => 2,
+        "el4p2" => 3,
+        "el4p1" => 4,
+        "q8g32s" => 5,
+        "nvfp4g16" | "nvfp4g16a4" | "nvfp4g16a4f" => 6,
+        "iq3s" => 7,
+        "iq3xxs" => 8,
+        "iq2s" => 9,
+        "iq2xxs" => 10,
+        "q3k" => 11,
+        _ if format.is_trellis() => 12,
+        _ => 13,
+    }
+}
+
 fn plan(routes: &[&Route], formats: &[Element]) -> Vec<Step> {
     let activation = Element::bf16();
-    let others = formats
+    let mut others = formats
         .iter()
         .copied()
         .filter(|format| *format != activation)
         .collect::<Vec<_>>();
+    others.sort_by_key(|&format| format_priority(format));
+    // Measure `CHAIN_FORMAT` (`Q4_K`) on device route 0 during `CostWalk::Required`
+    // (its decode kernel is already formed for `Step::Chain`) so composition
+    // ratios and unmeasured quantized formats never fall back to raw `BF16`.
+    let chain_early = others.iter().copied().find(|format| format.representation() == "q4k");
     let (device, host): (Vec<usize>, Vec<usize>) =
         (0..routes.len()).partition(|&index| routes[index].storage == Storage::Device);
     let first_rungs = |layout| {
@@ -4323,8 +4453,15 @@ fn plan(routes: &[&Route], formats: &[Element]) -> Vec<Step> {
     );
     steps.push(Step::Launch(GraphTiming::Device));
     steps.extend(first_rungs(KvCodec::Dense));
+    if let Some(chain) = chain_early {
+        steps.push(Step::WeightRate(0, chain, Pass::Pilot));
+        steps.push(Step::WeightRate(0, chain, Pass::Rate));
+    }
     steps.push(Step::Chain);
     steps.push(Step::Matrix(activation));
+    if let Some(chain) = chain_early {
+        steps.push(Step::Matrix(chain));
+    }
     steps.push(Step::DecodeLine);
     steps.extend(first_rungs(KvCodec::AffineK8V4));
     steps.extend([GraphTiming::Waited, GraphTiming::Queued].map(Step::Launch));
@@ -4337,11 +4474,19 @@ fn plan(routes: &[&Route], formats: &[Element]) -> Vec<Step> {
             steps.extend(
                 others
                     .iter()
-                    .map(|&format| Step::WeightRate(route, format, pass)),
+                    .copied()
+                    .filter(|&format| !(route == 0 && chain_early == Some(format)))
+                    .map(|format| Step::WeightRate(route, format, pass)),
             );
         }
     }
-    steps.extend(others.iter().map(|&format| Step::Matrix(format)));
+    steps.extend(
+        others
+            .iter()
+            .copied()
+            .filter(|&format| chain_early != Some(format))
+            .map(Step::Matrix),
+    );
     steps.extend(HISTORY_LAYOUTS.into_iter().flat_map(|layout| {
         (FIRST_RUNGS..HISTORY_DEPTHS.len()).map(move |index| Step::Rung(layout, Rung::Depth(index)))
     }));
@@ -5187,34 +5332,37 @@ fn matrix<T: Times>(
     })
 }
 
-/// The two row counts [`Step::DecodeLine`] times on the chain format's
-/// `dense_output` projection to fit its [`DecodeLine`]: the multi-row decode
-/// widths that speculative verification (MTP / n-gram) and front passes run.
-const DECODE_LINE_ROWS: [u64; 2] = [4, 8];
+/// The three row counts [`Step::DecodeLine`] times on the chain format's
+/// `dense_output` projection to fit its [`DecodeLine`]: spanning both single-
+/// tile GEMV (`M = 4, 8`) and `gemv16` (`M = 16`, `VERIFY_ROWS`) so speculative
+/// verification (DFlash2 / MTP / n-gram) up to 16 rows is measured directly
+/// rather than extrapolated with `row = 0` from `4 -> 8`.
+const DECODE_LINE_ROWS: [u64; 3] = [4, 8, 16];
 
 /// Fit a [`DecodeLine`] (`fixed >= 0`, `row >= 0`) from the measured 4-row
-/// (`t4`) and 8-row (`t8`) timings of a projection doing `one_row_flops` FLOPs
-/// per row: `row = (t8.median - t4.median) / (4.0 * one_row_flops)` and
-/// `fixed = t4.median / one_row_flops - 4.0 * row`.
+/// (`t4`), 8-row (`t8`), and 16-row (`t16`) timings of a projection doing
+/// `one_row_flops` FLOPs per row via constrained non-negative OLS
+/// (`min_{fixed >= 0, row >= 0} Σ (fixed + row·r_i - t_i/one_row_flops)^2`):
 ///
 /// Models the physical regimes:
-/// - Resolved slope (`t8 > t4` and `fixed >= 0`): exact two-point fit.
-/// - Flat / tile-quantized (`t8 <= t4`): the cost is not guaranteed monotone
-///   in rows inside one MMA tile — e.g. on RTX 3090 CUDA `q4k@mma16`, 4 rows
-///   measured 95.744 us [94.208, 97.792] while 8 rows measured 88.064 us
-///   [87.381, 90.453] (disjoint intervals). For `t8 <= t4`, the constrained
-///   least-squares (KKT) solution to `fixed >= 0, row >= 0` is `row = 0`,
-///   `fixed = 0.5 * (t4.median + t8.median) / one_row_flops`.
-/// - Zero intercept within noise (`t8 > t4`, `fixed < 0`, both timings carry
-///   confidence intervals, and `2 * hi4 >= lo8`): `fixed = 0`,
-///   `row = t8.median / (8 * one_row_flops)`. When either timing has no
-///   confidence interval (`None`, e.g. too few samples to bound one), there is
-///   no noise bound and `fixed < 0` returns an error stating that explicitly.
-/// - Super-linear beyond noise (`2 * hi4 < lo8`), or non-finite/non-positive
-///   inputs: returns an error.
+/// - Super-linear 4->8 scaling (`t8 > 2 * t4` within the single-tile 4..=8
+///   kernel regime): rejected unconditionally unless confidence intervals
+///   overlap `2 * hi4 >= lo8`, regardless of whether `t16` pulls the 3-point
+///   OLS intercept positive (preventing scalar `gemv8` spills from producing a
+///   bogus decode line).
+/// - Resolved slope (`row > 0` and `fixed >= 0`): exact OLS over `[4, 8, 16]`,
+///   recovering an exact line when linear and capturing the `gemv -> gemv16`
+///   step increase at `M = 16` even when `t8 <= t4` inside one 8-row MMA tile.
+/// - Flat / tile-quantized across all three (`row <= 0`): KKT constrained
+///   solution `row = 0`, `fixed = (t4 + t8 + t16) / (3 * one_row_flops)`.
+/// - Negative OLS intercept (`fixed < 0`): returns the KKT zero-intercept fit
+///   `fixed = 0`, `row = Σ(r_i · y_i) / Σ(r_i^2)` (either `t8 > 2 * t4` within
+///   noise, or a valid `gemv -> gemv16` occupancy transition at `M = 16` where
+///   `t8 <= 2 * t4`).
 fn fit_decode_line(
     t4: &Timing,
     t8: &Timing,
+    t16: &Timing,
     one_row_flops: f64,
 ) -> Result<DecodeLine, ExecutorCostsError> {
     let valid_interval = |interval: Option<(f64, f64)>| match interval {
@@ -5223,50 +5371,66 @@ fn fit_decode_line(
     };
     if !t4.median.is_finite()
         || !t8.median.is_finite()
+        || !t16.median.is_finite()
         || !valid_interval(t4.interval)
         || !valid_interval(t8.interval)
+        || !valid_interval(t16.interval)
         || t4.median <= 0.0
         || t8.median <= 0.0
+        || t16.median <= 0.0
         || !one_row_flops.is_finite()
         || one_row_flops <= 0.0
     {
         return Err(ExecutorCostsError::new(format!(
-            "decode line inputs are not finite positive numbers (t4={t4:?}, t8={t8:?}, flops={one_row_flops})"
+            "decode line inputs are not finite positive numbers (t4={t4:?}, t8={t8:?}, t16={t16:?}, flops={one_row_flops})"
         )));
     }
-    if t8.median <= t4.median {
-        return Ok(DecodeLine {
-            fixed: 0.5 * (t4.median + t8.median) / one_row_flops,
-            row: 0.0,
-        });
+    if t8.median > 2.0 * t4.median {
+        match (t4.interval, t8.interval) {
+            (Some((_, hi4)), Some((lo8, _))) if 2.0 * hi4 >= lo8 => {}
+            (Some((lo4, hi4)), Some((lo8, hi8))) => {
+                return Err(ExecutorCostsError::new(format!(
+                    "decode line has super-linear 4->8 scaling beyond measurement noise (4-row [{lo4:.6e}, {hi4:.6e}] s, 8-row [{lo8:.6e}, {hi8:.6e}] s)"
+                )));
+            }
+            _ => {
+                return Err(ExecutorCostsError::new(format!(
+                    "decode line has super-linear 4->8 scaling with no confidence interval to bound measurement noise (t4={t4:?}, t8={t8:?}, t16={t16:?})"
+                )));
+            }
+        }
     }
-    let row = (t8.median - t4.median) / (4.0 * one_row_flops);
-    let fixed = t4.median / one_row_flops - 4.0 * row;
+    let xs = DECODE_LINE_ROWS.map(|r| r as f64);
+    let ys = [
+        t4.median / one_row_flops,
+        t8.median / one_row_flops,
+        t16.median / one_row_flops,
+    ];
+    let xm = (xs[0] + xs[1] + xs[2]) / 3.0;
+    let ym = (ys[0] + ys[1] + ys[2]) / 3.0;
+    let sxx: f64 = xs.iter().map(|&x| (x - xm) * (x - xm)).sum();
+    let sxy: f64 = xs.iter().zip(&ys).map(|(&x, &y)| (x - xm) * (y - ym)).sum();
+    let row = sxy / sxx;
+    let fixed = ym - row * xm;
     if !row.is_finite() || !fixed.is_finite() {
         return Err(ExecutorCostsError::new(format!(
             "decode line fit is non-finite (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP)"
         )));
     }
+    if row <= 0.0 {
+        return Ok(DecodeLine::new(ym, 0.0));
+    }
     if fixed >= 0.0 {
-        return Ok(DecodeLine { fixed, row });
+        return Ok(DecodeLine::new(fixed, row));
     }
-    match (t4.interval, t8.interval) {
-        (Some((_, hi4)), Some((lo8, _))) if 2.0 * hi4 >= lo8 => Ok(DecodeLine {
-            fixed: 0.0,
-            row: t8.median / (8.0 * one_row_flops),
-        }),
-        (Some((lo4, hi4)), Some((lo8, hi8))) => Err(ExecutorCostsError::new(format!(
-            "decode line has negative intercept beyond measurement noise (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP from 4-row [{lo4:.6e}, {hi4:.6e}] s, 8-row [{lo8:.6e}, {hi8:.6e}] s)"
-        ))),
-        _ => Err(ExecutorCostsError::new(format!(
-            "decode line has negative intercept with no confidence interval to bound measurement noise (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP from t4={t4:?}, t8={t8:?})"
-        ))),
-    }
+    let sum_xx: f64 = xs.iter().map(|&x| x * x).sum();
+    let sum_xy: f64 = xs.iter().zip(&ys).map(|(&x, &y)| x * y).sum();
+    Ok(DecodeLine::new(0.0, sum_xy / sum_xx))
 }
 
 /// The decode row line of the chain format's ([`CHAIN_FORMAT`])
-/// `dense_output` projection along `route`, fitted from 4 and 8 rows over one
-/// argument set.
+/// `dense_output` projection along `route`, fitted from 4, 8, and 16 rows over
+/// one argument set.
 ///
 /// Uses the single-projection `dense_output` kernel on the quantized chain
 /// format (Q4_K) rather than `dense_expand` (which fuses gate + up) or bf16,
@@ -5281,7 +5445,7 @@ fn decode_line<T: Times>(
     let (features, _) = programs.expand(format);
     let identity = programs.walk().output.identity()?;
     let point = weight_point(features, 1, route);
-    let [r4, r8] = DECODE_LINE_ROWS;
+    let [r4, r8, r16] = DECODE_LINE_ROWS;
     let spec = |rows: u64| PointSpec::new(vec![identity.clone()], &[("rows", rows)], &point);
     let build_for = |rows: u64| {
         calls::<dense_output::Entry, _>(
@@ -5293,7 +5457,8 @@ fn decode_line<T: Times>(
     let flops = 2.0 * (features * HIDDEN) as f64;
     let t4 = times.time(spec(r4), programs, &mut build_for(r4), share)?;
     let t8 = times.time(spec(r8), programs, &mut build_for(r8), share)?;
-    fit_decode_line(&t4, &t8, flops).map_err(Stop::Point)
+    let t16 = times.time(spec(r16), programs, &mut build_for(r16), share)?;
+    fit_decode_line(&t4, &t8, &t16, flops).map_err(Stop::Point)
 }
 
 impl Walk<'_> {
@@ -6559,49 +6724,89 @@ mod tests {
         }
     }
 
-    /// Valid 4-row and 8-row timings fit the exact decode line when resolved,
-    /// collapse to a flat least-squares line (`row = 0`) when `t8 <= t4`
-    /// (bandwidth-bound or tile-quantized kernels such as CUDA `q4k@mma16`),
-    /// and collapse to zero intercept when `fixed < 0` within measurement spread.
+    /// Valid 4-row, 8-row, and 16-row timings fit the exact decode line when
+    /// linear, capture the `gemv -> gemv16` jump at 16 rows even when `t8 <= t4`,
+    /// collapse to a flat least-squares line (`row = 0`) when flat across all
+    /// three, and collapse to zero intercept when `fixed < 0` within noise or
+    /// across the `gemv -> gemv16` regime boundary.
     #[test]
-    fn decode_line_fits_exact_fixed_and_row_from_four_and_eight_rows() {
+    fn decode_line_fits_exact_fixed_and_row_from_four_eight_and_sixteen_rows() {
         let timing = |median, interval| Timing { median, interval, samples: 16 };
         let flops = 2.0 * (16384 * HIDDEN) as f64;
-        let expected = DecodeLine { fixed: 0.25e-12, row: 0.31e-12 };
+        let expected = DecodeLine::new(0.25e-12, 0.31e-12);
         let t4 = flops * (expected.fixed + 4.0 * expected.row);
         let t8 = flops * (expected.fixed + 8.0 * expected.row);
-        let fitted = fit_decode_line(&timing(t4, None), &timing(t8, None), flops).unwrap();
+        let t16 = flops * (expected.fixed + 16.0 * expected.row);
+        let fitted = fit_decode_line(&timing(t4, None), &timing(t8, None), &timing(t16, None), flops).unwrap();
         assert!((fitted.fixed - expected.fixed).abs() < 1e-24, "{fitted:?}");
         assert!((fitted.row - expected.row).abs() < 1e-24, "{fitted:?}");
 
         // Equal medians (zero slope, positive intercept) are valid.
-        let flat = fit_decode_line(&timing(1e-3, None), &timing(1e-3, None), flops).unwrap();
+        let flat = fit_decode_line(&timing(1e-3, None), &timing(1e-3, None), &timing(1e-3, None), flops).unwrap();
         assert_eq!(flat.row, 0.0);
         assert!((flat.fixed - 1e-3 / flops).abs() < 1e-24, "{flat:?}");
 
-        // t8 < t4 (memory-bound or tile-quantized, e.g. RTX 3090 CUDA q4k@mma16
-        // 95.7 us vs 88.1 us): row = 0, fixed = 0.5 * (t4 + t8) / flops.
+        // Flat across all three row counts collapses to row = 0, fixed = mean / flops.
         let tile_flat = fit_decode_line(
             &timing(95.744e-6, Some((94.208e-6, 97.792e-6))),
             &timing(88.064e-6, Some((87.381e-6, 90.453e-6))),
+            &timing(90.0e-6, Some((88.5e-6, 91.5e-6))),
             flops,
         )
         .unwrap();
         assert_eq!(tile_flat.row, 0.0);
         assert!(
-            (tile_flat.fixed - 0.5 * (95.744e-6 + 88.064e-6) / flops).abs() < 1e-24,
+            (tile_flat.fixed - (95.744e-6 + 88.064e-6 + 90.0e-6) / (3.0 * flops)).abs() < 1e-24,
             "{tile_flat:?}"
         );
 
-        // fixed < 0 within measurement noise (2 * hi4 >= lo8): fixed = 0, row = t8 / (8 * flops).
+        // CUDA `gemv` -> `gemv16` transition: 4 and 8 rows stay flat inside one
+        // 8-row tile, while 16 rows jumps to `gemv16`, yielding positive `row`.
+        let gemv16 = fit_decode_line(
+            &timing(95.744e-6, Some((94.208e-6, 97.792e-6))),
+            &timing(88.064e-6, Some((87.381e-6, 90.453e-6))),
+            &timing(160.0e-6, Some((158.0e-6, 162.0e-6))),
+            flops,
+        )
+        .unwrap();
+        assert!(gemv16.row > 0.0 && gemv16.fixed > 0.0, "{gemv16:?}");
+        let pred16 = flops * (gemv16.fixed + 16.0 * gemv16.row);
+        assert!((pred16 - 160.0e-6).abs() < 10.0e-6, "pred16={pred16:.3e}");
+
+        // Steep `gemv16` occupancy drop (`t8 <= 2*t4`, `t16 = 3.25 * t4`): KKT
+        // zero-intercept fit succeeds rather than failing as unobtainable.
+        let steep16 = fit_decode_line(
+            &timing(80e-6, None),
+            &timing(80e-6, None),
+            &timing(260e-6, None),
+            flops,
+        )
+        .unwrap();
+        assert_eq!(steep16.fixed, 0.0);
+        assert!(steep16.row > 0.0);
+
+        // fixed < 0 within measurement noise (2 * hi4 >= lo8): KKT zero-intercept fit.
         let zero_intercept = fit_decode_line(
             &timing(1.00e-3, Some((0.98e-3, 1.03e-3))),
             &timing(2.02e-3, Some((1.99e-3, 2.05e-3))),
+            &timing(4.04e-3, Some((3.98e-3, 4.10e-3))),
             flops,
         )
         .unwrap();
         assert_eq!(zero_intercept.fixed, 0.0);
-        assert!((zero_intercept.row - 2.02e-3 / (8.0 * flops)).abs() < 1e-24, "{zero_intercept:?}");
+        let expected_row = (4.0 * 1.00e-3 + 8.0 * 2.02e-3 + 16.0 * 4.04e-3) / (336.0 * flops);
+        assert!((zero_intercept.row - expected_row).abs() < 1e-24, "{zero_intercept:?}");
+
+        // t8 > 2 * t4 within measurement noise (2 * hi4 >= lo8) where t16 pulls
+        // the 3-point OLS intercept positive: succeeds with OLS (fixed > 0, row > 0).
+        let noisy_positive = fit_decode_line(
+            &timing(1.00e-3, Some((0.98e-3, 1.03e-3))),
+            &timing(2.02e-3, Some((1.99e-3, 2.05e-3))),
+            &timing(3.50e-3, Some((3.45e-3, 3.55e-3))),
+            flops,
+        )
+        .unwrap();
+        assert!(noisy_positive.fixed > 0.0 && noisy_positive.row > 0.0, "{noisy_positive:?}");
     }
 
     /// Super-linear negative-intercept beyond measurement noise (`2 * hi4 < lo8`)
@@ -6614,21 +6819,126 @@ mod tests {
         let negative_intercept = fit_decode_line(
             &timing(1.0e-3, Some((0.98e-3, 1.02e-3))),
             &timing(2.5e-3, Some((2.45e-3, 2.55e-3))),
+            &timing(5.0e-3, Some((4.95e-3, 5.05e-3))),
             flops,
         )
         .unwrap_err();
         assert!(negative_intercept.message.contains("beyond measurement noise"), "{negative_intercept}");
+        // t8 > 2 * t4 beyond measurement noise (2 * hi4 < lo8), even when t16
+        // pulls the 3-point OLS intercept positive (e.g. RX 9070 XT RADV scalar
+        // gemv8 spill: 175 us -> 402 us -> 621 us has OLS fixed > 0).
+        let radv_spill = fit_decode_line(
+            &timing(175.0e-6, Some((173.0e-6, 177.0e-6))),
+            &timing(402.0e-6, Some((399.0e-6, 405.0e-6))),
+            &timing(621.0e-6, Some((618.0e-6, 624.0e-6))),
+            flops,
+        )
+        .unwrap_err();
+        assert!(radv_spill.message.contains("beyond measurement noise"), "{radv_spill}");
+        let radv_spill_no_ci = fit_decode_line(
+            &timing(175.0e-6, None),
+            &timing(402.0e-6, None),
+            &timing(621.0e-6, None),
+            flops,
+        )
+        .unwrap_err();
+        assert!(radv_spill_no_ci.message.contains("no confidence interval"), "{radv_spill_no_ci}");
+
         // t8 > 2 * t4 with missing interval states there is no noise bound
-        let missing_bound = fit_decode_line(&timing(1.0e-3, None), &timing(2.02e-3, None), flops).unwrap_err();
+        let missing_bound = fit_decode_line(&timing(1.0e-3, None), &timing(2.02e-3, None), &timing(4.04e-3, None), flops).unwrap_err();
         assert!(missing_bound.message.contains("no confidence interval"), "{missing_bound}");
         // Non-finite, non-positive, or inverted-interval inputs
-        assert!(fit_decode_line(&timing(f64::NAN, None), &timing(2.0e-3, None), flops).is_err());
-        assert!(fit_decode_line(&timing(1.0e-3, None), &timing(f64::INFINITY, None), flops).is_err());
-        assert!(fit_decode_line(&timing(0.0, None), &timing(2.0e-3, None), flops).is_err());
-        assert!(fit_decode_line(&timing(-1.0e-3, None), &timing(2.0e-3, None), flops).is_err());
-        assert!(fit_decode_line(&timing(1.0e-3, Some((f64::NAN, 1.1e-3))), &timing(2.0e-3, None), flops).is_err());
-        assert!(fit_decode_line(&timing(1.0e-3, Some((1.2e-3, 0.9e-3))), &timing(2.0e-3, None), flops).is_err());
-        assert!(fit_decode_line(&timing(1.0e-3, None), &timing(2.0e-3, None), 0.0).is_err());
+        assert!(fit_decode_line(&timing(f64::NAN, None), &timing(2.0e-3, None), &timing(4.0e-3, None), flops).is_err());
+        assert!(fit_decode_line(&timing(1.0e-3, None), &timing(f64::INFINITY, None), &timing(4.0e-3, None), flops).is_err());
+        assert!(fit_decode_line(&timing(1.0e-3, None), &timing(2.0e-3, None), &timing(f64::NAN, None), flops).is_err());
+        assert!(fit_decode_line(&timing(0.0, None), &timing(2.0e-3, None), &timing(4.0e-3, None), flops).is_err());
+        assert!(fit_decode_line(&timing(-1.0e-3, None), &timing(2.0e-3, None), &timing(4.0e-3, None), flops).is_err());
+        assert!(fit_decode_line(&timing(1.0e-3, Some((f64::NAN, 1.1e-3))), &timing(2.0e-3, None), &timing(4.0e-3, None), flops).is_err());
+        assert!(fit_decode_line(&timing(1.0e-3, Some((1.2e-3, 0.9e-3))), &timing(2.0e-3, None), &timing(4.0e-3, None), flops).is_err());
+        assert!(fit_decode_line(&timing(1.0e-3, None), &timing(2.0e-3, None), &timing(4.0e-3, None), 0.0).is_err());
+    }
+
+    /// `ExecutorCosts::rates()` sets `DecodeLine::reference_flops` directly to
+    /// the chain format's `matrix_flops(chain)` rather than clamping to `bf16`
+    /// (on GPUs where quantized `q4k` matrix FLOP/s exceeds `bf16`).
+    #[test]
+    fn rates_decode_line_uses_chain_matrix_flops_as_reference() {
+        let measured = |value| MeasuredCost { value, interval: None, samples: 8 };
+        let mut gpu = crate::assessment::fixtures::costs();
+        let chain = chain_element(gpu.first.route.backend).unwrap();
+        gpu.activation_matrix = Some(MatrixCosts { flops: measured(19.9e12), features: 16384 });
+        gpu.matrices = vec![(chain, MatrixCosts { flops: measured(26.13e12), features: 16384 })];
+        gpu.decode_line = Some(DecodeLine::new(0.25e-12, 0.05e-12));
+        let rates = gpu.rates(&[format_of(chain)], &[]);
+        let decode = rates.decode.expect("decode line preserved");
+        assert_eq!(decode.reference_flops, Some(26.13e12));
+    }
+
+    /// Unmeasured quantized formats inherit measured quantized throughput
+    /// (`Q4_K` scaled by bytes-per-weight for `route_rate`, and `Q4_K`'s matrix
+    /// throughput for `matrix_flops`) instead of falling back to raw `BF16`,
+    /// while `plan()` measures `Q4_K` during `CostWalk::Required` and prioritizes
+    /// popular catalog formats ahead of legacy formats in `CostWalk::Whole`.
+    #[test]
+    fn unmeasured_quantized_formats_use_quantized_fallback_and_plan_prioritizes_popular_formats() {
+        let measured = |value| MeasuredCost { value, interval: None, samples: 8 };
+        let rate = |bytes_per_second| WeightRate {
+            bytes_per_second: measured(bytes_per_second),
+            features: 16384,
+        };
+        let mut gpu = crate::assessment::fixtures::costs();
+        let q4k = chain_element(seismic::BackendName::Cuda).unwrap();
+        let eq3 = resident_element(
+            Encoding::Elastic3,
+            ScaledActivations::Rounded,
+            HIDDEN,
+            DType::BF16,
+            resident_layout(ExecutionPath::Native, seismic::BackendName::Cuda),
+        )
+        .unwrap();
+        gpu.first.activation = rate(850e9);
+        gpu.activation_matrix = Some(MatrixCosts { flops: measured(80e12), features: 16384 });
+        gpu.first.formats = vec![(
+            q4k,
+            FormatRates {
+                pilot: rate(550e9),
+                streamed: Some(rate(550e9)),
+            },
+        )];
+        gpu.matrices = vec![(q4k, MatrixCosts { flops: measured(45e12), features: 16384 })];
+
+        // Unmeasured EQ3 must NOT fall back to 850 GB/s BF16 or 80 TFLOP/s BF16!
+        let eq3_rate = gpu.route_rate(gpu.first.route, eq3);
+        let bpw_ratio = expand_weight_bytes(eq3, HIDDEN).unwrap() as f64
+            / expand_weight_bytes(q4k, HIDDEN).unwrap() as f64;
+        assert!(
+            (eq3_rate - 550e9 * bpw_ratio).abs() < 1e3,
+            "expected quantized bpw-scaled fallback ({:.1} GB/s), got {:.1} GB/s",
+            550.0 * bpw_ratio,
+            eq3_rate / 1e9,
+        );
+        assert!(eq3_rate < 450e9, "EQ3 fallback must be well below 850 GB/s BF16");
+        assert_eq!(gpu.matrix_flops(eq3), 45e12, "EQ3 matrix_flops must fall back to Q4K, not BF16 80 TFLOP/s");
+        // Dense F32 still falls back to BF16 activation rate/matrix.
+        assert_eq!(gpu.route_rate(gpu.first.route, Element::f32()), 850e9);
+        assert_eq!(gpu.matrix_flops(Element::f32()), 80e12);
+
+        // `plan()` puts Q4K Pilot/Rate/Matrix inside `CostWalk::Required` and
+        // orders EQ3 ahead of F32 in `CostWalk::Whole`.
+        let device = Route {
+            route: crate::assessment::fixtures::kind(0),
+            storage: Storage::Device,
+            along: Vec::new(),
+            capacity: 0,
+        };
+        let steps = plan(&[&device], &[Element::bf16(), Element::f32(), eq3, q4k]);
+        let req_end = CostWalk::Required.through(&steps);
+        assert!(steps[..req_end].contains(&Step::WeightRate(0, q4k, Pass::Pilot)));
+        assert!(steps[..req_end].contains(&Step::WeightRate(0, q4k, Pass::Rate)));
+        assert!(steps[..req_end].contains(&Step::Matrix(q4k)));
+        let eq3_pos = steps.iter().position(|s| *s == Step::WeightRate(0, eq3, Pass::Pilot)).unwrap();
+        let f32_pos = steps.iter().position(|s| *s == Step::WeightRate(0, Element::f32(), Pass::Pilot)).unwrap();
+        assert!(eq3_pos < f32_pos, "EQ3 pilot must precede F32 in CostWalk::Whole");
     }
 
     /// On a GPU whose multi-row `activation_matrix` throughput is 30×–100×
@@ -7074,18 +7384,21 @@ mod tests {
         assert_eq!(r780_routes.device.route.id, 0);
         assert_eq!(r780_routes.device.capacity, seismic::fixtures::RADEON_780M_WINDOWS_HEAPS[0]);
 
-        // Windows Lunar Lake (128 MiB DXGI dedicated + 19.3 GiB unified heap)
-        // must see the full unified heap capacity, not 128 MiB.
+        // Windows Lunar Lake (128 MiB DXGI dedicated + 16 GB WDDM shared cap,
+        // below raw 19.28 GB heap) must see the DXGI-bounded unified capacity,
+        // not 128 MiB and not the over-reported raw Vulkan heap.
         let lnl = seismic::fixtures::recorded::lunar_lake_windows();
         let lnl_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
             seismic::fixtures::LUNAR_LAKE_UUID,
         ));
         let lnl_vk = seismic::fixtures::executor(&lnl, seismic::BackendName::Vulkan, &lnl_gpu);
         let (lnl_routes, _) = Route::all(&lnl, lnl_vk).unwrap();
-        assert_eq!(lnl_routes.device.capacity, seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP);
+        let expected_lnl_cap = seismic::fixtures::LUNAR_LAKE_WINDOWS_DEDICATED
+            + seismic::fixtures::LUNAR_LAKE_WINDOWS_HOST / 2;
+        assert_eq!(lnl_routes.device.capacity, expected_lnl_cap);
         assert_eq!(
             rotation_room(&lnl_routes.device),
-            seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP / ROTATION_SHARE
+            expected_lnl_cap / ROTATION_SHARE
         );
     }
 

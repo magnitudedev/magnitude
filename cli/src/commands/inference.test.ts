@@ -197,15 +197,15 @@ describe("inference command surface", () => {
     expect(memory.commands.map((command) => command.name())).toEqual(["show", "set", "reset"])
     const models = root.commands[3]!
     expect(models.commands.map((command) => command.name())).toEqual([
-      "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "context", "sampling", "hide", "unhide", "folders", "families",
+      "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "context", "vision", "sampling", "hide", "unhide", "folders", "families",
     ])
-    expect(models.commands[14]!.commands.map((command) => command.name())).toEqual(["list", "add", "remove", "enable", "disable"])
+    expect(models.commands[15]!.commands.map((command) => command.name())).toEqual(["list", "add", "remove", "enable", "disable"])
     expect(models.commands[7]!.registeredArguments.map((argument) => argument.required)).toEqual([false])
   })
 
   it("accepts --json on every inference command", () => {
     const leaves = leafCommands(program())
-    expect(leaves.length).toBe(26)
+    expect(leaves.length).toBe(27)
     for (const command of leaves) {
       expect(command.options.map(({ long }) => long), command.name()).toContain("--json")
     }
@@ -230,13 +230,14 @@ describe("inference command surface", () => {
       "models recommend": { arguments: [], options: ["--country", "--limit"] },
       "models search": { arguments: ["<query>"], options: ["--limit", "--more", "--sort", "--fits", "--min-speed"] },
       "models show": { arguments: ["<model>"], options: [] },
-      "models pull": { arguments: ["<model>"], options: ["--drafter", "--context", "--force", "--only"] },
+      "models pull": { arguments: ["<model>"], options: ["--drafter", "--context", "--no-vision", "--force", "--only"] },
       "models cancel": { arguments: ["<model-id>"], options: [] },
       "models load": { arguments: ["<model-id>"], options: [] },
       "models stop": { arguments: ["[model-id]"], options: [] },
       "models rm": { arguments: ["<model-id>"], options: [] },
       "models drafter": { arguments: ["<model-id>", "<drafter>"], options: [] },
       "models context": { arguments: ["<model-id>", "[context]"], options: [] },
+      "models vision": { arguments: ["<model-id>", "<state>"], options: [] },
       "models sampling": {
         arguments: ["<model-id>"],
         options: [
@@ -654,6 +655,7 @@ describe("pull and model mutations", () => {
       version: Option.none(),
       drafter: { _tag: "Auto" },
       context: Option.none(),
+      vision: Option.none(),
       force: false,
     })
     expect(result).toMatchObject({ _tag: "Right", right: { _tag: "HuggingFace", versionRequested: false } })
@@ -692,7 +694,7 @@ describe("pull and model mutations", () => {
       syncLocalModel: () => Effect.succeed({ outcome: "Installing" }),
     })
     const result = await run(pull(client, "qwen-test:gguf:q4", pullReference("qwen-test:gguf:q4"), drafterArgument("auto")))
-    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: model.modelId, context: Option.none() })
+    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: model.modelId, context: Option.none(), vision: Option.none() })
     expect(result).toMatchObject({ _tag: "Right", right: { _tag: "Model", modelId: model.modelId, outcome: "Installing" } })
   })
 
@@ -715,7 +717,7 @@ describe("pull and model mutations", () => {
       syncLocalModel: () => Effect.succeed({ outcome: "Installing" }),
     })
     const result = await run(pull(client, "lfm3-1.7b", pullReference("lfm3-1.7b"), drafterArgument("auto")))
-    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: model.modelId, context: Option.none() })
+    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: model.modelId, context: Option.none(), vision: Option.none() })
     expect(result).toMatchObject({ _tag: "Right", right: { _tag: "Model", modelId: model.modelId, outcome: "Installing" } })
 
     const unknown = await run(pull(client, "owner", pullReference("owner"), drafterArgument("auto")))
@@ -766,6 +768,7 @@ describe("pull and model mutations", () => {
       version: Option.some("Q6_K_P"),
       drafter: { _tag: "Reference", reference: { _tag: "Local", path: "/drafters/mtp.gguf" } },
       context: Option.none(),
+      vision: Option.none(),
       force: false,
     })
   })
@@ -783,6 +786,7 @@ describe("pull and model mutations", () => {
       version: Option.some("Q4_K_P"),
       drafter: { _tag: "None" },
       context: Option.none(),
+      vision: Option.none(),
       force: false,
     })
     expect(result).toMatchObject({ _tag: "Right", right: { versionRequested: true } })
@@ -802,6 +806,7 @@ describe("pull and model mutations", () => {
       version: Option.some("Q4_K_P"),
       drafter: { _tag: "None" },
       context: Option.none(),
+      vision: Option.none(),
       force: false,
     })
     expect(result).toMatchObject({ _tag: "Right", right: { versionRequested: true } })
@@ -1420,7 +1425,7 @@ describe("drafter updates", () => {
       syncLocalModel: () => Effect.succeed({ outcome: "Updating" }),
     })
     const result = await run(pull(client, FOUND_MODEL_ID, Effect.runSync(parsePullReference(FOUND_MODEL_ID)), { _tag: "Auto" }))
-    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: FOUND_MODEL_ID, context: Option.none() })
+    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: FOUND_MODEL_ID, context: Option.none(), vision: Option.none() })
     expect(result).toMatchObject({ _tag: "Right", right: { _tag: "Model", modelId: FOUND_MODEL_ID, outcome: "Updating" } })
     expect(renderPull({ _tag: "Model", modelId: FOUND_MODEL_ID, outcome: "Updating" }))
       .toBe(`Updating ${FOUND_MODEL_ID}\nCheck progress: magnitude models show ${FOUND_MODEL_ID}\n`)

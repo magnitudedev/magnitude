@@ -8365,16 +8365,52 @@ fn discrete_user_cap_subtracts_nvml_own_untracked_and_never_overshoots() {
         "mid-run own_untracked growth must raise bank_reserve_excess() by exact delta"
     );
 
-    // WDDM fallback when NVML is Unobserved: per-process `others` becomes `own_untracked`.
+    // WDDM when footprint is truly Unobserved: falls back to `0` instead of
+    // charging external desktop/DWM `others` against `user_cap`.
+    const DWM_EXTERNAL: u64 = 2 * GIB;
     *fp.0.lock().unwrap() = seismic::ProcessFootprint::Unobserved;
     ledger.read(
         ledger.sampled(clock.next()),
-        Reading::device_with_limits(TOTAL, TOTAL - fill - OWN_UNTRACKED_2, NOW, limit)
-            .with_reserve_policy(DiscreteCacheReservePolicy::WddmLocal),
+        Reading::device_with_limits(
+            TOTAL,
+            TOTAL - fill - OWN_UNTRACKED_2 - DWM_EXTERNAL,
+            NOW,
+            limit,
+        )
+        .with_reserve_policy(DiscreteCacheReservePolicy::WddmLocal),
+    );
+    let est_wddm_unobserved = ledger.estimate();
+    assert_eq!(
+        est_wddm_unobserved.own_untracked(),
+        0,
+        "Unobserved WDDM footprint must not double-subtract external DWM/browser others from user_cap"
+    );
+    assert_eq!(est_wddm_unobserved.budget(), USER_CAP);
+
+    // WDDM with observed DXGI CurrentUsage (`fill + OWN_UNTRACKED_2`):
+    // isolates our own untracked VRAM from DWM_EXTERNAL, bounds `budget()` and
+    // `wddm_resident_room()` directly by `effective_user_cap`, and keeps
+    // `bank_hold_ceiling()` at `effective_user_cap - unit` (without subtracting
+    // a second full 1 GiB `wddm_local_cache_reserve`).
+    *fp.0.lock().unwrap() = seismic::ProcessFootprint::Observed(fill + OWN_UNTRACKED_2);
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(
+            TOTAL,
+            TOTAL - fill - OWN_UNTRACKED_2 - DWM_EXTERNAL,
+            NOW,
+            limit,
+        )
+        .with_reserve_policy(DiscreteCacheReservePolicy::WddmLocal),
     );
     let est_wddm = ledger.estimate();
     assert_eq!(est_wddm.own_untracked(), OWN_UNTRACKED_2);
     assert_eq!(est_wddm.budget(), USER_CAP - OWN_UNTRACKED_2);
+    assert_eq!(
+        est_wddm.bank_hold_ceiling(),
+        (USER_CAP - OWN_UNTRACKED_2).saturating_sub(est_wddm.block_unit()),
+        "WDDM bank_hold_ceiling under --vram-max must not subtract a second full 1 GiB reserve from effective_user_cap"
+    );
 }
 
 #[test]

@@ -394,15 +394,17 @@ impl Regexes {
             let before = exprs.cost();
             // derivre 0.3.12's `simplify::trie_rec` can panic on `None.unwrap()`
             // when derivative simplification produces two `Or` branches with
-            // identical byte-concatenation streams. Catching that upstream panic
-            // charges the fuel already spent (at least `PANIC_FUEL`), resets the
-            // scratch caches, and treats the question as unanswered (soundly
-            // non-empty), allowing union questions to refine pairwise.
+            // identical byte-concatenation streams. Using `seismic_threads::recoverable`
+            // (not raw `std::panic::catch_unwind`) ensures production threads whose
+            // panic hook aborts before unwind still catch that upstream panic, charge
+            // the fuel already spent (at least `PANIC_FUEL`), reset the scratch caches,
+            // and treat the question as unanswered (soundly non-empty), allowing union
+            // questions to refine pairwise.
             let term_exprs = &self.exprs;
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let outcome = seismic_threads::recoverable(|| {
                 let expr = Self::build_query(&mut exprs, or_sample, term_exprs, question);
                 relevance.is_non_empty_limited(&mut exprs, expr, limit)
-            }));
+            });
             let answer = match outcome {
                 Ok(result) => {
                     let spent = exprs.cost().saturating_sub(before);

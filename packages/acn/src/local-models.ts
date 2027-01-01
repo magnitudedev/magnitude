@@ -353,15 +353,19 @@ const localModelServingState = (
   unavailable: ModelFailure | undefined,
   assessment: VisibleCoordinatedLocalModelAssessment | undefined,
   drafterWithheld: boolean,
+  visionChoice: VisionChoice,
 ): LocalModelServingState => {
   if (unavailable !== undefined) return { _tag: "Failed", profile: Option.some(profile), failure: unavailable }
   if (ready === undefined || assessment === undefined || assessment._tag === "Assessing") {
     return { _tag: "Assessing", profile: ready?.profile ?? profile }
   }
+  const capabilities = visionChoice._tag === "Disabled"
+    ? { ...assessment.capabilities, vision: false }
+    : assessment.capabilities
   return {
     _tag: "Assessed",
     metadata: ready.metadata,
-    capabilities: assessment.capabilities,
+    capabilities,
     speculativeMethod: !drafterWithheld && assessment.drafter?._tag === "Bound"
       ? Option.some(assessment.drafter.method)
       : Option.none(),
@@ -544,15 +548,15 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
     : Option.isSome(explore) && entry.source.state._tag === "NotInstalled"
       ? exploreDesiredModel(explore.value, drafterWithheld)
       : undefined
+  const visionChoice = inputs.visionChoice ?? { _tag: "Auto" as const }
   const servingState: LocalModelServingState = assessment?._tag === "Dropped"
     ? { _tag: "Failed", profile: Option.some(entry.source.profile), failure: unavailableAssessment }
-    : localModelServingState(entry.source.profile, ready, unavailable, visible, drafterWithheld)
+    : localModelServingState(entry.source.profile, ready, unavailable, visible, drafterWithheld, visionChoice)
   const exploreData = Option.map(explore, projectExploreData)
   const legacyAliases = [...new Set([
     ...Option.getOrElse(entry.source.legacyAliases, () => []),
     ...Option.match(explore, { onNone: () => [], onSome: (e) => Option.getOrElse(e.source.legacyAliases, () => []) }),
   ])]
-  const visionChoice = inputs.visionChoice ?? { _tag: "Auto" as const }
   const projectorBytes = Option.map(entry.source.projector, (p) => p.sizeBytes)
   const projectorRejected = visible?._tag === "Assessed" && (visible.projectorRejected ?? false)
   const projectorDownload = currentDownload(related, "Projector")
@@ -658,6 +662,7 @@ const projectUninstalledExploreModel = (
     undefined,
     assessment,
     drafterWithheld,
+    visionChoice,
   )
   return Option.some(validateLocalModel({
     modelId: entry.id,

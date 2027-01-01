@@ -542,8 +542,6 @@ projection routed for metal:
 # `projection::shared_row_fits` in `cuda/lib/projection/projection.cuh`.
 const SHARED_ROW_BASE_RESERVE = 9216
 const SHARED_ROW_MIN_GROUP_BYTES = 49152
-const SHARED_ROW_RECORD_BYTES = 8192
-const SHARED_ROW_S8_BYTES = 16384
 const SHARED_ROW_NEEDED(WIDTH, TABLE_RESERVE) = WIDTH * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_BASE_RESERVE + TABLE_RESERVE
 
 projection routed for cuda:
@@ -554,7 +552,18 @@ projection routed for cuda:
     let SUMMED_RHT_INBLOCK_SHARED = SUMMED_ALL_TRELLIS * (1 - min(1, most(W, operands(W)))) * (1 - min(1, (8 * most(W, WIDTH) * 2) / (INBLOCK_SMEM_LIMIT + 1))) * M * most(W, WIDTH) * 2 for summed
     let SHARED_ROW_TRELLIS_OP = min(1, sum(W, min(1, axis(W, CODES) / 8) * (1 - min(1, axis(W, CODES_OFFSET) / 9)) * (1 - min(1, axis(W, CODE_HIGH_BITS))))) for choice | summed
     let SHARED_ROW_TRELLIS_RAW = min(1, sum(W, min(1, axis(W, CODES) / 8) * max(min(1, axis(W, CODES_OFFSET) / 9), min(1, axis(W, CODE_HIGH_BITS))))) for choice | summed
-    let SHARED_ROW_TABLE_RESERVE = sum(W, form(W, GEMV_RECORDS) * SHARED_ROW_RECORD_BYTES + (1 - form(W, GEMV_RECORDS)) * (1 - min(1, axis(W, CODES) / 8)) * form(W, S8_ENTRIES) * SHARED_ROW_S8_BYTES) + SHARED_ROW_TRELLIS_OP * SHARED_ROW_TRELLIS_BYTES + SHARED_ROW_TRELLIS_RAW * SHARED_ROW_TRELLIS_RAW_BYTES for choice | summed
+    let SHARED_ROW_IQ3XXS = min(1, sum(W, form(W, S8_ENTRIES) * (1 - min(1, axis(W, CODES) / 8)) * min(1, axis(W, CODE_LOW_BITS) / 24) * (1 - min(1, axis(W, CODE_LOW_BITS) / 32)) * (1 - min(1, axis(W, CODE_HIGH_BITS))))) for choice | summed
+    let SHARED_ROW_IQ3S = min(1, sum(W, form(W, S8_ENTRIES) * (1 - min(1, axis(W, CODES) / 8)) * min(1, axis(W, CODE_LOW_BITS) / 24) * (1 - min(1, axis(W, CODE_LOW_BITS) / 32)) * min(1, axis(W, CODE_HIGH_BITS)))) for choice | summed
+    let SHARED_ROW_IQ2S = min(1, sum(W, form(W, S8_ENTRIES) * (1 - min(1, axis(W, CODES) / 8)) * min(1, axis(W, CODE_LOW_BITS) / 16) * (1 - min(1, axis(W, CODE_LOW_BITS) / 24)) * min(1, axis(W, CODE_HIGH_BITS)))) for choice | summed
+    let SHARED_ROW_IQ2XS_REC = min(1, sum(W, form(W, S8_ENTRIES) * (1 - min(1, axis(W, CODES) / 8)) * min(1, axis(W, CODE_LOW_BITS) / 16) * (1 - min(1, axis(W, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(W, CODE_HIGH_BITS))) * (1 - min(1, axis(W, COEFF_CARRIED))) * form(W, GEMV_RECORDS))) for choice | summed
+    let SHARED_ROW_IQ2XS_RAW = (SERVED - 1) * SHARED_ROW_IQ2XS_REC for choice | summed
+    let SHARED_ROW_IQ2XXS_REC = min(1, sum(W, form(W, S8_ENTRIES) * (1 - min(1, axis(W, CODES) / 8)) * min(1, axis(W, CODE_LOW_BITS) / 16) * (1 - min(1, axis(W, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(W, CODE_HIGH_BITS))) * min(1, axis(W, COEFF_CARRIED)) * form(W, GEMV_RECORDS))) for choice | summed
+    let SHARED_ROW_IQ2XXS_RAW = (SERVED - 1) * SHARED_ROW_IQ2XXS_REC for choice | summed
+    let SHARED_ROW_IQ1M_REC = min(1, sum(W, form(W, S8_ENTRIES) * (1 - min(1, axis(W, CODES) / 8)) * min(1, axis(W, CODE_LOW_BITS) / 8) * (1 - min(1, axis(W, CODE_LOW_BITS) / 16)) * form(W, GEMV_RECORDS))) for choice | summed
+    let SHARED_ROW_IQ1S_ONLY = min(1, sum(W, form(W, S8_ENTRIES) * (1 - min(1, axis(W, CODES) / 8)) * min(1, axis(W, CODE_LOW_BITS) / 8) * (1 - min(1, axis(W, CODE_LOW_BITS) / 16)) * (1 - form(W, GEMV_RECORDS)))) for choice | summed
+    let SHARED_ROW_IQ1S_RAW = max(SHARED_ROW_IQ1S_ONLY, (SERVED - 1) * SHARED_ROW_IQ1M_REC) for choice | summed
+    let SHARED_ROW_UNKNOWN_GRID = min(1, sum(W, form(W, S8_ENTRIES) * (1 - min(1, axis(W, CODES) / 8)) * max(min(1, axis(W, CODE_LOW_BITS) / 32), max(1 - min(1, axis(W, CODE_LOW_BITS) / 8), min(1, axis(W, CODE_LOW_BITS) / 16) * (1 - min(1, axis(W, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(W, CODE_HIGH_BITS))) * (1 - form(W, GEMV_RECORDS)))))) for choice | summed
+    let SHARED_ROW_TABLE_RESERVE = SHARED_ROW_TABLES_BYTES(SHARED_ROW_TRELLIS_OP, SHARED_ROW_TRELLIS_RAW, SHARED_ROW_IQ3XXS, SHARED_ROW_IQ3S, SHARED_ROW_IQ2S, SHARED_ROW_IQ2XS_REC, SHARED_ROW_IQ2XS_RAW, SHARED_ROW_IQ2XXS_REC, SHARED_ROW_IQ2XXS_RAW, SHARED_ROW_IQ1M_REC, SHARED_ROW_IQ1S_RAW, SHARED_ROW_UNKNOWN_GRID) for choice | summed
     let SHARED_ROW_FITS_ALWAYS = 1 - min(1, SHARED_ROW_NEEDED(most(W, WIDTH), SHARED_ROW_TABLE_RESERVE) / (SHARED_ROW_MIN_GROUP_BYTES + 1)) for choice | summed
     let SHARED_ROW_FITS = 1 - min(1, SHARED_ROW_NEEDED(most(W, WIDTH), SHARED_ROW_TABLE_RESERVE) / (device.shared_bytes_per_group + 1)) for choice | summed
     let CHOICE_OP_BYTES = ceil_div(most(W, WIDTH) / 2 + most(W, WIDTH) / 16 + 4, 16) * 16 for choice
@@ -1430,11 +1439,21 @@ native routed_output for cuda from "cuda/routed_output.cu":
     let T0 = min(1, axis(EDW, CODES) / 8)
     let T0_OP = T0 * (1 - min(1, axis(EDW, CODES_OFFSET) / 9)) * (1 - min(1, axis(EDW, CODE_HIGH_BITS)))
     let T0_RAW = T0 - T0_OP
+    let G0 = form(EDW, S8_ENTRIES) * (1 - T0)
     let R1 = form(SDW, GEMV_RECORDS)
     let T1 = min(1, axis(SDW, CODES) / 8)
     let T1_OP = T1 * (1 - min(1, axis(SDW, CODES_OFFSET) / 9)) * (1 - min(1, axis(SDW, CODE_HIGH_BITS)))
     let T1_RAW = T1 - T1_OP
-    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (1 - T0) * form(EDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (1 - T1) * form(SDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + max(T0_OP, T1_OP) * SHARED_ROW_TRELLIS_BYTES + max(T0_RAW, T1_RAW) * SHARED_ROW_TRELLIS_RAW_BYTES)
+    let G1 = form(SDW, S8_ENTRIES) * (1 - T1)
+    let IQ3XXS = max(G0 * min(1, axis(EDW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(EDW, CODE_LOW_BITS) / 32)) * (1 - min(1, axis(EDW, CODE_HIGH_BITS))), G1 * min(1, axis(SDW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(SDW, CODE_LOW_BITS) / 32)) * (1 - min(1, axis(SDW, CODE_HIGH_BITS))))
+    let IQ3S = max(G0 * min(1, axis(EDW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(EDW, CODE_LOW_BITS) / 32)) * min(1, axis(EDW, CODE_HIGH_BITS)), G1 * min(1, axis(SDW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(SDW, CODE_LOW_BITS) / 32)) * min(1, axis(SDW, CODE_HIGH_BITS)))
+    let IQ2S = max(G0 * min(1, axis(EDW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EDW, CODE_LOW_BITS) / 24)) * min(1, axis(EDW, CODE_HIGH_BITS)), G1 * min(1, axis(SDW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(SDW, CODE_LOW_BITS) / 24)) * min(1, axis(SDW, CODE_HIGH_BITS)))
+    let IQ2XS = max(G0 * min(1, axis(EDW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EDW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EDW, CODE_HIGH_BITS))) * (1 - min(1, axis(EDW, COEFF_CARRIED))) * R0, G1 * min(1, axis(SDW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(SDW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(SDW, CODE_HIGH_BITS))) * (1 - min(1, axis(SDW, COEFF_CARRIED))) * R1)
+    let IQ2XXS = max(G0 * min(1, axis(EDW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EDW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EDW, CODE_HIGH_BITS))) * min(1, axis(EDW, COEFF_CARRIED)) * R0, G1 * min(1, axis(SDW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(SDW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(SDW, CODE_HIGH_BITS))) * min(1, axis(SDW, COEFF_CARRIED)) * R1)
+    let IQ1M = max(G0 * min(1, axis(EDW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(EDW, CODE_LOW_BITS) / 16)) * R0, G1 * min(1, axis(SDW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(SDW, CODE_LOW_BITS) / 16)) * R1)
+    let IQ1S = max(G0 * min(1, axis(EDW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(EDW, CODE_LOW_BITS) / 16)) * (1 - R0), G1 * min(1, axis(SDW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(SDW, CODE_LOW_BITS) / 16)) * (1 - R1))
+    let UNK = max(G0 * max(min(1, axis(EDW, CODE_LOW_BITS) / 32), max(1 - min(1, axis(EDW, CODE_LOW_BITS) / 8), min(1, axis(EDW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EDW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EDW, CODE_HIGH_BITS))) * (1 - R0))), G1 * max(min(1, axis(SDW, CODE_LOW_BITS) / 32), max(1 - min(1, axis(SDW, CODE_LOW_BITS) / 8), min(1, axis(SDW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(SDW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(SDW, CODE_HIGH_BITS))) * (1 - R1))))
+    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), SHARED_ROW_TABLES_BYTES(max(T0_OP, T1_OP), max(T0_RAW, T1_RAW), IQ3XXS, IQ3S, IQ2S, IQ2XS, 0, IQ2XXS, 0, IQ1M, IQ1S, UNK))
     let RHT_INBLOCK = T0 * T1 * (1 - min(1, (8 * max(F, S) * 2) / (max(1, min(device.shared_bytes_per_group, 49152) - 4096) + 1)))
     where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
@@ -2609,11 +2628,21 @@ native routed_gate_up for cuda from "cuda/routed_gate_up.cu":
     let T0 = min(1, axis(EGW, CODES) / 8)
     let T0_OP = T0 * (1 - min(1, axis(EGW, CODES_OFFSET) / 9)) * (1 - min(1, axis(EGW, CODE_HIGH_BITS)))
     let T0_RAW = T0 - T0_OP
+    let G0 = form(EGW, S8_ENTRIES) * (1 - T0)
     let R1 = form(EUW, GEMV_RECORDS)
     let T1 = min(1, axis(EUW, CODES) / 8)
     let T1_OP = T1 * (1 - min(1, axis(EUW, CODES_OFFSET) / 9)) * (1 - min(1, axis(EUW, CODE_HIGH_BITS)))
     let T1_RAW = T1 - T1_OP
-    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(H, R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (1 - T0) * form(EGW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (1 - T1) * form(EUW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + max(T0_OP, T1_OP) * SHARED_ROW_TRELLIS_BYTES + max(T0_RAW, T1_RAW) * SHARED_ROW_TRELLIS_RAW_BYTES)
+    let G1 = form(EUW, S8_ENTRIES) * (1 - T1)
+    let IQ3XXS = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 32)) * (1 - min(1, axis(EGW, CODE_HIGH_BITS))), G1 * min(1, axis(EUW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 32)) * (1 - min(1, axis(EUW, CODE_HIGH_BITS))))
+    let IQ3S = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 32)) * min(1, axis(EGW, CODE_HIGH_BITS)), G1 * min(1, axis(EUW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 32)) * min(1, axis(EUW, CODE_HIGH_BITS)))
+    let IQ2S = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 24)) * min(1, axis(EGW, CODE_HIGH_BITS)), G1 * min(1, axis(EUW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 24)) * min(1, axis(EUW, CODE_HIGH_BITS)))
+    let IQ2XS = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EGW, CODE_HIGH_BITS))) * (1 - min(1, axis(EGW, COEFF_CARRIED))) * R0, G1 * min(1, axis(EUW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EUW, CODE_HIGH_BITS))) * (1 - min(1, axis(EUW, COEFF_CARRIED))) * R1)
+    let IQ2XXS = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EGW, CODE_HIGH_BITS))) * min(1, axis(EGW, COEFF_CARRIED)) * R0, G1 * min(1, axis(EUW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EUW, CODE_HIGH_BITS))) * min(1, axis(EUW, COEFF_CARRIED)) * R1)
+    let IQ1M = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 16)) * R0, G1 * min(1, axis(EUW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 16)) * R1)
+    let IQ1S = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 16)) * (1 - R0), G1 * min(1, axis(EUW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 16)) * (1 - R1))
+    let UNK = max(G0 * max(min(1, axis(EGW, CODE_LOW_BITS) / 32), max(1 - min(1, axis(EGW, CODE_LOW_BITS) / 8), min(1, axis(EGW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EGW, CODE_HIGH_BITS))) * (1 - R0))), G1 * max(min(1, axis(EUW, CODE_LOW_BITS) / 32), max(1 - min(1, axis(EUW, CODE_LOW_BITS) / 8), min(1, axis(EUW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EUW, CODE_HIGH_BITS))) * (1 - R1))))
+    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(H, SHARED_ROW_TABLES_BYTES(max(T0_OP, T1_OP), max(T0_RAW, T1_RAW), IQ3XXS, IQ3S, IQ2S, IQ2XS, IQ2XS, IQ2XXS, IQ2XXS, IQ1M, max(IQ1S, IQ1M), UNK))
     where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
     scratch rht_operands bytes (M * H * 2) when RHT != 0 and ((GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS) or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
@@ -2630,11 +2659,21 @@ native routed_gate_up_part for cuda from "cuda/routed_gate_up_part.cu":
     let T0 = min(1, axis(EGW, CODES) / 8)
     let T0_OP = T0 * (1 - min(1, axis(EGW, CODES_OFFSET) / 9)) * (1 - min(1, axis(EGW, CODE_HIGH_BITS)))
     let T0_RAW = T0 - T0_OP
+    let G0 = form(EGW, S8_ENTRIES) * (1 - T0)
     let R1 = form(EUW, GEMV_RECORDS)
     let T1 = min(1, axis(EUW, CODES) / 8)
     let T1_OP = T1 * (1 - min(1, axis(EUW, CODES_OFFSET) / 9)) * (1 - min(1, axis(EUW, CODE_HIGH_BITS)))
     let T1_RAW = T1 - T1_OP
-    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(H, R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (1 - T0) * form(EGW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (1 - T1) * form(EUW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + max(T0_OP, T1_OP) * SHARED_ROW_TRELLIS_BYTES + max(T0_RAW, T1_RAW) * SHARED_ROW_TRELLIS_RAW_BYTES)
+    let G1 = form(EUW, S8_ENTRIES) * (1 - T1)
+    let IQ3XXS = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 32)) * (1 - min(1, axis(EGW, CODE_HIGH_BITS))), G1 * min(1, axis(EUW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 32)) * (1 - min(1, axis(EUW, CODE_HIGH_BITS))))
+    let IQ3S = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 32)) * min(1, axis(EGW, CODE_HIGH_BITS)), G1 * min(1, axis(EUW, CODE_LOW_BITS) / 24) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 32)) * min(1, axis(EUW, CODE_HIGH_BITS)))
+    let IQ2S = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 24)) * min(1, axis(EGW, CODE_HIGH_BITS)), G1 * min(1, axis(EUW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 24)) * min(1, axis(EUW, CODE_HIGH_BITS)))
+    let IQ2XS = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EGW, CODE_HIGH_BITS))) * (1 - min(1, axis(EGW, COEFF_CARRIED))) * R0, G1 * min(1, axis(EUW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EUW, CODE_HIGH_BITS))) * (1 - min(1, axis(EUW, COEFF_CARRIED))) * R1)
+    let IQ2XXS = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EGW, CODE_HIGH_BITS))) * min(1, axis(EGW, COEFF_CARRIED)) * R0, G1 * min(1, axis(EUW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EUW, CODE_HIGH_BITS))) * min(1, axis(EUW, COEFF_CARRIED)) * R1)
+    let IQ1M = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 16)) * R0, G1 * min(1, axis(EUW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 16)) * R1)
+    let IQ1S = max(G0 * min(1, axis(EGW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 16)) * (1 - R0), G1 * min(1, axis(EUW, CODE_LOW_BITS) / 8) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 16)) * (1 - R1))
+    let UNK = max(G0 * max(min(1, axis(EGW, CODE_LOW_BITS) / 32), max(1 - min(1, axis(EGW, CODE_LOW_BITS) / 8), min(1, axis(EGW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EGW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EGW, CODE_HIGH_BITS))) * (1 - R0))), G1 * max(min(1, axis(EUW, CODE_LOW_BITS) / 32), max(1 - min(1, axis(EUW, CODE_LOW_BITS) / 8), min(1, axis(EUW, CODE_LOW_BITS) / 16) * (1 - min(1, axis(EUW, CODE_LOW_BITS) / 24)) * (1 - min(1, axis(EUW, CODE_HIGH_BITS))) * (1 - R1))))
+    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(H, SHARED_ROW_TABLES_BYTES(max(T0_OP, T1_OP), max(T0_RAW, T1_RAW), IQ3XXS, IQ3S, IQ2S, IQ2XS, IQ2XS, IQ2XXS, IQ2XXS, IQ1M, max(IQ1S, IQ1M), UNK))
     where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
     scratch rht_operands bytes (M * H * 2) when RHT != 0 and ((GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS) or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
