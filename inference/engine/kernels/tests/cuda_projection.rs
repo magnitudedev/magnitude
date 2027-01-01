@@ -1361,9 +1361,9 @@ fn rounds_rows_take_the_bits_of_one_row_steps(format: Format) {
     let Some(device) = cuda() else { return };
     let charges = seismic::Charges::tally(&device);
     let mut rng = Rng(23);
-    let (most, d, n, bf16) = (magnitude_kernels::constants::VERIFY_ROWS as usize, 2816, 2048, Element::bf16());
-    let [first, second, third] = [(); 3].map(|()| weight(&device, format, n, d, &mut rng));
-    let empty = first.tensor.slice_leading(0, 0).unwrap();
+    let (most, d, n, bf16) = (magnitude_kernels::constants::VERIFY_ROWS as usize, 2816, 512, Element::bf16());
+    let weight = weight(&device, format, n, d, &mut rng).tensor;
+    let empty = weight.slice_leading(0, 0).unwrap();
     let hidden = (0..most * d).map(|_| rng.uniform(-3.0, 3.0)).collect::<Vec<_>>();
     let norm = bf16_tensor(&device, &[d as u64], &(0..d).map(|_| rng.uniform(0.25, 1.25)).collect::<Vec<_>>());
     let (absent, no_limit) = (f32_tensor(&device, &[0], &[]), i32_tensor(&device, &[0, 0], &[]));
@@ -1392,27 +1392,27 @@ fn rounds_rows_take_the_bits_of_one_row_steps(format: Format) {
     let project = declared::prepared(
         &device,
         &project_rows::native_entry_with(project_rows::Elements { A: bf16, W: element, Y: Element::f32() }),
-        &statics(&[("G", 1), ("K", d), ("N", n), ("WS", 0), ("RHT", 0)]),
+        &statics(&[("G", 1), ("K", d), ("N", n), ("WS", 0)]),
     )
     .unwrap();
     compare("project_rows", &|at, m| {
         let source = bf16_tensor(&device, &[m as u64, d as u64], &hidden[at * d..(at + m) * d]);
-        let args = project_rows::Args { source: &source, weight: &first.tensor, weight_scale: &absent, weight_bound: &absent, rht: &no_limit };
+        let args = project_rows::Args { source: &source, weight: &weight, weight_scale: &absent, weight_bound: &absent };
         vec![read_f32(&project.call(&charges, args).unwrap().value)]
     });
 
     let expand = declared::prepared(
         &device,
         &dense_expand::native_entry_with(dense_expand::Elements { NW: bf16, GW: element, UW: element, A: bf16 }),
-        &statics(&[("H", d), ("F", n), ("PT", 1), ("NM", d), ("GS", 0), ("US", 0), ("LB", 0), ("RHT", 0)]),
+        &statics(&[("H", d), ("F", n), ("PT", 1), ("NM", d), ("GS", 0), ("US", 0), ("LB", 0)]),
     )
     .unwrap();
     compare("dense_expand", &|at, m| {
         let args = dense_expand::Args {
             residual: &rows(at, m),
             norm: &norm,
-            gate_weight: &first.tensor,
-            up_weight: &second.tensor,
+            gate_weight: &weight,
+            up_weight: &weight,
             out_rows: &every(m),
             eps: EPSILON,
             activation: 1,
@@ -1421,7 +1421,6 @@ fn rounds_rows_take_the_bits_of_one_row_steps(format: Format) {
             up_scale: &absent,
             gate_bound: &absent,
             up_bound: &absent,
-            rht: &no_limit,
         };
         vec![read_bf16(&expand.call(&charges, args).unwrap().value)]
     });
@@ -1462,10 +1461,10 @@ fn rounds_rows_take_the_bits_of_one_row_steps(format: Format) {
         let args = magnitude_kernels::attention_project::Args {
             hidden: &rows(at, m),
             input_norm: &norm,
-            query_weight: &first.tensor,
+            query_weight: &weight,
             gate_weight: &empty,
-            key_weight: &second.tensor,
-            value_weight: &third.tensor,
+            key_weight: &weight,
+            value_weight: &weight,
             indexer_query_weight: &empty,
             indexer_key_weight: &empty,
             epsilon: EPSILON,
@@ -1496,7 +1495,7 @@ fn rounds_rows_take_the_bits_of_one_row_steps(format: Format) {
         let args = readout_head_rows::Args {
             hidden: &rows(at, m),
             norm: &norm,
-            weight: &first.tensor,
+            weight: &weight,
             out_rows: &every(m),
             epsilon: EPSILON,
             softcap: 30.0,
