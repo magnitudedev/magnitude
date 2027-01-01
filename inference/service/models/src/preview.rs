@@ -48,9 +48,9 @@ const HUB_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 /// How long inspecting a result's repository for its recommended version may take before the
 /// result is shown without one.
 const RECOMMENDATION_TIMEOUT: Duration = Duration::from_secs(30);
-/// Repository checks run at once, whoever asks: matches active Explore concurrency (4) so
-/// background checks stay responsive without fanning out dozens of concurrent quant pipelines.
-const CONCURRENT_CHECKS: usize = 4;
+/// Repository checks run at once, whoever asks. Header reads are network-bound, so allow
+/// more checks in flight while the engine scheduler still caps CPU assessments.
+const CONCURRENT_CHECKS: usize = 8;
 /// Times a check is run again after Hugging Face's rate limit cut it short, each once the limit's
 /// pause has passed.
 const RATE_LIMITED_CHECK_RETRIES: usize = 2;
@@ -204,17 +204,39 @@ impl HuggingFaceDiscovery {
         let mut variant_of = None;
         let mut base_repositories = Vec::new();
         let mut unsupported = Vec::new();
-        match crate::search_shape::repository_model(
-            &self.models,
-            &self.architectures,
-            self.verdicts.as_ref(),
-            &catalog,
-            &request.repository,
-            &request.commit,
-            request.restricted,
-        )
-        .await
-        {
+        // Read the model file header and assess the versions at the same time: both do
+        // network header reads, and running them in series doubles the wait for a result.
+        let mut recommendation = None;
+        let model = {
+            let model_future = crate::search_shape::repository_model(
+                &self.models,
+                &self.architectures,
+                self.verdicts.as_ref(),
+                &catalog,
+                &request.repository,
+                &request.commit,
+                request.restricted,
+            );
+            let recommendation_future = self.recommended_version(&request);
+            tokio::pin!(model_future);
+            tokio::pin!(recommendation_future);
+            tokio::select! {
+                model = &mut model_future => {
+                    if matches!(
+                        &model,
+                        Some(RepositoryModel::Model { .. }) | None
+                    ) {
+                        recommendation = Some(recommendation_future.await);
+                    }
+                    model
+                }
+                rec = &mut recommendation_future => {
+                    recommendation = Some(rec);
+                    model_future.await
+                }
+            }
+        };
+        match model {
             Some(RepositoryModel::Model {
                 architecture: read,
                 shape,
@@ -265,7 +287,11 @@ impl HuggingFaceDiscovery {
         });
         let mut recommended = None;
         if unsupported.is_empty() {
-            match self.recommended_version(&request).await {
+            let recommendation = match recommendation {
+                Some(recommendation) => recommendation,
+                None => self.recommended_version(&request).await,
+            };
+            match recommendation {
                 crate::search_shape::SearchRecommendation::Version(version) => {
                     recommended = Some(version);
                 }

@@ -97,6 +97,12 @@ struct QueueState {
     /// Number of threads currently parked in [`WorkPool::wait_until`] waiting
     /// for a task to finish or for newly pushed nested work to steal.
     waiters: usize,
+    /// Worker count the pool should keep while burst guards are held, including
+    /// the baseline workers.
+    burst_target: usize,
+    /// Targets of the live burst guards, so the pool shrinks when the last one
+    /// releases.
+    burst_targets: Vec<usize>,
 }
 
 struct Shared {
@@ -106,11 +112,22 @@ struct Shared {
     /// Wakes waiting `join` / `par_for` callers when jobs are pushed or a task
     /// completes.
     waiter_wake: Condvar,
+    /// Workers the pool keeps for background work, from [`crate::share`].
+    baseline_workers: usize,
+    /// Workers currently alive, mirrored outside the queue lock for the
+    /// lock-free fast paths in [`join`] and [`par_for_results_with`].
+    live_workers: AtomicUsize,
 }
 
 struct WorkPool {
     shared: Arc<Shared>,
-    workers: usize,
+}
+
+fn spawn_worker(shared: &Arc<Shared>) {
+    let shared = Arc::clone(shared);
+    crate::spawn("seismic-pool", move || worker_loop(&shared)).unwrap_or_else(|error| {
+        panic!("invariant violated: the host starts a work pool thread: {error}")
+    });
 }
 
 static POOL: OnceLock<WorkPool> = OnceLock::new();
@@ -121,22 +138,27 @@ impl WorkPool {
     }
 
     fn new() -> Self {
-        let workers = crate::share().get().saturating_sub(1);
+        let baseline_workers = crate::share().get().saturating_sub(1);
         let shared = Arc::new(Shared {
             state: Mutex::new(QueueState {
                 jobs: VecDeque::new(),
                 waiters: 0,
+                burst_target: baseline_workers,
+                burst_targets: Vec::new(),
             }),
             worker_wake: Condvar::new(),
             waiter_wake: Condvar::new(),
+            baseline_workers,
+            live_workers: AtomicUsize::new(baseline_workers),
         });
-        for _ in 0..workers {
-            let shared = Arc::clone(&shared);
-            crate::spawn("seismic-pool", move || worker_loop(&shared)).unwrap_or_else(|error| {
-                panic!("invariant violated: the host starts a work pool thread: {error}")
-            });
+        for _ in 0..baseline_workers {
+            spawn_worker(&shared);
         }
-        Self { shared, workers }
+        Self { shared }
+    }
+
+    fn workers(&self) -> usize {
+        self.shared.live_workers.load(Ordering::Acquire)
     }
 
     fn push(&self, job: Job) {
@@ -262,6 +284,13 @@ fn worker_loop(shared: &Shared) {
         let job = {
             let mut state = shared.state.lock().expect("work pool queue mutex poisoned");
             loop {
+                let live = shared.live_workers.load(Ordering::Acquire);
+                // Only exit with an empty queue: leaving a queued job behind
+                // could strand its waiting caller when no other worker remains.
+                if live > state.burst_target && state.jobs.is_empty() {
+                    shared.live_workers.fetch_sub(1, Ordering::AcqRel);
+                    return;
+                }
                 if let Some(job) = state.jobs.pop_front() {
                     break job;
                 }
@@ -272,6 +301,66 @@ fn worker_loop(shared: &Shared) {
             }
         };
         job.run();
+    }
+}
+
+/// Keeps the shared work pool at least `target_workers` threads alive until
+/// dropped. Interactive assessments acquire one of these so their engine
+/// fan-outs are not serialized on the service's smaller background pool.
+pub struct BurstGuard {
+    shared: Arc<Shared>,
+    target: usize,
+}
+
+impl Drop for BurstGuard {
+    fn drop(&mut self) {
+        let target = {
+            let mut state = self.shared.state.lock().expect("work pool queue mutex poisoned");
+            if let Some(pos) = state
+                .burst_targets
+                .iter()
+                .position(|&target| target == self.target)
+            {
+                state.burst_targets.remove(pos);
+            }
+            let target = state
+                .burst_targets
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(self.shared.baseline_workers);
+            let changed = target != state.burst_target;
+            state.burst_target = target;
+            changed
+        };
+        if target {
+            self.shared.worker_wake.notify_all();
+        }
+    }
+}
+
+/// Raise the shared work pool to `target_workers` while the returned guard is
+/// held, then let extra workers exit once their queue is empty and no guard
+/// keeps them.
+pub fn acquire_burst(target_workers: usize) -> BurstGuard {
+    let pool = WorkPool::global();
+    let target = target_workers.max(pool.shared.baseline_workers);
+    let spawn_count = {
+        let mut state = pool.shared.state.lock().expect("work pool queue mutex poisoned");
+        state.burst_targets.push(target);
+        let next_target = state.burst_target.max(target);
+        state.burst_target = next_target;
+        let live = pool.shared.live_workers.load(Ordering::Acquire);
+        let need = next_target.saturating_sub(live);
+        pool.shared.live_workers.fetch_add(need, Ordering::AcqRel);
+        need
+    };
+    for _ in 0..spawn_count {
+        spawn_worker(&pool.shared);
+    }
+    BurstGuard {
+        shared: Arc::clone(&pool.shared),
+        target,
     }
 }
 
@@ -380,7 +469,7 @@ where
     FB: FnOnce() -> B,
 {
     let pool = WorkPool::global();
-    if pool.workers == 0 {
+    if pool.workers() == 0 {
         return (a(), b());
     }
     let scope_id = next_scope_id();
@@ -539,11 +628,12 @@ where
 {
     let n = items.len();
     let pool = WorkPool::global();
-    if n <= 1 || pool.workers == 0 {
+    let workers = pool.workers();
+    if n <= 1 || workers == 0 {
         let _scope = init();
         return items.iter().map(work).collect();
     }
-    let helpers = (n - 1).min(pool.workers);
+    let helpers = (n - 1).min(workers);
     let scope_id = next_scope_id();
     let scope_node = ScopeNode {
         id: scope_id,

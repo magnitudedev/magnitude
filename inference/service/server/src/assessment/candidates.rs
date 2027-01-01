@@ -58,8 +58,8 @@ use sha2::{Digest, Sha256};
 
 use super::assessor::{
     AssessmentAdmission, BackgroundPriority, ModelAssessor, map_model_placement,
-    map_model_residency, model_assessment_with_tight_fit, performance_depths, preparation_error,
-    tiers_for_choice, tight_fit_from_execution,
+    map_model_residency, model_assessment_search, model_assessment_with_tight_fit,
+    performance_depths, preparation_error, tiers_for_choice, tight_fit_from_execution,
 };
 use super::environment::AssessmentEnvironment;
 use super::inspection_progress::InspectionProgress;
@@ -70,7 +70,7 @@ const HEADER_CONCURRENCY: usize = 12;
 const SEARCH_RECOMMENDATION_BATCH: usize = 2;
 /// Hard ceiling on target versions assessed during a single repository quick check so giant
 /// 30–60 quant repositories never stall Explore or peg CPU.
-const MAX_SEARCH_RECOMMENDATION_VERSIONS: usize = 8;
+const MAX_SEARCH_RECOMMENDATION_VERSIONS: usize = 4;
 /// Soft wall-clock budget for `search_recommendation` (strictly below `preview.rs`'s 30s hard
 /// `RECOMMENDATION_TIMEOUT`). Once at least one batch has settled and this budget has elapsed,
 /// return and cache the best recommendation found so far rather than timing out to `Unknown`
@@ -2468,6 +2468,7 @@ impl ManagedModelCandidates {
             context_choice,
             admission,
             None,
+            false,
         )
     }
 
@@ -2480,6 +2481,7 @@ impl ManagedModelCandidates {
         context_choice: ContextChoice,
         admission: AssessmentAdmission<'a>,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+        search: bool,
     ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
         Box::pin(async move {
             let is_cancelled = || {
@@ -2504,6 +2506,16 @@ impl ManagedModelCandidates {
             if let Some(cached) = self.read_cached_assessment(&evidence).await {
                 return Ok(cached);
             }
+            // Search checks cache separately from full assessments so their lighter
+            // performance samples never replace a full assessment.
+            let cache_key = if search {
+                format!("{evidence}:search")
+            } else {
+                evidence.clone()
+            };
+            if search && let Some(cached) = self.read_cached_assessment(&cache_key).await {
+                return Ok(cached);
+            }
             // Acquire the host CPU share before the per-evidence gate (matching
             // `ManagedModelAssessments::run_attempt` -> `ModelAssessor::work_gates`).
             // Non-interactive callers (carrying a `BackgroundPermit` from `L0'`) yield to active
@@ -2519,10 +2531,10 @@ impl ManagedModelCandidates {
                     retryable: true,
                 });
             }
-            if let Some(cached) = self.read_cached_assessment(&evidence).await {
+            if let Some(cached) = self.read_cached_assessment(&cache_key).await {
                 return Ok(cached);
             }
-            let _admitted = self.gates.lock(evidence.clone()).await;
+            let _admitted = self.gates.lock(cache_key.clone()).await;
             if is_cancelled() {
                 return Err(InventoryError::ModelOperation {
                     code: "assessment_cancelled".to_owned(),
@@ -2530,7 +2542,7 @@ impl ManagedModelCandidates {
                     retryable: true,
                 });
             }
-            if let Some(cached) = self.read_cached_assessment(&evidence).await {
+            if let Some(cached) = self.read_cached_assessment(&cache_key).await {
                 return Ok(cached);
             }
             let (prepared, fallback_context) = self
@@ -2547,25 +2559,51 @@ impl ManagedModelCandidates {
                 PreparedModelAssessment::Planned { facts, .. } => facts.context_limit,
                 PreparedModelAssessment::Unsupported { .. } => fallback_context,
             };
-            let tiers_override = tiers_for_choice(&prepared, context_choice)?;
+            let tiers_override = if search {
+                Some(vec![context.min(196_608)])
+            } else {
+                tiers_for_choice(&prepared, context_choice)?
+            };
             let profile = ModelAssessmentProfile {
                 profile: ServingProfile {
                     context_length: context,
                 },
-                performance_context_tokens: performance_depths(context),
+                performance_context_tokens: if search {
+                    vec![context.min(50_000)]
+                } else {
+                    performance_depths(context)
+                },
                 context_choice,
             };
             let depths = profile.performance_context_tokens.clone();
-            let check_tight_fit = context_choice.is_auto();
+            let check_tight_fit = context_choice.is_auto() && !search;
             let finish_environment = Arc::clone(environment);
             let finish_work = move || {
-                let outcome = finish_model_assessment_at_tiers(
+                let mut outcome = finish_model_assessment_at_tiers(
                     &prepared,
                     &finish_environment.setup,
                     tiers_override.as_deref(),
                     &depths,
                     PROFILE_SEQUENCES,
                 )?;
+                if search
+                    && context > SERVED_CONTEXT_FLOOR
+                    && matches!(
+                        outcome,
+                        magnitude_engine::assessment::ModelAssessment::Assessed {
+                            execution: ModelExecution::DoesNotFit(_),
+                            ..
+                        }
+                    )
+                {
+                    outcome = finish_model_assessment_at_tiers(
+                        &prepared,
+                        &finish_environment.setup,
+                        Some(&[SERVED_CONTEXT_FLOOR]),
+                        &depths,
+                        PROFILE_SEQUENCES,
+                    )?;
+                }
                 let tight_fit = if check_tight_fit
                     && matches!(
                         outcome,
@@ -2610,15 +2648,19 @@ impl ManagedModelCandidates {
             let (assessed, tight_fit) = *finish_boxed;
             let key = ServableModelBundleKey(format!(
                 "candidate_{:x}",
-                Sha256::digest(evidence.as_bytes())
+                Sha256::digest(cache_key.as_bytes())
             ));
-            let mut cached = model_assessment_with_tight_fit(
-                assessed,
-                tight_fit_from_execution(tight_fit),
-                &key,
-                profile.clone(),
-                environment,
-            )?;
+            let mut cached = if search {
+                model_assessment_search(assessed, &key, profile.clone(), environment)?
+            } else {
+                model_assessment_with_tight_fit(
+                    assessed,
+                    tight_fit_from_execution(tight_fit),
+                    &key,
+                    profile.clone(),
+                    environment,
+                )?
+            };
             if let ModelAssessment::DoesNotFit {
                 projector: ProjectorVerdict::Bound,
                 ref mut fits_without_vision,
@@ -2676,7 +2718,7 @@ impl ManagedModelCandidates {
             }
             let store = Arc::clone(self.models());
             let cached = magnitude_service_utils::blocking::run(move || {
-                store.write_model_assessment(&evidence, &cached);
+                store.write_model_assessment(&cache_key, &cached);
                 cached
             })
             .await;
@@ -3593,7 +3635,7 @@ impl ManagedModelCandidates {
         identity: Option<String>,
         material: impl std::future::Future<Output = Result<TargetMaterial, InventoryError>>,
     ) -> Option<CachedModelAssessment> {
-        self.version_assessment_cancellable(group, identity, material, false, None)
+        self.version_assessment_cancellable(group, identity, material, false, None, false)
             .await
     }
 
@@ -3604,6 +3646,7 @@ impl ManagedModelCandidates {
         material: impl std::future::Future<Output = Result<TargetMaterial, InventoryError>>,
         background: bool,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+        search: bool,
     ) -> Option<CachedModelAssessment> {
         let is_cancelled = || {
             cancelled
@@ -3658,6 +3701,7 @@ impl ManagedModelCandidates {
             ContextChoice::Auto,
             admission,
             cancelled,
+            search,
         )
         .await
         .map_err(|error| tracing::warn!(%error, "candidate version assessment failed"))
@@ -3960,6 +4004,7 @@ impl ManagedModelCandidates {
                             self.hugging_face_target(snapshot_ref, shard_paths, None),
                             background,
                             Some(cancelled),
+                            true,
                         )
                         .await;
                     tracing::debug!(
