@@ -11,12 +11,34 @@ const until = async (condition: () => boolean) => {
 }
 
 describe("local inference debug", () => {
-  it("is disabled by default and does not capture model list calls", () => {
+  it("tracks only in-flight generation while capture is disabled", async () => {
     const debug = makeInferenceDebug()
-    expect(debug.begin(request())).toBeUndefined()
-    debug.start()
+    const req = request()
+    const observed = debug.begin(req)!
+    expect(debug.snapshot()).toMatchObject({enabled:false, requests: []})
+    const row = debug.snapshot().activeRequests[0]!
+    expect(row.phase).toBe("waiting")
+    expect(debug.body(row.id)).toBeNull()
+    expect(await req.text()).toBe(prompt)
     expect(debug.begin(new Request("http://localhost/inference/v1/models"))).toBeUndefined()
+    const encoder = new TextEncoder()
+    let controller: ReadableStreamDefaultController<Uint8Array>
+    const upstream = new ReadableStream<Uint8Array>({start(c) { controller = c }})
+    const response = observed.observe(new Response(upstream, {headers: {"content-type": "text/event-stream"}}))
+    const reader = response.body!.getReader()
+    controller!.enqueue(encoder.encode('data: {"progress":{"phase":"prefill","completed_tokens":5,"total_tokens":10}}\n\n'))
+    await reader.read()
+    expect(debug.snapshot().activeRequests[0]!.progress).toMatchObject({phase:"prefill",completed_tokens:5})
+    controller!.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"private response"}}]}\n\n'))
+    await reader.read()
+    expect(debug.snapshot().activeRequests[0]!.phase).toBe("generating")
+    expect(JSON.stringify(debug.snapshot())).not.toContain("private response")
+    debug.start()
     debug.stop()
+    expect(debug.snapshot().activeRequests[0]!.phase).toBe("generating")
+    controller!.close()
+    await reader.read()
+    expect(debug.snapshot()).toMatchObject({enabled:false,requests:[],activeRequests:[]})
   })
   it("shows admission immediately and preserves request bytes and sensitive headers stay out of snapshots", async () => {
     const debug = makeInferenceDebug()

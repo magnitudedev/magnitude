@@ -116,7 +116,7 @@ function LiveDebugWithModel() {
   const active = Result.isSuccess(models) ? Option.getOrUndefined(activeLocalModel(models.value)) : undefined
   const model = active ? {
     name: formatLocalModelDisplayName(active.model),
-    state: active.residency._tag === "Ready" ? "Loaded and ready" : active.residency._tag === "Loading" ? "Loading: " + active.residency.stage : active.residency._tag,
+    state: active.residency._tag === "Ready" ? "Ready" : active.residency._tag === "Loading" ? "Loading: " + active.residency.stage : active.residency._tag,
     ...(active.residency._tag === "Loading" ? { fraction: active.residency.fraction } : {}),
   } : Result.isSuccess(models) ? null : undefined
   return <InferenceDebugPanel model={model} />

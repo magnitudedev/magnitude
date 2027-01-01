@@ -14,7 +14,7 @@ const isGeneration = (request: Request) => request.method === "POST" &&
 
 
 /** Ask the existing native OpenAI streaming endpoint for diagnostic extensions.
- * Only the explicitly captured local chat request is modified; the prompt,
+ * Only the observed local streaming chat request is modified; the prompt,
  * controls and normal client-visible SSE contract are preserved. */
 export async function prepareDebugTelemetry(source: Request) {
   const unchanged = { request: source, stripProgress: false, stripTimings: false }
@@ -109,6 +109,8 @@ type DebugEntry = { row: InferenceDebugRow; body: string | null }
 
 export const makeInferenceDebug = () => {
   const entries = new Map<string, DebugEntry>()
+  // Only in-flight metadata is kept independently of opt-in request history.
+  const active = new Map<string, InferenceDebugRow>()
   let expiresAt: number | null = null
   let expiry: ReturnType<typeof setTimeout> | undefined
   const stop = () => {
@@ -131,27 +133,32 @@ export const makeInferenceDebug = () => {
   const clear = () => { for (const entry of entries.values()) entry.body = null; entries.clear() }
   const snapshot = () => {
     enabled()
-    return { enabled: expiresAt !== null, expiresAt, requests: [...entries.values()].map(entry => ({ ...entry.row })).reverse() }
+    return { enabled: expiresAt !== null, expiresAt, requests: [...entries.values()].map(entry => ({ ...entry.row })).reverse(), activeRequests: [...active.values()].map(row => ({ ...row })).reverse() }
   }
   const body = (id: string) => { enabled(); return entries.get(id)?.body ?? null }
   const begin = (request: Request) => {
-    if (!enabled() || !isGeneration(request)) return undefined
+    if (!isGeneration(request)) return undefined
+    const capturing = enabled()
     // Never record authorization headers or query strings. Only the explicitly
     // enabled, locally admitted generation requests are captured.
     const row: InferenceDebugRow = {
       id: crypto.randomUUID(), path: new URL(request.url).pathname, startedAt: Date.now(),
       phase: "waiting", model: null, engineRequestId: null, outputEvents: 0, status: null, elapsedMs: null, firstTokenMs: null,
-      inputTokens: null, outputTokens: null, generationMs: null, progress: null, bodyState: "pending",
+      inputTokens: null, outputTokens: null, generationMs: null, progress: null, bodyState: capturing ? "pending" : "unavailable",
     }
     const entry: DebugEntry = { row, body: null }
     const started = performance.now()
-    entries.set(row.id, entry)
-    if (entries.size > MAX_REQUESTS) entries.delete(entries.keys().next().value!)
+    active.set(row.id, row)
+    if (capturing) {
+      entries.set(row.id, entry)
+      if (entries.size > MAX_REQUESTS) entries.delete(entries.keys().next().value!)
+    }
     let finished = false
     const finish = (phase: "complete" | "error" | "cancelled") => {
       if (finished) return
       finished = true
       row.phase = phase
+      active.delete(row.id)
       row.elapsedMs = Math.round(performance.now() - started)
     }
     // Capture as a bounded side observation; no awaiting or consuming the
@@ -197,7 +204,7 @@ export const makeInferenceDebug = () => {
         if (reader) { void reader.cancel().catch(() => {}); reader.releaseLock() }
       }
     }
-    void capture()
+    if (capturing) void capture()
     const observe = (response: Response): Response => {
       row.status = response.status
       row.engineRequestId = response.headers.get("request-id")?.slice(0, 512) ?? response.headers.get("x-request-id")?.slice(0, 512) ?? null
@@ -273,7 +280,7 @@ export const makeInferenceDebug = () => {
               return
             }
             if (!finished && row.phase === "waiting") row.phase = "receiving"
-            if (parsing && enabled() && entries.has(row.id)) {
+            if (parsing && !finished) {
               try {
                 const text = decoder.decode(next.value, { stream: true })
                 if (streaming) parser.feed(text)

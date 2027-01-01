@@ -24,5 +24,8 @@ export interface InferenceDebugSnapshot {
   readonly enabled: boolean
   readonly expiresAt: number | null
   readonly requests: readonly InferenceDebugRow[]
+  /** Transient HTTP activity; no request bodies or history are retained without capture. */
+  readonly activeRequests: readonly InferenceDebugRow[]
+  readonly serviceActive: number | null
   readonly engineLog: string | null
 }

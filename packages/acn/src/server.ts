@@ -733,6 +733,9 @@ export const installAcnRoutes = (
   const permitsDebug = (request: HttpServerRequest.HttpServerRequest) =>
     isLocalCaller(request, network) && request.headers["x-magnitude-debug"] === "1" &&
     (request.headers.origin === undefined || request.headers.origin === DESKTOP_APP_ORIGIN || isSameOrigin(request))
+  const serviceActive = lifecycle.runtimeState.pipe(Effect.flatMap(current =>
+    current._tag === "Ready" ? current.inference.activity?.count ?? Effect.succeed(null) : Effect.succeed(null),
+  ))
   const debugResponse = (payload: unknown) => HttpServerResponse.unsafeJson(payload, {
     headers: { "cache-control": "no-store" },
   })
@@ -741,7 +744,7 @@ export const installAcnRoutes = (
     if (!permitsDebug(request)) return HttpServerResponse.empty({ status: 403 })
     const snapshot = debug.snapshot()
     const log = yield* Effect.promise(() => readInferenceLogTail(join(dataDir, "logs", "inference.log")))
-    return debugResponse({ ...snapshot, engineLog: log })
+    return debugResponse({ ...snapshot, serviceActive: yield* serviceActive, engineLog: log })
   }))
   yield* router.add("GET", "/api/inference-debug/body", Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest
@@ -754,7 +757,7 @@ export const installAcnRoutes = (
       const request = yield* HttpServerRequest.HttpServerRequest
       if (!permitsDebug(request)) return HttpServerResponse.empty({ status: 403 })
       run()
-      return debugResponse(debug.snapshot())
+      return debugResponse({ ...debug.snapshot(), serviceActive: yield* serviceActive })
     }))
   }
   yield* router.add("GET", "/health", Effect.gen(function* () {
