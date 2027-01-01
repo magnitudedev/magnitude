@@ -21,6 +21,7 @@ pub(crate) mod graph;
 
 use crate::error::PlanError;
 use crate::operators::ExitMix;
+use crate::operators::attention::selection::{aligned_row_step, budget_row_tile, row_tile_tag};
 use magnitude_family_contracts::{
     Decoder, ExitNorm, HyperConnectionMixing, InputBasis, ResidualForm, SinkhornInput, WeightKind,
     WeightScope,
@@ -325,6 +326,24 @@ impl<D: Clone> LowRankGeometry<D> {
         D: Into<seismic::Dim>,
     {
         LowRankGeometry { hidden: self.hidden.into(), streams: self.streams, rank: self.rank.into() }
+    }
+}
+
+const STREAM_BAND_BYTES: u64 = 16 * 1024 * 1024;
+
+impl LowRankGeometry {
+    pub(crate) fn band_rows(&self, rows: u64) -> u64 {
+        let stream_bytes = self.hidden.saturating_mul(4);
+        budget_row_tile(
+            rows,
+            stream_bytes.saturating_mul(self.streams),
+            STREAM_BAND_BYTES,
+            aligned_row_step(stream_bytes).max(aligned_row_step(self.streams * 4)),
+        )
+    }
+
+    pub(crate) fn band_tag(&self, rows: u64) -> u64 {
+        row_tile_tag(rows, self.band_rows(rows))
     }
 }
 

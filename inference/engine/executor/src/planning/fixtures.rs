@@ -365,8 +365,11 @@ pub(crate) fn separate_draft_fixture(owns_output: bool) -> (ModelDefinition, Pac
 /// norm. Its hidden width is the mix sites' (`mix_site_hidden`), so
 /// every backend's kernels admit it.
 pub fn hyper_connection_fixture_definition() -> ModelDefinition {
+    hyper_connection_fixture_definition_at(mix_site_hidden())
+}
+
+fn hyper_connection_fixture_definition_at(hidden: u64) -> ModelDefinition {
     use magnitude_family_contracts::{HyperConnectionMixing, HyperConnections};
-    let hidden = mix_site_hidden();
     let mut definition = fixture_definition_of(hidden);
     let decoder = &mut definition.decoder;
     decoder.residual = ResidualForm::HyperConnections(HyperConnections {
@@ -974,6 +977,10 @@ pub fn qwen4exp_fixture_definition() -> ModelDefinition {
 /// later one differs: its route predicts fewer layers,
 /// `ExpertBankPlan::hints`).
 pub fn qwen4exp_fixture_definition_of(attention_blocks: u64, experts: u64) -> ModelDefinition {
+    qwen4exp_fixture_definition_at(mix_site_hidden(), attention_blocks, experts)
+}
+
+pub(crate) fn qwen4exp_fixture_definition_at(hidden: u64, attention_blocks: u64, experts: u64) -> ModelDefinition {
     use magnitude_family_contracts::{
         ExpertSelection, GatedDelta, NGramConvolution, NGramGate, NGramHash, NGramInput,
         NGramMedia, RecurrentHeadMapping,
@@ -984,9 +991,8 @@ pub fn qwen4exp_fixture_definition_of(attention_blocks: u64, experts: u64) -> Mo
     const STATE: u64 = 128;
     const NGRAM_WIDTH: u64 = 32;
     const NGRAM_ROWS: u64 = 64;
-    let mut definition = hyper_connection_fixture_definition();
+    let mut definition = hyper_connection_fixture_definition_at(hidden);
     let decoder = &mut definition.decoder;
-    let hidden = decoder.hidden;
     let wide = STREAMS * hidden;
     let rms = |name: &str, width| RmsNorm {
         weight: descriptor(name, &[width]),
