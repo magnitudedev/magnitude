@@ -14,6 +14,7 @@ use seismic::{Contract, DType, Device, Element, Tensor, Transfer, TransferError,
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,6 +27,11 @@ pub const DEFAULT_DIGEST_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_IMMUTABLE_PATH_CACHE_MAX_ENTRIES: usize = 256;
 /// Default max metadata bytes in the opt-in immutable path LRU cache (`64 MiB`).
 pub const DEFAULT_IMMUTABLE_PATH_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Default max entries in the TOCTOU-safe stat-verified path-metadata LRU cache.
+/// Stores ONLY lightweight file stat identities and digest summaries (never raw page blobs).
+pub const DEFAULT_PATH_META_CACHE_MAX_ENTRIES: usize = 1024;
+/// Default max metadata bytes in the TOCTOU-safe stat-verified path-metadata LRU cache (`16 MiB`).
+pub const DEFAULT_PATH_META_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Default max entries in the worker-side bounded device hydrated LRU cache.
 pub const DEFAULT_DEVICE_HYDRATED_CACHE_MAX_ENTRIES: usize = 8;
 /// Default max device bytes in the bounded device hydrated LRU cache (`2 GiB`).
@@ -124,6 +130,27 @@ impl<'de> Deserialize<'de> for SharedPageBytes {
     }
 }
 
+/// POSIX file identity captured via `fstatat(AT_SYMLINK_NOFOLLOW)` / `fstat(fd)`.
+/// Includes `ctime` alongside `mtime` so same-size in-place overwrites with restored `mtime`
+/// still invalidate cached metadata fail-closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileStatIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BundleStatIdentity {
+    pub(crate) page: FileStatIdentity,
+    pub(crate) manifest: Option<FileStatIdentity>,
+    pub(crate) raw: Option<FileStatIdentity>,
+}
+
 /// Live telemetry counters for [`MongrelKvConfig`] verification caches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MongrelKvCacheStats {
@@ -131,9 +158,37 @@ pub struct MongrelKvCacheStats {
     pub digest_misses: u64,
     pub immutable_path_hits: u64,
     pub immutable_path_misses: u64,
+    pub stat_path_hits: u64,
+    pub stat_path_misses: u64,
+    pub stat_path_stale_evictions: u64,
+    pub disk_reads: u64,
     pub digest_entries: usize,
     pub digest_bytes: usize,
     pub immutable_path_entries: usize,
+    pub path_meta_entries: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PathMetaKey {
+    pub(crate) allowed_dirs_digest: String,
+    pub(crate) tenant_id: String,
+    pub(crate) page_path: String,
+    pub(crate) manifest_path: Option<String>,
+    pub(crate) raw_path: Option<String>,
+    pub(crate) policy_static_digest: String,
+}
+
+/// Lightweight path-metadata entry for TOCTOU-safe stat-verified fast paths.
+/// Intentionally stores ZERO raw page bytes (`SharedPageBytes` is never retained here).
+#[derive(Clone, Debug)]
+pub(crate) struct PathMetaCacheEntry {
+    pub(crate) bundle_id: BundleStatIdentity,
+    pub(crate) digest_key: VerificationDigestKey,
+    pub(crate) pinned_sha256: String,
+    pub(crate) pinned_crc32: u32,
+    pub(crate) n_tokens: u32,
+    pub(crate) format_tag: u8,
+    pub(crate) manifest: Option<MemoryPageManifest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -227,6 +282,34 @@ where
         self.total_bytes = self.total_bytes.saturating_add(bytes);
     }
 
+    fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let (val, prev_bytes) = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
+        self.order.retain(|k| k != key);
+        Some(val)
+    }
+
+    fn retain<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(&K, &V) -> bool,
+    {
+        let mut total_bytes = 0usize;
+        self.entries.retain(|k, (v, bytes)| {
+            let keep = predicate(k, v);
+            if keep {
+                total_bytes = total_bytes.saturating_add(*bytes);
+            }
+            keep
+        });
+        let entries = &self.entries;
+        self.order.retain(|k| entries.contains_key(k));
+        self.total_bytes = total_bytes;
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -243,11 +326,16 @@ where
 pub(crate) struct MongrelKvVerificationCaches {
     digest: Mutex<BoundedLru<VerificationDigestKey, VerifiedPageCacheEntry>>,
     immutable_paths: Mutex<BoundedLru<ImmutablePathKey, VerificationDigestKey>>,
+    path_meta: Mutex<BoundedLru<PathMetaKey, PathMetaCacheEntry>>,
     immutable_generation: AtomicU64,
     digest_hits: AtomicU64,
     digest_misses: AtomicU64,
     immutable_path_hits: AtomicU64,
     immutable_path_misses: AtomicU64,
+    stat_path_hits: AtomicU64,
+    stat_path_misses: AtomicU64,
+    stat_path_stale_evictions: AtomicU64,
+    disk_reads: AtomicU64,
 }
 
 impl Default for MongrelKvVerificationCaches {
@@ -261,11 +349,19 @@ impl Default for MongrelKvVerificationCaches {
                 DEFAULT_IMMUTABLE_PATH_CACHE_MAX_ENTRIES,
                 DEFAULT_IMMUTABLE_PATH_CACHE_MAX_BYTES,
             )),
+            path_meta: Mutex::new(BoundedLru::new(
+                DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+                DEFAULT_PATH_META_CACHE_MAX_BYTES,
+            )),
             immutable_generation: AtomicU64::new(1),
             digest_hits: AtomicU64::new(0),
             digest_misses: AtomicU64::new(0),
             immutable_path_hits: AtomicU64::new(0),
             immutable_path_misses: AtomicU64::new(0),
+            stat_path_hits: AtomicU64::new(0),
+            stat_path_misses: AtomicU64::new(0),
+            stat_path_stale_evictions: AtomicU64::new(0),
+            disk_reads: AtomicU64::new(0),
         }
     }
 }
@@ -282,6 +378,8 @@ impl MongrelKvVerificationCaches {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.clear();
+        drop(guard);
+        self.invalidate_path_meta();
     }
 
     pub(crate) fn invalidate_digest_cache(&self) {
@@ -290,6 +388,100 @@ impl MongrelKvVerificationCaches {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.clear();
+    }
+
+    pub(crate) fn invalidate_path_meta(&self) {
+        let mut guard = self
+            .path_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
+
+    pub(crate) fn invalidate_path_meta_for_path(&self, page_path: &str) {
+        let mut guard = self
+            .path_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|k, _| {
+            k.page_path != page_path
+                && k.manifest_path.as_deref() != Some(page_path)
+                && k.raw_path.as_deref() != Some(page_path)
+        });
+    }
+
+    pub(crate) fn invalidate_path_meta_for_tenant(&self, tenant_id: &str) {
+        let mut guard = self
+            .path_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|k, _| k.tenant_id != tenant_id);
+    }
+
+    pub(crate) fn get_path_meta(&self, key: &PathMetaKey) -> Option<PathMetaCacheEntry> {
+        let mut guard = self
+            .path_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get_cloned(key)
+    }
+
+    pub(crate) fn insert_path_meta(&self, key: PathMetaKey, entry: PathMetaCacheEntry) {
+        let est_bytes = 512
+            + key.tenant_id.len()
+            + key.page_path.len()
+            + key.manifest_path.as_ref().map_or(0, String::len)
+            + key.raw_path.as_ref().map_or(0, String::len)
+            + if entry.manifest.is_some() { 1024 } else { 0 };
+        let mut guard = self
+            .path_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(key, entry, est_bytes);
+    }
+
+    pub(crate) fn remove_path_meta(&self, key: &PathMetaKey) -> bool {
+        let mut guard = self
+            .path_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(key).is_some()
+    }
+
+    pub(crate) fn evict_stale_path_meta(&self, key: &PathMetaKey) {
+        let removed = self.remove_path_meta(key);
+        if removed {
+            self.stat_path_stale_evictions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_stat_path_hit(&self) {
+        self.stat_path_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_stat_path_miss(&self) {
+        self.stat_path_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_disk_read(&self) {
+        self.disk_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get_digest_hit_only(
+        &self,
+        key: &VerificationDigestKey,
+    ) -> Option<VerifiedPageCacheEntry> {
+        let mut guard = self
+            .digest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hit = guard.get_cloned(key);
+        drop(guard);
+        if hit.is_some() {
+            self.digest_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
     }
 
     pub(crate) fn get_by_digest(
@@ -384,14 +576,26 @@ impl MongrelKvVerificationCaches {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.len()
         };
+        let path_meta_entries = {
+            let guard = self
+                .path_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.len()
+        };
         MongrelKvCacheStats {
             digest_hits: self.digest_hits.load(Ordering::Relaxed),
             digest_misses: self.digest_misses.load(Ordering::Relaxed),
             immutable_path_hits: self.immutable_path_hits.load(Ordering::Relaxed),
             immutable_path_misses: self.immutable_path_misses.load(Ordering::Relaxed),
+            stat_path_hits: self.stat_path_hits.load(Ordering::Relaxed),
+            stat_path_misses: self.stat_path_misses.load(Ordering::Relaxed),
+            stat_path_stale_evictions: self.stat_path_stale_evictions.load(Ordering::Relaxed),
+            disk_reads: self.disk_reads.load(Ordering::Relaxed),
             digest_entries,
             digest_bytes,
             immutable_path_entries,
+            path_meta_entries,
         }
     }
 }
@@ -482,20 +686,23 @@ pub(crate) fn compute_allowed_dirs_digest(dirs: &[std::path::PathBuf]) -> String
     sha256_hex(&buf)
 }
 
-/// Re-enforces every per-request security constraint on a cache hit and derives a fresh
-/// tenant/offset-bound `isolation_salt` without re-parsing or copying page bytes.
-pub(crate) fn materialize_verified_payload_from_cache(
+/// Shared fail-closed per-request constraint enforcement & isolation-salt derivation for
+/// cached verification entries and lightweight stat-verified path-metadata entries.
+pub(crate) fn validate_cached_meta_for_request(
     config: &MongrelKvConfig,
     request: &PageLoadRequest<'_>,
-    cached: VerifiedPageCacheEntry,
-) -> Result<VerifiedMongrelKvPayload, MongrelKvError> {
+    format_tag: u8,
+    pinned_sha256: &str,
+    pinned_crc32: u32,
+    manifest: Option<&MemoryPageManifest>,
+) -> Result<(u32, String), MongrelKvError> {
     if request.enable_thinking {
         return Err(MongrelKvError::Security(
             "enable_thinking=true is forbidden with MongrelKV injection (fail-closed)".into(),
         ));
     }
-    if matches!(cached.format_tag, FORMAT_TAG_MHSP | FORMAT_TAG_CHSP) && request.pos_offset != 0 {
-        let label = if cached.format_tag == FORMAT_TAG_MHSP {
+    if matches!(format_tag, FORMAT_TAG_MHSP | FORMAT_TAG_CHSP) && request.pos_offset != 0 {
+        let label = if format_tag == FORMAT_TAG_MHSP {
             "MHSP"
         } else {
             "CHSP"
@@ -514,10 +721,9 @@ pub(crate) fn materialize_verified_payload_from_cache(
                 ));
             }
         }
-        if cached.pinned_crc32 != req_crc {
+        if pinned_crc32 != req_crc {
             return Err(MongrelKvError::Security(format!(
-                "page CRC32 mismatch: actual 0x{:08x} != expected 0x{req_crc:08x}",
-                cached.pinned_crc32
+                "page CRC32 mismatch: actual 0x{pinned_crc32:08x} != expected 0x{req_crc:08x}"
             )));
         }
     }
@@ -533,7 +739,7 @@ pub(crate) fn materialize_verified_payload_from_cache(
                 ));
             }
         }
-        if !constant_time_eq(cached.pinned_sha256.as_bytes(), req_norm.as_bytes()) {
+        if !constant_time_eq(pinned_sha256.as_bytes(), req_norm.as_bytes()) {
             return Err(MongrelKvError::Security(
                 "page SHA-256 digest mismatch".into(),
             ));
@@ -541,7 +747,7 @@ pub(crate) fn materialize_verified_payload_from_cache(
     }
 
     // Re-check manifest validity window against live/configured timestamp.
-    if let Some(ref m) = cached.manifest {
+    if let Some(m) = manifest {
         let check_ts = pol.current_unix_ts.or_else(|| {
             if m.valid_from_ts > 0 || m.valid_to_ts > 0 {
                 SystemTime::now()
@@ -597,7 +803,7 @@ pub(crate) fn materialize_verified_payload_from_cache(
 
     let captured_token_origin = match (
         request.captured_token_origin,
-        cached.manifest.as_ref().and_then(|m| m.captured_token_origin),
+        manifest.and_then(|m| m.captured_token_origin),
     ) {
         (Some(req_origin), Some(man_origin)) if req_origin != man_origin => {
             return Err(MongrelKvError::Security(format!(
@@ -607,8 +813,8 @@ pub(crate) fn materialize_verified_payload_from_cache(
         (Some(origin), _) | (None, Some(origin)) => origin,
         (None, None) => 0,
     };
-    if matches!(cached.format_tag, FORMAT_TAG_MHSP | FORMAT_TAG_CHSP) && captured_token_origin != 0 {
-        let label = if cached.format_tag == FORMAT_TAG_MHSP {
+    if matches!(format_tag, FORMAT_TAG_MHSP | FORMAT_TAG_CHSP) && captured_token_origin != 0 {
+        let label = if format_tag == FORMAT_TAG_MHSP {
             "MHSP"
         } else {
             "CHSP"
@@ -618,15 +824,11 @@ pub(crate) fn materialize_verified_payload_from_cache(
         )));
     }
 
-    let effective_sys = cached
-        .manifest
-        .as_ref()
+    let effective_sys = manifest
         .and_then(|m| m.system_prompt_sha256.as_deref())
         .or(request.request_system_prompt_sha256)
         .or(pol.expected_system_prompt_sha256.as_deref());
-    let effective_bfp = cached
-        .manifest
-        .as_ref()
+    let effective_bfp = manifest
         .and_then(|m| m.base_fingerprint.as_ref())
         .and_then(|b| b.vo_basis_sha256.as_deref())
         .or(request.request_base_fingerprint)
@@ -634,10 +836,29 @@ pub(crate) fn materialize_verified_payload_from_cache(
 
     let isolation_salt = try_compute_prefix_cache_isolation_salt(
         request.tenant_id,
-        &[cached.pinned_sha256.as_str()],
+        &[pinned_sha256],
         effective_sys,
         effective_bfp,
         request.pos_offset,
+    )?;
+
+    Ok((captured_token_origin, isolation_salt))
+}
+
+/// Re-enforces every per-request security constraint on a cache hit and derives a fresh
+/// tenant/offset-bound `isolation_salt` without re-parsing or copying page bytes.
+pub(crate) fn materialize_verified_payload_from_cache(
+    config: &MongrelKvConfig,
+    request: &PageLoadRequest<'_>,
+    cached: VerifiedPageCacheEntry,
+) -> Result<VerifiedMongrelKvPayload, MongrelKvError> {
+    let (captured_token_origin, isolation_salt) = validate_cached_meta_for_request(
+        config,
+        request,
+        cached.format_tag,
+        &cached.pinned_sha256,
+        cached.pinned_crc32,
+        cached.manifest.as_ref(),
     )?;
 
     Ok(VerifiedMongrelKvPayload {
@@ -651,6 +872,552 @@ pub(crate) fn materialize_verified_payload_from_cache(
         n_tokens: cached.n_tokens,
         format_tag: cached.format_tag,
     })
+}
+
+pub(crate) struct ConfinedBundleWithIds {
+    pub(crate) page_bytes: Vec<u8>,
+    pub(crate) manifest_bytes: Option<Vec<u8>>,
+    pub(crate) raw_bytes: Option<Vec<u8>>,
+    /// Present only when EVERY file in the bundle passed pre-read == post-read `fstat(fd)`
+    /// identity verification (so torn mid-read writes can never poison `path_meta`).
+    pub(crate) stable_bundle_id: Option<BundleStatIdentity>,
+}
+
+fn validate_confined_path_str<'a>(raw_path: &'a Path) -> Result<&'a str, MongrelKvError> {
+    let path_str = raw_path
+        .to_str()
+        .ok_or_else(|| MongrelKvError::Security("path is not valid UTF-8".into()))?;
+    if path_str.is_empty()
+        || path_str.contains('\0')
+        || path_str.contains('\\')
+        || path_str.starts_with('~')
+        || path_str.ends_with('/')
+    {
+        return Err(MongrelKvError::Security(format!(
+            "invalid confined path '{path_str}'"
+        )));
+    }
+    Ok(path_str)
+}
+
+fn validate_relative_components<'a>(
+    rel_str: &'a str,
+    label: &str,
+) -> Result<Vec<&'a str>, MongrelKvError> {
+    if rel_str.is_empty()
+        || rel_str.contains('\0')
+        || rel_str.contains('\\')
+        || rel_str.starts_with('/')
+        || rel_str.ends_with('/')
+    {
+        return Err(MongrelKvError::Security(format!(
+            "invalid confined relative path '{label}'"
+        )));
+    }
+    let mut parts = Vec::new();
+    for seg in rel_str.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(MongrelKvError::Security(format!(
+                "disallowed path segment '{seg}' in '{label}'"
+            )));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err(MongrelKvError::Security(format!(
+            "confined path '{label}' has no filename"
+        )));
+    }
+    Ok(parts)
+}
+
+#[cfg(unix)]
+mod confined_unix {
+    use super::{
+        BundleStatIdentity, ConfinedBundleWithIds, FileStatIdentity, MongrelKvError,
+        validate_confined_path_str, validate_relative_components,
+    };
+    use mongrelkv::MAX_MANIFEST_BYTES;
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io::Read as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::path::{Path, PathBuf};
+
+    fn stat_to_identity(st: &libc::stat, max_bytes: usize, label: &str) -> Result<FileStatIdentity, MongrelKvError> {
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(MongrelKvError::Security(format!(
+                "confined leaf '{label}' is not a regular file"
+            )));
+        }
+        if st.st_size < 0 || (st.st_size as u64) > (max_bytes as u64) {
+            return Err(MongrelKvError::Security(format!(
+                "file '{label}' size {} exceeds max_bytes={max_bytes}",
+                st.st_size
+            )));
+        }
+        Ok(FileStatIdentity {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            size: st.st_size as u64,
+            mtime_sec: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as i64,
+            ctime_sec: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as i64,
+        })
+    }
+
+    fn open_confined_parent_in_root(
+        root: &Path,
+        parts: &[&str],
+    ) -> Result<Option<(OwnedFd, String)>, MongrelKvError> {
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let c_root = CString::new(root.as_os_str().as_bytes())
+            .map_err(|_| MongrelKvError::Security("allowed_dir contains NUL byte".into()))?;
+        let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        // SAFETY: `c_root` is NUL-terminated; flags contain no O_CREAT.
+        let root_fd = unsafe { libc::open(c_root.as_ptr(), dir_flags) };
+        if root_fd < 0 {
+            return Ok(None);
+        }
+        // SAFETY: `root_fd >= 0` is a newly opened valid file descriptor.
+        let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+        for &part in &parts[..parts.len() - 1] {
+            let c_part = CString::new(part.as_bytes())
+                .map_err(|_| MongrelKvError::Security("path component contains NUL byte".into()))?;
+            // SAFETY: `cur_fd` is a valid directory fd and `c_part` is NUL-terminated.
+            let next_fd = unsafe {
+                libc::openat(
+                    cur_fd.as_raw_fd(),
+                    c_part.as_ptr(),
+                    dir_flags | libc::O_NOFOLLOW,
+                )
+            };
+            if next_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    return Ok(None);
+                }
+                return Err(MongrelKvError::Security(format!(
+                    "confined traversal failed at component '{part}': {err}"
+                )));
+            }
+            // SAFETY: `next_fd >= 0` is a newly opened valid file descriptor.
+            cur_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
+        }
+        Ok(Some((cur_fd, parts[parts.len() - 1].to_string())))
+    }
+
+    fn stat_leaf_in_dirfd(
+        parent_fd: &OwnedFd,
+        leaf: &str,
+        max_bytes: usize,
+    ) -> Result<Option<FileStatIdentity>, MongrelKvError> {
+        let c_leaf = CString::new(leaf.as_bytes())
+            .map_err(|_| MongrelKvError::Security("leaf filename contains NUL byte".into()))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `parent_fd` is a valid dirfd, `c_leaf` is NUL-terminated, `st` is valid.
+        let rc = unsafe {
+            libc::fstatat(
+                parent_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(MongrelKvError::Security(format!(
+                "confined stat failed at leaf '{leaf}': {err}"
+            )));
+        }
+        stat_to_identity(&st, max_bytes, leaf).map(Some)
+    }
+
+    fn read_leaf_in_dirfd_with_id(
+        parent_fd: &OwnedFd,
+        leaf: &str,
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, Option<FileStatIdentity>)>, MongrelKvError> {
+        let c_leaf = CString::new(leaf.as_bytes())
+            .map_err(|_| MongrelKvError::Security("leaf filename contains NUL byte".into()))?;
+        let leaf_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: `parent_fd` is a valid dirfd and `c_leaf` is NUL-terminated.
+        let leaf_fd = unsafe { libc::openat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), leaf_flags) };
+        if leaf_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(MongrelKvError::Security(format!(
+                "confined open failed at leaf '{leaf}': {err}"
+            )));
+        }
+        // SAFETY: `leaf_fd >= 0` is a newly opened valid file descriptor.
+        let file = unsafe { File::from_raw_fd(leaf_fd) };
+        let mut st_pre: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `file.as_raw_fd()` is valid and `st_pre` is writable.
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut st_pre) } < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(MongrelKvError::Security(format!(
+                "pre-read fstat failed at leaf '{leaf}': {err}"
+            )));
+        }
+        let id_pre = stat_to_identity(&st_pre, max_bytes, leaf)?;
+        let limit = (max_bytes as u64).saturating_add(1);
+        let mut buf = Vec::with_capacity(id_pre.size.min(max_bytes as u64) as usize);
+        (&file)
+            .take(limit)
+            .read_to_end(&mut buf)
+            .map_err(|e| MongrelKvError::Security(format!("I/O error reading '{leaf}': {e}")))?;
+        if buf.len() > max_bytes {
+            return Err(MongrelKvError::Security(format!(
+                "file '{leaf}' exceeded max_bytes={max_bytes} while reading"
+            )));
+        }
+        let mut st_post: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `file.as_raw_fd()` is still open and `st_post` is writable.
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut st_post) } < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(MongrelKvError::Security(format!(
+                "post-read fstat failed at leaf '{leaf}': {err}"
+            )));
+        }
+        let stable_id = match stat_to_identity(&st_post, max_bytes, leaf) {
+            Ok(id_post) if id_post == id_pre && (buf.len() as u64) == id_post.size => Some(id_post),
+            _ => None,
+        };
+        Ok(Some((buf, stable_id)))
+    }
+
+    fn resolve_confined_parent(
+        raw_path: &Path,
+        allowed_dirs: &[PathBuf],
+    ) -> Result<(OwnedFd, String), MongrelKvError> {
+        if allowed_dirs.is_empty() {
+            return Err(MongrelKvError::Security(
+                "disk page loading disabled: allowed_dirs is empty".into(),
+            ));
+        }
+        let path_str = validate_confined_path_str(raw_path)?;
+        if raw_path.is_absolute() {
+            for allowed in allowed_dirs {
+                let mut candidates = vec![allowed.clone()];
+                if let Ok(c) = std::fs::canonicalize(allowed) {
+                    if c != *allowed {
+                        candidates.push(c);
+                    }
+                }
+                for root in &candidates {
+                    if let Ok(rel) = raw_path.strip_prefix(root) {
+                        let rel_s = rel.to_str().ok_or_else(|| {
+                            MongrelKvError::Security("relative path is not valid UTF-8".into())
+                        })?;
+                        let parts = validate_relative_components(rel_s, path_str)?;
+                        if let Some(found) = open_confined_parent_in_root(allowed, &parts)? {
+                            // Ensure the leaf actually exists in this allowed root before picking it
+                            // when multiple allowed_dirs share a prefix or hierarchy.
+                            let c_leaf = CString::new(found.1.as_bytes()).map_err(|_| {
+                                MongrelKvError::Security("leaf filename contains NUL byte".into())
+                            })?;
+                            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                            let rc = unsafe {
+                                libc::fstatat(
+                                    found.0.as_raw_fd(),
+                                    c_leaf.as_ptr(),
+                                    &mut st,
+                                    libc::AT_SYMLINK_NOFOLLOW,
+                                )
+                            };
+                            if rc == 0 {
+                                return Ok(found);
+                            }
+                            let err = std::io::Error::last_os_error();
+                            if err.raw_os_error() != Some(libc::ENOENT) {
+                                return Err(MongrelKvError::Security(format!(
+                                    "confined stat failed at leaf '{}': {err}",
+                                    found.1
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(MongrelKvError::Security(format!(
+                "path '{path_str}' escapes or is not found inside allowed_dirs"
+            )));
+        }
+
+        let parts = validate_relative_components(path_str, path_str)?;
+        for allowed in allowed_dirs {
+            if let Some(found) = open_confined_parent_in_root(allowed, &parts)? {
+                let c_leaf = CString::new(found.1.as_bytes()).map_err(|_| {
+                    MongrelKvError::Security("leaf filename contains NUL byte".into())
+                })?;
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::fstatat(
+                        found.0.as_raw_fd(),
+                        c_leaf.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc == 0 {
+                    return Ok(found);
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(MongrelKvError::Security(format!(
+                        "confined stat failed at leaf '{}': {err}",
+                        found.1
+                    )));
+                }
+            }
+        }
+        Err(MongrelKvError::Security(format!(
+            "path '{path_str}' not found inside allowed_dirs"
+        )))
+    }
+
+    pub(crate) fn stat_confined_page_bundle_with_explicit(
+        page_path: &Path,
+        manifest_path: Option<&Path>,
+        raw_path: Option<&Path>,
+        allowed_dirs: &[PathBuf],
+        max_page_bytes: usize,
+    ) -> Result<BundleStatIdentity, MongrelKvError> {
+        let (parent_fd, leaf) = resolve_confined_parent(page_path, allowed_dirs)?;
+        let page = stat_leaf_in_dirfd(&parent_fd, &leaf, max_page_bytes)?.ok_or_else(|| {
+            MongrelKvError::Security(format!(
+                "path '{}' not found inside allowed_dirs",
+                page_path.display()
+            ))
+        })?;
+
+        let stem = Path::new(&leaf)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&leaf);
+
+        let raw = match raw_path {
+            Some(explicit) => {
+                let (r_parent, r_leaf) = resolve_confined_parent(explicit, allowed_dirs)?;
+                Some(
+                    stat_leaf_in_dirfd(&r_parent, &r_leaf, max_page_bytes)?.ok_or_else(|| {
+                        MongrelKvError::Security(format!(
+                            "raw path '{}' not found inside allowed_dirs",
+                            explicit.display()
+                        ))
+                    })?,
+                )
+            }
+            None => stat_leaf_in_dirfd(&parent_fd, &format!("{stem}.raw"), max_page_bytes)?,
+        };
+
+        let manifest = match manifest_path {
+            Some(explicit) => {
+                let (m_parent, m_leaf) = resolve_confined_parent(explicit, allowed_dirs)?;
+                Some(
+                    stat_leaf_in_dirfd(&m_parent, &m_leaf, MAX_MANIFEST_BYTES)?.ok_or_else(
+                        || {
+                            MongrelKvError::Security(format!(
+                                "manifest path '{}' not found inside allowed_dirs",
+                                explicit.display()
+                            ))
+                        },
+                    )?,
+                )
+            }
+            None => {
+                let primary = format!("{stem}.manifest.json");
+                let fallback = format!("{leaf}.manifest.json");
+                match stat_leaf_in_dirfd(&parent_fd, &primary, MAX_MANIFEST_BYTES)? {
+                    Some(id) => Some(id),
+                    None => stat_leaf_in_dirfd(&parent_fd, &fallback, MAX_MANIFEST_BYTES)?,
+                }
+            }
+        };
+
+        Ok(BundleStatIdentity {
+            page,
+            manifest,
+            raw,
+        })
+    }
+
+    pub(crate) fn read_confined_page_bundle_with_ids(
+        page_path: &Path,
+        manifest_path: Option<&Path>,
+        raw_path: Option<&Path>,
+        allowed_dirs: &[PathBuf],
+        max_page_bytes: usize,
+    ) -> Result<ConfinedBundleWithIds, MongrelKvError> {
+        let (parent_fd, leaf) = resolve_confined_parent(page_path, allowed_dirs)?;
+        let (page_bytes, page_id) =
+            read_leaf_in_dirfd_with_id(&parent_fd, &leaf, max_page_bytes)?.ok_or_else(|| {
+                MongrelKvError::Security(format!(
+                    "path '{}' not found inside allowed_dirs",
+                    page_path.display()
+                ))
+            })?;
+
+        let stem = Path::new(&leaf)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&leaf);
+
+        let mut all_stable = page_id.is_some();
+
+        let (raw_bytes, raw_id) = match raw_path {
+            Some(explicit) => {
+                let (r_parent, r_leaf) = resolve_confined_parent(explicit, allowed_dirs)?;
+                let (bytes, id) = read_leaf_in_dirfd_with_id(&r_parent, &r_leaf, max_page_bytes)?
+                    .ok_or_else(|| {
+                        MongrelKvError::Security(format!(
+                            "raw path '{}' not found inside allowed_dirs",
+                            explicit.display()
+                        ))
+                    })?;
+                if id.is_none() {
+                    all_stable = false;
+                }
+                (Some(bytes), id)
+            }
+            None => match read_leaf_in_dirfd_with_id(
+                &parent_fd,
+                &format!("{stem}.raw"),
+                max_page_bytes,
+            )? {
+                Some((bytes, id)) => {
+                    if id.is_none() {
+                        all_stable = false;
+                    }
+                    (Some(bytes), id)
+                }
+                None => (None, None),
+            },
+        };
+
+        let (manifest_bytes, manifest_id) = match manifest_path {
+            Some(explicit) => {
+                let (m_parent, m_leaf) = resolve_confined_parent(explicit, allowed_dirs)?;
+                let (bytes, id) =
+                    read_leaf_in_dirfd_with_id(&m_parent, &m_leaf, MAX_MANIFEST_BYTES)?
+                        .ok_or_else(|| {
+                            MongrelKvError::Security(format!(
+                                "manifest path '{}' not found inside allowed_dirs",
+                                explicit.display()
+                            ))
+                        })?;
+                if id.is_none() {
+                    all_stable = false;
+                }
+                (Some(bytes), id)
+            }
+            None => {
+                let primary = format!("{stem}.manifest.json");
+                let fallback = format!("{leaf}.manifest.json");
+                match read_leaf_in_dirfd_with_id(&parent_fd, &primary, MAX_MANIFEST_BYTES)? {
+                    Some((bytes, id)) => {
+                        if id.is_none() {
+                            all_stable = false;
+                        }
+                        (Some(bytes), id)
+                    }
+                    None => match read_leaf_in_dirfd_with_id(
+                        &parent_fd,
+                        &fallback,
+                        MAX_MANIFEST_BYTES,
+                    )? {
+                        Some((bytes, id)) => {
+                            if id.is_none() {
+                                all_stable = false;
+                            }
+                            (Some(bytes), id)
+                        }
+                        None => (None, None),
+                    },
+                }
+            }
+        };
+
+        let stable_bundle_id = if all_stable {
+            page_id.map(|page| BundleStatIdentity {
+                page,
+                manifest: manifest_id,
+                raw: raw_id,
+            })
+        } else {
+            None
+        };
+
+        Ok(ConfinedBundleWithIds {
+            page_bytes,
+            manifest_bytes,
+            raw_bytes,
+            stable_bundle_id,
+        })
+    }
+}
+
+pub(crate) fn stat_confined_page_bundle_with_explicit(
+    page_path: &Path,
+    manifest_path: Option<&Path>,
+    raw_path: Option<&Path>,
+    allowed_dirs: &[PathBuf],
+    max_page_bytes: usize,
+) -> Result<BundleStatIdentity, MongrelKvError> {
+    #[cfg(unix)]
+    {
+        confined_unix::stat_confined_page_bundle_with_explicit(
+            page_path,
+            manifest_path,
+            raw_path,
+            allowed_dirs,
+            max_page_bytes,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (page_path, manifest_path, raw_path, allowed_dirs, max_page_bytes);
+        Err(MongrelKvError::Security(
+            "descriptor-pinned O_NOFOLLOW confinement requires a POSIX platform".into(),
+        ))
+    }
+}
+
+pub(crate) fn read_confined_page_bundle_with_ids(
+    page_path: &Path,
+    manifest_path: Option<&Path>,
+    raw_path: Option<&Path>,
+    allowed_dirs: &[PathBuf],
+    max_page_bytes: usize,
+) -> Result<ConfinedBundleWithIds, MongrelKvError> {
+    #[cfg(unix)]
+    {
+        confined_unix::read_confined_page_bundle_with_ids(
+            page_path,
+            manifest_path,
+            raw_path,
+            allowed_dirs,
+            max_page_bytes,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (page_path, manifest_path, raw_path, allowed_dirs, max_page_bytes);
+        Err(MongrelKvError::Security(
+            "descriptor-pinned O_NOFOLLOW confinement requires a POSIX platform".into(),
+        ))
+    }
 }
 
 /// Telemetry for `StateStore`'s pinned staging transfer batcher and bounded device hydrated cache.
@@ -770,6 +1537,21 @@ impl MongrelKvDeviceRuntime {
     pub(crate) fn clear_caches(&mut self) {
         self.device_cache.clear();
         self.staging_slab = None;
+    }
+
+    pub(crate) fn contains_cached(&self, key: &HydratedDeviceCacheKey) -> bool {
+        self.device_cache.contains_key(key)
+    }
+
+    pub(crate) fn lookup_hit_only(
+        &mut self,
+        key: &HydratedDeviceCacheKey,
+    ) -> Option<CachedHydratedDevicePage> {
+        let hit = self.device_cache.get_cloned(key);
+        if hit.is_some() {
+            self.device_cache_hits += 1;
+        }
+        hit
     }
 
     pub(crate) fn get_cached(

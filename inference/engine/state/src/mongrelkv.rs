@@ -9,9 +9,11 @@
 
 use crate::mongrelkv_cache::{
     CachedHydratedDevicePage, CachedPlaneSlice, CachedRecurrentSlice, HydratedDeviceBacking,
-    HydratedDeviceCacheKey, ImmutablePathKey, MongrelKvVerificationCaches, VerificationDigestKey,
-    VerifiedPageCacheEntry, compute_allowed_dirs_digest, compute_policy_static_digest,
-    materialize_verified_payload_from_cache,
+    HydratedDeviceCacheKey, ImmutablePathKey, MongrelKvVerificationCaches, PathMetaCacheEntry,
+    PathMetaKey, VerificationDigestKey, VerifiedPageCacheEntry, compute_allowed_dirs_digest,
+    compute_policy_static_digest, materialize_verified_payload_from_cache,
+    read_confined_page_bundle_with_ids, stat_confined_page_bundle_with_explicit,
+    validate_cached_meta_for_request,
 };
 use crate::{
     BankComponent, Claims, Codec, ComponentDescriptor, ComponentSpec, DomainHistory,
@@ -33,9 +35,8 @@ use mongrelkv::{
     Qwen4KvType, Qwen4LayerRow, RopeStyle, bf16_is_non_finite, bf16_to_f32, checked_byte_len,
     crc32_ieee, detect_hybrid_family, encode_mkkv_v2, escape_standard_cache_salt,
     f16_is_non_finite, f16_to_f32, f32_to_bf16, f32_to_f16, parse_manifest_json,
-    quantize_mkkv_tensor, read_base_fingerprint_file, read_confined_file,
-    read_confined_page_bundle, sha256_bytes, try_compute_prefix_cache_isolation_salt,
-    validate_hybrid_kv_bytes, verify_page_security,
+    quantize_mkkv_tensor, read_base_fingerprint_file, sha256_bytes,
+    try_compute_prefix_cache_isolation_salt, validate_hybrid_kv_bytes, verify_page_security,
 };
 use seismic::DType;
 use serde::{Deserialize, Serialize};
@@ -63,8 +64,9 @@ pub use crate::mongrelkv_cache::{
     DEFAULT_DEVICE_HYDRATED_CACHE_MAX_BYTES, DEFAULT_DEVICE_HYDRATED_CACHE_MAX_ENTRIES,
     DEFAULT_DIGEST_CACHE_MAX_BYTES, DEFAULT_DIGEST_CACHE_MAX_ENTRIES,
     DEFAULT_IMMUTABLE_PATH_CACHE_MAX_BYTES, DEFAULT_IMMUTABLE_PATH_CACHE_MAX_ENTRIES,
-    DEFAULT_STAGING_SLAB_MAX_BYTES, MongrelKvCacheStats, MongrelKvDeviceCacheStats,
-    SharedPageBytes,
+    DEFAULT_PATH_META_CACHE_MAX_BYTES, DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+    DEFAULT_STAGING_SLAB_MAX_BYTES, FileStatIdentity, MongrelKvCacheStats,
+    MongrelKvDeviceCacheStats, SharedPageBytes,
 };
 pub use mongrelkv::{
     KvQuantKind, MAX_HYBRID_PAGE_BYTES, MAX_MANIFEST_BYTES, MAX_MKKV_BLOB_BYTES, MkkvLayer,
@@ -114,12 +116,17 @@ pub struct MongrelKvConfig {
     pub security_policy: PageSecurityPolicy,
     /// Permit sparse global-only `MKKV` injection with empty-SWA compaction (no zero-key dilution).
     pub allow_sparse_swa_compaction: bool,
-    /// Opt-in immutable path cache (`false` by default = TOCTOU-safe single-`dirfd` re-read +
-    /// SHA-256/CRC32 hash on every disk request). Enable only when allowlisted directories store
-    /// immutable/content-addressed snapshots, or call [`Self::invalidate_immutable_page_cache`]
-    /// upon rotation.
+    /// Opt-in immutable path cache (`false` by default = TOCTOU-safe stat-verified
+    /// hydrated-first fast path using `O_NOFOLLOW` + `(dev, ino, size, mtime, ctime)`).
+    /// Enable only when allowlisted directories store immutable/content-addressed snapshots,
+    /// or call [`Self::invalidate_immutable_page_cache`] upon rotation.
     pub immutable_page_cache: bool,
-    /// Bounded true-LRU TOCTOU-safe digest cache and opt-in immutable path cache.
+    /// Opt-in escape hatch (`false` by default) that bypasses the stat-verified path-metadata
+    /// fast path and forces a full confined disk re-read + CRC32/SHA-256 re-hash on every hit.
+    /// Also enabled when `MAGNITUDE_MONGREL_KV_STRICT_DISK_REVERIFY` or
+    /// `MONGRELKV_STRICT_DISK_REVERIFY` is set to a truthy value (`1`/`true`/`yes`/`on`).
+    pub strict_disk_reverify: bool,
+    /// Bounded true-LRU TOCTOU-safe digest, stat-verified path-metadata, and immutable path caches.
     caches: Arc<MongrelKvVerificationCaches>,
 }
 
@@ -127,6 +134,15 @@ impl Default for MongrelKvConfig {
     fn default() -> Self {
         Self::disabled()
     }
+}
+
+fn env_flag_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 impl MongrelKvConfig {
@@ -140,17 +156,50 @@ impl MongrelKvConfig {
             security_policy: PageSecurityPolicy::default(),
             allow_sparse_swa_compaction: true,
             immutable_page_cache: false,
+            strict_disk_reverify: false,
             caches: Arc::new(MongrelKvVerificationCaches::default()),
         }
     }
 
-    /// Atomically bumps the immutable path cache generation and clears all cached path entries.
+    /// Returns `true` when strict full-disk re-read + re-hash verification is requested via
+    /// config or the `MAGNITUDE_MONGREL_KV_STRICT_DISK_REVERIFY` /
+    /// `MONGRELKV_STRICT_DISK_REVERIFY` environment escape hatch.
+    pub fn effective_strict_disk_reverify(&self) -> bool {
+        self.strict_disk_reverify
+            || env_flag_truthy("MAGNITUDE_MONGREL_KV_STRICT_DISK_REVERIFY")
+            || env_flag_truthy("MONGRELKV_STRICT_DISK_REVERIFY")
+    }
+
+    /// Atomically bumps the immutable path cache generation and clears all cached path entries
+    /// (both immutable path links and stat-verified path metadata).
     pub fn invalidate_immutable_page_cache(&self) {
         self.caches.invalidate_immutable_paths();
     }
 
     /// Clears all entries in the TOCTOU-safe digest-keyed verification cache.
     pub fn invalidate_digest_cache(&self) {
+        self.caches.invalidate_digest_cache();
+    }
+
+    /// Clears all entries in the bounded stat-verified path-metadata cache.
+    pub fn invalidate_path_meta_cache(&self) {
+        self.caches.invalidate_path_meta();
+    }
+
+    /// Evicts stat-verified path-metadata entries referencing `path` (e.g. on page publish/delete).
+    pub fn invalidate_path_meta_for_path(&self, path: &Path) {
+        self.caches
+            .invalidate_path_meta_for_path(&path.to_string_lossy());
+    }
+
+    /// Evicts stat-verified path-metadata entries belonging to `tenant_id`, keeping other tenants warm.
+    pub fn invalidate_path_meta_for_tenant(&self, tenant_id: &str) {
+        self.caches.invalidate_path_meta_for_tenant(tenant_id);
+    }
+
+    /// Clears digest, immutable path, and stat-verified path-metadata caches together.
+    pub fn invalidate_all_caches(&self) {
+        self.caches.invalidate_immutable_paths();
         self.caches.invalidate_digest_cache();
     }
 
@@ -265,7 +314,8 @@ impl MongrelKvConfig {
             || self.security_policy.require_checksum
             || self.security_policy.require_system_prompt_sha256
             || self.security_policy.require_base_fingerprint
-            || self.immutable_page_cache;
+            || self.immutable_page_cache
+            || self.strict_disk_reverify;
         if has_policy && !self.is_enabled() {
             return Err(MongrelKvError::Disabled(
                 "MongrelKV policy flags (--mongrel-kv-*) require --enable-mongrel-kv-dir or --allow-mongrel-kv-inline"
@@ -432,6 +482,16 @@ pub fn load_and_verify_page(
     }
 
     let policy_static_digest = compute_policy_static_digest(config);
+    let strict_disk_reverify = config.effective_strict_disk_reverify();
+    let max_disk_page_bytes = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
+    let allowed_dirs_digest = if matches!(request.source, PageSourceInput::DiskPath { .. })
+        && !config.allowed_page_dirs.is_empty()
+    {
+        Some(compute_allowed_dirs_digest(&config.allowed_page_dirs))
+    } else {
+        None
+    };
+
     let immutable_key = match request.source {
         PageSourceInput::DiskPath {
             page_path,
@@ -439,7 +499,7 @@ pub fn load_and_verify_page(
             raw_path,
         } if config.immutable_page_cache && !config.allowed_page_dirs.is_empty() => {
             let key = ImmutablePathKey {
-                allowed_dirs_digest: compute_allowed_dirs_digest(&config.allowed_page_dirs),
+                allowed_dirs_digest: allowed_dirs_digest.clone().unwrap_or_default(),
                 generation: config.caches.immutable_generation(),
                 page_path: page_path.to_string_lossy().into_owned(),
                 manifest_path: manifest_path.map(|p| p.to_string_lossy().into_owned()),
@@ -454,8 +514,67 @@ pub fn load_and_verify_page(
         _ => None,
     };
 
-    let max_disk_page_bytes = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
-    let (page_bytes, manifest_bytes, raw_bytes) = match request.source {
+    let path_meta_key = match request.source {
+        PageSourceInput::DiskPath {
+            page_path,
+            manifest_path,
+            raw_path,
+        } if !config.immutable_page_cache
+            && !strict_disk_reverify
+            && !config.allowed_page_dirs.is_empty() =>
+        {
+            let key = PathMetaKey {
+                allowed_dirs_digest: allowed_dirs_digest.clone().unwrap_or_default(),
+                tenant_id: request.tenant_id.to_owned(),
+                page_path: page_path.to_string_lossy().into_owned(),
+                manifest_path: manifest_path.map(|p| p.to_string_lossy().into_owned()),
+                raw_path: raw_path.map(|p| p.to_string_lossy().into_owned()),
+                policy_static_digest: policy_static_digest.clone(),
+            };
+            // Confine & stat via `O_NOFOLLOW` / `fstatat(AT_SYMLINK_NOFOLLOW)` (`S_ISREG`,
+            // bounded size) BEFORE reading any page bytes from disk.
+            let current_bundle_id = stat_confined_page_bundle_with_explicit(
+                page_path,
+                manifest_path,
+                raw_path,
+                &config.allowed_page_dirs,
+                max_disk_page_bytes,
+            )?;
+            match config.caches.get_path_meta(&key) {
+                Some(meta) if meta.bundle_id == current_bundle_id => {
+                    // Fail closed immediately on caller digest-pin / provenance mismatch without
+                    // reading the disk blob.
+                    validate_cached_meta_for_request(
+                        config,
+                        request,
+                        meta.format_tag,
+                        &meta.pinned_sha256,
+                        meta.pinned_crc32,
+                        meta.manifest.as_ref(),
+                    )?;
+                    if let Some(cached) = config.caches.get_digest_hit_only(&meta.digest_key) {
+                        config.caches.record_stat_path_hit();
+                        return materialize_verified_payload_from_cache(config, request, cached);
+                    }
+                    // Verified blob was evicted from the digest cache -> fall back to full read.
+                    config.caches.record_stat_path_miss();
+                    config.caches.remove_path_meta(&key);
+                }
+                Some(_) => {
+                    // Stat identity changed (including same-size overwrite + mtime restore where
+                    // ctime changes) -> evict stale metadata fail-closed and fall back to disk.
+                    config.caches.evict_stale_path_meta(&key);
+                }
+                None => {
+                    config.caches.record_stat_path_miss();
+                }
+            }
+            Some(key)
+        }
+        _ => None,
+    };
+
+    let (page_bytes, manifest_bytes, raw_bytes, stable_bundle_id) = match request.source {
         PageSourceInput::DiskPath {
             page_path,
             manifest_path,
@@ -467,29 +586,22 @@ pub fn load_and_verify_page(
                 ));
             }
             // Single pinned parent `dirfd` (`openat(O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`)
-            // loads page + sibling `.manifest.json` + `.raw` without re-walking the path.
-            let bundle = read_confined_page_bundle(
+            // loads page + sibling/explicit `.manifest.json` + `.raw` with pre/post `fstat(fd)`
+            // verification so torn mid-read writes can never poison `path_meta`.
+            let bundle = read_confined_page_bundle_with_ids(
                 page_path,
+                manifest_path,
+                raw_path,
                 &config.allowed_page_dirs,
                 max_disk_page_bytes,
             )?;
-            let manifest_bytes = match manifest_path {
-                Some(explicit) => Some(read_confined_file(
-                    explicit,
-                    &config.allowed_page_dirs,
-                    MAX_MANIFEST_BYTES,
-                )?),
-                None => bundle.manifest_json,
-            };
-            let raw_bytes = match raw_path {
-                Some(explicit) => Some(read_confined_file(
-                    explicit,
-                    &config.allowed_page_dirs,
-                    max_disk_page_bytes,
-                )?),
-                None => bundle.raw_bytes,
-            };
-            (bundle.page_bytes, manifest_bytes, raw_bytes)
+            config.caches.record_disk_read();
+            (
+                bundle.page_bytes,
+                bundle.manifest_bytes,
+                bundle.raw_bytes,
+                bundle.stable_bundle_id,
+            )
         }
         PageSourceInput::InlineBytes {
             page_bytes,
@@ -534,6 +646,7 @@ pub fn load_and_verify_page(
                 page_bytes.to_vec(),
                 manifest_json.map(|b| b.to_vec()),
                 raw_bytes.map(|b| b.to_vec()),
+                None,
             )
         }
     };
@@ -606,9 +719,35 @@ pub fn load_and_verify_page(
         policy_static_digest,
     };
     if let Some(cached) = config.caches.get_by_digest(&digest_key) {
+        let meta_entry = PathMetaCacheEntry {
+            bundle_id: stable_bundle_id.unwrap_or(crate::mongrelkv_cache::BundleStatIdentity {
+                page: FileStatIdentity {
+                    dev: 0,
+                    ino: 0,
+                    size: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    ctime_sec: 0,
+                    ctime_nsec: 0,
+                },
+                manifest: None,
+                raw: None,
+            }),
+            digest_key: digest_key.clone(),
+            pinned_sha256: cached.pinned_sha256.clone(),
+            pinned_crc32: cached.pinned_crc32,
+            n_tokens: cached.n_tokens,
+            format_tag: cached.format_tag,
+            manifest: cached.manifest.clone(),
+        };
         let verified = materialize_verified_payload_from_cache(config, request, cached)?;
         if let Some(imm_key) = immutable_key {
             config.caches.insert_immutable_path(imm_key, digest_key);
+        }
+        if let (Some(pm_key), Some(bundle_id)) = (path_meta_key, stable_bundle_id) {
+            let mut meta_entry = meta_entry;
+            meta_entry.bundle_id = bundle_id;
+            config.caches.insert_path_meta(pm_key, meta_entry);
         }
         return Ok(verified);
     }
@@ -764,11 +903,27 @@ pub fn load_and_verify_page(
         pinned_crc32,
         n_tokens,
         format_tag,
-        manifest,
+        manifest: manifest.clone(),
     };
     config.caches.insert_digest(digest_key.clone(), cache_entry);
     if let Some(imm_key) = immutable_key {
-        config.caches.insert_immutable_path(imm_key, digest_key);
+        config
+            .caches
+            .insert_immutable_path(imm_key, digest_key.clone());
+    }
+    if let (Some(pm_key), Some(bundle_id)) = (path_meta_key, stable_bundle_id) {
+        config.caches.insert_path_meta(
+            pm_key,
+            PathMetaCacheEntry {
+                bundle_id,
+                digest_key,
+                pinned_sha256: pinned_sha256.clone(),
+                pinned_crc32,
+                n_tokens,
+                format_tag,
+                manifest,
+            },
+        );
     }
 
     Ok(VerifiedMongrelKvPayload {
@@ -5483,6 +5638,374 @@ impl StateStore {
         self.mongrelkv_runtime.borrow().stats()
     }
 
+    /// Returns `true` when the bounded device hydrated cache currently holds a hydrated page
+    /// matching `(pinned_sha256, pinned_crc32, format_tag, delta_pos, allow_sparse_swa_compaction)`
+    /// without mutating hit/miss telemetry counters.
+    pub fn contains_hydrated_mongrelkv(
+        &self,
+        pinned_sha256: &str,
+        pinned_crc32: u32,
+        format_tag: u8,
+        delta_pos: i128,
+        allow_sparse_swa_compaction: bool,
+    ) -> bool {
+        let key = HydratedDeviceCacheKey {
+            pinned_sha256: pinned_sha256.to_owned(),
+            pinned_crc32,
+            format_tag,
+            delta_pos,
+            allow_sparse_swa_compaction,
+        };
+        self.mongrelkv_runtime.borrow().contains_cached(&key)
+    }
+
+    /// TOCTOU-safe stat-verified hydrated-first path loader + hydrator.
+    ///
+    /// Under the shipped default (`immutable_page_cache == false` and
+    /// `strict_disk_reverify == false`), confines & stats the requested disk bundle via
+    /// `O_NOFOLLOW` / `fstatat(AT_SYMLINK_NOFOLLOW)`, checks `(dev, ino, size, mtime, ctime)`
+    /// against `config`'s lightweight bounded LRU path-metadata cache (zero raw blob retention),
+    /// validates caller digest pins & provenance in constant time, and checks this store's
+    /// bounded device hydrated cache (`lookup_hit_only`) BEFORE reading any page bytes from disk.
+    /// On a hydrated hit, performs zero disk blob reads and zero SHA-256 re-hashing — even when
+    /// the host digest cache has been cleared/evicted. On any stat mismatch (including same-size
+    /// in-place overwrites with restored `mtime` where `ctime` changes) or hydrated miss, evicts
+    /// stale metadata fail-closed and falls back to full disk read + pre/post `fstat(fd)` +
+    /// SHA-256/CRC32 verification + hydration.
+    pub fn hydrate_mongrelkv_from_path(
+        self: &Rc<Self>,
+        config: &MongrelKvConfig,
+        bindings: &mut StoreBindings,
+        base_state: SequenceState,
+        request: &PageLoadRequest<'_>,
+        contract: &HydrationTargetContract,
+    ) -> Result<HydratedSequence, MongrelKvError> {
+        if !config.is_enabled() {
+            return Err(MongrelKvError::Disabled(
+                "no --enable-mongrel-kv-dir allowlist or inline page support configured".into(),
+            ));
+        }
+        if request.enable_thinking {
+            return Err(MongrelKvError::Security(
+                "enable_thinking=true is forbidden with MongrelKV injection (fail-closed)".into(),
+            ));
+        }
+        if !base_state.belongs_to(self) || !Rc::ptr_eq(&bindings.store, self) {
+            return Err(MongrelKvError::Validation(
+                "SequenceState or StoreBindings does not belong to this StateStore".into(),
+            ));
+        }
+
+        if let PageSourceInput::DiskPath {
+            page_path,
+            manifest_path,
+            raw_path,
+        } = request.source
+        {
+            if config.allowed_page_dirs.is_empty() {
+                return Err(MongrelKvError::Disabled(
+                    "disk page loading disabled: configure --enable-mongrel-kv-dir".into(),
+                ));
+            }
+            if !config.immutable_page_cache && !config.effective_strict_disk_reverify() {
+                let max_disk_page_bytes = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
+                let current_bundle_id = stat_confined_page_bundle_with_explicit(
+                    page_path,
+                    manifest_path,
+                    raw_path,
+                    &config.allowed_page_dirs,
+                    max_disk_page_bytes,
+                )?;
+                let pm_key = PathMetaKey {
+                    allowed_dirs_digest: compute_allowed_dirs_digest(&config.allowed_page_dirs),
+                    tenant_id: request.tenant_id.to_owned(),
+                    page_path: page_path.to_string_lossy().into_owned(),
+                    manifest_path: manifest_path.map(|p| p.to_string_lossy().into_owned()),
+                    raw_path: raw_path.map(|p| p.to_string_lossy().into_owned()),
+                    policy_static_digest: compute_policy_static_digest(config),
+                };
+                match config.caches.get_path_meta(&pm_key) {
+                    Some(meta) if meta.bundle_id == current_bundle_id => {
+                        let (captured_token_origin, isolation_salt) =
+                            validate_cached_meta_for_request(
+                                config,
+                                request,
+                                meta.format_tag,
+                                &meta.pinned_sha256,
+                                meta.pinned_crc32,
+                                meta.manifest.as_ref(),
+                            )?;
+                        let delta_pos =
+                            (request.pos_offset as i128) - (captured_token_origin as i128);
+                        let cache_key = HydratedDeviceCacheKey {
+                            pinned_sha256: meta.pinned_sha256,
+                            pinned_crc32: meta.pinned_crc32,
+                            format_tag: meta.format_tag,
+                            delta_pos,
+                            allow_sparse_swa_compaction: config.allow_sparse_swa_compaction,
+                        };
+                        let cached_hit =
+                            self.mongrelkv_runtime.borrow_mut().lookup_hit_only(&cache_key);
+                        if let Some(cached) = cached_hit {
+                            config.caches.record_stat_path_hit();
+                            return self.hydrate_from_cached_device_page(
+                                bindings,
+                                base_state,
+                                cached,
+                                meta.n_tokens,
+                                request.pos_offset,
+                                &isolation_salt,
+                            );
+                        }
+                    }
+                    Some(_) => {
+                        config.caches.evict_stale_path_meta(&pm_key);
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        let payload = load_and_verify_page(config, request)?;
+        self.hydrate_mongrelkv_preverified(bindings, base_state, &payload, contract)
+    }
+
+    fn hydrate_from_cached_device_page(
+        self: &Rc<Self>,
+        bindings: &mut StoreBindings,
+        base_state: SequenceState,
+        cached: CachedHydratedDevicePage,
+        expected_n_tokens: u32,
+        pos_offset_u32: u32,
+        isolation_salt: &str,
+    ) -> Result<HydratedSequence, MongrelKvError> {
+        if cached.total_tokens != expected_n_tokens as usize {
+            return Err(MongrelKvError::Security(format!(
+                "TOCTOU cached n_tokens mismatch: {} != {}",
+                cached.total_tokens, expected_n_tokens
+            )));
+        }
+        let base_position = base_state.position();
+        let pos_offset = pos_offset_u32 as usize;
+        let end_position = pos_offset
+            .checked_add(cached.total_tokens)
+            .ok_or_else(|| MongrelKvError::Validation("pos_offset + n_tokens overflow".into()))?;
+        let (src_start, load_tokens, new_position) = match cached.format {
+            PageFormat::Mkkv => {
+                if base_position < pos_offset {
+                    return Err(MongrelKvError::Validation(format!(
+                        "base SequenceState position ({base_position}) is behind MongrelKV pos_offset ({pos_offset}); missing left gap forbidden"
+                    )));
+                }
+                if base_position == pos_offset {
+                    (0usize, cached.total_tokens, end_position)
+                } else {
+                    if !cached.is_pure_global_mkkv {
+                        return Err(MongrelKvError::Validation(format!(
+                            "partial-overlap slice-injection (base_position={base_position} > pos_offset={pos_offset}) is only permitted for complete pure-GQA global MKKV pages"
+                        )));
+                    }
+                    if base_position >= end_position {
+                        (cached.total_tokens, 0usize, base_position)
+                    } else {
+                        (
+                            base_position - pos_offset,
+                            end_position - base_position,
+                            end_position,
+                        )
+                    }
+                }
+            }
+            PageFormat::Mhsp | PageFormat::Chsp => {
+                if pos_offset_u32 != 0 || base_position != 0 {
+                    return Err(MongrelKvError::Validation(format!(
+                        "{} hybrid state pages must be hydrated at pos_offset=0 on a fresh sequence",
+                        cached.format.as_str()
+                    )));
+                }
+                (0usize, cached.total_tokens, cached.total_tokens)
+            }
+        };
+        if new_position > self.context_capacity {
+            return Err(MongrelKvError::Validation(format!(
+                "hydrated position {new_position} exceeds store context_capacity {}",
+                self.context_capacity
+            )));
+        }
+        if load_tokens == 0 && !cached.needs_recurrent_bank {
+            return Ok(HydratedSequence {
+                state: base_state,
+                report: HydrationReport {
+                    format: cached.format,
+                    previous_position: base_position,
+                    new_position,
+                    hydrated_tokens: 0,
+                    hydrated_layers: cached.hydrated_layers,
+                    skipped_swa_domains: cached.skipped_swa_domains,
+                    hydrated_recurrent_bank: None,
+                    isolation_salt: isolation_salt.to_owned(),
+                    prefix_tokens: cached.prefix_tokens,
+                },
+            });
+        }
+
+        let domain_row_counts: Vec<usize> =
+            if cached.format == PageFormat::Mkkv && cached.is_pure_global_mkkv {
+                cached
+                    .domain_row_counts
+                    .iter()
+                    .map(|&r| if r > 0 { load_tokens } else { 0 })
+                    .collect()
+            } else {
+                cached.domain_row_counts.clone()
+            };
+
+        let mut base_state =
+            self.relocate_blocked_tails_for_hydration(bindings, base_state, &domain_row_counts)?;
+        let tails: Vec<Tail> = base_state
+            .snapshot
+            .domains
+            .iter()
+            .map(|d| d.claims.tail())
+            .collect();
+        let demands: Vec<RowDemand> = self
+            .history_domains()
+            .map(|dom| RowDemand {
+                domain: dom,
+                rows: self.page_demand(dom, tails[dom.0].end(), domain_row_counts[dom.0]),
+            })
+            .collect();
+        let bank_demand = usize::from(cached.needs_recurrent_bank);
+        bindings.provision(&demands, bank_demand)?;
+
+        let claims = self.reserve_rows(&tails, &domain_row_counts)?;
+        let mut following = if cached.needs_recurrent_bank {
+            Some(self.successor_bank()?)
+        } else {
+            None
+        };
+
+        let mut d2d_runs: Vec<(u64, seismic::Tensor, u64)> =
+            Vec::with_capacity(cached.plane_slices.len() + cached.recurrent_slices.len());
+        if load_tokens > 0 {
+            for slice in &cached.plane_slices {
+                let ranges = claims[slice.domain.0].ranges();
+                let slice_rows =
+                    if cached.format == PageFormat::Mkkv && cached.is_pure_global_mkkv {
+                        load_tokens
+                    } else {
+                        slice.rows
+                    };
+                let slice_src = if cached.format == PageFormat::Mkkv && cached.is_pure_global_mkkv
+                {
+                    src_start
+                } else {
+                    0
+                };
+                collect_cached_plane_runs(
+                    self,
+                    slice,
+                    slice_src,
+                    slice_rows,
+                    &ranges,
+                    &mut d2d_runs,
+                )?;
+            }
+        }
+        let hydrated_recurrent_bank = if let Some(ref bank) = following {
+            let bank_idx = bank.index();
+            let backing = self.backing.borrow();
+            let recurrent = backing.recurrent.as_ref().ok_or_else(|| {
+                MongrelKvError::UnsupportedArchitecture(
+                    "StateStore has no recurrent backing for hybrid page".into(),
+                )
+            })?;
+            for rec in &cached.recurrent_slices {
+                let view = recurrent
+                    .slabs()
+                    .region_rows(rec.component_index, bank_idx as u64, 1)
+                    .map_err(crate::Error::from)?;
+                d2d_runs.push((rec.byte_offset, view, rec.byte_len as u64));
+            }
+            Some(bank_idx)
+        } else {
+            None
+        };
+
+        match &cached.backing {
+            HydratedDeviceBacking::DeviceTensor(dev_buf) => {
+                self.mongrelkv_runtime
+                    .borrow_mut()
+                    .copy_device_slices_batched(&self.device, dev_buf, &d2d_runs)?;
+            }
+            HydratedDeviceBacking::HostBytes(host_buf) => {
+                let host_chunks: Vec<(seismic::Tensor, &[u8])> = d2d_runs
+                    .into_iter()
+                    .map(|(off, dst, len)| {
+                        let s = off as usize;
+                        let e = s + (len as usize);
+                        (dst, &host_buf[s..e])
+                    })
+                    .collect();
+                self.mongrelkv_runtime.borrow_mut().upload_chunks_batched(
+                    &self.device,
+                    &self.charges,
+                    &host_chunks,
+                    None,
+                )?;
+            }
+        }
+
+        // Phase 2e: Atomic commit into `base_state` (infallible from here).
+        for (dom_idx, (history, dom_claims)) in base_state
+            .snapshot
+            .domains
+            .iter_mut()
+            .zip(claims)
+            .enumerate()
+        {
+            let dom_id = HistoryDomainId(dom_idx);
+            if cached.skipped_swa_domains.contains(&dom_id) {
+                let empty = Claims::new(&self.domains[dom_idx].arena, Vec::new());
+                empty.set_live(true);
+                *history = DomainHistory {
+                    start: new_position,
+                    claims: empty,
+                };
+            } else {
+                history.claims.append(dom_claims);
+                let total_rows = history.claims.rows();
+                if matches!(self.domains[dom_idx].kind, HistoryDomainKind::Window { .. })
+                    && total_rows < new_position
+                {
+                    history.start = new_position - total_rows;
+                }
+            }
+        }
+        if let Some(ref mut bank) = following {
+            std::mem::swap(&mut base_state.snapshot.bank, bank);
+        }
+        base_state.snapshot.tape = 0;
+        base_state.snapshot.position = new_position;
+        base_state.expected_end = base_state.expected_end.max(new_position);
+        base_state.trim();
+
+        Ok(HydratedSequence {
+            state: base_state,
+            report: HydrationReport {
+                format: cached.format,
+                previous_position: base_position,
+                new_position,
+                hydrated_tokens: load_tokens,
+                hydrated_layers: cached.hydrated_layers,
+                skipped_swa_domains: cached.skipped_swa_domains,
+                hydrated_recurrent_bank,
+                isolation_salt: isolation_salt.to_owned(),
+                prefix_tokens: cached.prefix_tokens,
+            },
+        })
+    }
+
     /// Atomically hydrate a verified MongrelKV page (`MKKV` v1/v2, `MHSP` v1/v2, or `CHSP` v1/v2)
     /// into `base_state` using strict two-phase staging, batched pinned `seismic::Transfer`
     /// uploads, bounded device hydrated caching, and pure-GQA partial-overlap slice-injection:
@@ -5610,228 +6133,14 @@ impl StateStore {
                     ));
                 }
             }
-            if cached.total_tokens != payload.n_tokens as usize {
-                return Err(MongrelKvError::Security(format!(
-                    "TOCTOU cached n_tokens mismatch: {} != {}",
-                    cached.total_tokens, payload.n_tokens
-                )));
-            }
-            let base_position = base_state.position();
-            let pos_offset = payload.pos_offset as usize;
-            let end_position = pos_offset
-                .checked_add(cached.total_tokens)
-                .ok_or_else(|| {
-                    MongrelKvError::Validation("pos_offset + n_tokens overflow".into())
-                })?;
-            let (src_start, load_tokens, new_position) = match cached.format {
-                PageFormat::Mkkv => {
-                    if base_position < pos_offset {
-                        return Err(MongrelKvError::Validation(format!(
-                            "base SequenceState position ({base_position}) is behind MongrelKV pos_offset ({pos_offset}); missing left gap forbidden"
-                        )));
-                    }
-                    if base_position == pos_offset {
-                        (0usize, cached.total_tokens, end_position)
-                    } else {
-                        if !cached.is_pure_global_mkkv {
-                            return Err(MongrelKvError::Validation(format!(
-                                "partial-overlap slice-injection (base_position={base_position} > pos_offset={pos_offset}) is only permitted for complete pure-GQA global MKKV pages"
-                            )));
-                        }
-                        if base_position >= end_position {
-                            (cached.total_tokens, 0usize, base_position)
-                        } else {
-                            (base_position - pos_offset, end_position - base_position, end_position)
-                        }
-                    }
-                }
-                PageFormat::Mhsp | PageFormat::Chsp => {
-                    if payload.pos_offset != 0 || base_position != 0 {
-                        return Err(MongrelKvError::Validation(format!(
-                            "{} hybrid state pages must be hydrated at pos_offset=0 on a fresh sequence",
-                            cached.format.as_str()
-                        )));
-                    }
-                    (0usize, cached.total_tokens, cached.total_tokens)
-                }
-            };
-            if new_position > self.context_capacity {
-                return Err(MongrelKvError::Validation(format!(
-                    "hydrated position {new_position} exceeds store context_capacity {}",
-                    self.context_capacity
-                )));
-            }
-            if load_tokens == 0 && !cached.needs_recurrent_bank {
-                return Ok(HydratedSequence {
-                    state: base_state,
-                    report: HydrationReport {
-                        format: cached.format,
-                        previous_position: base_position,
-                        new_position,
-                        hydrated_tokens: 0,
-                        hydrated_layers: cached.hydrated_layers,
-                        skipped_swa_domains: cached.skipped_swa_domains,
-                        hydrated_recurrent_bank: None,
-                        isolation_salt: payload.isolation_salt.clone(),
-                        prefix_tokens: cached.prefix_tokens,
-                    },
-                });
-            }
-
-            let domain_row_counts: Vec<usize> = if cached.format == PageFormat::Mkkv
-                && cached.is_pure_global_mkkv
-            {
-                cached
-                    .domain_row_counts
-                    .iter()
-                    .map(|&r| if r > 0 { load_tokens } else { 0 })
-                    .collect()
-            } else {
-                cached.domain_row_counts.clone()
-            };
-
-            let mut base_state =
-                self.relocate_blocked_tails_for_hydration(bindings, base_state, &domain_row_counts)?;
-            let tails: Vec<Tail> = base_state
-                .snapshot
-                .domains
-                .iter()
-                .map(|d| d.claims.tail())
-                .collect();
-            let demands: Vec<RowDemand> = self
-                .history_domains()
-                .map(|dom| RowDemand {
-                    domain: dom,
-                    rows: self.page_demand(dom, tails[dom.0].end(), domain_row_counts[dom.0]),
-                })
-                .collect();
-            let bank_demand = usize::from(cached.needs_recurrent_bank);
-            bindings.provision(&demands, bank_demand)?;
-
-            let claims = self.reserve_rows(&tails, &domain_row_counts)?;
-            let mut following = if cached.needs_recurrent_bank {
-                Some(self.successor_bank()?)
-            } else {
-                None
-            };
-
-            let mut d2d_runs: Vec<(u64, seismic::Tensor, u64)> =
-                Vec::with_capacity(cached.plane_slices.len() + cached.recurrent_slices.len());
-            if load_tokens > 0 {
-                for slice in &cached.plane_slices {
-                    let ranges = claims[slice.domain.0].ranges();
-                    let slice_rows = if cached.format == PageFormat::Mkkv && cached.is_pure_global_mkkv {
-                        load_tokens
-                    } else {
-                        slice.rows
-                    };
-                    let slice_src = if cached.format == PageFormat::Mkkv && cached.is_pure_global_mkkv {
-                        src_start
-                    } else {
-                        0
-                    };
-                    collect_cached_plane_runs(
-                        self,
-                        slice,
-                        slice_src,
-                        slice_rows,
-                        &ranges,
-                        &mut d2d_runs,
-                    )?;
-                }
-            }
-            let hydrated_recurrent_bank = if let Some(ref bank) = following {
-                let bank_idx = bank.index();
-                let backing = self.backing.borrow();
-                let recurrent = backing.recurrent.as_ref().ok_or_else(|| {
-                    MongrelKvError::UnsupportedArchitecture(
-                        "StateStore has no recurrent backing for hybrid page".into(),
-                    )
-                })?;
-                for rec in &cached.recurrent_slices {
-                    let view = recurrent
-                        .slabs()
-                        .region_rows(rec.component_index, bank_idx as u64, 1)
-                        .map_err(crate::Error::from)?;
-                    d2d_runs.push((rec.byte_offset, view, rec.byte_len as u64));
-                }
-                Some(bank_idx)
-            } else {
-                None
-            };
-
-            match &cached.backing {
-                HydratedDeviceBacking::DeviceTensor(dev_buf) => {
-                    self.mongrelkv_runtime
-                        .borrow_mut()
-                        .copy_device_slices_batched(&self.device, dev_buf, &d2d_runs)?;
-                }
-                HydratedDeviceBacking::HostBytes(host_buf) => {
-                    let host_chunks: Vec<(seismic::Tensor, &[u8])> = d2d_runs
-                        .into_iter()
-                        .map(|(off, dst, len)| {
-                            let s = off as usize;
-                            let e = s + (len as usize);
-                            (dst, &host_buf[s..e])
-                        })
-                        .collect();
-                    self.mongrelkv_runtime.borrow_mut().upload_chunks_batched(
-                        &self.device,
-                        &self.charges,
-                        &host_chunks,
-                        None,
-                    )?;
-                }
-            }
-
-            // Phase 2e: Atomic commit into `base_state` (infallible from here).
-            for (dom_idx, (history, dom_claims)) in base_state
-                .snapshot
-                .domains
-                .iter_mut()
-                .zip(claims)
-                .enumerate()
-            {
-                let dom_id = HistoryDomainId(dom_idx);
-                if cached.skipped_swa_domains.contains(&dom_id) {
-                    let empty = Claims::new(&self.domains[dom_idx].arena, Vec::new());
-                    empty.set_live(true);
-                    *history = DomainHistory {
-                        start: new_position,
-                        claims: empty,
-                    };
-                } else {
-                    history.claims.append(dom_claims);
-                    let total_rows = history.claims.rows();
-                    if matches!(self.domains[dom_idx].kind, HistoryDomainKind::Window { .. })
-                        && total_rows < new_position
-                    {
-                        history.start = new_position - total_rows;
-                    }
-                }
-            }
-            if let Some(ref mut bank) = following {
-                std::mem::swap(&mut base_state.snapshot.bank, bank);
-            }
-            base_state.snapshot.tape = 0;
-            base_state.snapshot.position = new_position;
-            base_state.expected_end = base_state.expected_end.max(new_position);
-            base_state.trim();
-
-            return Ok(HydratedSequence {
-                state: base_state,
-                report: HydrationReport {
-                    format: cached.format,
-                    previous_position: base_position,
-                    new_position,
-                    hydrated_tokens: load_tokens,
-                    hydrated_layers: cached.hydrated_layers,
-                    skipped_swa_domains: cached.skipped_swa_domains,
-                    hydrated_recurrent_bank,
-                    isolation_salt: payload.isolation_salt.clone(),
-                    prefix_tokens: cached.prefix_tokens,
-                },
-            });
+            return self.hydrate_from_cached_device_page(
+                bindings,
+                base_state,
+                cached,
+                payload.n_tokens,
+                payload.pos_offset,
+                &payload.isolation_salt,
+            );
         }
 
         // Phase 1b (Cache Miss): Zero-copy structural parse, contract/geometry enforcement, and

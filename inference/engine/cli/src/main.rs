@@ -66,7 +66,7 @@ const USAGE: &str = "magnitude-engine --model TARGET.gguf [--projector PROJECTOR
 [--device auto|metal|cuda|vulkan|cpu|SELECTOR] [--cache-dir DIR] \
 [--tuning-budget SECONDS] [--fresh-tuning] [--tuning-trace FILE] \
 [--enable-mongrel-kv-dir DIR]... [--allow-mongrel-kv-inline] [--mongrel-kv-hmac-key KEY | --mongrel-kv-hmac-key-file PATH] \
-[--mongrel-kv-base-fingerprint PATH] [--mongrel-kv-system-prompt-sha256 HEX] [--mongrel-kv-require-manifest]";
+[--mongrel-kv-base-fingerprint PATH] [--mongrel-kv-system-prompt-sha256 HEX] [--mongrel-kv-require-manifest] [--mongrel-kv-strict-disk-reverify]";
 
 /// The load's one weight bound, `given`: `--weight-cap` and `--device-room`
 /// bound the weights in ways of their own, so a load takes one of them.
@@ -228,6 +228,9 @@ fn parse() -> Result<Options, String> {
             "--mongrel-kv-require-manifest" => {
                 mongrel_kv.security_policy.require_manifest = true;
                 mongrel_kv.security_policy.require_checksum = true;
+            }
+            "--mongrel-kv-strict-disk-reverify" => {
+                mongrel_kv.strict_disk_reverify = true;
             }
             "--help" | "-h" => {
                 println!("{USAGE}");

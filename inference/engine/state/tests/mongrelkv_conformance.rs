@@ -5144,3 +5144,402 @@ fn wave2_i6_i7_digest_immutable_caches_batched_transfer_device_cache_and_none_al
     assert_eq!(store.mongrelkv_device_cache_stats().device_cache_entries, 0);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn fix2_stat_verified_hydrated_first_fast_path_and_toctou_guards() {
+    use magnitude_state::mongrelkv::DEFAULT_PATH_META_CACHE_MAX_ENTRIES;
+
+    assert_eq!(DEFAULT_PATH_META_CACHE_MAX_ENTRIES, 1024);
+
+    let n_layers = 4usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 64usize;
+    let n_tokens = 4usize;
+    let mut comps = Vec::new();
+    let mut layer_rope = BTreeMap::new();
+    for lid in 0..n_layers {
+        comps.push(
+            ComponentDescriptor::new(
+                LayerRef::Target(lid as u32),
+                KvCodec::Dense.spec(DType::BF16, head_dim, head_dim),
+                n_kv_heads,
+            )
+            .unwrap(),
+        );
+        layer_rope.insert(lid as u32, LayerRopeContract::pure_nope());
+    }
+    let (store, mut bindings) = open_cpu_store(
+        64,
+        16,
+        vec![HistoryDomainPlan {
+            layout: HistoryDomainLayout::Token { components: comps },
+            logical_rows: 512,
+        }],
+        &[],
+    );
+    let contract = HydrationTargetContract {
+        layer_rope,
+        bank_components: Vec::new(),
+        supports_mhsp: false,
+        supports_chsp: false,
+    };
+
+    let page_bytes = build_scope8_bf16_with_fn(
+        1,
+        n_kv_heads as u16,
+        n_tokens as u32,
+        &[0, 1, 2, 3],
+        head_dim as u16,
+        |layer_id, t, h, d| {
+            let v = ((layer_id + 1) as f32 * 0.25)
+                + ((t + 1) as f32 * 0.125)
+                + ((h + 1) as f32 * 0.0625)
+                + ((d % 5) as f32 * 0.015625);
+            (v, -v * 0.5)
+        },
+    );
+    let page_sha = sha256_hex(&page_bytes);
+    let page_crc = crc32_ieee(&page_bytes);
+
+    let root = make_temp_dir("fix2_stat_fast_path");
+    let page_path = root.join("warm_page.mkkv");
+    std::fs::write(&page_path, &page_bytes).unwrap();
+
+    let mut cfg = MongrelKvConfig::disabled();
+    cfg.allowed_page_dirs = vec![root.clone()];
+    assert!(!cfg.immutable_page_cache);
+    assert!(!cfg.strict_disk_reverify);
+
+    fn make_req<'a>(
+        path: &'a Path,
+        tenant: &'a str,
+        crc: Option<u32>,
+        sha: Option<&'a str>,
+    ) -> PageLoadRequest<'a> {
+        PageLoadRequest {
+            source: PageSourceInput::DiskPath {
+                page_path: path,
+                manifest_path: None,
+                raw_path: None,
+            },
+            tenant_id: tenant,
+            pos_offset: 0,
+            captured_token_origin: None,
+            expected_crc32: crc,
+            expected_sha256: sha,
+            request_system_prompt_sha256: None,
+            request_base_fingerprint: None,
+            enable_thinking: false,
+        }
+    }
+
+    let read_all_planes = |store: &StateStore, seq: &magnitude_state::SequenceState| {
+        let dom = HistoryDomainId(0);
+        let planes = store.history_planes().unwrap();
+        let mut out = Vec::new();
+        for plane in planes {
+            for (start, count) in seq.history_ranges(dom) {
+                out.extend_from_slice(
+                    &plane
+                        .buffer
+                        .slice_leading(start as u64, (start + count) as u64)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                );
+            }
+        }
+        out
+    };
+
+    // 1. Cold load + hydrate under default `immutable_page_cache=false`.
+    let req_good = PageLoadRequest {
+        source: PageSourceInput::DiskPath {
+            page_path: &page_path,
+            manifest_path: None,
+            raw_path: None,
+        },
+        tenant_id: "tenant-a",
+        pos_offset: 0,
+        captured_token_origin: None,
+        expected_crc32: Some(page_crc),
+        expected_sha256: Some(&page_sha),
+        request_system_prompt_sha256: None,
+        request_base_fingerprint: None,
+        enable_thinking: false,
+    };
+    let h1 = store
+        .hydrate_mongrelkv_from_path(&cfg, &mut bindings, store.create().unwrap(), &req_good, &contract)
+        .expect("cold hydrate_mongrelkv_from_path");
+    let c1 = cfg.cache_stats();
+    let d1 = store.mongrelkv_device_cache_stats();
+    assert_eq!(c1.disk_reads, 1);
+    assert_eq!(c1.path_meta_entries, 1);
+    assert_eq!(c1.stat_path_hits, 0);
+    assert_eq!(d1.device_cache_misses, 1);
+    assert!(store.contains_hydrated_mongrelkv(
+        &page_sha,
+        page_crc,
+        FORMAT_TAG_MKKV,
+        0,
+        cfg.allow_sparse_swa_compaction,
+    ));
+
+    // Evict ALL raw page bytes from the host digest cache so we prove `path_meta` retains
+    // ZERO raw blobs and `hydrate_mongrelkv_from_path` hits the device hydrated cache directly!
+    cfg.invalidate_digest_cache();
+    assert_eq!(cfg.cache_stats().digest_entries, 0);
+
+    let h2 = store
+        .hydrate_mongrelkv_from_path(&cfg, &mut bindings, store.create().unwrap(), &req_good, &contract)
+        .expect("warm stat-verified hydrated-first hit");
+    let c2 = cfg.cache_stats();
+    let d2 = store.mongrelkv_device_cache_stats();
+    assert_eq!(
+        c2.disk_reads, 1,
+        "warm hydrated hit under default immutable_page_cache=false must perform zero blob reads"
+    );
+    assert_eq!(c2.stat_path_hits, 1);
+    assert_eq!(d2.device_cache_hits, 1);
+    assert_eq!(
+        read_all_planes(&store, &h1.state),
+        read_all_planes(&store, &h2.state),
+        "warm stat-verified hydrated hit must return exact hydrated KV state"
+    );
+    drop(h1);
+    drop(h2);
+
+    // 2. Fail-closed digest-pin mismatch rejection on a warm stat-verified hit (zero disk read!).
+    let wrong_sha = format!(
+        "{}{}",
+        if page_sha.starts_with('0') { "1" } else { "0" },
+        &page_sha[1..]
+    );
+    let req_bad_sha = PageLoadRequest {
+        expected_sha256: Some(&wrong_sha),
+        ..req_good.clone()
+    };
+    assert!(matches!(
+        store.hydrate_mongrelkv_from_path(
+            &cfg,
+            &mut bindings,
+            store.create().unwrap(),
+            &req_bad_sha,
+            &contract
+        ),
+        Err(MongrelKvError::Security(_))
+    ));
+    let req_bad_crc = PageLoadRequest {
+        expected_crc32: Some(page_crc ^ 1),
+        ..req_good.clone()
+    };
+    assert!(matches!(
+        store.hydrate_mongrelkv_from_path(
+            &cfg,
+            &mut bindings,
+            store.create().unwrap(),
+            &req_bad_crc,
+            &contract
+        ),
+        Err(MongrelKvError::Security(_))
+    ));
+    assert_eq!(
+        cfg.cache_stats().disk_reads,
+        1,
+        "pin mismatch on warm stat-verified hit must reject before reading blob"
+    );
+
+    // 3. Opt-in `strict_disk_reverify=true` forces full disk re-read on every hit.
+    let mut strict_cfg = MongrelKvConfig::disabled();
+    strict_cfg.allowed_page_dirs = vec![root.clone()];
+    strict_cfg.strict_disk_reverify = true;
+    let _ = store
+        .hydrate_mongrelkv_from_path(
+            &strict_cfg,
+            &mut bindings,
+            store.create().unwrap(),
+            &req_good,
+            &contract,
+        )
+        .unwrap();
+    let _ = store
+        .hydrate_mongrelkv_from_path(
+            &strict_cfg,
+            &mut bindings,
+            store.create().unwrap(),
+            &req_good,
+            &contract,
+        )
+        .unwrap();
+    let strict_stats = strict_cfg.cache_stats();
+    assert_eq!(
+        strict_stats.disk_reads, 2,
+        "strict_disk_reverify=true must force full disk re-read on every hit"
+    );
+    assert_eq!(strict_stats.stat_path_hits, 0);
+    assert_eq!(strict_stats.path_meta_entries, 0);
+
+    // 4. Symlink rejection (`O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`) on leaf AND directory component.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_page = root.join("sym_page.mkkv");
+        symlink(&page_path, &sym_page).unwrap();
+        let req_sym = make_req(&sym_page, "tenant-a", None, None);
+        assert!(matches!(
+            store.hydrate_mongrelkv_from_path(
+                &cfg,
+                &mut bindings,
+                store.create().unwrap(),
+                &req_sym,
+                &contract
+            ),
+            Err(MongrelKvError::Security(_))
+        ));
+
+        let real_sub = root.join("real_sub");
+        std::fs::create_dir(&real_sub).unwrap();
+        std::fs::write(real_sub.join("inner.mkkv"), &page_bytes).unwrap();
+        let sym_dir = root.join("sym_sub");
+        symlink(&real_sub, &sym_dir).unwrap();
+        let sym_dir_page = sym_dir.join("inner.mkkv");
+        let req_sym_dir = make_req(&sym_dir_page, "tenant-a", None, None);
+        assert!(matches!(
+            store.hydrate_mongrelkv_from_path(
+                &cfg,
+                &mut bindings,
+                store.create().unwrap(),
+                &req_sym_dir,
+                &contract
+            ),
+            Err(MongrelKvError::Security(_))
+        ));
+    }
+
+    // 5. Per-tenant invalidation evicts only target tenant while keeping sibling tenant warm.
+    let req_tenant_b = PageLoadRequest {
+        tenant_id: "tenant-b",
+        ..req_good.clone()
+    };
+    let _ = store
+        .hydrate_mongrelkv_from_path(
+            &cfg,
+            &mut bindings,
+            store.create().unwrap(),
+            &req_tenant_b,
+            &contract,
+        )
+        .unwrap();
+    let reads_after_b = cfg.cache_stats().disk_reads;
+    assert_eq!(reads_after_b, 2);
+    cfg.invalidate_path_meta_for_tenant("tenant-b");
+    // `tenant-a` MUST stay warm with zero disk reads!
+    let _ = store
+        .hydrate_mongrelkv_from_path(
+            &cfg,
+            &mut bindings,
+            store.create().unwrap(),
+            &req_good,
+            &contract,
+        )
+        .unwrap();
+    assert_eq!(
+        cfg.cache_stats().disk_reads,
+        reads_after_b,
+        "invalidating tenant-b must keep tenant-a stat-verified path warm"
+    );
+
+    // 6. Same-size in-place `O_WRONLY` overwrite + `mtime` restore (`utimensat`) changing `ctime`
+    //    MUST detect corrupted bytes fail-closed!
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::io::Write as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let c_path = CString::new(page_path.as_os_str().as_bytes()).unwrap();
+        let mut st_before: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::stat(c_path.as_ptr(), &mut st_before) }, 0);
+
+        // Sleep briefly so coarse kernel clocks are guaranteed to advance `ctime`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Corrupt last BF16 payload byte in place (exact same size & inode, no O_TRUNC).
+        let mut tampered = page_bytes.clone();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&page_path)
+                .unwrap();
+            f.write_all(&tampered).unwrap();
+            f.sync_all().unwrap();
+        }
+        // Restore exact original atime + mtime via `utimensat` (which still updates `ctime`).
+        let times = [
+            libc::timespec {
+                tv_sec: st_before.st_atime,
+                tv_nsec: st_before.st_atime_nsec,
+            },
+            libc::timespec {
+                tv_sec: st_before.st_mtime,
+                tv_nsec: st_before.st_mtime_nsec,
+            },
+        ];
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) },
+            0
+        );
+
+        let mut st_after: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::stat(c_path.as_ptr(), &mut st_after) }, 0);
+        assert_eq!(st_before.st_dev, st_after.st_dev);
+        assert_eq!(st_before.st_ino, st_after.st_ino);
+        assert_eq!(st_before.st_size, st_after.st_size);
+        assert_eq!(st_before.st_mtime, st_after.st_mtime);
+        assert_eq!(st_before.st_mtime_nsec, st_after.st_mtime_nsec);
+        assert!(
+            st_before.st_ctime != st_after.st_ctime
+                || st_before.st_ctime_nsec != st_after.st_ctime_nsec,
+            "ctime must advance after in-place overwrite + utimensat mtime restore"
+        );
+
+        let reads_before_tamper = cfg.cache_stats().disk_reads;
+        let stale_before = cfg.cache_stats().stat_path_stale_evictions;
+        let res = store.hydrate_mongrelkv_from_path(
+            &cfg,
+            &mut bindings,
+            store.create().unwrap(),
+            &req_good,
+            &contract,
+        );
+        assert!(
+            matches!(res, Err(MongrelKvError::Security(_))),
+            "same-size in-place overwrite with restored mtime MUST fail closed via ctime check (is_ok={}, err={:?})",
+            res.is_ok(),
+            res.err()
+        );
+        let after_tamper = cfg.cache_stats();
+        assert!(
+            after_tamper.stat_path_stale_evictions > stale_before,
+            "stale stat metadata must be evicted fail-closed"
+        );
+        assert!(
+            after_tamper.disk_reads > reads_before_tamper,
+            "ctime change must force full disk re-read + digest verification"
+        );
+    }
+
+    // 7. Path invalidation removes matching entries.
+    std::fs::write(&page_path, &page_bytes).unwrap();
+    let _ = store
+        .hydrate_mongrelkv_from_path(&cfg, &mut bindings, store.create().unwrap(), &req_good, &contract)
+        .unwrap();
+    assert!(cfg.cache_stats().path_meta_entries >= 1);
+    cfg.invalidate_path_meta_for_path(&page_path);
+    assert_eq!(cfg.cache_stats().path_meta_entries, 0);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
