@@ -1161,8 +1161,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
             return static_cast<int>(partition_run(tiles_of(total) + PICK_TILES, Rows::MIN_TILES, parts));
         };
         const int valid = max(0, static_cast<int>(min(static_cast<long long>(TILE_QT), rows_total - first_token)));
-        int *row_scratch = reinterpret_cast<int *>(exchange);  // [valid][8]
-        const bool parallel_place = spans >= 32 && valid * 8 <= WARPS * COLUMNS * W;
+        const bool parallel_place = spans >= 32;
         if (parallel_place) {
             constexpr int TOTAL_WARPS = THREADS / 32;
             for (int i = warp; i < valid; i += TOTAL_WARPS) {
@@ -1170,15 +1169,9 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                 const SpanPlacement p0 = position_place(
                     in, first_token + i, spans,
                     [&](int rows) { return partition * run_of(rows) * KEYS; }, lane, total, historical, fresh);
-                if (lane == 0) {
-                    int *dst = row_scratch + i * 8;
-                    dst[0] = total;
-                    dst[1] = historical;
-                    dst[2] = fresh;
-                    dst[3] = p0.shift;
-                    dst[4] = p0.end;
-                    dst[5] = p0.span_idx;
-                }
+                if (lane == 0)
+                    plan->walk[i] = PositionWalk{static_cast<u16>(i), static_cast<u16>(p0.span_idx), 0, total,
+                                                 historical, fresh, p0.shift, p0.end};
             }
             __syncthreads();
         }
@@ -1192,11 +1185,11 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                 int total, historical, fresh;
                 SpanPlacement p0;
                 if (parallel_place) {
-                    const int *src = row_scratch + i * 8;
-                    total = src[0];
-                    historical = src[1];
-                    fresh = src[2];
-                    p0 = SpanPlacement{src[3], src[4], src[5]};
+                    const PositionWalk &placed = plan->walk[i];
+                    total = placed.end_key;
+                    historical = placed.historical;
+                    fresh = placed.fresh;
+                    p0 = SpanPlacement{placed.shift0, placed.span0_end, placed.span0_idx};
                 } else {
                     p0 = position_place(
                         in, first_token + i, spans,
@@ -1251,6 +1244,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
             const int all_walks = vis_walks + (PICKS ? valid : 0);
             int out_walks = 0;
             int units_sum = 0;
+            __syncwarp();
             if (partition < active_parts) {
                 for (int w = 0; w < all_walks; ++w) {
                     const int r = w < vis_walks ? (prefixed ? longest : w) : w - vis_walks;
