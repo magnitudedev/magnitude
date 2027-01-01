@@ -40,6 +40,7 @@ const config = (
   host: "127.0.0.1" | "::1" = "127.0.0.1",
   port?: number,
   modelIdleTimeoutMinutes: Option.Option<number | null> = Option.none(),
+  cpuExperts?: boolean,
 ) =>
   new IcnLifecycleConfig({
     binary: new IcnBinaryResolutionConfig({
@@ -60,6 +61,7 @@ const config = (
       localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none(), vision: Option.none(), sampling: Option.none() },
     }),
     modelIdleTimeoutMinutes,
+    ...(cpuExperts !== undefined ? { cpuExperts } : {}),
     host,
     ...(port !== undefined ? { port } : {}),
     startupTimeout: Duration.seconds(30),
@@ -110,6 +112,13 @@ describe("ICN managed launch", () => {
     ]);
     expect(args).not.toContain("--model");
     expect(args).not.toContain("--context-size");
+  });
+
+  it("keeps experts off the CPU only when configured", () => {
+    const flag = (cpuExperts?: boolean) =>
+      renderIcnArguments(config("127.0.0.1", undefined, Option.none(), cpuExperts), "instance-1", "/opt/magnitude/installation.json")
+        .includes("--no-cpu-experts");
+    expect([flag(), flag(true), flag(false)]).toEqual([false, false, true]);
   });
 
   it("renders a pinned loopback port when configured", () => {

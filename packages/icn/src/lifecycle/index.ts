@@ -142,6 +142,7 @@ export class IcnLifecycleConfig extends Schema.Class<IcnLifecycleConfig>(
     Schema.NullOr(Schema.Int.pipe(Schema.between(1, 65_535))),
     { as: "Option", exact: true },
   ),
+  cpuExperts: Schema.optionalWith(Schema.Boolean, { default: () => true }),
   host: Schema.Literal("127.0.0.1", "::1"),
   port: Schema.optionalWith(Schema.Int.pipe(Schema.between(0, 65535)), {
     default: () => 0,
@@ -422,6 +423,7 @@ export const renderIcnArguments = (
     onNone: () => [],
     onSome: (minutes) => ["--model-idle-timeout-minutes", minutes === null ? "0" : String(minutes)],
   }),
+  ...(config.cpuExperts ? [] : ["--no-cpu-experts"]),
   ...(config.storage.memoryLimitsConfigurationFile !== undefined && config.storage.memoryLimits !== undefined
     ? ["--memory-limits-config", config.storage.memoryLimitsConfigurationFile]
     : []),

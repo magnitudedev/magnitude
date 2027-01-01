@@ -36,7 +36,7 @@ use magnitude_service_models::{
     InventoryConfig, ManagedModelDownloads, ManagedModelServices, ManagedModelStore,
     ModelDomainResolver, load_release_catalog, managed_model_services,
 };
-use magnitude_service_server::assessment::environment::{ServingDevice, assessment_structure};
+use magnitude_service_server::assessment::environment::{ServingDevice, assessment_structure, serving_policy};
 use magnitude_service_server::assessment::measurement::MeasurementStatus;
 use magnitude_service_server::configurations::ResolvedConfigurations;
 use magnitude_service_server::device_lock::DeviceLock;
@@ -178,6 +178,7 @@ async fn served(arguments: &[String]) -> anyhow::Result<(Served, ServedVolumes)>
         &catalog,
         &serving,
         Some(&inventory.derived_cache().kernel_directory()),
+        serving_policy(),
     )?;
     let (_measurement_tx, measurement) = tokio::sync::watch::channel(MeasurementStatus::stored(
         AssessmentSetup {
