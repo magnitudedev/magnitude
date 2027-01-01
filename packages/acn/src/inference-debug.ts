@@ -36,11 +36,15 @@ export async function prepareDebugTelemetry(source: Request) {
     text += decoder.decode()
     const value = JSON.parse(text)
     if (!value || value.stream !== true) return unchanged
-    const stripProgress = source.headers.get("Magnitude-Include-Progress")?.toLowerCase() !== "true"
+    const stripProgress = source.headers.get("Magnitude-Include-Progress")?.toLowerCase() !== "true" &&
+      source.headers.get("Magnitude-Include-Admitted-Progress")?.toLowerCase() !== "true"
     const stripTimings = value.timings_per_token !== true
     if (!stripProgress && !stripTimings) return unchanged
     const headers = new Headers(source.headers)
-    headers.set("Magnitude-Include-Progress", "true")
+    // The public progress header commits SSE before binding/admission and
+    // converts their HTTP errors into 200 streams. Preserve that behaviour only
+    // for clients that explicitly requested it; diagnostics use admitted progress.
+    if (stripProgress) headers.set("Magnitude-Include-Admitted-Progress", "true")
     let body = text
     if (stripTimings) body = applyEdits(body, modify(body, ["timings_per_token"], true, {}))
     for (const key of ["content-length", "content-md5", "digest", "content-digest", "repr-digest"]) headers.delete(key)

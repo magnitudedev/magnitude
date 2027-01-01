@@ -171,8 +171,13 @@ describe("ACN public HTTP listener", () => {
         const source = yield* HttpServerRequest.HttpServerRequest
         const incoming = yield* source.text.pipe(Effect.orDie)
         if (JSON.parse(incoming).stream === true) {
-          expect(source.headers["magnitude-include-progress"]).toBe("true")
-          expect(JSON.parse(incoming).timings_per_token).toBe(true)
+          const parsed = JSON.parse(incoming)
+          expect(source.headers["magnitude-include-progress"]).toBeUndefined()
+          expect(source.headers["magnitude-include-admitted-progress"]).toBe("true")
+          expect(parsed.timings_per_token).toBe(true)
+          if (parsed.model === "missing-model") {
+            return HttpServerResponse.unsafeJson({error: {code: "model_not_found", message: "Missing model"}}, {status:404})
+          }
           const timing = {cache_n:5,prompt_n:15,predicted_n:11,predicted_ms:1000,predicted_per_second:10,prompt_per_second:15,time_to_first_token_ms:2000}
           const frame = (v: unknown) => "data: "+JSON.stringify(v)+"\n\n"
           return HttpServerResponse.text(frame({model:"test-model",choices:[],progress:{phase:"prefill",completed_tokens:10,total_tokens:20,cached_tokens:5}})
@@ -219,6 +224,11 @@ describe("ACN public HTTP listener", () => {
       expect(yield* Effect.promise(() => pending)).toContain("test-model")
       const idle = yield* http.get(origin+"/api/inference-debug", {headers})
       expect(JSON.parse(yield* idle.text)).toMatchObject({enabled:false,serviceActive:0,requests:[],activeRequests:[]})
+      const rejected = yield* http.execute(HttpClientRequest.post(origin+"/inference/v1/chat/completions", {
+        body: HttpBody.text(JSON.stringify({model:"missing-model",stream:true}),"application/json"),
+      }))
+      expect(rejected.status).toBe(404)
+      expect(JSON.parse(yield* rejected.text)).toEqual({error:{code:"model_not_found",message:"Missing model"}})
       const enable = yield* http.execute(HttpClientRequest.post(`${origin}/api/inference-debug/start`, {headers: {...headers, origin: "magnitude://app"}}))
       expect(enable.status).toBe(200)
       const response = yield* http.execute(HttpClientRequest.post(`${origin}/inference/v1/chat/completions`, {body: HttpBody.text(body, "application/json")}))

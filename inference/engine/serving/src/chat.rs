@@ -1800,8 +1800,15 @@ pub async fn chat_completions(
     if let Some(model) = adapted.model.as_deref() {
         span.record("model.id", model);
     }
-    match adapted.delivery.with_progress(include_progress(&headers)) {
-        ChatDelivery::Stream(plan) if plan.include_progress => {
+    let early_progress = include_progress(&headers);
+    // Internal diagnostics may observe progress after successful admission, but
+    // must not commit the client response early or change HTTP error semantics.
+    let admitted_progress = headers
+        .get("Magnitude-Include-Admitted-Progress")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    match adapted.delivery.with_progress(early_progress || admitted_progress) {
+        ChatDelivery::Stream(plan) if early_progress => {
             if state.is_shutting_down() {
                 return Err(ApiError::shutting_down());
             }
