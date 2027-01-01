@@ -13,7 +13,7 @@ use magnitude_artifacts::{
 use magnitude_family_contracts::{
     ActivationDType, BlockElement, BlockScale, HeadComponent, HeadHistory, ImportTransform,
     LinearPart, ModelDefinition, ProgressiveCodeDepth, ProgressivePlane, RowRounding, ScaleCodes,
-    ScaledActivations, VisionDescription, VisionWeight, WeightDescriptor, WeightKind, WeightRole,
+    ScaledActivations, TokenMap, VisionDescription, VisionWeight, WeightDescriptor, WeightKind, WeightRole,
     WeightScope,
 };
 use magnitude_state::KvCodec;
@@ -4837,7 +4837,7 @@ impl NGramRowRule {
         Self {
             context: hash.context,
             heads_per_order: hash.heads_per_order,
-            mapped: hash.token_map.as_ref().map_or(0, |map| map.len() as u64),
+            mapped: hash.token_map.as_ref().map_or(0, TokenMap::vocabulary),
             boundaries: u64::from(hash.boundary.is_some()),
             media_blocking: u64::from(
                 vision && hash.media == magnitude_family_contracts::NGramMedia::Blocking,

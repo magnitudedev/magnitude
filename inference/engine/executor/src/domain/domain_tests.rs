@@ -3198,7 +3198,7 @@ fn a_forward_replaces_the_tokens_at_and_after_its_position() {
 /// V4.1's).
 #[test]
 fn host_rows_from_the_token_history_equal_the_device_rows() {
-    use magnitude_family_contracts::{NGramHash, NGramMedia};
+    use magnitude_family_contracts::{NGramHash, NGramMedia, TokenMap};
     use magnitude_kernels::ngram_rows;
     use seismic::{BackendName, Element, NativeSpecialization, SlabRegion, Tensor};
     let raw = NGramHash {
@@ -3297,7 +3297,7 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
             &implementation.default_specialization(&statics).unwrap(),
         )
         .unwrap();
-        let map = hash.token_map.as_deref().unwrap_or(&[]);
+        let map = hash.token_map.clone().unwrap_or_else(|| TokenMap::from(Vec::new()));
         let boundary = hash.boundary.map(|token| token as i32).into_iter().collect::<Vec<_>>();
         let mut history = super::input::TokenHistory::default();
         for (position, fed, (source, taped), stop, target, accepted) in &steps {
@@ -3326,8 +3326,8 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
                     map: &Tensor::from_host(
                         &charges,
                         Element::u32(),
-                        &[map.len() as u64],
-                        &map.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>(),
+                        &[map.vocabulary()],
+                        map.le_bytes(),
                     )
                     .unwrap(),
                     boundary: &ints(&charges, &[boundary.len() as u64], &boundary),
