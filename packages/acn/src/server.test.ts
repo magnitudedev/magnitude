@@ -190,11 +190,15 @@ describe("ACN public HTTP listener", () => {
       const icnOrigin = loopbackOrigin(yield* listen(icn, 0))
       const router = yield* HttpLayerRouter.make
       const remote = yield* makeRemoteAccess(LOOPBACK_ONLY)
-      yield* installAcnRoutes(router, lifecycle, remote)
+      yield* installAcnRoutes(router, lifecycle, remote, false, join(tmpdir(), "magnitude-debug-test-empty"))
       const origin = loopbackOrigin(yield* listen(router, 0))
       const headers = {"x-magnitude-debug": "1"}
       expect((yield* http.get(`${origin}/api/inference-debug`)).status).toBe(403)
       expect((yield* http.get(`${origin}/api/inference-debug`, {headers: {...headers, origin: "https://untrusted.example"}})).status).toBe(403)
+      for (const forwarded of [{"x-forwarded-for":"192.0.2.1"}, {forwarded:"for=192.0.2.1"}]) {
+        expect((yield* http.get(`${origin}/api/inference-debug`, {headers: {...headers, ...forwarded}})).status).toBe(403)
+        expect((yield* http.execute(HttpClientRequest.post(`${origin}/api/inference-debug/start`, {headers: {...headers, ...forwarded}}))).status).toBe(403)
+      }
       const initial = yield* http.get(`${origin}/api/inference-debug`, {headers})
       expect(initial.status).toBe(200)
       expect((yield* initial.text)).toContain('"enabled":false')

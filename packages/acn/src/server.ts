@@ -562,6 +562,14 @@ const inferenceServiceUnavailableResponse = (
   }).pipe(Effect.orDie)
 }
 
+// Do not treat a reverse proxy's loopback socket as proof of local operation.
+// Forwarded requests may use inference normally, but their prompt diagnostics
+// are not available to the local capture or exposed back through that proxy.
+const isDirectDebugCaller = (request: HttpServerRequest.HttpServerRequest, network: NetworkAccess) =>
+  isLocalCaller(request, network) && ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"].every(
+    name => request.headers[name] === undefined,
+  )
+
 const makeInferenceProxy = (
   protocol: "openai" | "anthropic" | "codex" | "hermes" | "claude-code",
   network: NetworkAccess,
@@ -609,7 +617,7 @@ const makeInferenceProxy = (
     if (Option.isNone(admitted)) return yield* inferenceServiceUnavailableResponse(protocol, "Stopping")
     finish = admitted.value
   }
-  const observed = isLocalCaller(request, network) ? debug.begin(source) : undefined
+  const observed = isDirectDebugCaller(request, network) ? debug.begin(source) : undefined
   const route: Effect.Effect<Either.Either<Response, unknown>> = protocol === "claude-code"
     ? makeAnthropicGateway(icn, fetchTarget).route(source).pipe(Effect.either)
     : protocol === "codex"
@@ -731,7 +739,7 @@ export const installAcnRoutes = (
   // Debug prompt contents belong only to the local operator, never a remote
   // authenticated inference client. Browser origins must belong to this app.
   const permitsDebug = (request: HttpServerRequest.HttpServerRequest) =>
-    isLocalCaller(request, network) && request.headers["x-magnitude-debug"] === "1" &&
+    isDirectDebugCaller(request, network) && request.headers["x-magnitude-debug"] === "1" &&
     (request.headers.origin === undefined || request.headers.origin === DESKTOP_APP_ORIGIN || isSameOrigin(request))
   const serviceActive = lifecycle.runtimeState.pipe(Effect.flatMap(current =>
     current._tag === "Ready" ? current.inference.activity?.count ?? Effect.succeed(null) : Effect.succeed(null),
