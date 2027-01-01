@@ -8778,15 +8778,18 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
         std::num::NonZeroU64::new(prefix_bytes).unwrap(),
     ));
     *prefix_holder.borrow_mut() = Some(prefix_cache);
-    let filler_bytes = ledger.estimate().bank_free();
+    let filler_bytes = ledger
+        .estimate()
+        .wddm_resident_budget()
+        .saturating_sub(ledger.estimate().held_now());
     let filler = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
-        .expect("filler fits bank_budget");
+        .expect("filler fits wddm_resident_budget");
     ledger
         .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
         .expect("filler allocates");
     read_wddm(start + Duration::from_millis(300), TOTAL);
-    assert_eq!(ledger.estimate().bank_reserve_excess(), 0);
+    assert_eq!(ledger.estimate().wddm_resident_reserve_excess(), 0);
     assert!(domain.idle_class.held_places().is_some());
 
     // 1. Negative control: non-WDDM (`Fixed` 512 MiB elastic reserve) dense
@@ -8817,14 +8820,14 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
     );
     assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
 
-    // 2a. WDDM DWM squeeze (`drafter_bytes / 2` over ceiling): yields the
-    //     optional drafter FIRST while keeping warm `IdleClass` and `Prefix`.
-    let wddm_reserve = crate::memory::supply::wddm_local_cache_reserve(TOTAL);
+    // 2a. WDDM DWM squeeze (`drafter_bytes / 2` over dense WDDM resident ceiling):
+    //     yields the optional drafter FIRST while keeping warm `IdleClass` and `Prefix`.
+    let wddm_reserve = crate::memory::supply::wddm_local_resident_reserve(TOTAL);
     let mild_squeeze = held_now
         .saturating_sub((drafter_bytes / 2).max(1))
         .saturating_add(wddm_reserve);
     read_wddm(start + Duration::from_millis(400), mild_squeeze);
-    assert!(ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling());
+    assert!(ledger.estimate().held_now() > ledger.estimate().wddm_resident_budget());
     assert_eq!(
         domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
         Followed::Holds
@@ -8859,7 +8862,7 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
         .saturating_add(wddm_reserve);
     let after_yield = Instant::now().max(start) + Duration::from_secs(2);
     read_wddm(after_yield, deep_squeeze);
-    assert!(ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling());
+    assert!(ledger.estimate().held_now() > ledger.estimate().wddm_resident_budget());
     assert_eq!(
         domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
         Followed::Holds
@@ -8871,7 +8874,7 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
     );
     assert!(
         !domain.drafter_fits_without_pressure(),
-        "dense WDDM drafter restore probe must respect WDDM bank_hold_ceiling (zero oscillation)"
+        "dense WDDM drafter restore probe must respect WDDM resident ceiling (zero oscillation)"
     );
 
     drop(filler);
