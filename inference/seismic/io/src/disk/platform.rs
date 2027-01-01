@@ -95,6 +95,11 @@ pub(crate) fn thread_cpu_seconds() -> Result<f64, Error> {
     Ok((filetime_ticks(kernel) + filetime_ticks(user)) as f64 * 1e-7)
 }
 
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn thread_cpu_seconds() -> Result<f64, Error> {
+    Err(io::Error::from(io::ErrorKind::Unsupported).into())
+}
+
 /// The processor seconds every thread of the process has run.
 #[cfg(unix)]
 pub(crate) fn process_cpu_seconds() -> Result<f64, Error> {
@@ -124,6 +129,11 @@ pub(crate) fn process_cpu_seconds() -> Result<f64, Error> {
     Ok((filetime_ticks(kernel) + filetime_ticks(user)) as f64 * 1e-7)
 }
 
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn process_cpu_seconds() -> Result<f64, Error> {
+    Err(io::Error::from(io::ErrorKind::Unsupported).into())
+}
+
 #[cfg(windows)]
 fn filetime_ticks(time: windows_sys::Win32::Foundation::FILETIME) -> u64 {
     u64::from(time.dwLowDateTime) | (u64::from(time.dwHighDateTime) << 32)
@@ -148,6 +158,11 @@ pub(crate) fn volume_key(file: &File) -> Result<Volume, Error> {
         return Err(io::Error::last_os_error().into());
     }
     Ok(Volume(u64::from(information.dwVolumeSerialNumber)))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn volume_key(_file: &File) -> Result<Volume, Error> {
+    Err(io::Error::from(io::ErrorKind::Unsupported).into())
 }
 
 /// A file handle configured for concurrent positional reads.
