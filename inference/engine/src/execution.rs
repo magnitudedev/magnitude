@@ -3533,7 +3533,7 @@ fn import_target(
                 startup.claim_as("target import", CommittedKind::Upload, front_upload_demand)?;
             front_weight.allocate(&device, |charges| {
                 residency
-                    .preload_target_weight(charges, front_upload, &manifest.definition, package, &weight)
+                    .preload_weight(charges, front_upload, &manifest.definition, package, &weight)
                     .map_err(|error| import_refused(&error, &device, &startup.ledgers))
             })?;
             startup.recorded.record(front_weight);
