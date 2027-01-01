@@ -183,8 +183,9 @@ pub struct ExpertBankPlan {
     /// Whether the target device exposes a distinct side queue for async
     /// transfers / fill DMA beside compute ([`Self::substrate`]).
     has_side_queue: bool,
-    /// Whether the target device runs under Windows WDDM ([`Self::substrate`]).
-    wddm: bool,
+    /// Whether the target device is scheduled by Windows WDDM VidSch
+    /// (native Windows WDDM or WSL2 `/dev/dxg`, [`Self::substrate`]).
+    wddm_scheduler: bool,
     /// How its device makes native allocations ([`Self::substrate`]).
     allocations: seismic::NativeAllocations,
     /// Per-distinct-granule pool blocks for the bank's records pools (and a
@@ -728,14 +729,15 @@ impl ExpertBankPlan {
     }
 
     /// Whether a decode step runs the unified zero-switch 3-tier pipeline on
-    /// this bank (`experts::decode_dma_enabled`): only a non-WDDM tier-placed
-    /// bank with an async side queue (`self.tier_copy_dma()`) whose load-time
-    /// import is streamed (`!self.resident`), invariant across post-upload slot
-    /// growth (`with_load_slots`). Disabled on Windows WDDM (`self.wddm`, both
-    /// CUDA and Vulkan) because WDDM VidSch starves `copy_stream` / async side
-    /// transfers behind a parked compute stream/queue. Single
-    /// owner shared by graph sealing, tail-stage backing, `DecodeDmaState`, and
-    /// `DecodeReactor`.
+    /// this bank (`experts::decode_dma_enabled`): only a non-WDDM-VidSch
+    /// tier-placed bank with an async side queue (`self.tier_copy_dma()`)
+    /// whose load-time import is streamed (`!self.resident`), invariant across
+    /// post-upload slot growth (`with_load_slots`). Disabled under Windows
+    /// WDDM VidSch (`self.wddm_scheduler`: native Windows WDDM and WSL2
+    /// `/dev/dxg`, both CUDA and Vulkan, #1034) because WDDM VidSch starves
+    /// `copy_stream` / async side transfers behind a parked compute
+    /// stream/queue. Single owner shared by graph sealing, tail-stage backing,
+    /// `DecodeDmaState`, and `DecodeReactor`.
     ///
     /// On boundary-parked backends (`!parks_in_kernels()`, i.e. Vulkan),
     /// unified decode forces two `vkQueueSubmit2` cuts per layer (`land_gate`
@@ -754,7 +756,7 @@ impl ExpertBankPlan {
     /// (allowing `shared_decode_stage_spec_at` / `ceiling_of_under` to price
     /// partial slots on a whole prototype without being masked by `self.resident`).
     pub(crate) fn decode_dma_at(&self, backend: seismic::BackendName, whole: bool) -> bool {
-        if self.wddm
+        if self.wddm_scheduler
             || !crate::experts::decode_dma_enabled(backend)
             || !self.tier_copy_dma()
             || whole

@@ -1534,7 +1534,7 @@ impl ExecutionPlanDraft {
             self.device.executor.limits().allocations(),
             self.device.host_tier(),
             self.device.executor.has_side_queue(),
-            self.device.executor.is_wddm(),
+            self.device.executor.uses_wddm_scheduler(),
             definition,
         ) {
             Ok(substrate) => substrate
@@ -3334,7 +3334,7 @@ impl ExecutionPlanDraft {
             allocations: seismic::NativeAllocations::EXACT,
             host,
             has_side_queue: backend.fills_beside_compute(),
-            wddm: false,
+            wddm_scheduler: false,
             site_workers: 1,
             mapped_bank: matches!(host, super::bank::HostTier::Unified(_)),
             graph_cost: seismic::GraphCost::None,
@@ -5188,7 +5188,7 @@ pub fn device_supports_streamed_experts(
         selected.info.limits().allocations(),
         host,
         selected.info.has_side_queue(),
-        selected.info.is_wddm(),
+        selected.info.uses_wddm_scheduler(),
         definition,
     )
     .is_ok()
@@ -5204,7 +5204,7 @@ pub(crate) fn bank_substrate(
     allocations: seismic::NativeAllocations,
     host: Option<HostTier>,
     has_side_queue: bool,
-    wddm: bool,
+    wddm_scheduler: bool,
     definition: &ModelDefinition,
 ) -> Result<super::BankSubstrate, PlanError> {
     streams_experts(backend, definition)?;
@@ -5219,7 +5219,7 @@ pub(crate) fn bank_substrate(
         allocations,
         host,
         has_side_queue,
-        wddm,
+        wddm_scheduler,
         site_workers: 1,
         mapped_bank: matches!(host, HostTier::Unified(_)),
         graph_cost: seismic::GraphCost::None,

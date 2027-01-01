@@ -3565,7 +3565,11 @@ mod elastic_bank_budget_tests {
             .expect("WSL2 CUDA executor");
         assert!(
             !wsl2_cuda.is_wddm(),
-            "WSL2 CUDA with LUID and no DXGI adapters must not be classified as WDDM"
+            "WSL2 CUDA with LUID and no DXGI adapters must not be classified as native DXGI WDDM (#986)"
+        );
+        assert!(
+            wsl2_cuda.uses_wddm_scheduler(),
+            "WSL2 CUDA with LUID still runs under Windows WDDM VidSch (#1034)"
         );
         assert_eq!(
             crate::memory::headroom::DiscreteCacheReservePolicy::for_discrete_executor(wsl2_cuda),
@@ -3683,6 +3687,7 @@ mod elastic_bank_budget_tests {
             .find(|e| e.backend() == BackendName::Cuda)
             .expect("Win11 WDDM CUDA executor");
         assert!(cuda_5060ti.is_wddm());
+        assert!(cuda_5060ti.uses_wddm_scheduler());
         assert_eq!(
             crate::memory::headroom::DiscreteCacheReservePolicy::for_discrete_executor(cuda_5060ti),
             crate::memory::headroom::DiscreteCacheReservePolicy::WddmLocal,
@@ -3792,6 +3797,7 @@ mod elastic_bank_budget_tests {
             .find(|e| e.backend() == BackendName::Vulkan)
             .expect("w11-v710 Vulkan executor");
         assert!(vk_v710.is_wddm());
+        assert!(vk_v710.uses_wddm_scheduler());
         let v710_status = status_for(vk_v710, 32 * GIB, v710_live_budget, 16 * GIB, None);
         let stable_v710 = MemoryBudget::stable(&topo_v710, vk_v710, &v710_status).unwrap();
         assert_eq!(stable_v710.device.capacity, v710_vram);
@@ -3836,6 +3842,7 @@ mod elastic_bank_budget_tests {
             .find(|e| e.backend() == BackendName::Cuda)
             .expect("12 GiB Linux CUDA executor");
         assert!(!cuda.is_wddm());
+        assert!(!cuda.uses_wddm_scheduler());
         let dev_path = cuda.paths(Contract::DeviceOnly)[0];
 
         let now = std::time::Instant::now();
