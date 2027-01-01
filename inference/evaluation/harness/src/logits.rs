@@ -16,7 +16,7 @@
 use crate::artifacts::Artifacts;
 use crate::engine::{self, Engine, EngineOptions, Load, PREFILL_ROWS, Sequence};
 use crate::render::Rendered;
-use magnitude_executor::{Demand, Operation, Outcome, TokenId, WorkKind};
+use magnitude_executor::{Demand, Operation, Outcome, TokenId, UnreadPrompt, WorkKind};
 use serde_json::json;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -298,16 +298,20 @@ fn score(
             walk.next_rows()
                 .is_some_and(|scored| walk.sequence.position < scored.start)
         });
+        let reads = walks
+            .iter()
+            .filter_map(|walk| Some(UnreadPrompt { request: walk.sequence.request, prompt_rows: walk.next_rows()?.start }))
+            .collect::<Vec<_>>();
+        let launch_rows = engine.launch_rows(&reads);
         let mut operations = Vec::new();
         let mut advancing = Vec::new();
         if prefilling {
-            let prefill_rows = engine.prefill_rows();
-            let mut budget = prefill_rows;
+            let mut budget = launch_rows;
             for walk in walks.iter_mut() {
                 let Some(scored) = walk.next_rows() else {
                     continue;
                 };
-                let rows = (scored.start - walk.sequence.position).min(prefill_rows);
+                let rows = (scored.start - walk.sequence.position).min(launch_rows);
                 if rows == 0 || rows > budget || !engine.domain.claims(walk.sequence.request) {
                     continue;
                 }
@@ -343,7 +347,7 @@ fn score(
         // group, as the service runs a prompt.
         if let (true, [walk]) = (prefilling, &advancing[..]) {
             let scored = walk.next_rows().expect("a prefilling walk scores rows next");
-            engine.plan_prompt(&walk.sequence, &walk.tokens[walk.sequence.position..scored.start], false)?;
+            engine.plan_prompt(&walk.sequence, &walk.tokens[walk.sequence.position..scored.start], launch_rows, false)?;
         }
         let starts = advancing
             .iter()

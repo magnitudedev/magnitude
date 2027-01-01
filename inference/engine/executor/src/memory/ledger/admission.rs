@@ -689,24 +689,29 @@ impl State {
             }
             _ => None,
         };
+        let is_request = matches!(policy.kind, CommittedKind::Request(_));
+        let state_spare = |key: PoolKey| {
+            let settled_in_place = if is_request { self.cached_in_pool(CacheKind::Spare, key) } else { 0 };
+            self.spare_of(key).saturating_add(settled_in_place)
+        };
+        let history_part = policy.bytes.saturating_sub(policy.recurrent_bytes);
         let (own_spare, prefix_credit) = if let Some(exact) = records_exact {
             let raw_spare = own_pool.map_or(0, |key| self.spare_of(key));
             (policy.bytes.saturating_sub(exact).min(raw_spare), 0)
         } else if policy.exact_alloc.is_some() {
             (0, 0)
-        } else if policy.recurrent_bytes > 0 || policy.prefix_transfer != (0, 0) {
-            let history_part = policy.bytes.saturating_sub(policy.recurrent_bytes);
-            let h_spare = self.spare_of(PoolKey::HistoryState(rank)).min(history_part);
+        } else if is_request || policy.recurrent_bytes > 0 || policy.prefix_transfer != (0, 0) {
+            let h_spare = state_spare(PoolKey::HistoryState(rank)).min(history_part);
             let h_prefix = policy
                 .prefix_transfer
                 .0
-                .min(self.prefix_in_pool(PoolKey::HistoryState(rank)))
+                .min(self.cached_in_pool(CacheKind::Prefix, PoolKey::HistoryState(rank)))
                 .min(history_part.saturating_sub(h_spare));
-            let r_spare = self.spare_of(PoolKey::RecurrentState(rank)).min(policy.recurrent_bytes);
+            let r_spare = state_spare(PoolKey::RecurrentState(rank)).min(policy.recurrent_bytes);
             let r_prefix = policy
                 .prefix_transfer
                 .1
-                .min(self.prefix_in_pool(PoolKey::RecurrentState(rank)))
+                .min(self.cached_in_pool(CacheKind::Prefix, PoolKey::RecurrentState(rank)))
                 .min(policy.recurrent_bytes.saturating_sub(r_spare));
             (h_spare + r_spare, h_prefix + r_prefix)
         } else {
@@ -853,7 +858,7 @@ impl State {
         } else {
             0
         };
-        let candidates = self.reclaim_candidates(
+        let mut candidates = self.reclaim_candidates(
             own_pool,
             &policy.of,
             need_alloc > 0 || reserve_alloc_need > 0,
@@ -861,6 +866,18 @@ impl State {
             boundary,
             false,
         );
+        if is_request {
+            let drawn_whole = |key: PoolKey| match key {
+                PoolKey::HistoryState(_) => state_spare(key) <= history_part,
+                PoolKey::RecurrentState(_) => state_spare(key) <= policy.recurrent_bytes,
+                _ => false,
+            };
+            candidates.retain(|candidate| {
+                let holding = self.held[&candidate.id].holding;
+                holding != Holding::Cache(CacheKind::Spare)
+                    || !self.entry_pool_key(candidate.id, holding).is_some_and(drawn_whole)
+            });
+        }
         let reclaimable_room: u64 = candidates.iter().map(|c| c.bytes).sum();
         let reclaimable_shed: u64 = candidates.iter().map(|c| c.releasing).sum::<u64>().min(estimate.shed());
         let max_reclaimable_held = reclaimable_room.saturating_add(reclaimable_shed);

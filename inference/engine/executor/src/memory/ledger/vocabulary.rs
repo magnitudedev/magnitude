@@ -524,8 +524,8 @@ impl LoadShape {
 
 /// The rows a request's reservation holds, the one rule for them: a
 /// launch's rows ahead of what it writes (`window`, the plan's
-/// `max_launch_rows`), within its served context and the most speculative
-/// rows its drafter adds past it (`limit`). Their bytes are
+/// `max_launch_rows` before promotion), within its served context and the most
+/// speculative rows its drafter adds past it (`limit`). Their bytes are
 /// [`LoadShape::state_bytes`]'s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestRows {
@@ -549,7 +549,7 @@ impl RequestRows {
     /// and runtime [`Self::of`].
     pub fn from_plan_parts(context_rows: usize, max_launch_rows: usize, method: crate::PlannedMethod) -> Self {
         Self {
-            window: max_launch_rows as u64,
+            window: max_launch_rows.min(crate::planning::PrefillAllowance::Auto.tokens()) as u64,
             method,
             limit: crate::domain::claimed_through(0, context_rows, method),
         }

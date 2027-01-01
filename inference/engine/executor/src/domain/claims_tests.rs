@@ -942,6 +942,130 @@ fn whole_bank_resident_defends_bank_below_admission_reserve_ceiling_in_fitting_a
     }
 }
 
+#[test]
+fn a_prompt_reads_in_narrower_launches_before_its_state_takes_a_resident_banks_slot() {
+    use crate::domain::ProgramFamily;
+    use crate::domain::fixtures::{banked_of, fake_bank, fixture_with_state_block_granules, limits, tiny_definition};
+
+    const LAUNCH_ROWS: usize = 512;
+    const PROMPT_ROWS: usize = 8192;
+    for (backend, block_granules) in bank_backends().into_iter().flat_map(|backend| [(backend, 1), (backend, 8)]) {
+        let mut definition = tiny_definition();
+        definition.decoder.context_limit = PROMPT_ROWS as u64;
+        let fixture = fixture_with_state_block_granules(
+            definition,
+            limits(LAUNCH_ROWS, 1, false),
+            crate::platform::DeviceRequest::Backend(backend),
+            block_granules,
+        );
+        let (mut domain, mut bindings) = banked_of(fixture, backend, 4, 3);
+        domain.with_family_mut(|family| {
+            family.prefill_arena_bytes_per_row = 256 * 1024;
+            family.holds_prefill_arena = true;
+        });
+        fake_bank(&domain).set_all_whole(true);
+        let request = crate::RequestId(92);
+        domain.install_input(request, magnitude_family_contracts::PreparedModelInput::continuation_only()).unwrap();
+        let unchained = domain.unchained(&mut bindings).unwrap();
+        assert!(domain.open_state(unchained, request, None, 1).unwrap().is_empty());
+
+        let widest = {
+            let device = domain.domain.device();
+            let rows = Some(LAUNCH_ROWS as u64);
+            let demand = super::class_demand(&domain.execution, &domain.resources, &*domain.family, device, 1, rows).unwrap();
+            domain.resources.ledgers().placed(device, demand).0
+        };
+        let ledger = domain.resources.ledgers().device().clone();
+        let total = ledger.estimate().held_now() + 4 * 1024 * 1024 * 1024;
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        crate::domain::fixtures::read_device_with_pressure_reserve(&domain, total, at);
+        let _unallocated = ledger
+            .change(|keeping| {
+                ledger.claim_at(&keeping.claims(), None, crate::memory::ledger::CommittedKind::Load, 64 * 1024 * 1024)
+            })
+            .unwrap();
+        let opened = ledger.estimate();
+        assert!(opened.held_now() > opened.physical_resident(), "{backend:?}: a claim stands unallocated");
+        let room = opened.admission_reserve_ceiling() - opened.held_now().max(opened.physical_resident());
+        let _others = crate::domain::fixtures::take_committed_pageable(&domain, room - opened.guarantee() - widest);
+
+        let reads = |prompt_rows| [crate::domain::UnreadPrompt { request, prompt_rows }];
+        assert!(
+            domain.prompt_growth_bytes(&mut bindings, &reads(PROMPT_ROWS), LAUNCH_ROWS).unwrap() > 0,
+            "{backend:?}: the prompt grows its state"
+        );
+        assert_eq!(
+            domain.fitting_prompt_rows(&mut bindings, LAUNCH_ROWS, &reads(0)),
+            LAUNCH_ROWS,
+            "{backend:?}: nothing left to read"
+        );
+        let narrower = domain.fitting_prompt_rows(&mut bindings, LAUNCH_ROWS, &reads(PROMPT_ROWS));
+        assert!(
+            narrower > magnitude_kernels::constants::VERIFY_ROWS as usize && narrower < LAUNCH_ROWS,
+            "{backend:?}: {narrower} rows leave the state its room"
+        );
+
+        let launch = |rows: usize, position: usize| crate::Operation::Forward {
+            request,
+            kind: crate::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); rows],
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            chain: None,
+            committed: rows,
+            prime: None,
+        };
+        let slots = domain.family.expert_bank().unwrap().slots();
+        domain.open_group(&mut bindings, &[launch(LAUNCH_ROWS, 0)]).unwrap();
+        let wide = domain.group_class.as_ref().unwrap().arena_bytes;
+        assert_eq!(
+            domain.fitting_prompt_rows(&mut bindings, LAUNCH_ROWS, &reads(PROMPT_ROWS)),
+            narrower,
+            "{backend:?}: the wide class held gives the state no room"
+        );
+        let mut position = 0;
+        let (mut closed_wide, mut grew) = (false, false);
+        let taken = || ledger.estimate().held_now().max(ledger.estimate().physical_resident());
+        while position < PROMPT_ROWS {
+            let fitting = domain.fitting_prompt_rows(&mut bindings, LAUNCH_ROWS, &reads(PROMPT_ROWS));
+            let rows = fitting.min(PROMPT_ROWS - position);
+            let growth = domain.prompt_growth_bytes(&mut bindings, &reads(PROMPT_ROWS), fitting).unwrap();
+            let (class, before) = (domain.group_class.as_ref().map(|class| class.arena_bytes), taken());
+            domain.provision(&mut bindings, &[launch(rows, position)], None).unwrap();
+            if domain.group_class.as_ref().map(|class| class.arena_bytes) == class {
+                let grown = taken().saturating_sub(before);
+                assert!(grown <= growth, "{backend:?}: the state grew by {grown} at row {position}, {growth} expected");
+                grew |= grown > 0;
+            }
+            assert_eq!(
+                domain.family.expert_bank().unwrap().slots(),
+                slots,
+                "{backend:?}: the bank kept its slots at row {position}"
+            );
+            closed_wide |= domain.group_class.as_ref().is_some_and(|class| class.arena_bytes < wide);
+            let state = domain.take_target_state(request).unwrap();
+            let advance = magnitude_state::OwnedStateAdvance::begin(state, rows).ok().unwrap();
+            let magnitude_state::OwnedAdvanceResolution::Committed(state) = advance.commit_all().ok().unwrap() else {
+                panic!("{backend:?}: a chunk's rows all commit");
+            };
+            domain.put_target_state(request, state);
+            position += rows;
+        }
+        assert!(closed_wide, "{backend:?}: the wide class gave the prompt's state its room");
+        assert!(grew, "{backend:?}: the state grew beside the class held");
+
+        fake_bank(&domain).set_all_whole(false);
+        assert_eq!(
+            domain.fitting_prompt_rows(&mut bindings, LAUNCH_ROWS, &reads(PROMPT_ROWS)),
+            LAUNCH_ROWS,
+            "{backend:?}: a partial bank gives its slots to the wider launch"
+        );
+    }
+}
+
 /// Regression test (RTX 5090 NemoChonk V3 Root Cause C):
 /// When a warm `IdleClass` holds a 1-place prefill arena and a subsequent
 /// prompt group upgrades `places` (e.g. `1 -> 3`), `open_group_capped` must

@@ -34,7 +34,7 @@ use magnitude_executor::{
     InvariantError, MemoryReading, StateBytes, StoreAllocation, NativeFamily, SizingTerm,
     SizingTerms, Operation, Outcome, PendingOperationOutcome, PhysicalDecision,
     ProgramFamily, RequestId, ResourceKind, ResourcePlan, StateBindings, SubmitError,
-    BuiltForm, FrontGrant, FrontPass, GuessKind, SubmitFailure, WorkKind, Yielded,
+    BuiltForm, FrontGrant, FrontPass, GuessKind, SubmitFailure, UnreadPrompt, WorkKind, Yielded,
 };
 use magnitude_executor::memory::ledger::{CacheKind, Relief};
 use magnitude_family_contracts::PreparedModelInput;
@@ -3561,10 +3561,17 @@ impl<F: ProgramFamily> Service<F> {
         // prefill, cap the budget to the largest sealed prefill row bucket
         // whose 1-place `prefill_arena` fits in free + reclaimable device
         // room (preserving full `prefill_tokens()` whenever headroom suffices).
+        let reads = match selection.phase() {
+            Phase::Prefill => requests
+                .iter()
+                .map(|id| UnreadPrompt { request: *id, prompt_rows: self.requests[id].state.generation().prompt().len() })
+                .collect::<Vec<_>>(),
+            Phase::Decode => Vec::new(),
+        };
         let mut budget = match selection.phase() {
             Phase::Prefill => self
                 .domain
-                .fitting_prefill_rows(self.scheduler.limits().prefill_tokens()),
+                .fitting_prompt_rows(bindings, self.scheduler.limits().prefill_tokens(), &reads),
             Phase::Decode if chaining => self.domain.chained_rows(),
             Phase::Decode => self.scheduler.limits().decode_tokens,
         };
@@ -3689,7 +3696,7 @@ impl<F: ProgramFamily> Service<F> {
             // state on the device; re-check the largest prefill row bucket
             // that fits in the remaining device room before lowering its chunk.
             if was_non_resident && matches!(selection.phase(), Phase::Prefill) {
-                budget = budget.min(self.domain.fitting_prefill_rows(budget));
+                budget = budget.min(self.domain.fitting_prompt_rows(bindings, budget, &reads));
             }
             let start = match reservation {
                 Reservation::Returned(request) => Start::Returned(request),
@@ -4091,9 +4098,17 @@ impl<F: ProgramFamily> Service<F> {
                 continue;
             }
             if group_.lane() != crate::domain::DomainLane::Head {
+                let reads = group_
+                    .operations()
+                    .iter()
+                    .filter_map(|operation| {
+                        let member = round.members.get(&operation.request())?;
+                        Some(UnreadPrompt { request: operation.request(), prompt_rows: member.state.generation().prompt().len() })
+                    })
+                    .collect::<Vec<_>>();
                 let mut chunk_rows = self
                     .domain
-                    .fitting_prefill_rows(self.scheduler.limits().prefill_tokens().max(1))
+                    .fitting_prompt_rows(&mut bindings, self.scheduler.limits().prefill_tokens().max(1), &reads)
                     .max(1);
                 if let Some(cap) = shrink_cap {
                     chunk_rows = chunk_rows.min(cap.max(1));

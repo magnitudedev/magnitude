@@ -345,7 +345,6 @@ impl MemoryBudget {
     }
 
     /// Override the elastic-bank device ceiling for unit tests.
-    #[cfg(test)]
     pub fn with_bank_device_available(mut self, bytes: u64) -> Self {
         self.bank_device_available = Some(bytes);
         self
@@ -2268,6 +2267,7 @@ mod elastic_bank_budget_tests {
             deferred_bank_bytes: 0,
             binding_constant_allocations: Vec::new(),
             idle_class_demand: ClaimDemand::default(),
+            short_prompt_demand: ClaimDemand::default(),
             held_pass: crate::PassLaunches::FLOOR,
             largest_single_allocation_bytes: 0,
         };

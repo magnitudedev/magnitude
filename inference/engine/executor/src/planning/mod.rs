@@ -26,7 +26,7 @@ pub use assessment::{
     MeshRankOverhead, VisionGraphRuntimeBounds,
     ComponentDemands, DeviceProcessBytes, HostProcessBytes, SealedGraphHostBytes, StoreDemands, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, bank_growth_device_claim_bytes, device_claim_bytes_for_allocations, measurement_process_bytes,
 };
-pub(crate) use assessment::{deferred_bank_bytes, deferred_bank_bytes_of_bank, fit_depth};
+pub(crate) use assessment::{SHORT_CONTEXT_TOKENS, deferred_bank_bytes, deferred_bank_bytes_of_bank, fit_depth};
 pub(crate) use resources::{DomainRows, HeadHistoryGeometry};
 #[cfg(test)]
 pub use bank::{BankLayer, BankLayers};

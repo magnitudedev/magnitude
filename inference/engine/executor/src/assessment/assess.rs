@@ -1920,6 +1920,25 @@ impl StructuralCharge {
         )
     }
 
+    fn short_prompt_demand(
+        &self,
+        context_limit: u64,
+        floor_idle: ClaimDemand,
+        unified_host: bool,
+    ) -> Result<ClaimDemand, AssessmentError> {
+        let (state, startup) =
+            self.state_bytes_at_context(context_limit.min(crate::planning::SHORT_CONTEXT_TOKENS))?;
+        let prefill_and_context = if unified_host {
+            floor_idle.device
+        } else {
+            floor_idle.device.max(512 * 1024 * 1024).saturating_add(512 * 1024 * 1024)
+        };
+        Ok(ClaimDemand {
+            device: state.saturating_sub(startup).saturating_add(prefill_and_context),
+            ..floor_idle
+        })
+    }
+
     /// Marginal unsharded rank-0 drafter `head_state` bytes at `context_limit`
     /// (`0` when the model has no head history domains).
     pub fn head_state_bytes_at_context(&self, context_limit: u64) -> Result<u64, AssessmentError> {
@@ -2102,18 +2121,24 @@ impl StructuralCharge {
             )
         };
         let held_pass = graph.target.group_demand.most();
-        let mut idle_class_demand = graph
-            .idle_class_demand(
-                held_pass,
-                draft.policy().limits(),
-                load,
-                seismic::mirrors_upload_to_device(
-                    draft.device().topology(),
-                    draft.device().executor(),
-                ),
-                pricing.cost(),
-            )
-            .map_err(AssessmentError::Plan)?;
+        let mirrors = seismic::mirrors_upload_to_device(
+            draft.device().topology(),
+            draft.device().executor(),
+        );
+        let idle_class_at = |pass| {
+            graph
+                .idle_class_demand(pass, draft.policy().limits(), load, mirrors, pricing.cost())
+                .map_err(AssessmentError::Plan)
+        };
+        let mut idle_class_demand = idle_class_at(held_pass)?;
+        let short_prompt_demand = self.short_prompt_demand(
+            context_limit,
+            idle_class_at(crate::planning::PassLaunches::FLOOR)?,
+            crate::platform::is_unified_host(
+                draft.device().topology(),
+                draft.device().executor(),
+            ),
+        )?;
         let chained_window = self.chained_window_state_bytes(context_limit, held_pass)?;
         if chained_window > 0 {
             idle_class_demand.device = idle_class_demand
@@ -2135,7 +2160,11 @@ impl StructuralCharge {
             device_process,
             load_largest_allocation,
         )
-        .map(|charge| charge.with_idle_class_demand(idle_class_demand))
+        .map(|charge| {
+            charge
+                .with_idle_class_demand(idle_class_demand)
+                .with_short_prompt_demand(short_prompt_demand)
+        })
     }
 
     /// The charge of this banked structure at `(slots, places, paths)` and
@@ -2788,9 +2817,6 @@ pub fn assess_execution_fit_with_priced_bank(
             .short_context_decode_steady_bytes(extra_to_whole, topology, device)
             .map_err(AssessmentError::Memory)?;
         let short_headroom = elastic_budget.device.available.saturating_sub(short_steady);
-        let short_ctx = context_limit.min(8192);
-        let short_ctx_state = structure.state_bytes_at_context(short_ctx)?;
-        let short_kv = short_ctx_state.0.saturating_sub(short_ctx_state.1);
         let floor_idle = context_bounds
             .graph()
             .idle_class_demand(
@@ -2811,15 +2837,8 @@ pub fn assess_execution_fit_with_priced_bank(
         // + post-tuning workspace + runtime CUDA/Vulkan context (`1 GiB`) so
         // `Auto` only claims short-context residency when a real 4K-8K prompt
         // stays 100% resident with zero bank shrinks.
-        let prefill_and_context = if unified_host {
-            floor_idle.device
-        } else {
-            floor_idle.device.max(512 * 1024 * 1024).saturating_add(512 * 1024 * 1024)
-        };
-        Ok(short_kv
-            .saturating_add(prefill_and_context)
-            .saturating_add(short_margin)
-            <= short_headroom)
+        let short_prompt = structure.short_prompt_demand(context_limit, floor_idle, unified_host)?;
+        Ok(short_prompt.device.saturating_add(short_margin) <= short_headroom)
     };
     // `state_plan` depends only on `definition.decoder`, `load.head.is_some()`,
     // policy, and device — identical across bank, resident, and windowed forms.

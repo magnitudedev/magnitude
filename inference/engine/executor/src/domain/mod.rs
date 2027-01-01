@@ -65,7 +65,7 @@ use in_flight::{
     SecuredFrontSlot, Source, TargetWork, decode_selected,
 };
 pub use ownership::OpenRequirements;
-pub use state::{LoadCharge, StateBytes, StoreAllocation, StoreStateBytes};
+pub use state::{LoadCharge, StateBytes, StoreAllocation, StoreStateBytes, UnreadPrompt};
 #[cfg(any(test, feature = "fixtures"))]
 pub use state::{SlotRelease, StateShrink, StateYield};
 pub use target::TargetHostTiming;

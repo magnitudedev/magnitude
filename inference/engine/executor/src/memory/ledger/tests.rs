@@ -8154,6 +8154,77 @@ fn reserve_resuming_credits_in_place_prefix_transfer_without_double_counting() {
     drop(state_pool);
 }
 
+#[test]
+fn a_plan_of_wider_launches_holds_no_more_rows_ahead_for_a_request() {
+    let reach = |launch_rows| RequestRows::from_plan_parts(16384, launch_rows, crate::PlannedMethod::Plain).reach(1024);
+    assert_eq!(reach(256), 1024 + 256);
+    assert_eq!([1024, 2048, 4096].map(reach), [reach(512); 3]);
+}
+
+#[test]
+fn a_request_draws_on_the_spare_slabs_of_its_own_pool_and_frees_none_of_them() {
+    struct Asked(Mutex<Vec<u64>>);
+    impl CacheReclaimer for Asked {
+        fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
+            self.0.lock().unwrap().push(need);
+            Ok(ReclaimOutcome::AtFloor)
+        }
+    }
+
+    let component = magnitude_state::ComponentDescriptor::new(
+        magnitude_state::LayerRef::Target(0),
+        magnitude_state::CodecSpec::dense(seismic::DType::F32, 1024, 1024),
+        1,
+    )
+    .expect("a component");
+    let domains = vec![magnitude_state::HistoryDomainLayout::Token { components: vec![component] }];
+    let store_shape = StoreShape::paged(domains, 8192, 16);
+    let page_rows = store_shape.domains[0]
+        .pages(&store_shape.domains, store_shape.context, store_shape.max_advance)
+        .expect("its pages")
+        .page_rows as u64;
+    let load_shape = Arc::new(LoadShape { stores: vec![store_shape] });
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, load_shape.clone());
+    let mut clock = Clock::new();
+    let page = load_shape.state_bytes(page_rows);
+    let state_pool = ledger
+        .pool_block(PoolClass::HistoryState, NonZeroU64::new(page).unwrap())
+        .blocks;
+    let total = 5 * page;
+    read(&ledger, &mut clock, total, total, None);
+
+    let slot = ledger
+        .change(|keeping| ledger.claim(&keeping.claims(), Need::RequestSlot { bytes: page }))
+        .expect("request slot fits");
+    let mut request = ledger
+        .change(|keeping| ledger.reserve(&keeping.claims(), &slot, RequestId(1), page_rows))
+        .expect("the slot covers the first page");
+    let asked = Arc::new(Asked(Mutex::new(Vec::new())));
+    let backed = Reclaim::Backed(Arc::downgrade(&asked) as Weak<dyn CacheReclaimer>);
+    let spare = ledger
+        .cache_in_pool(CacheKind::Spare, PoolClass::HistoryState, 3 * page, backed)
+        .expect("spare slabs fit");
+    ledger.change(|_| {
+        state_pool
+            .take(&state_pool.change(), 3 * page, seismic::memory::Wiring::Pageable)
+            .expect("the pool backs the spare slabs");
+    });
+    read(&ledger, &mut clock, total, total - 3 * page, None);
+    assert_eq!(ledger.estimate().free(), page);
+
+    let past_the_spare = ledger.change(|keeping| ledger.extend(&keeping.claims(), &slot, &mut request, 6 * page_rows));
+    assert!(past_the_spare.is_err(), "two pages past the spare slabs stand against one free");
+    ledger
+        .change(|keeping| ledger.extend(&keeping.claims(), &slot, &mut request, 4 * page_rows))
+        .expect("the spare slabs cover three pages");
+    assert_eq!(request.rows(), 4 * page_rows);
+    assert!(asked.0.lock().unwrap().is_empty(), "no slab the request draws on was freed");
+
+    drop(spare);
+    assert_eq!(ledger.estimate().free(), page);
+}
+
 /// Regression test for Bug #10 Part 2: `Ledger::backing_exact` for
 /// `PoolClass::Records(_)` must NEVER credit non-fungible spare granules from
 /// another heterogeneous expert pool (e.g. Pool A's 384 MiB `bank_spare`)

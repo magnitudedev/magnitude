@@ -1891,6 +1891,7 @@ fn fixture_charge(allocation_bytes: u64, staging_bytes: u64) -> AssessmentMemory
         deferred_bank_bytes: 0,
         binding_constant_allocations: Vec::new(),
         idle_class_demand: ClaimDemand::default(),
+        short_prompt_demand: ClaimDemand::default(),
         held_pass: crate::PassLaunches::FLOOR,
         largest_single_allocation_bytes: 0,
     }
@@ -5143,6 +5144,21 @@ fn short_context_decode_steady_bytes_strips_unallocated_kv_and_adds_extra_bank_b
             .short_context_decode_steady_bytes(extra_bank, &uma_topology, uma_executor)
             .unwrap(),
         16 * GIB + 2 * GIB + startup_state + extra_bank
+    );
+
+    let prompt = ClaimDemand {
+        device: 384 << 20,
+        host: 64 << 20,
+        ..ClaimDemand::default()
+    };
+    let serving = charge.with_short_prompt_demand(prompt);
+    assert_eq!(
+        serving.short_context_serving_bytes(&split_topology, split_executor).unwrap(),
+        10 * GIB + 2 * GIB + startup_state + prompt.device
+    );
+    assert_eq!(
+        serving.short_context_serving_bytes(&uma_topology, uma_executor).unwrap(),
+        16 * GIB + 2 * GIB + startup_state + prompt.device + prompt.host
     );
 }
 

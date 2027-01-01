@@ -2793,32 +2793,30 @@ impl ExecutionPlanDraft {
         }))
     }
 
-    /// Remaining allocation-store headroom above a full whole-expert bank
-    /// (`max_slots`) and `startup_state_bytes` inside
-    /// `budget.for_elastic_bank().for_streamable_whole()` for an elastic
-    /// streamed bank that can settle to `max_slots` (`may_hold_homes()`).
-    /// Returns `None` for non-banked, already-whole, or capped banks.
-    pub fn short_context_whole_headroom_bytes(
+    /// The slots an elastic bank that can hold every expert
+    /// (`may_hold_homes()`) keeps beside a short prompt's state and workspace
+    /// inside `budget.for_elastic_bank().for_streamable_whole()`. `None` for a
+    /// plan without such a bank.
+    pub fn short_context_slots(
         &self,
         charge: &AssessmentMemoryCharge,
         budget: &super::MemoryBudget,
-    ) -> Option<u64> {
-        let bank = self.load.expert_bank()?;
-        if bank.whole() || !bank.may_hold_homes() {
-            return None;
+    ) -> Result<Option<u64>, PlanError> {
+        let Some(bank) = self.load.expert_bank().filter(|bank| bank.may_hold_homes()) else {
+            return Ok(None);
+        };
+        if bank.whole() {
+            return Ok(Some(bank.max_slots()));
         }
-        let whole_bytes = bank.resident_charge(bank.max_slots()).ok()?;
-        let settled_bytes = bank.resident_charge(bank.slots).ok()?;
-        let extra_to_whole = whole_bytes.saturating_sub(settled_bytes);
+        let reserved = |slots| bank.resident_charge(slots).map_err(PlanError::ResourcePlanning);
+        let above_floor = reserved(bank.slots)?.saturating_sub(reserved(bank.floor())?);
+        let at_floor = charge
+            .short_context_serving_bytes(self.device.topology(), self.device.executor())
+            .map_err(PlanError::ResourcePlanning)?
+            .saturating_sub(above_floor);
         let short_budget = budget.for_elastic_bank().for_streamable_whole();
-        let short_steady = charge
-            .short_context_decode_steady_bytes(
-                extra_to_whole,
-                self.device.topology(),
-                self.device.executor(),
-            )
-            .ok()?;
-        Some(short_budget.device.available.saturating_sub(short_steady))
+        let room = short_budget.device.available.saturating_sub(at_floor);
+        slots_within(room, (bank.floor(), bank.max_slots()), &reserved).map(Some)
     }
 
     /// Post-settlement, capacity-neutral conveyor widening across both unified
@@ -9481,6 +9479,60 @@ mod tests {
                 "WeightBound::Cap must bound total weight bytes including host shared"
             );
         }
+    }
+
+    #[test]
+    fn short_context_slots_give_way_to_a_short_prompt() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
+
+        let (_, _, device) = recorded(
+            seismic::fixtures::recorded::rtx3090(),
+            BackendName::Cuda,
+            64 << 30,
+            RTX3090_CUDA_GRAPHS,
+        );
+        let mut definition = routed_fixture_definition(RoutedShape {
+            layers: 8,
+            experts: 64,
+            selected: 4,
+            hidden: 2048,
+            intermediate: 1024,
+        });
+        definition.decoder.context_limit = 65_536;
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &gemma_moe_fixture_manifest(&definition),
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+        let capacity = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let BankCeiling { whole, ceiling, .. } =
+            draft.bank_ceiling(&definition, HeldBound::room(capacity), None).unwrap().unwrap();
+        let plan = whole.resized(whole.bank().floor(), ceiling, PassLaunches::FLOOR).unwrap();
+        let bank = plan.bank();
+        assert!(bank.may_hold_homes() && !bank.whole(), "setup: an elastic bank that can hold every expert");
+        let charge = crate::assessment::StructuralCharge::of(&definition, &plan)
+            .unwrap()
+            .charge(&definition, &plan)
+            .unwrap();
+        let (topology, executor) = (plan.device().topology(), plan.device().executor());
+        let experts =
+            bank.resident_charge(bank.max_slots()).unwrap() - bank.resident_charge(bank.slots).unwrap();
+        let idle = charge.short_context_decode_steady_bytes(experts, topology, executor).unwrap();
+        let serving = charge.short_context_serving_bytes(topology, executor).unwrap() + experts;
+        assert!(idle < serving, "setup: a short prompt claims memory beside the bank");
+        let slots = |available| {
+            plan.short_context_slots(&charge, &super::MemoryBudget::fixed(available, Some(64 << 30)))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(slots(serving), bank.max_slots());
+        assert!(slots(serving - 1) < bank.max_slots());
     }
 
     /// Issue #413 Bug #1 regression: on a discrete CUDA GPU whose structural

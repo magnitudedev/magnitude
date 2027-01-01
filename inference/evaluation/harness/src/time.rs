@@ -41,7 +41,7 @@ use crate::engine::{self, Checkpoint, Engine, EngineOptions, Load, Sequence, Ste
 use crate::template::TemplateFile;
 use crate::render::{Rendered, Renderer};
 use crate::steps::{self, attribution, device_end, median, medians, summary, window};
-use magnitude_executor::{Demand, Operation, WorkKind};
+use magnitude_executor::{Demand, Operation, UnreadPrompt, WorkKind};
 use seismic::{SubmissionTrace, TraceDetail, host_seconds};
 use serde_json::{Value, json};
 
@@ -371,14 +371,14 @@ fn traced(engine: &Engine, detail: TraceDetail) -> Result<SubmissionTrace, Strin
 }
 
 /// One prefill sample: fresh sequences take their histories in steps packed
-/// up to `PREFILL_ROWS` rows; each sequence's last chunk selects. With the
-/// sample's time and steps, the prompt groups a streamed load ran them in,
-/// in order, each as its last step left it.
+/// up to [`Engine::launch_rows`] rows; each sequence's last chunk selects.
+/// With the sample's time and steps, the prompt groups a streamed load ran
+/// its whole prompt in, in order, each as its last step left it.
 fn prefill_sample(
     engine: &mut Engine,
     histories: &[&Rendered],
     trace: &SubmissionTrace,
-) -> Result<(f64, Vec<Step>, Vec<magnitude_executor::PromptGroupCost>), String> {
+) -> Result<(f64, Vec<Step>, Option<Vec<magnitude_executor::PromptGroupCost>>), String> {
     let mut sequences = histories
         .iter()
         .map(|_| engine.open_sequence())
@@ -390,12 +390,18 @@ fn prefill_sample(
     let start = host_seconds();
     let mut steps = Vec::new();
     let mut groups = std::collections::BTreeMap::new();
-    let prefill_rows = engine.prefill_rows();
+    let mut chunks = 0;
     while sequences
         .iter()
         .zip(&tokens)
         .any(|(sequence, tokens)| sequence.position < tokens.len())
     {
+        let reads = sequences
+            .iter()
+            .zip(&tokens)
+            .map(|(sequence, tokens)| UnreadPrompt { request: sequence.request, prompt_rows: tokens.len() })
+            .collect::<Vec<_>>();
+        let prefill_rows = engine.launch_rows(&reads);
         let mut budget = prefill_rows;
         let mut operations = Vec::new();
         let mut advancing = Vec::new();
@@ -420,8 +426,9 @@ fn prefill_sample(
         // A lone prompt chunk runs with the chunks after it as one prompt
         // group, as the service runs a prompt.
         if let ([sequence], [rest]) = (&advancing[..], &rests[..]) {
-            engine.plan_prompt(sequence, rest, true)?;
+            engine.plan_prompt(sequence, rest, prefill_rows, true)?;
         }
+        chunks += operations.len();
         let (step, _) = engine.step(operations, &mut advancing, Some(trace))?;
         steps.push(step);
         // A lock and a copy of one group's per-layer counts: microseconds
@@ -434,7 +441,9 @@ fn prefill_sample(
     for sequence in sequences {
         engine.close(sequence)?;
     }
-    Ok((seconds, steps, groups.into_values().collect()))
+    let groups = groups.into_values().collect::<Vec<magnitude_executor::PromptGroupCost>>();
+    let whole = groups.iter().map(|group| group.steps as usize).sum::<usize>() == chunks;
+    Ok((seconds, steps, whole.then_some(groups)))
 }
 
 /// A streamed bank's device ceilings ([`crate::bar`]): each streamed
@@ -580,7 +589,7 @@ fn prefill_cell(
     let mut samples_ms = Vec::with_capacity(time.prefill_samples);
     let mut unsteady = Vec::new();
     let mut summaries = Vec::new();
-    let mut groups = Vec::new();
+    let mut groups = None;
     // The graphs each steady sample recorded and updated: a warm prefill
     // runs only shapes the first ran.
     let mut warm_graphs = seismic::GraphReplays::default();
@@ -616,13 +625,6 @@ fn prefill_cell(
         groups = sampled;
     }
     drop(trace);
-    let prefill_rows = engine.prefill_rows();
-    let chunks = histories
-        .iter()
-        .map(|history| history.tokens.len().div_ceil(prefill_rows))
-        .sum::<usize>();
-    // Whether a sample ran its whole prompt as prompt groups.
-    let whole = |groups: &[magnitude_executor::PromptGroupCost]| groups.iter().map(|group| group.steps as usize).sum::<usize>() == chunks;
     let measured_ms = *samples_ms.last().expect("a prefill sample");
     let mut warm = samples_ms[1..].to_vec();
     let median_ms = median(&mut warm);
@@ -637,15 +639,15 @@ fn prefill_cell(
             .collect::<Vec<_>>();
         submissions.extend(trace.collect().map_err(|error| error.to_string())?);
         let attributed = attribution(&submissions, 1);
-        let prefill = match whole(&attributed_groups) {
-            true => attributed_prefill(&attributed, &attributed_groups),
-            false => Err("the attributed prefill did not run whole as prompt groups".to_owned()),
+        let prefill = match &attributed_groups {
+            Some(groups) => attributed_prefill(&attributed, groups),
+            None => Err("the attributed prefill did not run whole as prompt groups".to_owned()),
         };
         (attributed, prefill)
     } else {
         (Value::Null, Err("no prefill was attributed by entry (--prefill-attribution)".to_owned()))
     };
-    let group = whole(&groups).then_some(GroupSample { groups, measured_ms, attributed: prefill });
+    let group = groups.map(|groups| GroupSample { groups, measured_ms, attributed: prefill });
     let cell = json!({
         "tokens_per_second": rows / (median_ms / MS),
         "samples": samples_ms[1..].iter().map(|ms| rows / (ms / MS)).collect::<Vec<_>>(),
