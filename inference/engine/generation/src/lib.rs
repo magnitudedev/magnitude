@@ -7,6 +7,7 @@ mod dflash;
 mod draft_budget;
 mod draft_control;
 mod draft_transition;
+mod external;
 mod front;
 mod method;
 mod mtp;
@@ -32,6 +33,7 @@ pub use draft_control::{
 pub use draft_transition::{
     CATCH_UP_ROWS, DraftHeadCall, DraftHistory, DraftRoundState, DraftTargetTransition,
 };
+pub use external::{ExternalDraftMethod, ExternalDraftSession, ExternalDrafter};
 pub use magnitude_artifacts::{BoundaryRule, InputLayout, InputSpan, PromptCoordinates};
 pub use magnitude_executor::{
     Demand, FeatureReader, FeatureRef, FrontGrant, LaunchDuration, Operation, Priming, RequestId, Sampling,
@@ -657,8 +659,14 @@ impl Generation {
         }
     }
 
+    /// Whether this generation's method supports prefix checkpoint retention.
+    pub fn supports_prefix_checkpoints(&self) -> bool {
+        self.method_factory.supports_checkpoints()
+    }
+
     fn reusable_prefixes(&self) -> bool {
         matches!(self.prefix_reuse, PrefixReuse::Reusable { .. })
+            && self.method_factory.supports_checkpoints()
     }
 
     fn priming_horizon(&self, boundary: usize) -> usize {
@@ -2448,6 +2456,17 @@ fn method_matches_choice(choice: MethodChoice, method: &dyn Method) -> bool {
                     .contains(Demand::FEATURES)
                 && requirements.verify_demand.contains(Demand::FEATURES)
         }
+        (
+            MethodChoice::External { proposals },
+            MethodChoice::External {
+                proposals: capacity,
+            },
+        ) => {
+            proposals > 0
+                && proposals <= capacity
+                && usize::from(proposals) <= method.proposals()
+                && !requirements.head
+        }
         _ => false,
     }
 }
@@ -2552,6 +2571,36 @@ mod method_choice_tests {
             ..reading
         };
         assert!(!method_matches_choice(MethodChoice::Mtp { proposals: 3 }, &blind));
+
+        // An external drafter runs outside `magnitude-executor` (`head: false`)
+        // and may optionally demand target features or run token-only.
+        let external = Descriptor {
+            identity: "external:ane:4",
+            capability: MethodChoice::External { proposals: 4 },
+            requirements: MethodRequirements {
+                prefill_demand: Demand::FEATURES,
+                closing_demand: Demand::NONE,
+                verify_demand: Demand::FEATURES,
+                head: false,
+            },
+            proposals: 4,
+        };
+        assert!(method_matches_choice(MethodChoice::External { proposals: 4 }, &external));
+        assert!(method_matches_choice(MethodChoice::External { proposals: 2 }, &external));
+        assert!(!method_matches_choice(MethodChoice::External { proposals: 0 }, &external));
+        assert!(!method_matches_choice(MethodChoice::External { proposals: 5 }, &external));
+        assert!(!method_matches_choice(MethodChoice::DFlash { proposals: 4 }, &external));
+        let external_with_head = Descriptor {
+            requirements: MethodRequirements {
+                head: true,
+                ..external.requirements
+            },
+            ..external
+        };
+        assert!(!method_matches_choice(
+            MethodChoice::External { proposals: 4 },
+            &external_with_head
+        ));
     }
 }
 

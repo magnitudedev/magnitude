@@ -14,6 +14,11 @@ pub enum MethodChoice {
     DFlash {
         proposals: u8,
     },
+    /// An external drafter running outside `magnitude-executor` (for example on
+    /// Apple Neural Engine via CoreML or another separate accelerator).
+    External {
+        proposals: u8,
+    },
 }
 
 impl MethodChoice {
@@ -21,7 +26,9 @@ impl MethodChoice {
     pub fn proposals(self) -> usize {
         match self {
             Self::Plain => 0,
-            Self::Mtp { proposals } | Self::DFlash { proposals } => usize::from(proposals),
+            Self::Mtp { proposals }
+            | Self::DFlash { proposals }
+            | Self::External { proposals } => usize::from(proposals),
         }
     }
 }
@@ -321,12 +328,14 @@ impl DraftCheckpoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MethodCheckpointError {
     Unresolved,
+    Unsupported,
 }
 
 impl std::fmt::Display for MethodCheckpointError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unresolved => formatter.write_str("cannot checkpoint unresolved method work"),
+            Self::Unsupported => formatter.write_str("method does not support checkpoints"),
         }
     }
 }
@@ -402,6 +411,11 @@ pub trait Method: Send + Sync {
     fn requires(&self) -> MethodRequirements;
     /// The most proposals one round may draft.
     fn proposals(&self) -> usize;
+    /// Whether this method supports snapshotting and restoring per-request
+    /// checkpoints for prefix caching. Defaults to `true`.
+    fn supports_checkpoints(&self) -> bool {
+        true
+    }
     /// The most proposals one verification pass may carry (at least
     /// [`Self::proposals`]; wider when zero-cost suffix leaf-grafting extends
     /// a block drafter's linear verify spine).
