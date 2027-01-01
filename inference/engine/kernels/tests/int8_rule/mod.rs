@@ -11,8 +11,9 @@
 //! A test runs [`blocks`] through its backend's INT8 projection against
 //! weights that read one column each (`probe_blocks`), so an output is its
 //! column's `d * code`, and [`assert_codes`] compares them with the rule's.
-//! The CPU's scale is F32; Metal stores its scales as F16, the same rule on
-//! that grid ([`Grid`]).
+//! The CPU's scale is F32; Metal stores its scales as F16 and CUDA folds
+//! under F32 scales of 22 significand bits, the same rule on those grids
+//! ([`Grid`]).
 #![allow(dead_code)]
 
 use seismic_lang::registry::{bf16_round, f16_bits};
@@ -21,10 +22,11 @@ use seismic_native_cpu::quant::{self, Q8Block};
 /// Values per group: the INT8 GEMMs' scale group.
 pub const GROUP: usize = 32;
 
-/// The format a backend stores its scales in, which the rule rounds to.
+/// The grid of a backend's scales, which the rule rounds to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grid {
     F32,
+    Significand22,
     F16,
 }
 
@@ -36,17 +38,16 @@ pub fn cpu(values: &[f32; GROUP]) -> (f32, [i8; GROUP]) {
     (block[0].scales()[0], block[0].codes()[..GROUP].try_into().unwrap())
 }
 
-/// The rule on `grid`: the CPU's quantizer on F32, and on F16 the same rule
-/// (`quant::quantize_group`, its one owner) over F16's grid.
+/// The rule on `grid`: the CPU's quantizer on F32, and on the others the same
+/// rule (`quant::quantize_group`, its one owner) over their grid.
 pub fn by_rule(values: &[f32; GROUP], grid: Grid) -> (f32, [i8; GROUP]) {
-    match grid {
-        Grid::F32 => cpu(values),
-        Grid::F16 => {
-            let mut codes = [0i8; GROUP];
-            let scale = quant::quantize_group::<quant::F16Grid>(values, &mut codes);
-            (scale, codes)
-        }
-    }
+    let mut codes = [0i8; GROUP];
+    let scale = match grid {
+        Grid::F32 => return cpu(values),
+        Grid::Significand22 => quant::quantize_group::<quant::Significand22Grid>(values, &mut codes),
+        Grid::F16 => quant::quantize_group::<quant::F16Grid>(values, &mut codes),
+    };
+    (scale, codes)
 }
 
 /// The fixture groups, every value BF16 (the activations' element): zero
