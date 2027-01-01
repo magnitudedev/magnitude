@@ -5794,23 +5794,21 @@ fn cover_pending_for_excludes_ineligible_groups() {
     assert!(!dir.cover_pending_for(|group| group == 0));
 }
 
-/// Regression for Issue #716: on boundary-parked backends (Vulkan), both
-/// `Directory::promoted` and `Directory::finish_demand_landings_batch` must
-/// publish newly DMA-copied VRAM slots strictly from `unbegun` (never pulling
-/// `MAP_FROM` back into already-submitted steps `< unbegun`, even when the
-/// expert previously held an older `[covered, until)` mapping), while
-/// preserving existing behavior on non-boundary-parked backends (CUDA).
+/// Regression for Issue #716: where a step reads the maps as they held when it
+/// began (boundary-parked backends, and CUDA through a `DeviceTableMirror`),
+/// both `Directory::promoted` and `Directory::finish_demand_landings_batch`
+/// must publish newly DMA-copied VRAM slots strictly from `unbegun` (never
+/// pulling `MAP_FROM` back into already-submitted steps `< unbegun`, even when
+/// the expert previously held an older `[covered, until)` mapping), while
+/// preserving existing behavior where the device reads the live map.
 #[test]
-fn boundary_parked_vram_promotion_and_demand_landing_never_expose_to_in_flight_step() {
+fn vram_promotion_and_demand_landing_never_expose_to_a_step_that_reads_the_map_as_it_began() {
     use crate::experts::host_records::{Claim, Taking};
     use crate::experts::watcher::UnmapStep;
 
-    let run = |backend: seismic::BackendName| {
-        let steps = std::sync::Arc::new(Steps::new(
-            crate::planning::FlightDepth::PIPELINED,
-            4,
-            crate::experts::exchange::Pulse::of(backend),
-        ));
+    let run = |backend: seismic::BackendName, mirrored: bool| {
+        let pulse = crate::experts::exchange::Pulse::of(backend);
+        let steps = std::sync::Arc::new(Steps::new(crate::planning::FlightDepth::PIPELINED, 4, pulse).with_mirrored_maps(mirrored));
         let map_words = magnitude_kernels::constants::MAP_WORDS;
         let bank_map = StampedMap::new(cpu_words(&[8, map_words], 0));
         let view = bank_map.view().clone();
@@ -5882,38 +5880,44 @@ fn boundary_parked_vram_promotion_and_demand_landing_never_expose_to_in_flight_s
         (view, step2, unbegun, slot2)
     };
 
-    // Vulkan (`boundary_parked == true`): neither re-promoted expert is visible
-    // to already-submitted `step2 < unbegun`, and both become visible at `unbegun`.
-    let (vk_view, vk_step2, vk_unbegun, vk_slot2) = run(seismic::BackendName::Vulkan);
-    assert_eq!(vk_view.from(1), vk_unbegun, "Vulkan Directory::promoted must publish strictly from unbegun");
-    assert_eq!(vk_view.resolve(1, vk_step2), None, "in-flight Vulkan step must not resolve promoted slot");
-    assert_eq!(vk_view.resolve(1, vk_unbegun), Some(2));
-    assert_eq!(vk_view.from(2), vk_unbegun, "Vulkan demand promotion must publish strictly from unbegun");
-    assert_eq!(vk_view.resolve(2, vk_step2), None, "in-flight Vulkan step must not resolve demand-promoted slot");
-    assert_eq!(vk_view.resolve(2, vk_unbegun), Some(vk_slot2));
+    // Neither re-promoted expert is visible to already-submitted
+    // `step2 < unbegun`, and both become visible at `unbegun`.
+    for (backend, mirrored) in [(seismic::BackendName::Vulkan, false), (seismic::BackendName::Cuda, true)] {
+        let (view, step2, unbegun, slot2) = run(backend, mirrored);
+        assert_eq!(view.from(1), unbegun, "{backend:?} Directory::promoted must publish strictly from unbegun");
+        assert_eq!(view.resolve(1, step2), None, "in-flight {backend:?} step must not resolve promoted slot");
+        assert_eq!(view.resolve(1, unbegun), Some(2));
+        assert_eq!(view.from(2), unbegun, "{backend:?} demand promotion must publish strictly from unbegun");
+        assert_eq!(view.resolve(2, step2), None, "in-flight {backend:?} step must not resolve demand-promoted slot");
+        assert_eq!(view.resolve(2, unbegun), Some(slot2));
+    }
 
-    // CUDA (`boundary_parked == false`): preserves existing behavior (`map_covering` + `Unresolved::from`).
-    let (cuda_view, cuda_step2, cuda_unbegun, cuda_slot2) = run(seismic::BackendName::Cuda);
+    // CUDA reading the live map: preserves existing behavior (`map_covering` + `Unresolved::from`).
+    let (cuda_view, cuda_step2, cuda_unbegun, cuda_slot2) = run(seismic::BackendName::Cuda, false);
     assert_eq!(cuda_view.resolve(1, cuda_step2), Some(2), "CUDA keeps immediate visibility for unresolved step");
     assert_eq!(cuda_view.resolve(1, cuda_unbegun), Some(2));
     assert_eq!(cuda_view.resolve(2, cuda_step2), Some(cuda_slot2), "CUDA demand promotion visible to unresolved step");
     assert_eq!(cuda_view.resolve(2, cuda_unbegun), Some(cuda_slot2));
 }
 
-/// On boundary-parked backends (Vulkan), neither `Directory::promotions` nor
-/// `Directory::finish_demand_landings_batch` may overwrite a `StampedMap` entry
-/// whose releasing `[covered, until)` range still overlaps a live scratch-served
-/// prompt group (whose planned hit must continue resolving its old record).
+/// Where a step reads the maps as they held when it began, neither
+/// `Directory::promotions` nor `Directory::finish_demand_landings_batch` may
+/// overwrite a `StampedMap` entry whose releasing `[covered, until)` range still
+/// overlaps a live scratch-served prompt group (whose planned hit must continue
+/// resolving its old record).
 #[test]
-fn boundary_parked_live_scratch_planned_hit_is_preserved_across_release() {
+fn live_scratch_planned_hit_is_preserved_across_release() {
+    for (backend, mirrored) in [(seismic::BackendName::Vulkan, false), (seismic::BackendName::Cuda, true)] {
+        let pulse = crate::experts::exchange::Pulse::of(backend);
+        planned_hit_is_preserved_across_release(Steps::new(crate::planning::FlightDepth::PIPELINED, 4, pulse).with_mirrored_maps(mirrored));
+    }
+}
+
+fn planned_hit_is_preserved_across_release(steps: Steps) {
     use crate::experts::host_records::{Claim, Taking};
     use crate::experts::watcher::UnmapStep;
 
-    let steps = std::sync::Arc::new(Steps::new(
-        crate::planning::FlightDepth::PIPELINED,
-        4,
-        crate::experts::exchange::Pulse::of(seismic::BackendName::Vulkan),
-    ));
+    let steps = std::sync::Arc::new(steps);
     let map_words = magnitude_kernels::constants::MAP_WORDS;
     let bank_map = StampedMap::new(cpu_words(&[8, map_words], 0));
     let view = bank_map.view().clone();
@@ -5967,7 +5971,7 @@ fn boundary_parked_live_scratch_planned_hit_is_preserved_across_release() {
     };
     assert!(
         !dir.finish_demand_landings_batch(&[(0, new_slot, staged, true)], Point::START, &steps),
-        "must not overwrite live scratch-group planned hit on boundary-parked backend"
+        "must not overwrite live scratch-group planned hit"
     );
     assert_eq!(view.resolve(5, prompt_first + 1), Some(0), "prompt group planned hit stays intact");
 
