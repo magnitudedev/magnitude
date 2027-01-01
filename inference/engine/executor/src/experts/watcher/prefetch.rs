@@ -1873,7 +1873,7 @@ impl Prefetch {
             self.admit(core, ledger, shared, target, names, served);
         }
         if any || told || freed {
-            if !core.directory.tier_complete() {
+            if !core.directory.keeps_every_expert() {
                 self.drive(core, ledger, shared);
             } else {
                 self.pass(core, ledger, shared, None);
@@ -2004,7 +2004,7 @@ impl Prefetch {
 
     /// Whether `staged` is a read ahead's candidate: an expert absent from
     /// VRAM that either lives only in the file (`Located::Lacked`) or, on a
-    /// 100%-RAM link-only bank (`tier_complete() && !all_groups_whole()`),
+    /// 100%-RAM link-only bank (`keeps_every_expert() && !all_groups_whole()`),
     /// lives in `HostTier` and is eligible for Path 0 `LinkMover` staging.
     fn candidate(core: &Core, staged: Staged) -> bool {
         let (layer, expert) = staged;
@@ -2014,7 +2014,7 @@ impl Prefetch {
         if core.directory.held(layer, expert).is_some() {
             return false;
         }
-        if core.directory.tier_complete() && !core.directory.all_groups_whole() {
+        if core.directory.keeps_every_expert() && !core.directory.all_groups_whole() {
             return true;
         }
         core.directory.located(layer, expert) == Located::Lacked

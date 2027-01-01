@@ -55,16 +55,12 @@ impl BankShape {
     }
 
     /// The shape of a host tier of at most `ceiling` host slots, growing by
-    /// `block_bytes`, bounded by `bound`, beside a device bank that is
-    /// `whole` ([`crate::planning::ExpertBankPlan::whole_at`]). A host tier
-    /// serves only the experts the device lacks: while the device holds
-    /// every expert it holds none, however much host RAM is free.
-    pub fn host(block_bytes: u64, ceiling: u64, bound: u64, whole: bool) -> Self {
-        let bound = match whole {
-            true => 0,
-            false => bound,
-        };
-        Self::new(block_bytes, 0, ceiling, bound)
+    /// `block_bytes`: the slots useful for the experts the device bank
+    /// lacked at its fewest slots, `lacked`, and no fewer than its plan's,
+    /// `planned`. A device bank grown back gives those slots to the next
+    /// requests again, whose misses the tier serves.
+    pub fn host(block_bytes: u64, ceiling: u64, lacked: u64, planned: u64) -> Self {
+        Self::new(block_bytes, 0, ceiling, lacked.max(planned))
     }
 
     pub fn floor_slots(&self) -> u64 {
@@ -292,7 +288,7 @@ pub fn clamped_host_slots_for_share(
 }
 
 /// Total host coverage slots (`pinned HostTier + pageable HostOverflow`) in
-/// `[0, plan.host_ceiling()]` admitted by live `HostRam` headroom (excluding
+/// `[0, plan.host_ceiling_at(plan.planned_slots)]` admitted by live `HostRam` headroom (excluding
 /// driver-imposed pinned host apertures like Linux Vulkan 50% GTT or Windows
 /// WDDM 50% `SharedSystemMemory`, which already bounded `plan.host_slots`
 /// during `MemoryBudget::live_ledger`).
@@ -305,7 +301,7 @@ pub fn overflow_host_slots_for_share(
     host_slots_for_share_up_to(
         host_estimate,
         plan,
-        plan.host_ceiling().unwrap_or(0),
+        plan.host_ceiling_at(plan.planned_slots).unwrap_or(0),
         shared_host_ranks,
         extra_host_reserve,
     )

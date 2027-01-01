@@ -199,6 +199,7 @@ pub struct ExpertBankPlan {
     /// [`Self::layer_slots`]): a bank of the widest layer's experts in slots
     /// holds every expert.
     pub slots: u64,
+    pub planned_slots: u64,
     /// The most slots growth reaches: every expert, or what a weight
     /// cap bounds of its weights (`ExecutionPlanDraft::with_held_experts`),
     /// the one owner of the slots' upper bound; at least `slots`.
@@ -224,13 +225,12 @@ pub struct ExpertBankPlan {
     /// `Self::max_decode_stage_slots`. Logical slab extent (`Self::slab_records`)
     /// always uses the uncapped maximum so sealed graphs remain invariant.
     pub decode_stage_cap: Option<u64>,
-    /// The host slots of the tier's load-time size: as many as the host's
-    /// memory admits beside the load, up to every expert
-    /// (`ExecutionPlanDraft::with_host_tier`), which the bank backs from
-    /// its open on and the watcher's fill fills as each slot joins; none
-    /// without a linked tier. Growth and shrink change it only where the
-    /// memory's budget changes.
+    /// The host slots of the tier's load-time size: those useful beside the
+    /// bank ([`Self::host_ceiling_at`]) that the host's memory admits, which
+    /// the bank backs from its open on and the watcher's fill fills as each
+    /// slot joins; none without a linked tier.
     pub host_slots: u64,
+    pub host_admitted: u64,
     /// The most chain places a prompt group may take, one for every chunk of
     /// a whole-context prompt (`ExecutionPlanDraft::prompt_places`). Each
     /// place's own step word, scratch flags and request regions and group reads
@@ -763,7 +763,7 @@ impl ExpertBankPlan {
         }
         if !backend.parks_in_kernels() {
             let required_host = self.host_saturation_at(self.floor());
-            let host_covers_all = self.host_slots >= required_host
+            let host_covers_all = self.host_admitted >= required_host
                 && self.host_cap.is_none_or(|cap| cap >= required_host);
             if host_covers_all {
                 if let Some(rates) = self.prefill_stage {
@@ -1738,18 +1738,17 @@ impl ExpertBankPlan {
     }
 
     /// Per-layer `(vram, host)` disjoint holdings for a live bank at
-    /// `device_slots` whose host tier was sized against `host_reference_slots()`
-    /// and currently holds `host_slots`: clamps each layer's disjoint host
+    /// `device_slots` whose host tier currently holds `host_slots`: clamps
+    /// each layer's disjoint host
     /// contribution to `layer.experts - v_l(device_slots)` so `v_l + h_l <= E_l`
     /// always holds even after runtime device resizes.
     pub fn held_slots_runtime(&self, device_slots: u64, host_slots: u64) -> magnitude_cost_model::HeldSlots {
         let count = |value: u64| usize::try_from(value).expect("a layer's experts fit usize");
-        let host_ref = self.host_reference_slots();
         if self.groups().len() == 1 && self.layers().iter().all(|l| l.experts == self.widest().get()) {
             let layer = &self.layers()[0];
             let vram = self.layer_vram_slots(layer, device_slots);
             let host = self
-                .layer_host_slots(layer, host_ref, host_slots)
+                .layer_host_slots(layer, 0, host_slots)
                 .min(layer.experts.saturating_sub(vram));
             return magnitude_cost_model::HeldSlots::tiered(count(vram), count(host));
         }
@@ -1759,7 +1758,7 @@ impl ExpertBankPlan {
             .map(|layer| {
                 let vram = self.layer_vram_slots(layer, device_slots);
                 let host = self
-                    .layer_host_slots(layer, host_ref, host_slots)
+                    .layer_host_slots(layer, 0, host_slots)
                     .min(layer.experts.saturating_sub(vram));
                 (count(vram), count(host))
             })
@@ -2312,18 +2311,6 @@ impl ExpertBankPlan {
                 .expect("a group's committed records hold its lent ones")
         })
         .ok_or_else(|| "bank record charge overflows".to_owned())
-    }
-
-    /// Group `group`'s committed host tier records ([`Self::host_records`])
-    /// at `host_slots` and `paths`.
-    pub fn host_records_with_paths(&self, group: usize, host_slots: u64, paths: BankPaths) -> u64 {
-        self.host_records_at_with_paths(group, self.host_reference_slots(), host_slots, paths)
-    }
-
-    /// What the host tier's pools are charged ([`Self::host_charge`]) at
-    /// `host_slots` and `paths`.
-    pub fn host_charge_with_paths(&self, host_slots: u64, paths: BankPaths) -> Result<u64, String> {
-        self.host_charge_at_with_paths(self.host_reference_slots(), host_slots, paths)
     }
 
     /// The pools' granules demanded at `slots` and `paths` (matching

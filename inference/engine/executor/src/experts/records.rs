@@ -58,7 +58,7 @@
 //! the promotions are asked again.
 
 use super::directory::{BankRecord, Exit, HostRecord, Point, Promotion, bank_record};
-use super::map::{MapView, StampedMap};
+use super::map::{ALWAYS, MapView, StampedMap};
 use super::staging::Staged;
 use super::watcher::{MapFrom, MapStep, ScratchGroup, Step, UnmapStep};
 use std::collections::HashSet;
@@ -626,7 +626,7 @@ impl BankRecords {
     ) -> Staged {
         assert!(self.usable(group, record), "reclaim_held_for_demand of unusable record {record}");
         assert_eq!(exit.back(), None, "reclaim_held_for_demand requires zero D2H write-back");
-        let victim = self.unhold(group, record, until, exit);
+        let victim = self.unhold(group, record, Some(until), exit);
         self.set(group, record, Record::DemandLanding { staged });
         victim
     }
@@ -807,7 +807,7 @@ impl BankRecords {
     /// by `exit`, its one exit's (`Directory::exit`), unmapped from
     /// `until`. Its bytes stay in the record only where its exit writes it
     /// back ([`Self::release_from`]). The expert.
-    fn unhold(&mut self, group: usize, record: usize, until: UnmapStep, exit: &Exit) -> Staged {
+    fn unhold(&mut self, group: usize, record: usize, until: Option<UnmapStep>, exit: &Exit) -> Staged {
         let Record::Held(staged) = self.groups[group].contents[record] else {
             panic!("record {record} of group {group} is left from {:?}", self.groups[group].contents[record]);
         };
@@ -822,7 +822,9 @@ impl BankRecords {
             }
         }
         self.holdings += 1;
-        self.unmap(staged, until);
+        if let Some(until) = until {
+            self.unmap(staged, until);
+        }
         staged
     }
 
@@ -836,7 +838,7 @@ impl BankRecords {
             (Record::Free, None) => None,
             (Record::Held(_), Some(exit)) => {
                 assert_eq!(exit.back(), None, "record {record} of group {group} is taken while its expert's exit writes it back");
-                Some(self.unhold(group, record, until, &exit))
+                Some(self.unhold(group, record, Some(until), &exit))
             }
             (content, exit) => panic!("record {record} of group {group} is taken from {content:?} by exit {exit:?}"),
         }
@@ -954,12 +956,14 @@ impl BankRecords {
 
     /// [`Self::release`] of any record, a lent one's among them.
     fn release_from(&mut self, group: usize, record: usize, until: UnmapStep, exit: Exit) -> Staged {
-        let staged @ (layer, expert) = self.unhold(group, record, until, &exit);
+        let back = exit.back().map(|tier| Back { staged: exit.staged(), tier, batch: None });
+        let mapped = back.is_some() && !self.lends(group, record);
+        let staged @ (layer, expert) = self.unhold(group, record, (!mapped).then_some(until), &exit);
         // Its entry's FROM, which the unmapping leaves: no step before it
         // resolves the entry to the record. None mapped without a device.
         let from = self.maps().map_or(0, |maps| maps[layer].view().from(expert));
-        let back = exit.back().map(|tier| Back { staged, tier, batch: None });
-        self.set(group, record, Record::Releasing { layer, from, until: until.step(), back });
+        let until = if mapped { ALWAYS } else { until.step() };
+        self.set(group, record, Record::Releasing { layer, from, until, back });
         self.releasing.push((group, record));
         staged
     }
@@ -1128,16 +1132,39 @@ impl BankRecords {
         self.set(group, record, Record::Releasing { layer, from, until, back: Some(Back { batch: Some(batch), ..back }) });
     }
 
+    /// The experts group `group`'s releasing records serve every step until
+    /// their write-backs end ([`Self::backed`]).
+    pub fn serving_out(&self, group: usize) -> impl Iterator<Item = Staged> + '_ {
+        self.releasing.iter().filter(move |&&(of, _)| of == group).filter_map(|&(group, record)| match self.groups[group].contents[record] {
+            Record::Releasing { until: ALWAYS, back: Some(back), .. } => Some(back.staged),
+            _ => None,
+        })
+    }
+
+    pub fn back(&self, group: usize, BankRecord(record): BankRecord) -> Back {
+        match self.groups[group].contents[record as usize] {
+            Record::Releasing { back: Some(back), .. } => back,
+            other => panic!("record {record} of group {group} writes nothing back, holding {other:?}"),
+        }
+    }
+
     /// The write-back of releasing `record` of group `group` ended, written
     /// or failed (a queued one whose copy never began among them): the
-    /// record drains as any release from now. The write-back.
-    pub fn backed(&mut self, group: usize, BankRecord(record): BankRecord) -> Back {
+    /// record drains as any release from now.
+    pub fn backed(&mut self, group: usize, BankRecord(record): BankRecord, at: UnmapStep) {
         let record = record as usize;
-        let Record::Releasing { layer, from, until, back: Some(back) } = self.groups[group].contents[record] else {
+        let Record::Releasing { layer, from, until, back: Some(Back { staged: (_, expert), .. }) } = self.groups[group].contents[record] else {
             panic!("record {record} of group {group} ends no write-back");
         };
+        let until = if until == ALWAYS {
+            if let Some(maps) = self.maps() {
+                maps[layer].unmap_record(expert, record, at);
+            }
+            at.step()
+        } else {
+            until
+        };
         self.set(group, record, Record::Releasing { layer, from, until, back: None });
-        back
     }
 
     /// Whether any promotion is in flight, any release or deferred demand
@@ -1683,6 +1710,10 @@ impl BankRecords {
         self.lent().is_none_or(|(group, records)| self.groups[group].lent == records)
     }
 
+    pub fn leasing(&self) -> bool {
+        self.active_lease.is_some()
+    }
+
     /// The prompt group the records were leased to is past (or cancelled
     /// while partially granted): return ONLY the exact records this group
     /// actually acquired into `Record::Lent` back to `Record::Free`, leaving
@@ -1862,7 +1893,10 @@ mod tests {
         bank.back_copy(0, BankRecord(2), 7);
         assert_eq!((bank.backs_queued(), bank.backing()), (vec![], vec![(0, BankRecord(2), 7)]));
         assert!(!bank.drain(Point::whole(12, 0, 12), &steps), "past every step it was mapped for, its copy still reads it");
-        assert_eq!(bank.backed(0, BankRecord(2)), Back { staged: (0, 3), tier: HostRecord(5), batch: Some(7) });
+        assert_eq!(bank.back(0, BankRecord(2)), Back { staged: (0, 3), tier: HostRecord(5), batch: Some(7) });
+        assert_eq!((bank.held(0, 3), bank.resolve(0, 3, 13)), (None, Some(BankRecord(2))), "read from the record until the copy ends");
+        bank.backed(0, BankRecord(2), UnmapStep::at(9));
+        assert_eq!((bank.resolve(0, 3, 8), bank.resolve(0, 3, 9)), (Some(BankRecord(2)), None));
         assert!(bank.drain(Point::whole(12, 0, 12), &steps) && bank.free(0).any(|record| record == 2));
     }
 
@@ -2047,7 +2081,7 @@ mod tests {
         assert!(bank.lent_held().is_empty() && bank.lease(ScratchGroup::at(3, 2), Vec::new()).is_empty());
         assert!(!bank.leased());
         bank.back_copy(0, BankRecord(1), 7);
-        bank.backed(0, BankRecord(1));
+        bank.backed(0, BankRecord(1), UnmapStep::at(3));
         assert!(bank.drain(Point::whole(3, 0, 3), &steps));
         assert!(bank.lease(ScratchGroup::at(3, 2), Vec::new()).is_empty());
         assert!(bank.leased(), "granted once the copy ended and it drained");
@@ -2212,7 +2246,7 @@ mod tests {
         // mark `link_moving()` until `backed()` clears the write-back.
         bank.release(0, BankRecord(3), UnmapStep::at(9), Exit::written_back((0, 5), HostRecord(3)));
         assert!(bank.link_moving());
-        bank.backed(0, BankRecord(3));
+        bank.backed(0, BankRecord(3), UnmapStep::at(9));
         assert!(bank.moving());
         assert!(!bank.link_moving());
     }

@@ -52,7 +52,7 @@ pub(in crate::experts) fn decode_stage_word(word: i32, step: Step) -> Option<usi
 }
 
 /// UNTIL while mapped: every step.
-const ALWAYS: Step = Step::MAX;
+pub(super) const ALWAYS: Step = Step::MAX;
 
 /// A layer's map, `[E, MAP_WORDS]` words, entry `e` its expert `e`'s, as
 /// its readers read it: what a step's pass resolves, which the host's hits

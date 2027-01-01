@@ -2815,34 +2815,24 @@ fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
     }
 }
 
-/// Regression for Issue #696 (Bugs 1A, 1B, 1C + unpin wakeup) under real
-/// `Placer::Tier` + `tier_copy_dma = true` watcher threads:
-/// 1. **Bug 1A**: `0..lent` slot 0 holds a VRAM-only expert (write-back priced)
-///    and is pinned by a `HitRecordLease` when `Scratch::publish` runs, so
-///    `backs_queued()` is initially empty and `Residency::keep` sleeps. When
-///    `HitRecordLease::release()` runs (with NO manual `events.notify()`),
-///    `Scratch::lease()` queues the write-back (`progressed = true`),
-///    `Requests::pass` posts it via `link.post_backs()`, `Copies` completes it,
-///    and `take_prefill_sync` succeeds with zero stall.
-/// 2. **Bug 1B**: `0..lent` slot 0 is a deferred `Record::DemandLanding` in
-///    `draining_demand` pinned by a `ConsumerLease` (with `promoting`,
-///    `releasing`, `staging` all empty). When `ConsumerLease` drops (with NO
-///    manual `events.notify()`), `directory.moving() == true` causes
-///    `Requests::pass` to drain it and acquire the lease, publishing
-///    `PrefillReady` with zero stall.
-/// 3. **Bug 1C**: `LinkMover::advance` posts `backs_queued()` even when
-///    `shared.copy` (`line(core, shared)`) is `None`.
-#[test]
-fn issue_696_tier_copy_dma_prefill_lease_writeback_and_draining_demand_never_deadlock() {
+struct TierCopyLoad {
+    watcher: Watcher,
+    transport: std::sync::Arc<crate::experts::transport::ExpertTransport>,
+    copies: crate::experts::copies::Copies,
+    scratch_table: crate::experts::ExchangeTable,
+    flag_words: crate::experts::Words,
+    routing: crate::experts::Words,
+    shape: RegionWords,
+    tripped: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    file: std::path::PathBuf,
+}
+
+fn tier_copy_load<const BANK_RECS: u64, const HOST_RECS: u32>(name: &str) -> TierCopyLoad {
     use crate::experts::conveyor::{Carrier, Lending, LentPool};
-    use crate::experts::directory::{BankRecord, HostRecord, WriteBack};
-    use crate::experts::host_records::{Claim, Taking};
     use crate::experts::map::{LandingMap, StampedMap};
     use crate::experts::source::{ExpertSource, Records};
-    use crate::experts::transport::{DestSlot, PassKey, PassReaderEvent, ReaderId};
-    use crate::experts::watcher::steps::StepRoute;
     use crate::experts::watcher::{
-        Extents, Group, Layer, ListRecords, LoadWords, PlacedLayerWords, Pool, Steps, StoredPart, StoredTensor, Watcher, WatcherParts,
+        Extents, Group, Layer, ListRecords, LoadWords, PlacedLayerWords, Pool, Steps, StoredPart, StoredTensor, WatcherParts,
     };
     use crate::experts::{ExchangeTable, LandingList, ListBounds, Words};
     use crate::planning::Placer;
@@ -2850,17 +2840,15 @@ fn issue_696_tier_copy_dma_prefill_lease_writeback_and_draining_demand_never_dea
     use seismic::{Element, Tensor};
     use std::sync::{Arc, Mutex};
 
-    const EXP: usize = 8;
+    const EXP: usize = EXPERTS;
     const LENT: usize = 2;
     const CONV_RECS: u64 = 2;
     const STAGING: u32 = 2;
-    const BANK_RECS: u64 = 4;
-    const HOST_RECS: u32 = 5;
 
     let device = cpu();
     let charges = seismic::Charges::tally(&device);
     let words = |count: u64, initial| cpu_words(&device, count, initial);
-    let file = std::env::temp_dir().join(format!("expert-watcher-issue-696-{}", std::process::id()));
+    let file = std::env::temp_dir().join(format!("expert-watcher-{name}-{}", std::process::id()));
     let file_bytes = (0..3usize)
         .flat_map(|kind| (0..EXP).flat_map(move |e| [(30 * kind + e + 1) as u8; RECORD as usize]))
         .collect::<Vec<_>>();
@@ -2921,6 +2909,7 @@ fn issue_696_tier_copy_dma_prefill_lease_writeback_and_draining_demand_never_dea
     let file_table = ExchangeTable::new(Words::aligned_cpu_tensor(&device, region_words.file().words()), region_words.file(), steps.pulse()).unwrap();
     let window_table = words(EXP as u64, -2);
     let flag_words = words(EXP as u64, 0);
+    let routing = words(region_words.flight * region_words.routing_words(), 0);
     let layer = Layer {
         group: 0,
         stack: 0,
@@ -2932,7 +2921,7 @@ fn issue_696_tier_copy_dma_prefill_lease_writeback_and_draining_demand_never_dea
         map: map.view().clone(),
         file: file_table,
         scratch: scratch_table.clone(),
-        routing: words(region_words.flight * region_words.routing_words(), 0),
+        routing: routing.clone(),
         keys: words(region_words.flight * constants::VERIFY_ROWS * EXP as u64, 0),
         policy: words(constants::POLICY_WORDS, 0),
         front: words(region_words.ring_words(), 0),
@@ -3013,12 +3002,126 @@ fn issue_696_tier_copy_dma_prefill_lease_writeback_and_draining_demand_never_dea
         Box::new(|| crate::experts::exchange::Bounds {
             lane: crate::experts::exchange::Bound {
                 limit: Duration::from_secs(3),
-                derivation: "issue #696 prefill lease deadlock test".into(),
+                derivation: "tier copy prefill lease test".into(),
             },
             volumes: crate::watched::VolumeBound(None),
         }),
     )
     .unwrap();
+    TierCopyLoad { watcher, transport, copies, scratch_table, flag_words, routing, shape: region_words, tripped, file }
+}
+
+#[test]
+fn a_lease_waiting_for_a_tier_record_takes_that_of_a_copy_the_bank_holds() {
+    use crate::experts::directory::HostRecord;
+    use crate::experts::host_records::{Claim, Taking};
+    use crate::experts::transport::{PassKey, PassReaderEvent, ReaderId};
+    use crate::experts::watcher::steps::StepRoute;
+    use magnitude_kernels::constants;
+
+    for decoding in [false, true] {
+        let name = format!("tier-copy-lease-{decoding}");
+        let TierCopyLoad { watcher, transport, copies, scratch_table, flag_words, routing, shape, tripped, file } = tier_copy_load::<8, 5>(&name);
+        let transfer = magnitude_cost_model::ReadLine::new(0., 1e-10).unwrap();
+        watcher.shared().price_copy(&crate::assessment::TierCopyCosts {
+            blocks: 1,
+            whole_seconds: 1e-3,
+            stall_share: 0.,
+            transfer,
+            back: transfer,
+            concurrent_host_byte_seconds: None,
+            concurrent_dma_byte_seconds: None,
+            routed_zerocopy_byte_seconds: None,
+        });
+        let decode = decoding.then(|| {
+            let step = begin(watcher.shared(), &[StepRoute::Decode], false).unwrap().pop().unwrap();
+            step.decoding([row(1000, None)].into_iter(), 0)
+        });
+        let group = {
+            let mut state = residency::lock(&watcher.state);
+            let directory = &mut state.core.directory;
+            directory.commit_group_home_experts(0, &std::array::from_fn::<_, EXPERTS, _>(|expert| ((0, expert), expert)));
+            for expert in 2..7 {
+                let Claim::Taken(grant) = directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+                    panic!("host tier has room for expert {expert}");
+                };
+                grant.map();
+                directory.landed(0, HostRecord(grant.record()), expert, Some(1));
+            }
+            directory.set_back_link_measured(true);
+            assert_eq!(directory.host(0).banked_count(), 5, "every tier record copies what the bank holds");
+            begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap()
+        };
+        let sequence = group[0].sequence();
+        for expert in 0..2 {
+            flag_words.store(expert, 1);
+        }
+        scratch_table.request(sequence, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+        if let Some(step) = decode {
+            eventually("copies given up beside a decode step", || residency::lock(&watcher.state).core.directory.host(0).graced() > 0);
+            let record = (step.sequence() % shape.flight * shape.routing_words() + constants::RING_SEQUENCE) as usize;
+            routing.store(record, crate::experts::watcher::low_word(step.sequence()));
+            step.complete().unwrap();
+        }
+
+        let ready = transport.take_prefill_sync(0, sequence, 0).unwrap_or_else(|error| panic!("decoding: {decoding}: {error}"));
+        {
+            let mut state = residency::lock(&watcher.state);
+            let kept = |expert: usize| state.core.directory.held(0, expert).is_some() || state.core.directory.in_tier(0, expert);
+            assert!((0..EXPERTS).all(kept), "decoding: {decoding}: the lease leaves no expert to the file");
+            let key = PassKey { generation: ready.generation, group: sequence, layer: 0, set_start: 0, window: 0 };
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key, reader: ReaderId(1) },
+                    PassReaderEvent::Closed { key },
+                    PassReaderEvent::Retired { key, reader: ReaderId(1) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+        for step in group {
+            step.complete().unwrap();
+        }
+        eventually("the prompt group retires", || residency::lock(&watcher.state).scratch.conveyor.serving.is_none() && copies.idle());
+        drop(watcher);
+        let _ = std::fs::remove_file(&file);
+        let report = tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        assert_eq!(report, None, "decoding: {decoding}");
+    }
+}
+
+/// Regression for Issue #696 (Bugs 1A, 1B, 1C + unpin wakeup) under real
+/// `Placer::Tier` + `tier_copy_dma = true` watcher threads:
+/// 1. **Bug 1A**: `0..lent` slot 0 holds a VRAM-only expert (write-back priced)
+///    and is pinned by a `HitRecordLease` when `Scratch::publish` runs, so
+///    `backs_queued()` is initially empty and `Residency::keep` sleeps. When
+///    `HitRecordLease::release()` runs (with NO manual `events.notify()`),
+///    `Scratch::lease()` queues the write-back (`progressed = true`),
+///    `Requests::pass` posts it via `link.post_backs()`, `Copies` completes it,
+///    and `take_prefill_sync` succeeds with zero stall.
+/// 2. **Bug 1B**: `0..lent` slot 0 is a deferred `Record::DemandLanding` in
+///    `draining_demand` pinned by a `ConsumerLease` (with `promoting`,
+///    `releasing`, `staging` all empty). When `ConsumerLease` drops (with NO
+///    manual `events.notify()`), `directory.moving() == true` causes
+///    `Requests::pass` to drain it and acquire the lease, publishing
+///    `PrefillReady` with zero stall.
+/// 3. **Bug 1C**: `LinkMover::advance` posts `backs_queued()` even when
+///    `shared.copy` (`line(core, shared)`) is `None`.
+#[test]
+fn issue_696_tier_copy_dma_prefill_lease_writeback_and_draining_demand_never_deadlock() {
+    use crate::experts::directory::{BankRecord, HostRecord, WriteBack};
+    use crate::experts::host_records::{Claim, Taking};
+    use crate::experts::transport::{DestSlot, PassKey, PassReaderEvent, ReaderId};
+    use crate::experts::watcher::steps::StepRoute;
+    use magnitude_kernels::constants;
+
+    const EXP: usize = EXPERTS;
+    const BANK_RECS: u64 = 4;
+
+    let TierCopyLoad { watcher, transport, copies, scratch_table, flag_words, tripped, file, .. } = tier_copy_load::<BANK_RECS, 5>("issue-696");
 
     // Populate HostTier with experts 0..4 so prefill needs zero NVMe wait, and
     // price write-backs so evicting a VRAM-only expert from `0..lent` emits
@@ -3363,7 +3466,7 @@ fn issue_696_stress_1000_lease_unlease_hit_demand_writeback_cycles() {
             let _ = dir.lease_bank_records(0, group, &r);
             for (g, rec, _, _) in dir.backs_queued() {
                 dir.back_copy(g, rec, cycle);
-                dir.written_back(g, rec, true);
+                dir.written_back(g, rec, true, &steps);
             }
             if dir.leased(0) {
                 break;

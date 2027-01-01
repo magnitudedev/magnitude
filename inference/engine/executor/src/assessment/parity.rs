@@ -1915,9 +1915,9 @@ fn wddm_non_local_ceiling_accurately_sizes_host_tier_disk_spill_and_decode_speed
         case_a_256k.max_slots,
     );
     assert!(
-        case_a_32k.disk_bytes + case_a_32k.lookup_disk_bytes > 0
+        case_a_32k.disk_bytes + case_a_32k.lookup_disk_bytes == 0
             && case_a_32k.host_slots < case_a_32k.max_slots,
-        "Case A (32K): 16 GiB WDDM NON_LOCAL cap must reduce host_slots and spill lookup/cold bytes to disk (got disk={} lookup={} host_slots={}/{})",
+        "Case A (32K): a host tier of what the bank lacks must leave the lookup rows room in RAM, with nothing on disk (got disk={} lookup={} host_slots={}/{})",
         case_a_32k.disk_bytes,
         case_a_32k.lookup_disk_bytes,
         case_a_32k.host_slots,

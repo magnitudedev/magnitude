@@ -1250,7 +1250,7 @@ impl ExpertBankPlan {
         // measured host-mapped `SM_pull_service`. Overlapping or marginal
         // estimates cleanly select SM-pull with 0 B VRAM charge.
         let batch_bytes = stage_records.saturating_mul(typical_expert_bytes);
-        let host_share = (self.host_slots as f64 / self.widest().get().max(1) as f64).clamp(0.0, 1.0);
+        let host_share = (self.host_admitted as f64 / self.widest().get().max(1) as f64).clamp(0.0, 1.0);
         if !prefill_stage_beats_sm_pull(rates, batch_bytes, host_share) {
             return Ok(None);
         }

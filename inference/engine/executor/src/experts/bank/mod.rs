@@ -245,6 +245,7 @@ pub(crate) struct ExpertBank {
     lines: std::sync::Arc<[crate::assessment::BankLines]>,
     /// What the bank commits, and the resize running.
     commitment: Mutex<Commitment>,
+    least_slots: std::sync::atomic::AtomicU64,
     /// Its experts' slots' last finished resize
     /// ([`ElasticBank::record_resize`]).
     last_resize: Mutex<Option<BankResize>>,

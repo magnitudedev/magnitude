@@ -164,31 +164,64 @@ impl ExpertBankPlan {
     }
 
     /// The most host slots useful beside a device bank at `device_slots`:
-    /// the widest `layer.experts` across all partial streamed layers (`0` when
-    /// `!tiered()` or `device_slots` is whole).
+    /// those holding every expert a group's bank lacks beside its transient
+    /// records, the tier's landing reserve and one expert being written back
+    /// (`0` when `!tiered()` or `device_slots` is whole).
     pub fn host_saturation_at(&self, device_slots: u64) -> u64 {
         if !self.tiered() {
             return 0;
         }
-        self.layers()
-            .iter()
-            .filter(|layer| self.layer_vram_slots(layer, device_slots) < layer.experts)
-            .map(|layer| layer.experts)
+        (0..self.groups().len())
+            .map(|group| self.group_host_saturation_at(group, device_slots))
             .max()
             .unwrap_or(0)
     }
 
-    /// The fixed device coordinate against which this plan's host-tier records
-    /// and charges are sized: `self.slots` for a partial bank (disjoint sizing
-    /// `H_l <= E_l - V_l(self.slots)`), or `0` for a bank planned whole (so
-    /// that a whole bank that later shrinks to partial can still grow its host
-    /// tier up to `host_saturation_at(current_slots)`, while `BankShape::host`
-    /// holds it at `0` whenever the device bank is whole).
-    pub fn host_reference_slots(&self) -> u64 {
-        if self.whole() { 0 } else { self.slots }
+    fn group_host_saturation_at(&self, group: usize, device_slots: u64) -> u64 {
+        let lacked = |layer: &super::BankLayer| layer.experts.saturating_sub(self.layer_vram_slots(layer, device_slots));
+        let Some((least, widest)) = self
+            .member_layers(group)
+            .filter(|layer| lacked(layer) > 0)
+            .map(|layer| (lacked(layer), layer.experts))
+            .reduce(|(least, widest), (lacks, experts)| (least.max(lacks), widest.max(experts)))
+        else {
+            return 0;
+        };
+        let held = self.records_at(group, device_slots).saturating_sub(self.transient_records(group, device_slots));
+        let needed = self.member_experts(group).sum::<u64>().saturating_sub(held) + self.group_tier_reserve() + 1;
+        let holds = |slots: u64| self.host_records(group, slots) >= needed + self.host_lent(group);
+        let (mut under, mut enough) = (least - 1, widest);
+        while enough - under > 1 {
+            let middle = under + (enough - under) / 2;
+            match holds(middle) {
+                true => enough = middle,
+                false => under = middle,
+            }
+        }
+        enough
     }
 
-    /// The most host slots a disjoint host tier holds beside a device bank at
+    pub(super) fn transient_records(&self, group: usize, device_slots: u64) -> u64 {
+        let count = |records: u64| usize::try_from(records).expect("a group's records fit usize");
+        let (present, lent) = (self.records_at(group, device_slots), self.lent(group));
+        let experts = self.member_experts(group).sum::<u64>();
+        let members = self.member_layers(group).count();
+        let served = count(present.saturating_sub(lent));
+        let budget = crate::experts::DecodeTransientBudget::compute(
+            count(self.decode_rows()),
+            count(self.selected()),
+            count(self.widest_member(group)),
+            1.0 - present as f64 / experts.max(1) as f64,
+            served,
+            served,
+            members,
+            crate::experts::DECODE_LOOKAHEAD_LAYERS.min(members),
+            members,
+        );
+        lent + (budget.reserve() + budget.stage_slots) as u64
+    }
+
+    /// The most host slots a host tier holds beside a device bank at
     /// `device_slots`: `host_saturation_at(device_slots)`, capped by
     /// `host_cap` when set; none without a tier.
     pub fn host_ceiling_at(&self, device_slots: u64) -> Option<u64> {
@@ -198,10 +231,24 @@ impl ExpertBankPlan {
         })
     }
 
-    /// The most host slots a host tier holds at this plan's reference device
-    /// coordinate ([`Self::host_reference_slots`]); none without a tier.
+    /// The most host slots a host tier ever holds: those beside a device bank
+    /// of none; none without a tier.
     pub fn host_ceiling(&self) -> Option<u64> {
-        self.host_ceiling_at(self.host_reference_slots())
+        self.host_ceiling_at(0)
+    }
+
+    pub(crate) fn size_host_tier<E>(&mut self, left: impl Fn(&Self, u64) -> Result<i64, E>) -> Result<(), E> {
+        let (mut admitted, mut past) = (0, self.host_ceiling().unwrap_or(0) + 1);
+        while past - admitted > 1 {
+            let middle = admitted + (past - admitted) / 2;
+            match left(self, middle)? >= 0 {
+                true => admitted = middle,
+                false => past = middle,
+            }
+        }
+        self.host_admitted = admitted;
+        self.host_slots = self.host_ceiling_at(self.slots).unwrap_or(0).min(admitted);
+        Ok(())
     }
 
     /// Records of group `group`'s host tier tensors (`TR`): every expert of
@@ -215,21 +262,16 @@ impl ExpertBankPlan {
     }
 
     /// Single holdings-to-records owner for group `group`'s committed host
-    /// tier records at fixed `device_slots`, `host_slots`, and `paths`:
-    /// each member layer's disjoint host slots ([`Self::layer_host_slots`]),
+    /// tier records at `host_slots` and `paths`: each member layer's host
+    /// slots beside a device bank of none ([`Self::layer_host_slots`]), so a
+    /// tier holds the same records whatever its bank grows or shrinks to,
     /// floored by the group's landing reserve (`group_landing_records_with_paths`),
     /// plus `host_lent`, capped at `host_extent`; none without a tier.
-    pub fn host_records_at_with_paths(
-        &self,
-        group: usize,
-        device_slots: u64,
-        host_slots: u64,
-        paths: super::BankPaths,
-    ) -> u64 {
+    pub fn host_records_with_paths(&self, group: usize, host_slots: u64, paths: super::BankPaths) -> u64 {
         match self.tiered() {
             true => (self
                 .member_layers(group)
-                .map(|layer| self.layer_host_slots(layer, device_slots, host_slots))
+                .map(|layer| self.layer_host_slots(layer, 0, host_slots))
                 .sum::<u64>()
                 .max(self.group_landing_records_with_paths(group, paths))
                 + self.host_lent(group))
@@ -238,36 +280,29 @@ impl ExpertBankPlan {
         }
     }
 
-    /// Group `group`'s committed host tier records at `host_slots` host slots
-    /// beside this plan's reference device coordinate.
+    /// Group `group`'s committed host tier records at `host_slots` host slots.
     pub fn host_records(&self, group: usize, host_slots: u64) -> u64 {
-        self.host_records_at_with_paths(group, self.host_reference_slots(), host_slots, self.paths)
+        self.host_records_with_paths(group, host_slots, self.paths)
     }
 
-    /// What the host tier's pools are charged at fixed `device_slots`,
-    /// `host_slots`, and `paths`: whole blocks holding each group's granule
-    /// for each record committed beyond `host_lent`; none without a tier.
-    pub fn host_charge_at_with_paths(
-        &self,
-        device_slots: u64,
-        host_slots: u64,
-        paths: super::BankPaths,
-    ) -> Result<u64, String> {
+    /// What the host tier's pools are charged at `host_slots` and `paths`:
+    /// whole blocks holding each group's granule for each record committed
+    /// beyond `host_lent`; none without a tier.
+    pub fn host_charge_with_paths(&self, host_slots: u64, paths: super::BankPaths) -> Result<u64, String> {
         if !self.tiered() {
             return Ok(0);
         }
         self.pooled_charge_for(self.blocks(), |group| {
-            self.host_records_at_with_paths(group, device_slots, host_slots, paths)
+            self.host_records_with_paths(group, host_slots, paths)
                 .checked_sub(self.host_lent(group))
                 .expect("a group's host records hold its lent ones")
         })
         .ok_or_else(|| "host tier bytes overflow".to_owned())
     }
 
-    /// What the host tier's pools are charged at `host_slots` host slots
-    /// beside this plan's reference device coordinate.
+    /// What the host tier's pools are charged at `host_slots` host slots.
     pub fn host_charge(&self, host_slots: u64) -> Result<u64, String> {
-        self.host_charge_at_with_paths(self.host_reference_slots(), host_slots, self.paths)
+        self.host_charge_with_paths(host_slots, self.paths)
     }
 
     /// What the host tier at `host_slots` holds past its floor: cache,

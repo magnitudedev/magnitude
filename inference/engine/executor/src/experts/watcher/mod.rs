@@ -434,6 +434,11 @@ impl Shared {
         }
     }
 
+    pub(in crate::experts) fn backing_slot_held(&self) -> BackingSlot<'_> {
+        self.backing.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        BackingSlot(self)
+    }
+
     /// Begin backing a growth's slot, once the hold allows it: while the
     /// load's traffic is held and no step runs, the growth waits between
     /// its slots, until the hold ends, a step begins (serving never waits
@@ -1275,6 +1280,7 @@ impl Watcher {
             spans,
         );
         core.directory.bind_whole_layers(telemetry.whole_flags());
+        core.directory.set_lease_waits(core.extents.tier_copy_dma);
         // The load's parks, on one timeline of its device, which each answer
         // of a slot of the exchange settles.
         let parks = {
@@ -1331,7 +1337,7 @@ impl Watcher {
             core.directory.configure_decode_budget(
                 1,
                 core.extents.selected,
-                1,
+                crate::experts::DECODE_LOOKAHEAD_LAYERS,
             );
             for group in 0..core.groups.len() {
                 let active = !core.directory.group_fits_all_experts(group)

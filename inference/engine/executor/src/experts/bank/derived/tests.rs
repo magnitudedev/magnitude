@@ -91,10 +91,12 @@ fn the_bank_holds_at_most_its_ceiling_or_saturation() {
     assert_eq!(BankShape::new(SLOT, 8, 226, 300).saturation_slots(), 226, "the ceiling");
     assert_eq!(BankShape::new(SLOT, 8, 226, 140).saturation_slots(), 140, "the curve");
     assert_eq!(BankShape::new(SLOT, 8, 226, 4).saturation_slots(), 8, "never below the floor");
-    // A host tier serves only what the device lacks: none beside a device
-    // bank of every expert, whatever host RAM holds.
-    assert_eq!(BankShape::host(SLOT, 256, 256, true).saturation_slots(), 0, "a whole device bank");
-    assert_eq!(BankShape::host(SLOT, 256, 256, false).saturation_slots(), 256, "a device short of experts");
+    // A host tier serves what the device lacks, and keeps the slots of its
+    // plan beside a device bank whole only for now.
+    assert_eq!(BankShape::host(SLOT, 256, 0, 0).saturation_slots(), 0, "a device bank planned whole");
+    assert_eq!(BankShape::host(SLOT, 256, 256, 0).saturation_slots(), 256, "a device short of experts");
+    assert_eq!(BankShape::host(SLOT, 256, 0, 200).saturation_slots(), 200, "whole past its plan");
+    assert_eq!(BankShape::host(SLOT, 128, 0, 200).saturation_slots(), 128, "the ceiling");
 }
 
 /// A bank grows all the way to its structural ceiling whenever room allows
@@ -881,7 +883,7 @@ fn uma_guarantee_pulse_never_oscillates_bank_slots() {
 #[test]
 fn derive_at_ceiling_512_is_sub_100us() {
     let shape = BankShape::new(SLOT, 8, 512, 512);
-    let host_shape = BankShape::host(SLOT, 512, 512, false);
+    let host_shape = BankShape::host(SLOT, 512, 512, 0);
     let room = 256 * SLOT;
     let holdings: [(BankShape, u64, u64, &dyn Fn(u64) -> u64); 2] = [
         (shape, 137, 0, &charge),
@@ -2766,7 +2768,7 @@ fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_ex
         .host()
         .cached(CacheKind::Bank, held_slots * HOST_SLOT)
         .expect("host bank cache fits");
-    let host_shape = BankShape::host(HOST_SLOT, CEILING, CEILING, false);
+    let host_shape = BankShape::host(HOST_SLOT, CEILING, CEILING, 0);
     let charge = |slots: u64| slots * HOST_SLOT;
 
     // 1. Vulkan Heap 1 has 300 MiB available: without `prefill_reserve` that
@@ -3286,7 +3288,7 @@ fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_
 /// aperture (or even `0` when the aperture is saturated). `clamped_host_slots_for_share`
 /// must stay bounded by `plan.host_slots` for pinned `HostTier`, while
 /// `overflow_host_slots_for_share` must size total host coverage up to
-/// `plan.host_ceiling()` within live `HostRam` headroom so pageable
+/// `plan.host_ceiling_at(plan.slots)` within live `HostRam` headroom so pageable
 /// `HostOverflow` actually activates instead of staying permanently disabled.
 #[test]
 fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceiling() {
@@ -3327,6 +3329,9 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
     let mut plan = partial.expert_bank().unwrap().clone();
     plan.host_slots = GTT_CAPPED_SLOTS;
     assert_eq!(plan.host_ceiling(), Some(EXPERTS));
+    let useful = plan.host_ceiling_at(plan.slots).unwrap();
+    let between = (GTT_CAPPED_SLOTS + useful) / 2;
+    assert!(GTT_CAPPED_SLOTS < between && between < useful, "{useful} host slots are useful beside {VRAM_SLOTS}");
     let full_charge = plan.host_charge(EXPERTS).unwrap();
     let floor_charge = plan.host_charge(0).unwrap();
     let full_above_floor = full_charge - floor_charge;
@@ -3368,36 +3373,42 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
     };
 
     // 1. Abundant HostRam: pinned HostTier stays capped at `plan.host_slots` (64),
-    //    while pageable HostOverflow reaches the full `host_ceiling()` (128).
+    //    while pageable HostOverflow reaches every useful slot.
     let abundant = make_estimate(full_above_floor + 12 * GIB);
     assert_eq!(clamped_host_slots_for_share(&abundant, &plan, 1, 0), GTT_CAPPED_SLOTS);
     assert_eq!(
         overflow_host_slots_for_share(&abundant, &plan, 1, 0),
-        EXPERTS,
-        "overflow_host_slots_for_share must reach host_ceiling() past aperture-capped plan.host_slots"
+        useful,
+        "overflow_host_slots_for_share must reach every useful slot past aperture-capped plan.host_slots"
     );
 
-    // 2. Partial HostRam (room for ~96 slots above the 8 GiB OS working-set reserve):
-    //    overflow sizes strictly between `plan.host_slots` (64) and `host_ceiling()` (128).
-    let target_96_above_floor = plan.host_charge(96).unwrap() - floor_charge;
-    let partial_ram = make_estimate(target_96_above_floor + 8 * GIB + 64 * MIB + plan.tier_block_bytes(BankTier::Host));
+    // 2. Partial HostRam (room for `between` slots above the 8 GiB OS working-set reserve):
+    //    overflow sizes strictly between `plan.host_slots` (64) and the useful slots.
+    let target_above_floor = plan.host_charge(between).unwrap() - floor_charge;
+    let partial_ram = make_estimate(target_above_floor + 8 * GIB + 64 * MIB + plan.tier_block_bytes(BankTier::Host));
     assert_eq!(clamped_host_slots_for_share(&partial_ram, &plan, 1, 0), GTT_CAPPED_SLOTS);
     let overflow_partial = overflow_host_slots_for_share(&partial_ram, &plan, 1, 0);
     assert!(
-        overflow_partial >= 96 && overflow_partial < EXPERTS,
-        "expected overflow_partial in [96, {EXPERTS}), got {overflow_partial}"
+        overflow_partial >= between && overflow_partial < useful,
+        "expected overflow_partial in [{between}, {useful}), got {overflow_partial}"
     );
 
     // 3. Even when pinned GTT aperture is saturated (`plan.host_slots == 0`),
-    //    `overflow_host_slots_for_share` still covers up to `host_ceiling()`.
+    //    `overflow_host_slots_for_share` still covers every useful slot.
     let mut zero_plan = plan.clone();
     zero_plan.host_slots = 0;
     assert_eq!(clamped_host_slots_for_share(&abundant, &zero_plan, 1, 0), 0);
     assert_eq!(
         overflow_host_slots_for_share(&abundant, &zero_plan, 1, 0),
-        EXPERTS,
-        "zero pinned host_slots must still admit full HostOverflow up to host_ceiling()"
+        useful,
+        "zero pinned host_slots must still admit every useful HostOverflow slot"
     );
+
+    let floor = plan.floor();
+    let opened = partial.with_load_slots(floor, 0).unwrap();
+    let opened = opened.expert_bank().unwrap();
+    assert!(opened.slots < VRAM_SLOTS && opened.host_ceiling_at(opened.slots).unwrap() > useful);
+    assert_eq!(overflow_host_slots_for_share(&abundant, opened, 1, 0), useful, "a load opened at its floor covers what its planned bank lacks");
 }
 
 /// Issue #614 regression: when `Experts` shrinks and its freed granules sit

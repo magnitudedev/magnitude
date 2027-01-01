@@ -792,6 +792,92 @@ fn open_group_whole_bank_preserves_bank_slots_under_pressure() {
     }
 }
 
+fn fill_to_reserve_room(
+    domain: &mut crate::domain::ExecutorDomain<crate::domain::fixtures::TestFamily>,
+    bindings: &mut crate::domain::StateBindings,
+    room: u64,
+) -> crate::memory::ledger::Claim {
+    use crate::memory::ledger::CacheKind;
+
+    domain.shrink_state(bindings, crate::CompletionWake::new(|| {})).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while (domain.resources.releasing_slots() || domain.state_pools().any(|pool| pool.releasing()))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let _ = domain.advance_slot_release();
+        let _ = domain.advance_state_pool_release();
+    }
+    let _ = domain.advance_slot_release();
+    let _ = domain.advance_state_pool_release();
+
+    let ledger = domain.resources.ledgers().device().clone();
+    ledger.reclaim_kinds(
+        u64::MAX,
+        crate::memory::ledger::ReliefBoundary::Idle,
+        |kind| kind == CacheKind::Spare,
+    );
+    let est = ledger.estimate();
+    let total = est
+        .held_now()
+        .max(est.physical_resident())
+        .saturating_add(4 * 1024 * 1024 * 1024);
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    crate::domain::fixtures::read_device_with_pressure_reserve(domain, total, at);
+    let est = ledger.estimate();
+    assert!(est.admission_reserve_ceiling() < est.budget());
+    let filler = est
+        .admission_reserve_ceiling()
+        .saturating_sub(est.held_now().max(est.physical_resident()))
+        .saturating_sub(room);
+    crate::domain::fixtures::take_committed_pageable(domain, filler)
+}
+
+#[test]
+fn whole_bank_with_a_whole_host_tier_yields_slots_before_the_prefill_floor() {
+    use crate::domain::ElasticBank;
+    use crate::memory::ledger::CacheKind;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = 256 * 1024);
+        let _filler = fill_to_reserve_room(&mut domain, &mut bindings, 4 * 1024 * 1024);
+        let slots_before = crate::domain::fixtures::fake_bank(&domain).slots();
+        let bank_cache = domain
+            .resources
+            .ledgers()
+            .device()
+            .estimate()
+            .cache_of(CacheKind::Bank);
+        assert!(slots_before > 1 && bank_cache > 0, "{backend:?}");
+        let floor_rows = magnitude_kernels::constants::VERIFY_ROWS as usize;
+        let prefill = [crate::Operation::Forward {
+            request: crate::RequestId(91),
+            kind: crate::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 512],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            chain: None,
+            committed: 512,
+            prime: None,
+        }];
+
+        let bank = crate::domain::fixtures::fake_bank(&domain);
+        bank.set_all_whole(true);
+        assert_eq!(domain.fitting_prefill_rows(512), floor_rows, "{backend:?}");
+        assert!(domain.protects_whole_bank(&prefill), "{backend:?}");
+
+        crate::domain::fixtures::fake_bank(&domain).set_host_covers_floor(true);
+        assert_eq!(domain.fitting_prefill_rows(512), 512, "{backend:?}");
+        assert!(!domain.protects_whole_bank(&prefill), "{backend:?}");
+        domain.open_group(&mut bindings, &prefill).unwrap();
+        assert!(crate::domain::fixtures::fake_bank(&domain).slots() < slots_before, "{backend:?}");
+    }
+}
+
 /// Regression test (RTX 5090 NemoChonk V3 Root Cause B):
 /// When an elastic expert bank is 100% resident (`all_whole_published() == true`)
 /// on a store with a discrete reserve band (`admission_reserve_ceiling() < budget()`):

@@ -645,7 +645,7 @@ impl Residency {
     /// telemetry and notifying `Prefetch` on step begin / draft window changes.
     pub(super) fn learn_told(&mut self) -> bool {
         let mut told = false;
-        let link_only = self.core.directory.tier_complete() && !self.core.directory.all_groups_whole();
+        let link_only = self.core.directory.keeps_every_expert() && !self.core.directory.all_groups_whole();
         while !self.shared.resizing.is_pending() && !self.shared.traffic_held() {
             let Ok(mut event) = self.inbox.try_recv() else {
                 break;
@@ -904,7 +904,7 @@ impl Residency {
             let told = self.learn_told();
             let reads_finished = self.prefetch.take_reads_finished();
             turn.changed |= told || reads_finished;
-            if turn.changed && !link_demand && !self.core.directory.tier_complete() {
+            if turn.changed && !link_demand && !self.core.directory.keeps_every_expert() {
                 self.prefetch.drive(&mut self.core, &mut self.ledger, &self.shared);
             }
             let scratch = &self.scratch;
@@ -1172,20 +1172,15 @@ impl Residency {
 
     /// Reclaim `Host::Ready` slots for active `tier_copy_dma` prefill demand
     /// when `ready.len() <= pool` (e.g. when `vram_slots == total_experts` and
-    /// `host_slots == 0` so `refill_short()` is gated by `vram_lacked_in_group`
+    /// `host_slots == 0` so `refill_short()` is gated by `file_lacked`
     /// or `Host::Graced` records).
     pub(super) fn reclaim_for_scratch_dma(&mut self) -> bool {
         if !self.core.extents.tier_copy_dma || !self.core.directory.needs_scratch_dma_reclaim() {
             return false;
         }
+        let freed = self.free_graces();
         let steps = &self.shared.steps;
         let directory = &mut self.core.directory;
-        let mut freed = false;
-        steps.unbegun(|at| {
-            if at.all_scratch() {
-                freed |= directory.retire_graces_immediate();
-            }
-        });
         if !directory.needs_scratch_dma_reclaim() {
             return freed;
         }
@@ -1211,6 +1206,11 @@ impl Residency {
             }
         }
         freed | unmapped | directory.retire_graces(self.prefetch.reached(), steps)
+    }
+
+    pub(super) fn free_graces(&mut self) -> bool {
+        let directory = &mut self.core.directory;
+        self.shared.steps.unbegun(|at| at.all_scratch() && directory.retire_graces_immediate())
     }
 
     /// Take `layer`'s scratch requests published since, in step order,
@@ -1276,7 +1276,7 @@ impl Residency {
         // from then no decode miss reads the file. They are a host tier's
         // where the device places, the bank's own (the one store) where the
         // host does.
-        let complete = self.core.directory.tier_complete();
+        let complete = self.core.directory.keeps_every_expert();
         if complete && !self.complete {
             tracing::info!(
                 "{} keeps every expert, {:.1} s after the bank opened",
@@ -1344,6 +1344,7 @@ impl Residency {
     /// dropping any write staged before (`Shared::stage_policy`): a change
     /// undone before it is written breaks nothing.
     pub(super) fn publish_policy(&mut self) {
+        self.core.directory.settle_coverage();
         let layer_count = self.core.layers.len();
         let directory = &self.core.directory;
         // Per-layer residency at home: every expert `0..E` of `layer` is
@@ -1414,8 +1415,9 @@ impl Residency {
         let served = self.core.layers.iter().enumerate().any(|(index, layer)| layer.site.is_some() && !whole[index]);
         // `POLICY_RESOLVED` may only be set when the layer is `whole` (protected
         // in Tier 0 at home) or its group's entire host tier is settled outside
-        // `0..lent` (so no layer in the group can miss the tier and trigger
-        // mid-flight tier eviction). A single unprotected layer in a partial
+        // `0..lent`, or keeps every expert the bank does not (so no layer in
+        // the group can miss the tier and trigger mid-flight tier eviction,
+        // `Directory::settle_coverage`). A single unprotected layer in a partial
         // pooled tier can still lose experts mid-flight and must keep
         // `POLICY_RESOLVED == 0` so `routed_land` and `routed_hint_route` remain
         // active.
@@ -1477,6 +1479,7 @@ impl Residency {
     pub(super) fn publish_lines(&mut self) {
         let priced = self.shared.priced().map(|lines| self.shared.telemetry.refined(&lines));
         let copy = self.shared.copy.lock().expect("a copy's price").clone();
+        self.core.directory.set_back_link_measured(copy.is_some());
         if let (Some(lines), Some(copy)) = (&priced, &copy) {
             let beside = self.shared.telemetry.beside();
             let terms = self.shared.telemetry.terms();
@@ -1631,7 +1634,9 @@ impl Residency {
     /// VRAM or 100% resident in `HostTier`, so decode never emits NVMe
     /// `FILE_REQUEST`s).
     pub(super) fn all_resolved(&self) -> bool {
-        self.core.directory.all_groups_whole() || self.core.directory.tier_complete()
+        self.core.directory.all_groups_whole()
+            || self.core.directory.tier_complete()
+            || (0..self.core.layers.len()).all(|layer| self.shared.layer_resolved(layer))
     }
 
     /// Each group's host tier records `views` address from now (a shrink's,

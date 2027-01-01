@@ -55,6 +55,10 @@ pub trait ElasticBank {
         false
     }
 
+    fn host_covers_floor(&self) -> bool {
+        false
+    }
+
     /// Starve the bank's host for `duration` from now: its pulse does not
     /// beat and no answer is written meanwhile, so a step's waits that spin
     /// then end before their answers (a test's). Whether it has a host to
@@ -441,11 +445,11 @@ impl OptionalComponent {
 
 /// Latency/stall scheduling mode for elastic expert-bank growth.
 ///
-/// Both modes enforce the exact same capacity safety law (`headroom >= delta`
+/// Every mode enforces the exact same capacity safety law (`headroom >= delta`
 /// across immediate supply, `cache_reserve`, `unit`, `rise`, competing
 /// unbacked commitments, unallocated prefill, `newly_evicted`, live grant,
-/// `cap`, and `user_cap`); they differ only in how sustained host stalls
-/// during unwired-UMA growth are tolerated while capacity remains available.
+/// `cap`, and `user_cap`); they differ only in what else a growth waits on or
+/// retreats from while capacity remains available.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrowthMode {
     /// Post-startup settlement (`settle_bank_after_startup` /
@@ -457,6 +461,7 @@ pub enum GrowthMode {
     /// retreats immediately if a quiet re-sample confirms the host remains
     /// stalled with zero allocation in flight.
     Serving,
+    AheadOfShrink,
 }
 
 /// What asking an elastic bank for a resize came to.
