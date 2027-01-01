@@ -129,6 +129,29 @@ fn a_failed_steps_experts_are_the_next_routing_steps() {
     steps.next().unwrap().complete().unwrap();
 }
 
+#[test]
+fn an_expert_a_failed_step_listed_is_converted_by_the_step_that_takes_it_over() {
+    let conveying = Conveying::of(2 * ROUND_RECORDS);
+    let harness = lending("listed-forfeit", 6, 12, 1, STAGING, conveying, TIER, Placer::Bank, false);
+    let steps = harness.group(&[StepRoute::Grouped; 2]);
+    harness.publish(&steps[0], 0, &[1, 2, 7]);
+    harness.publish(&steps[1], 0, &[0, 1]);
+    eventually("the group's reads never ended", || {
+        let state = residency::lock(&harness.watcher.state);
+        (0..3).all(|expert| state.scratch.conveyor.whole(0, expert)) && state.scratch.describe().contains("failed [(0, 7)]")
+    });
+    let (scratch, failed) = (&harness.layers[0].2, steps[0].sequence());
+    scratch.request(failed, round(0));
+    assert_eq!(until_answered(scratch, failed, round(WORDS.rounds - 1)), Answer::Failed);
+    for index in 1..WORDS.rounds {
+        scratch.request(failed, round(index));
+    }
+    assert_eq!(Harness::experts(&harness.rounds_checked(&steps[1], 0).concat()), [0, 1]);
+    let mut steps = steps.into_iter();
+    assert!(matches!(steps.next().unwrap().complete(), Err(StepFailure::Read { .. })));
+    steps.next().unwrap().complete().unwrap();
+}
+
 /// A failed read stays its step's tier's: the step fails at its round at
 /// once, and a later step that routes the expert takes it over and reads it
 /// again, failing promptly where that read fails too, never left waiting

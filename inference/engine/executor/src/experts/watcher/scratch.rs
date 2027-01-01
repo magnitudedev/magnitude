@@ -2489,6 +2489,7 @@ impl Scratch {
                     if self.proactive_live.remove(&(layer, expert)) {
                         self.proactive_adopted += 1;
                     }
+                    self.conveyor.adopt(layer, expert);
                     self.tiers[index].sets[set_idx].mark_active(layer, expert);
                     continue;
                 }
@@ -2939,7 +2940,7 @@ impl Scratch {
                 continue;
             };
             match self.conveyor.state(layer, borrower) {
-                Some(State::Listed { .. }) => {}
+                Some(State::Listed { kept, .. }) => free &= !kept,
                 Some(State::Held { .. }) => {
                     let index = self.tiers.iter().position(|tier| tier.layer == layer).expect("a carried expert's tier");
                     self.yield_record(index, borrower);
@@ -3479,8 +3480,8 @@ impl Scratch {
                     if !opened.cold.contains(&expert) {
                         opened.cold.push(expert);
                     }
-                    let carried = self.conveyor.state(layer, expert).is_some()
-                        && !self.tiers[index].sets[..set_idx].iter().any(|earlier| earlier.experts[expert].is_cold());
+                    let carried = !self.tiers[index].sets[..set_idx].iter().any(|earlier| earlier.experts[expert].is_cold())
+                        && self.conveyor.adopt(layer, expert);
                     self.tiers[index].sets[set_idx].assign(expert, sequence, carried);
                     adopted = true;
                 }
@@ -4877,8 +4878,8 @@ impl Scratch {
                 continue;
             }
             if let Some(reader) = reader {
-                let carried = self.conveyor.state(layer, expert).is_some()
-                    && !tier.sets[..set_idx].iter().any(|earlier| earlier.experts[expert].is_cold());
+                let carried = !tier.sets[..set_idx].iter().any(|earlier| earlier.experts[expert].is_cold())
+                    && self.conveyor.adopt(layer, expert);
                 tier.sets[set_idx].assign(expert, reader, carried);
             } else if set_idx > open_set {
                 // First router is no longer in `hits`; assign to the earliest
@@ -4893,8 +4894,8 @@ impl Scratch {
                         request.cold.push(expert);
                     }
                     let seq = request.sequence;
-                    let carried = self.conveyor.state(layer, expert).is_some()
-                        && !tier.sets[..set_idx].iter().any(|earlier| earlier.experts[expert].is_cold());
+                    let carried = !tier.sets[..set_idx].iter().any(|earlier| earlier.experts[expert].is_cold())
+                        && self.conveyor.adopt(layer, expert);
                     tier.sets[set_idx].assign(expert, seq, carried);
                 } else {
                     tier.sets[set_idx].experts[expert] = SetSlot::Unrouted;
@@ -4938,8 +4939,8 @@ impl Scratch {
                 Some((None, later)) => {
                     let reader = later.sequence;
                     later.cold.push(expert);
-                    let carried = self.conveyor.state(layer, expert).is_some()
-                        && !tier.sets[..set_index].iter().any(|earlier| earlier.experts[expert].is_cold());
+                    let carried = !tier.sets[..set_index].iter().any(|earlier| earlier.experts[expert].is_cold())
+                        && self.conveyor.adopt(layer, expert);
                     tier.sets[set_index].assign(expert, reader, carried);
                 }
                 None => {
@@ -5512,7 +5513,7 @@ mod tests {
         let _slots1 = ring.alloc(gen1, &form, 4, 2);
         assert_eq!(conveyor.list(1, 2), 0);
         ring.record_gpu_convert(gen1.generation);
-        assert!(matches!(conveyor.state(1, 2), Some(State::Listed { record: 0, lists: 1 })));
+        assert!(matches!(conveyor.state(1, 2), Some(State::Listed { record: 0, lists: 1, kept: false })));
 
         // 2. No speculative eviction of the pinned generation's conveyor record:
         //    even if layer 0 demands record 0 and `is_owned` were false, a

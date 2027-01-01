@@ -54,12 +54,13 @@ use std::sync::Arc;
 /// Where an expert is on its way into the conveyor: being read into
 /// conveyor record `record`, held whole in it, or listed for `lists`
 /// rounds' converts, each of which the device may read until the round
-/// after it (a step that failed leaves its list standing, and the next step
-/// to route the expert lists it again).
+/// after it. A step that failed leaves its list standing: a later step that
+/// takes the expert over ([`Conveyor::adopt`]) has it `kept`, held whole
+/// once those lists are past, until that step's own round lists it.
 pub(super) enum State {
     Reading { ticket: Arc<Ticket>, record: u32 },
     Held { record: u32 },
-    Listed { record: u32, lists: u32 },
+    Listed { record: u32, lists: u32, kept: bool },
 }
 
 /// The group the conveyor serves, a prompt group (its first step and its
@@ -662,11 +663,18 @@ impl Conveyor {
     pub fn list(&mut self, layer: usize, expert: usize) -> u32 {
         let (record, lists) = match self.carried[layer][expert] {
             Some(State::Held { record }) => (record, 1),
-            Some(State::Listed { record, lists }) => (record, lists + 1),
+            Some(State::Listed { record, lists, .. }) => (record, lists + 1),
             _ => panic!("listed expert {expert} of layer {layer}, which the conveyor does not hold"),
         };
-        self.carried[layer][expert] = Some(State::Listed { record, lists });
+        self.carried[layer][expert] = Some(State::Listed { record, lists, kept: false });
         record
+    }
+
+    pub fn adopt(&mut self, layer: usize, expert: usize) -> bool {
+        if let Some(State::Listed { kept, .. }) = &mut self.carried[layer][expert] {
+            *kept = true;
+        }
+        self.carried[layer][expert].is_some()
     }
 
     /// Expert `expert` of `layer`, held whole in a conveyor record no round
@@ -681,17 +689,18 @@ impl Conveyor {
 
     /// A round that listed expert `expert` of `layer` is past (the device
     /// converted it, or is past every step that could): its record frees
-    /// once no list stands.
+    /// once no list stands, unless a later step adopted it.
     pub fn release(&mut self, layer: usize, expert: usize) {
-        let Some(State::Listed { record, lists }) = self.carried[layer][expert] else {
+        let Some(State::Listed { record, lists, kept }) = self.carried[layer][expert] else {
             panic!("released expert {expert} of layer {layer}, which no round listed");
         };
         self.carried[layer][expert] = match lists {
+            1 if kept => Some(State::Held { record }),
             1 => {
                 self.unoccupy(record);
                 None
             }
-            _ => Some(State::Listed { record, lists: lists - 1 }),
+            _ => Some(State::Listed { record, lists: lists - 1, kept }),
         };
     }
 
