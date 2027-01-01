@@ -1324,15 +1324,15 @@ pub struct AssessmentGraphResourceBounds {
     /// prepares. Host memory, not part of `total_bytes`.
     pub drafter_graph_host_bytes: u64,
     /// Decode readout calls recorded by `SizingDraft` for `DecodeDemand`.
-    pub(crate) readout_census: crate::programs::graph::sizing::ReadoutSizingCensus,
+    pub(crate) readout_census: std::sync::Arc<crate::programs::graph::sizing::ReadoutSizingCensus>,
     /// Decode-regime drafter calls retained from `SizingOutline` for `DraftDemand`.
-    pub(crate) draft_census: Option<crate::programs::graph::sizing::DraftFamilySizingCensus>,
+    pub(crate) draft_census: Option<std::sync::Arc<crate::programs::graph::sizing::DraftFamilySizingCensus>>,
     /// Deduplicated kernels referenced by non-target, non-drafter, non-state
     /// families (readout and vision).
-    pub(crate) other_kernels: std::collections::HashSet<seismic::KernelRequest>,
+    pub(crate) other_kernels: std::sync::Arc<std::collections::HashSet<seismic::KernelRequest>>,
     /// Deduplicated kernels referenced by the drafter family (`head` /
     /// `shared_head` / `draft`).
-    pub(crate) drafter_kernels: std::collections::HashSet<seismic::KernelRequest>,
+    pub(crate) drafter_kernels: std::sync::Arc<std::collections::HashSet<seismic::KernelRequest>>,
     /// `ModelLoadPlan::pass_chunk_div()` for which `head` / `drafter_kernels`
     /// were certified (`1` when no drafter is present).
     pub(crate) drafter_chunk_div: u64,
@@ -1341,7 +1341,7 @@ pub struct AssessmentGraphResourceBounds {
     /// keeps vision's exact constant charge.
     pub(crate) vision_binding_constant_bytes: u64,
     /// Deduplicated kernels referenced by the state copy family.
-    pub(crate) state_kernels: std::collections::HashSet<seismic::KernelRequest>,
+    pub(crate) state_kernels: std::sync::Arc<std::collections::HashSet<seismic::KernelRequest>>,
     /// Target recurrent bank capacity for which `state` and `sealed_state_graphs`
     /// were certified (`None` when the model has no recurrent state).
     pub(crate) state_bank_capacity: Option<BankCapacity>,
@@ -1797,7 +1797,7 @@ impl AssessmentGraphResourceBounds {
         (
             NativeGraphCharge,
             seismic::HostHeap,
-            std::collections::HashSet<seismic::KernelRequest>,
+            std::sync::Arc<std::collections::HashSet<seismic::KernelRequest>>,
         ),
         GraphError,
     > {
@@ -1821,7 +1821,7 @@ impl AssessmentGraphResourceBounds {
             )?;
         let state_charge =
             NativeGraphCharge::serial(state_storage, state_graphs, limits.startup_slots(load.chains_front()).state)?;
-        Ok((state_charge, sealed_state_graphs, state_kernels))
+        Ok((state_charge, sealed_state_graphs, state_kernels.into()))
     }
 
     /// [`Self::derive`], with the bounds of the same target's family
@@ -2107,7 +2107,7 @@ impl AssessmentGraphResourceBounds {
         method: PlannedMethod,
         limits: super::ResourceLimits,
         backend: BackendName,
-    ) -> Result<Option<crate::programs::graph::sizing::DraftFamilySizingCensus>, GraphError> {
+    ) -> Result<Option<std::sync::Arc<crate::programs::graph::sizing::DraftFamilySizingCensus>>, GraphError> {
         Ok(Self::drafter_bounds(definition, load, plan, state, method, limits, backend)?.census)
     }
 
@@ -2145,8 +2145,8 @@ impl AssessmentGraphResourceBounds {
                         constant_bytes: head_graph.binding_constant_bytes,
                         constant_allocations: head_graph.binding_constant_allocations,
                         host_bytes: head_graph.host_heap.bytes,
-                        kernels,
-                        census: (!census.widths.is_empty()).then_some(census),
+                        kernels: kernels.into(),
+                        census: (!census.widths.is_empty()).then(|| census.into()),
                         chunk_div: load.pass_chunk_div(),
                     })
                 })
@@ -2177,8 +2177,8 @@ impl AssessmentGraphResourceBounds {
                         constant_bytes: draft_graph.binding_constant_bytes,
                         constant_allocations: draft_graph.binding_constant_allocations,
                         host_bytes: draft_graph.host_heap.bytes,
-                        kernels,
-                        census: (!census.widths.is_empty()).then_some(census),
+                        kernels: kernels.into(),
+                        census: (!census.widths.is_empty()).then(|| census.into()),
                         chunk_div: load.pass_chunk_div(),
                     })
                 })
@@ -2217,8 +2217,8 @@ impl AssessmentGraphResourceBounds {
                         constant_bytes: head_graph.binding_constant_bytes,
                         constant_allocations: head_graph.binding_constant_allocations,
                         host_bytes: head_graph.host_heap.bytes,
-                        kernels,
-                        census: (!census.widths.is_empty()).then_some(census),
+                        kernels: kernels.into(),
+                        census: (!census.widths.is_empty()).then(|| census.into()),
                         chunk_div: load.pass_chunk_div(),
                     })
                 })
@@ -2287,7 +2287,7 @@ impl AssessmentGraphResourceBounds {
         drafter: DrafterBounds,
         state_charge: NativeGraphCharge,
         sealed_state_graphs: seismic::HostHeap,
-        state_kernels: std::collections::HashSet<seismic::KernelRequest>,
+        state_kernels: std::sync::Arc<std::collections::HashSet<seismic::KernelRequest>>,
         bank_capacity: Option<BankCapacity>,
     ) -> Result<Self, GraphError> {
         let mut other_kernels = std::collections::HashSet::new();
@@ -2329,9 +2329,9 @@ impl AssessmentGraphResourceBounds {
             other_allocs,
             sealed_state_graphs,
             drafter.host_bytes,
-            readout_census,
+            readout_census.into(),
             drafter.census,
-            other_kernels,
+            other_kernels.into(),
             drafter.kernels,
             drafter.chunk_div,
             state_kernels,
@@ -2355,12 +2355,12 @@ impl AssessmentGraphResourceBounds {
         other_allocations: Vec<(usize, u64)>,
         sealed_state_graphs: seismic::HostHeap,
         drafter_graph_host_bytes: u64,
-        readout_census: crate::programs::graph::sizing::ReadoutSizingCensus,
-        draft_census: Option<crate::programs::graph::sizing::DraftFamilySizingCensus>,
-        other_kernels: std::collections::HashSet<seismic::KernelRequest>,
-        drafter_kernels: std::collections::HashSet<seismic::KernelRequest>,
+        readout_census: std::sync::Arc<crate::programs::graph::sizing::ReadoutSizingCensus>,
+        draft_census: Option<std::sync::Arc<crate::programs::graph::sizing::DraftFamilySizingCensus>>,
+        other_kernels: std::sync::Arc<std::collections::HashSet<seismic::KernelRequest>>,
+        drafter_kernels: std::sync::Arc<std::collections::HashSet<seismic::KernelRequest>>,
         drafter_chunk_div: u64,
-        state_kernels: std::collections::HashSet<seismic::KernelRequest>,
+        state_kernels: std::sync::Arc<std::collections::HashSet<seismic::KernelRequest>>,
         state_bank_capacity: Option<BankCapacity>,
     ) -> Result<Self, GraphError> {
         let binding_constant_bytes = target
@@ -2416,8 +2416,8 @@ struct DrafterBounds {
     constant_bytes: u64,
     constant_allocations: Vec<u64>,
     host_bytes: u64,
-    kernels: std::collections::HashSet<seismic::KernelRequest>,
-    census: Option<crate::programs::graph::sizing::DraftFamilySizingCensus>,
+    kernels: std::sync::Arc<std::collections::HashSet<seismic::KernelRequest>>,
+    census: Option<std::sync::Arc<crate::programs::graph::sizing::DraftFamilySizingCensus>>,
     chunk_div: u64,
 }
 
