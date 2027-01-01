@@ -9,7 +9,7 @@ use super::*;
 use crate::operators::streams::{
     BlockStreams, MixDownBinding, MixUpBinding, SinkhornBinding, StaticBinding, StreamsBinding,
 };
-use magnitude_family_contracts::{NGramHash, Operator, SublayerIndex, WeightKind, WeightScope};
+use magnitude_family_contracts::{NGramHash, Operator, SublayerIndex, TokenMap, WeightKind, WeightScope};
 use magnitude_kernels::{
     block_fwht_256, ngram_add, ngram_gate, ngram_inject, ngram_rows, project_rows, repeat_rows,
     stored_rows, stream_collapse, stream_group_rms, stream_join, stream_mix_activate,
@@ -277,7 +277,7 @@ impl<'a> QualificationView<'a> {
             .transpose()?
             .into_iter()
             .collect::<Vec<_>>();
-        let map = hash.token_map.as_deref().unwrap_or(&[]);
+        let map = hash.token_map.iter().flat_map(TokenMap::ids).collect::<Vec<_>>();
         let media_mask = zeros(Element::i32(), &[binding.rule.media_blocking])?;
         let rows = kernels
             .rows
@@ -287,7 +287,7 @@ impl<'a> QualificationView<'a> {
                 multipliers: &u64_tensor(charges, &hash.multipliers, "ngram_rows", label)?,
                 sizes: &u64_tensor(charges, &hash.sizes, "ngram_rows", label)?,
                 offsets: &u64_tensor(charges, &hash.offsets, "ngram_rows", label)?,
-                map: &u32_tensor(charges, map, "ngram_rows", label)?,
+                map: &u32_tensor(charges, &map, "ngram_rows", label)?,
                 boundary: &semantic_i32(charges, &[boundary.len() as u64], &boundary, "ngram_rows", label)?,
                 segments: &controls.segments,
                 stop: &controls.stop,
