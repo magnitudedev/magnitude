@@ -28,5 +28,6 @@ pub struct SharedHeadKernels {
     pub(super) features: Option<NativeKernel<readout_features_rows::Entry>>,
     pub(super) projection: Option<super::ProjectionKernels>,
     pub(super) clustered: Option<ClusteredReadoutKernels>,
+    pub(super) shortlist: Option<super::ShortlistReadoutKernels>,
     pub(super) chain: Option<super::RangedKernels<project_rows::Entry>>,
 }

@@ -1090,9 +1090,9 @@ pub enum WeightKind {
     /// A plane of the output projection's progressive placement
     /// (`ImportTransform::Progressive`), which then replaces `Output`.
     OutputPlane(ProgressivePlane),
-    /// A narrow coarse vocabulary projection derived from the target's
-    /// `Output` (`ImportTransform::Shortlist`) for draft-head shortlist
-    /// candidate generation.
+    /// A narrow coarse vocabulary projection derived from the `Output` a
+    /// draft head projects through (`ImportTransform::Shortlist`) for
+    /// shortlist candidate generation.
     DraftOutput,
     HeadEmbeddingNorm,
     HeadHiddenNorm,

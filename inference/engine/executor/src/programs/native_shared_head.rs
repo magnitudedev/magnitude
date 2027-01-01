@@ -234,6 +234,13 @@ impl<'a> SharedHeadGeometry<'a> {
             epsilon: output_norm.epsilon,
         })
     }
+
+    fn certifies(&self, load: &ModelLoadPlan, slots: u64) -> Result<bool, String> {
+        let head = WeightScope::HeadBlock(0);
+        Ok(self.plan.clustered.is_none()
+            && self.plan.shortlist.is_none()
+            && readout::HeadPlans::for_recipe(load, head, head, true)?.certifies(slots))
+    }
 }
 
 /// The kernel entries of a head graph: prepared kernels or checked bindings.
@@ -251,6 +258,7 @@ struct SharedHeadEntries<'a, 'e, G: GraphDraft + 'a> {
     features: G::Binding<'a, readout_features_rows::Entry>,
     projection: readout::ProjectionEntries<'a, G>,
     clustered: Option<ClusterEntries<'a, G>>,
+    shortlist: Option<readout::ShortlistEntries<'a, G>>,
     chain: G::Ranged<'a, project_rows::Entry>,
     shape: G::Binding<'a, shape_rows::Entry>,
     sample: G::Binding<'a, sample_rows::Entry>,
@@ -272,6 +280,11 @@ struct BlockPorts {
     destinations: NativePort,
     /// The source layer's history planes, in plane-descriptor order.
     planes: Vec<NativePort>,
+}
+
+enum PassReadout {
+    Logits(WorkflowTensor, Option<readout::CertifiedReadout>),
+    Selected(SelectionPorts),
 }
 
 struct PassPorts {
@@ -320,6 +333,7 @@ struct SharedHeadForm<R = Argument<f64>, T = Table> {
     /// A clustered proposal's canonical token order (`i32` tokens): the
     /// values its graph binds.
     clustered: Option<T>,
+    shortlist: Option<crate::DraftShortlist>,
     blocks: Vec<SublayersTopology<R, T>>,
 }
 
@@ -336,6 +350,7 @@ impl<R, T> Numbers<R> for SharedHeadForm<R, T> {
             projection: self.projection,
             certified: self.certified,
             clustered: self.clustered,
+            shortlist: self.shortlist,
             blocks: self.blocks.into_iter().map(|block| block.map(&mut *f)).collect(),
         }
     }
@@ -353,6 +368,7 @@ impl<R, T> SharedHeadForm<R, T> {
             projection: self.projection,
             certified: self.certified,
             clustered: self.clustered.map(&mut f),
+            shortlist: self.shortlist,
             blocks: self.blocks.into_iter().map(|block| block.tables(&mut f)).collect(),
         }
     }
@@ -490,9 +506,9 @@ fn split_shared_head(
         embedding: (f64::from(scale), normalize, f64::from(embedding_epsilon)),
         embedding_rht,
         projection: readout::HeadPlans::of(load, head)?.selected(),
-        certified: geometry.plan.clustered.is_none()
-            && readout::HeadPlans::for_recipe(load, head, head, true)?.certifies(class.slots),
+        certified: geometry.certifies(load, class.slots)?,
         clustered,
+        shortlist: geometry.plan.shortlist,
         blocks,
     };
     let numbers = SharedHeadNumbers {
@@ -548,6 +564,18 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         topology.certified,
         &mut RegisteredPorts { weights: planned, ports: &mut weights, constants: &mut constants },
     )?;
+    let shortlist = topology
+        .shortlist
+        .map(|shortlist| {
+            readout::ShortlistPorts::of(
+                shortlist,
+                &mut graph,
+                head,
+                &own_table,
+                &mut RegisteredPorts { weights: planned, ports: &mut weights, constants: &mut constants },
+            )
+        })
+        .transpose()?;
     // A clustered proposal's token order and numbers, which its split gives
     // together (`split_shared_head`).
     let clusters = match (&topology.clustered, &numbers.clusters) {
@@ -810,8 +838,11 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 },
             )?
             .value;
-        let mut projection_selection = None;
-        let mut logits = if let Some((_, policy)) = clusters {
+        let mut result = selections
+            .tensor()
+            .slice_leading(slots * step, slots * (step + 1));
+        let mut step_confidence = confidence.slice_leading(slots * step, slots * (step + 1));
+        let pass = if let Some((_, policy)) = clusters {
             let cluster = entries
                 .clustered
                 .as_ref()
@@ -841,23 +872,11 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 &mut constants,
             )?
             .logits;
-            let top_dims = [
-                ("M", slots.clone()),
-                ("V", policy.clusters.clone()),
-                ("K", policy.selected.clone()),
-            ];
-            let candidates_port = graph.local_for(cluster.selection, "candidates", &top_dims)?;
-            let unary_port = graph.local_for(cluster.selection, "unary", &top_dims)?;
-            let mut candidates = candidates_port.tensor().clone();
-            let mut unary = unary_port.tensor().clone();
-            graph.enqueue(
+            let candidates = readout::top_candidates(
+                &mut graph,
                 cluster.selection,
-                &top_dims,
-                draft_top_k::WorkflowArgs {
-                    logits: (&cluster_scores).into(),
-                    candidates: (&mut candidates).into(),
-                    unary: (&mut unary).into(),
-                },
+                &cluster_scores,
+                (slots, &policy.clusters, &policy.selected),
             )?;
             let per_cluster = vocabulary / &policy.clusters;
             let columns = &policy.selected * &per_cluster;
@@ -871,8 +890,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                         ("K", policy.selected.clone()),
                     ],
                     cluster_token_rows::WorkflowArgs {
-                        selected: (&candidates.reshape(&[slots.clone(), policy.selected.clone(), Dim::from(2)]))
-                            .into(),
+                        selected: (&candidates).into(),
                         token_order: (&order
                             .port()
                             .tensor()
@@ -904,19 +922,48 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 &mut constants,
             )?
             .logits;
-            let placement_dims = [("M", slots.clone()), ("V", vocabulary.clone()), ("S", columns)];
-            let logits_port = graph.local_for(cluster.placement, "logits", &placement_dims)?;
-            let mut logits = logits_port.tensor().clone();
-            graph.enqueue(
+            let logits = readout::place_logits(
+                &mut graph,
                 cluster.placement,
-                &placement_dims,
-                place_logits_rows::WorkflowArgs {
-                    scores: (&compact).into(),
-                    token_rows: (&token_rows).into(),
-                    logits: (&mut logits).into(),
-                },
+                (&compact, &token_rows),
+                (slots, vocabulary, &columns),
             )?;
-            logits
+            PassReadout::Logits(logits, None)
+        } else if let Some(ports) = &shortlist {
+            let shortlist = entries
+                .shortlist
+                .as_ref()
+                .ok_or("shortlist proposal entries are absent")?;
+            let shortlisted = readout::shortlist_readout(
+                &mut graph,
+                shortlist,
+                entries.projection.borrowed(),
+                (ports, &own_table),
+                (&features, 0),
+                readout::ProjectionGeometry {
+                    rows: slots.clone(),
+                    projected: slots.clone(),
+                    selected: Dim::from(0),
+                    vocabulary: vocabulary.clone(),
+                    hidden: width.clone(),
+                    columns: vocabulary.clone(),
+                },
+                Argument::from(0.0),
+                &mut constants,
+            )?;
+            if topology.shaped {
+                PassReadout::Logits(shortlisted.place(&mut graph, shortlist, (slots, vocabulary))?, None)
+            } else {
+                let inputs = readout::selection_inputs(&mut graph, entries.sample, slots, vocabulary)?;
+                PassReadout::Selected(shortlisted.select(
+                    &mut graph,
+                    shortlist,
+                    (slots, vocabulary),
+                    inputs,
+                    (&mut result).into(),
+                    Some((&mut step_confidence).into()),
+                )?)
+            }
         } else {
             let readout::Readout { logits, certified } = readout::project_readout(
                 &mut graph,
@@ -952,37 +999,37 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 Some(entries.sample),
                 &mut constants,
             )?;
-            projection_selection = certified;
-            logits
+            PassReadout::Logits(logits, certified)
         };
-        let mut result = selections
-            .tensor()
-            .slice_leading(slots * step, slots * (step + 1));
-        let (inputs, view) = match projection_selection {
-            Some(certified) => (certified.selecting, Some(certified.view)),
-            None => (
-                readout::selection_inputs(&mut graph, entries.sample, slots, vocabulary)?,
-                None,
-            ),
+        let selection = match pass {
+            PassReadout::Selected(selection) => selection,
+            PassReadout::Logits(mut logits, certified) => {
+                let (inputs, view) = match certified {
+                    Some(certified) => (certified.selecting, Some(certified.view)),
+                    None => (
+                        readout::selection_inputs(&mut graph, entries.sample, slots, vocabulary)?,
+                        None,
+                    ),
+                };
+                readout::select(
+                    &mut graph,
+                    readout::SelectionEntries {
+                        shape: entries.shape,
+                        sample: entries.sample,
+                        confidence: entries.confidence,
+                    },
+                    vocabulary,
+                    &mut logits,
+                    view.as_ref(),
+                    out_rows.port().tensor(),
+                    slots,
+                    topology.shaped,
+                    inputs,
+                    &mut result,
+                    &mut step_confidence,
+                )?
+            }
         };
-        let mut step_confidence = confidence.slice_leading(slots * step, slots * (step + 1));
-        let selection = readout::select(
-            &mut graph,
-            readout::SelectionEntries {
-                shape: entries.shape,
-                sample: entries.sample,
-                confidence: entries.confidence,
-            },
-            vocabulary,
-            &mut logits,
-            view.as_ref(),
-            out_rows.port().tensor(),
-            slots,
-            topology.shaped,
-            inputs,
-            &mut result,
-            &mut step_confidence,
-        )?;
         passes.push(PassPorts {
             blocks,
             selection,
@@ -1049,6 +1096,7 @@ struct CheckedSharedHeadEntries {
     features: [(&'static str, Element); 2],
     projection: readout::CheckedProjectionEntries,
     centroids: Option<[(&'static str, Element); 2]>,
+    shortlist: Option<readout::CheckedShortlistEntries>,
     chain: [(&'static str, Element); 3],
     selection: [(&'static str, Element); 0],
 }
@@ -1088,6 +1136,9 @@ impl CheckedSharedHeadEntries {
                 .clustered
                 .as_ref()
                 .map(|cluster| [("OW", cluster.centroids.element), ("A", activation)]),
+            shortlist: plan
+                .shortlist
+                .map(|shortlist| readout::CheckedShortlistEntries::new(shortlist, activation)),
             chain: projection(plan.chain.element),
             selection: [],
         })
@@ -1110,8 +1161,6 @@ pub(crate) fn certify_shared_head_family<L: Certified>(
 ) -> Result<(CheckedGraphResources, BTreeMap<SharedHeadGraphClass, L>), GraphError> {
     let entries = CheckedSharedHeadEntries::new(geometry.plan, backend)?;
     let landing = CheckedLandingEntries::of(load, TARGET_TABLE)?;
-    let head = WeightScope::HeadBlock(0);
-    let head_plans = readout::HeadPlans::for_recipe(load, head, head, true)?;
     let mut family = CheckedGraphFamilyResources::new();
     let mut layouts = BTreeMap::new();
     let mut groups: BTreeMap<(u64, bool, bool, RowForm), Vec<SharedHeadGraphClass>> = BTreeMap::new();
@@ -1119,7 +1168,7 @@ pub(crate) fn certify_shared_head_family<L: Certified>(
         if groups.values().any(|group| group.contains(&class)) {
             return Err("shared head graph class is duplicated".into());
         }
-        let certified = geometry.plan.clustered.is_none() && head_plans.certifies(class.slots);
+        let certified = geometry.certifies(load, class.slots)?;
         groups
             .entry((class.steps, class.shaped, certified, RowForm::of(class.slots)))
             .or_default()
@@ -1157,6 +1206,7 @@ pub(crate) fn certify_shared_head_family<L: Certified>(
                             rows: L::Draft::bind(&entries.selection[..]),
                             placement: L::Draft::bind(&entries.selection[..]),
                         }),
+                        shortlist: entries.shortlist.as_ref().map(readout::CheckedShortlistEntries::entries),
                         chain: L::Draft::bind_ranged(&entries.chain[..]),
                         shape: L::Draft::bind(&entries.selection[..]),
                         sample: L::Draft::bind(&entries.selection[..]),
@@ -1329,6 +1379,7 @@ impl PreparedSharedHeadGraphs {
                     } else {
                         None
                     },
+                    shortlist: kernels.shortlist.as_ref().map(readout::ShortlistEntries::prepared),
                     chain: &kernels.chain,
                     shape: &kernels.shape,
                     sample: &kernels.sample,

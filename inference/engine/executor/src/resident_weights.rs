@@ -147,6 +147,32 @@ impl ResidentRoles {
         }
         Ok(Self(roles))
     }
+
+    fn import_shortlist(
+        &mut self,
+        scope: WeightScope,
+        residency: &mut ResidencyStore,
+        charges: &seismic::Charges,
+        package: &Package,
+        activation: DType,
+    ) -> Result<(), ResidencyError> {
+        let role = WeightRole { scope, kind: WeightKind::DraftOutput };
+        let Some(plan) = residency.planned(role) else {
+            return Ok(());
+        };
+        let artifact = crate::residency::text_artifact(package, plan)?;
+        let descriptor = plan.descriptor.clone();
+        let weight = residency.import_gguf(
+            charges,
+            artifact,
+            &descriptor,
+            operators::resident_dtype(role.kind, activation),
+        )?;
+        if self.0.insert(role, weight).is_some() {
+            return Err(invalid(format!("weight role {role:?} is bound twice")));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -596,22 +622,13 @@ pub(crate) fn import_optional_head(
             };
             let mut resident_weights =
                 ResidentRoles::import(weights, residency, charges, artifact, activation)?;
-            let shortlist_role = WeightRole {
-                scope: WeightScope::HeadBlock(0),
-                kind: WeightKind::DraftOutput,
-            };
-            if let Some(plan) = residency.planned(shortlist_role) {
-                let descriptor = plan.descriptor.clone();
-                let weight = residency.import_gguf(
-                    charges,
-                    package.target(),
-                    &descriptor,
-                    operators::resident_dtype(shortlist_role.kind, activation),
-                )?;
-                if resident_weights.0.insert(shortlist_role, weight).is_some() {
-                    return Err(invalid(format!("weight role {shortlist_role:?} is bound twice")));
-                }
-            }
+            resident_weights.import_shortlist(
+                WeightScope::HeadBlock(0),
+                residency,
+                charges,
+                package,
+                activation,
+            )?;
             Ok(ResidentHead {
                 embedding,
                 depth: head.depth(),
@@ -680,22 +697,7 @@ fn import_draft(
     weights.extend(fusion.into_iter().skip(skip));
     let mut resident_weights =
         ResidentRoles::import(weights, residency, charges, artifact, activation)?;
-    let shortlist_role = WeightRole {
-        scope: WeightScope::Draft,
-        kind: WeightKind::DraftOutput,
-    };
-    if let Some(plan) = residency.planned(shortlist_role) {
-        let descriptor = plan.descriptor.clone();
-        let weight = residency.import_gguf(
-            charges,
-            target,
-            &descriptor,
-            operators::resident_dtype(shortlist_role.kind, activation),
-        )?;
-        if resident_weights.0.insert(shortlist_role, weight).is_some() {
-            return Err(invalid(format!("weight role {shortlist_role:?} is bound twice")));
-        }
-    }
+    resident_weights.import_shortlist(WeightScope::Draft, residency, charges, package, activation)?;
     if matches!(
         draft.embedding,
         magnitude_family_contracts::DraftEmbedding::Target

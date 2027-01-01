@@ -164,6 +164,19 @@ fn invalid(message: impl Into<String>) -> WeightImportError {
     WeightImportError::Invalid(message.into())
 }
 
+pub(crate) fn text_artifact<'p>(
+    package: &'p magnitude_artifacts::Package,
+    weight: &WeightPlan,
+) -> Result<&'p GgufArtifact, WeightImportError> {
+    match weight.component.kind {
+        crate::ArtifactComponentKind::Target => Ok(package.target()),
+        crate::ArtifactComponentKind::Draft => package
+            .draft()
+            .ok_or_else(|| invalid("draft weight planned without the draft component")),
+        crate::ArtifactComponentKind::Projector => Err(invalid("a text load plans a projector weight")),
+    }
+}
+
 /// A validated dense byte range retained from an immutable artifact source.
 #[derive(Clone, Debug)]
 pub struct StoredTensor {
@@ -1233,18 +1246,7 @@ impl ResidencyStore {
         package: &magnitude_artifacts::Package,
         weight: &WeightPlan,
     ) -> Result<(), crate::ResidencyError> {
-        let artifact = match weight.component.kind {
-            crate::ArtifactComponentKind::Target => package.target(),
-            crate::ArtifactComponentKind::Draft => package
-                .draft()
-                .ok_or_else(|| invalid("draft weight planned without the draft component"))
-                .map_err(crate::ResidencyError::from)?,
-            crate::ArtifactComponentKind::Projector => {
-                return Err(crate::ResidencyError::from(invalid(
-                    "a target load plans a projector weight",
-                )));
-            }
-        };
+        let artifact = text_artifact(package, weight)?;
         let activation = crate::resident_weights::activation_dtype(definition.decoder.activation_dtype);
         let target = weight.resident.dtype().unwrap_or(activation);
         self.import_gguf(charges, artifact, &weight.descriptor, target)

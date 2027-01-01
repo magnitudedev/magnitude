@@ -771,9 +771,16 @@ fn assert_undrafted_is_the_target_alone(
 
 /// A draft head of its own width that reads the target's history and is
 /// stored in the draft component (the Gemma 4 assistant's form): the
-/// fixture target's layer under head names at width 96, its attention
+/// fixture target's layer under head names at width `width`, its attention
 /// Shared with the target's only attention layer.
 fn target_reading_head_fixture() -> (ModelDefinition, magnitude_artifacts::PackageManifest) {
+    target_reading_head_over(crate::planning::fixtures::fixture_definition(), 96)
+}
+
+fn target_reading_head_over(
+    mut definition: ModelDefinition,
+    width: u64,
+) -> (ModelDefinition, magnitude_artifacts::PackageManifest) {
     use magnitude_artifacts::gguf::{Encoding, TensorDescriptor};
     use magnitude_artifacts::{ArtifactIdentity, ComponentFile, ComponentManifest};
     use magnitude_family_contracts::{
@@ -781,8 +788,6 @@ fn target_reading_head_fixture() -> (ModelDefinition, magnitude_artifacts::Packa
         HeadInput, HeadNorm, HeadReadout, HistoryRows, InputNorm, Operator, RmsNorm,
         SublayerIndex, VocabularyProjection, WeightDescriptor,
     };
-    const WIDTH: u64 = 96;
-    let mut definition = crate::planning::fixtures::fixture_definition();
     let manifest = crate::planning::fixtures::fixture_manifest(&definition);
     let (hidden, vocabulary) = (definition.decoder.hidden, definition.decoder.vocabulary);
     let descriptor =
@@ -793,7 +798,7 @@ fn target_reading_head_fixture() -> (ModelDefinition, magnitude_artifacts::Packa
     };
     let mut block = definition.decoder.blocks[0].clone();
     for (index, sublayer) in block.sublayers.iter_mut().enumerate() {
-        sublayer.input = InputNorm::Rms(rms(&format!("input_norm_{index}"), WIDTH));
+        sublayer.input = InputNorm::Rms(rms(&format!("input_norm_{index}"), width));
         match &mut sublayer.op {
             Operator::Attention(attention) => {
                 let (
@@ -806,11 +811,11 @@ fn target_reading_head_fixture() -> (ModelDefinition, magnitude_artifacts::Packa
                 let [rows, _] = query.shape[..] else {
                     unreachable!()
                 };
-                *query = descriptor("query", &[rows, WIDTH]);
+                *query = descriptor("query", &[rows, width]);
                 let [_, columns] = output.shape[..] else {
                     unreachable!()
                 };
-                *output = descriptor("attention_output", &[WIDTH, columns]);
+                *output = descriptor("attention_output", &[width, columns]);
                 if let HeadNorm::Rms(norm) = &mut attention.query_norm {
                     norm.weight = descriptor("query_norm", &norm.weight.shape);
                 }
@@ -826,9 +831,9 @@ fn target_reading_head_fixture() -> (ModelDefinition, magnitude_artifacts::Packa
                 let FeedForwardUp::Gated { gate, up, .. } = &mut dense.up else {
                     unreachable!()
                 };
-                *gate = descriptor("gate", &[dense.intermediate, WIDTH]);
-                *up = descriptor("up", &[dense.intermediate, WIDTH]);
-                dense.down = descriptor("down", &[WIDTH, dense.intermediate]);
+                *gate = descriptor("gate", &[dense.intermediate, width]);
+                *up = descriptor("up", &[dense.intermediate, width]);
+                dense.down = descriptor("down", &[width, dense.intermediate]);
             }
             _ => unreachable!(),
         }
@@ -837,16 +842,16 @@ fn target_reading_head_fixture() -> (ModelDefinition, magnitude_artifacts::Packa
         blocks: vec![HeadBlock {
             residual: magnitude_family_contracts::ResidualForm::Single,
             input: HeadInput::Projected {
-                pre: descriptor("pre_projection", &[WIDTH, 2 * hidden]),
+                pre: descriptor("pre_projection", &[width, 2 * hidden]),
                 embedding_scale: definition.decoder.entry.scale,
             },
             blocks: vec![block],
-            output_norm: ExitNorm::Rms(rms("output_norm", WIDTH)),
+            output_norm: ExitNorm::Rms(rms("output_norm", width)),
             readout: HeadReadout::full(VocabularyProjection::Own {
-                table: descriptor("table", &[vocabulary, WIDTH]),
+                table: descriptor("table", &[vocabulary, width]),
             }),
             chain: HeadChain::Projected {
-                post: descriptor("post_projection", &[hidden, WIDTH]),
+                post: descriptor("post_projection", &[hidden, width]),
             },
         }],
         history: HeadHistory::Target,
@@ -973,6 +978,77 @@ fn target_reading_head_plans_its_program_weights_and_charge() {
         pools.head.unwrap().workspace_bytes,
         family.storage.workspace
     );
+}
+
+#[test]
+fn target_reading_head_drafts_through_a_shortlist_of_its_own_table() {
+    use magnitude_family_contracts::{WeightKind, WeightRole, WeightScope};
+    let mut definition = crate::planning::fixtures::fixture_definition();
+    let vocabulary = crate::shortlist::MIN_VOCABULARY;
+    definition.decoder.vocabulary = vocabulary;
+    definition.decoder.entry.embedding.shape[0] = vocabulary;
+    definition.decoder.exit.output.shape[0] = vocabulary;
+    let (definition, manifest) = target_reading_head_over(definition, 128);
+    let method = PlannedMethod::Mtp {
+        greedy_proposals: 3,
+        sampled_proposals: 3,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    let limits = fixture_limits(false);
+    let role = |kind| WeightRole { scope: WeightScope::HeadBlock(0), kind };
+    for backend in BackendName::ALL {
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: true, vision: false },
+            crate::planning::resident_layout(crate::ExecutionPath::Native, backend),
+            method,
+            crate::planning::fixtures::LIMITS,
+        )
+        .unwrap();
+        let table = load.weight_by_role(role(WeightKind::Output)).unwrap();
+        let copy = load.weight_by_role(role(WeightKind::DraftOutput)).unwrap();
+        assert!(copy.descriptor.is_shortlist(), "{backend:?}");
+        assert_eq!((copy.component, &copy.descriptor.name), (table.component, &table.descriptor.name));
+        assert_eq!(load.draft_shortlist_source_bytes(), load.weight_storage_bytes(table));
+        let resident = copy.resident;
+        let state = crate::ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            method,
+            KvCodec::Dense,
+            limits,
+            crate::ResourceCapacity {
+                domain_bytes: 512 * 1024 * 1024,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .unwrap();
+        let entries = |load: &ModelLoadPlan, shortlist: Option<crate::DraftShortlist>, shaped: bool| {
+            let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
+            let shared = plan.shared_head().unwrap();
+            assert_eq!(shared.shortlist, shortlist, "{backend:?}");
+            let geometry =
+                crate::programs::native_shared_head::SharedHeadGeometry::new(&definition, &state, shared).unwrap();
+            let classes = crate::programs::native_shared_head::shared_head_graph_classes(limits, 3).unwrap();
+            let (_, kernels, _) = crate::programs::native_shared_head::checked_shared_head_family_with_kernels(
+                backend,
+                load,
+                &geometry,
+                classes.into_iter().filter(|class| class.shaped == shaped),
+            )
+            .unwrap();
+            ["draft_top_k", "select_compact_rows", "place_logits_rows", "sample_rows"]
+                .map(|entry| kernels.iter().any(|kernel| kernel.entry == entry))
+        };
+        let shortlist = Some(crate::DraftShortlist::Separate(resident));
+        assert_eq!(entries(&load, shortlist, false), [true, true, false, false], "{backend:?}");
+        assert_eq!(entries(&load, shortlist, true), [true, false, true, true], "{backend:?}");
+        let load = load.without_draft_shortlist();
+        assert_eq!(load.draft_shortlist_source_bytes(), Ok(0));
+        assert_eq!(entries(&load, None, false), [false, false, false, true], "{backend:?}");
+    }
 }
 
 /// A separate draft reads the projection as it is stored: its own is

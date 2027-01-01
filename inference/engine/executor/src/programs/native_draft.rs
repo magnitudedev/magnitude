@@ -91,9 +91,8 @@ use magnitude_kernels::{
     block_fwht_256, corrector_attention, corrector_factors, corrector_features, corrector_nodes,
     corrector_path, corrector_rows, dense_expand, dense_output, draft_convolve_input,
     draft_convolve_residual, draft_convolve_residual_norm, draft_gated_rows, draft_select_chain,
-    draft_top_k, embedding_rows, place_logits_rows, post_norm_residual, project_rows,
-    project_segments, readout_features_rows, readout_project_rows, repeat_rows, sample_rows,
-    select_compact_rows, shape_rows, shortlist_token_rows, token_confidence, widen_rows,
+    draft_top_k, embedding_rows, post_norm_residual, project_rows, project_segments,
+    readout_features_rows, repeat_rows, sample_rows, shape_rows, token_confidence, widen_rows,
 };
 use magnitude_state::LayerRef;
 use seismic::{
@@ -441,7 +440,7 @@ pub(crate) struct DraftGraphEntries<'a, G: GraphDraft + 'a> {
     pub head: readout::ProjectionEntries<'a, G>,
     pub projection_features: Option<G::Binding<'a, readout_features_rows::Entry>>,
     pub projection_rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
-    pub shortlist: Option<DraftShortlistEntries<'a, G>>,
+    pub shortlist: Option<readout::ShortlistEntries<'a, G>>,
     pub shape: G::Binding<'a, shape_rows::Entry>,
     pub sample: G::Binding<'a, sample_rows::Entry>,
     /// Each proposal's probability under the readout logits it was selected
@@ -451,18 +450,6 @@ pub(crate) struct DraftGraphEntries<'a, G: GraphDraft + 'a> {
     pub widen: G::Binding<'a, widen_rows::Entry>,
     pub convolved: Option<ConvolvedEntries<'a, G>>,
     pub method: MethodEntries<'a, G>,
-}
-
-/// Separate-draft 2-bit shortlist readout stages: output-norm feature
-/// extraction, coarse vocabulary projection, top-64 candidate selection,
-/// global token ID extraction, compact selection (unshaped DFlash), and
-/// exact-score scatter into full logits.
-pub(crate) struct DraftShortlistEntries<'a, G: GraphDraft + 'a> {
-    pub coarse: G::Ranged<'a, readout_project_rows::Entry>,
-    pub selection: G::Binding<'a, draft_top_k::Entry>,
-    pub rows: G::Binding<'a, shortlist_token_rows::Entry>,
-    pub compact_select: G::Binding<'a, select_compact_rows::Entry>,
-    pub placement: G::Binding<'a, place_logits_rows::Entry>,
 }
 
 /// The method-specific entries of a draft graph.
@@ -668,13 +655,7 @@ impl<'a> DraftGraphEntries<'a, NativeGraph> {
             head: readout::ProjectionEntries::prepared(&draft.head),
             projection_features: draft.shortlist_features.as_ref(),
             projection_rht: draft.projection_rht.as_ref(),
-            shortlist: draft.shortlist.as_ref().map(|shortlist| DraftShortlistEntries {
-                coarse: &shortlist.coarse,
-                selection: &shortlist.selection,
-                rows: &shortlist.rows,
-                compact_select: &shortlist.compact_select,
-                placement: &shortlist.placement,
-            }),
+            shortlist: draft.shortlist.as_ref().map(readout::ShortlistEntries::prepared),
             shape: &draft.shape,
             sample: &draft.sample,
             confidence: &draft.confidence,
@@ -744,17 +725,11 @@ struct CheckedDraftEntries {
     head: readout::CheckedProjectionEntries,
     projection_features: Option<Assignments<2>>,
     projection_rht: Option<Assignments<1>>,
-    shortlist: Option<CheckedDraftShortlistEntries>,
+    shortlist: Option<readout::CheckedShortlistEntries>,
     selection: Assignments<0>,
     widen: Assignments<1>,
     convolved: Option<CheckedConvolvedEntries>,
     method: CheckedMethodEntries,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CheckedDraftShortlistEntries {
-    coarse: Assignments<2>,
-    none: Assignments<0>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1178,10 +1153,9 @@ impl CheckedDraftEntries {
                 .projection_input_basis()
                 .filter(|b| b.static_rht_mode().is_none())
                 .map(|_| [("A", activation)]),
-            shortlist: plan.shortlist().map(|shortlist| CheckedDraftShortlistEntries {
-                coarse: [("OW", shortlist.coarse_element()), ("A", activation)],
-                none: [],
-            }),
+            shortlist: plan
+                .shortlist()
+                .map(|shortlist| readout::CheckedShortlistEntries::new(shortlist, activation)),
             selection: [],
             widen: [("A", activation)],
             convolved: plan.convolutions().map(|binding| CheckedConvolvedEntries::new(plan, binding)),
@@ -1220,13 +1194,7 @@ impl CheckedDraftEntries {
                 .as_ref()
                 .map(|entry| G::bind(&entry[..])),
             projection_rht: self.projection_rht.as_ref().map(|entry| G::bind(&entry[..])),
-            shortlist: self.shortlist.as_ref().map(|shortlist| DraftShortlistEntries {
-                coarse: G::bind_ranged(&shortlist.coarse[..]),
-                selection: G::bind(&shortlist.none[..]),
-                rows: G::bind(&shortlist.none[..]),
-                compact_select: G::bind(&shortlist.none[..]),
-                placement: G::bind(&shortlist.none[..]),
-            }),
+            shortlist: self.shortlist.as_ref().map(readout::CheckedShortlistEntries::entries),
             shape: G::bind(&self.selection[..]),
             sample: G::bind(&self.selection[..]),
             confidence: G::bind(&self.selection[..]),
@@ -2719,24 +2687,21 @@ struct BlockPass<'r, 'a, G: GraphDraft + 'a> {
 /// when unshaped `DFlash` selects directly via `select_compact_rows`).
 enum ReadoutLogits {
     Full(WorkflowTensor),
-    Compact {
-        scores: WorkflowTensor,
-        token_rows: WorkflowTensor,
-    },
+    Compact(readout::Shortlisted),
 }
 
 impl ReadoutLogits {
     fn full(&self) -> &WorkflowTensor {
         match self {
             Self::Full(logits) => logits,
-            Self::Compact { .. } => panic!("full logits requested for compact shortlist readout"),
+            Self::Compact(_) => panic!("full logits requested for compact shortlist readout"),
         }
     }
 
     fn full_mut(&mut self) -> &mut WorkflowTensor {
         match self {
             Self::Full(logits) => logits,
-            Self::Compact { .. } => panic!("full logits requested for compact shortlist readout"),
+            Self::Compact(_) => panic!("full logits requested for compact shortlist readout"),
         }
     }
 }
@@ -3443,45 +3408,25 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 .model
                 .shortlist
                 .ok_or("draft shortlist entries present without shortlist plan")?;
-            let (coarse_ports_owned, coarse_mode) = match shortlist_plan {
-                crate::DraftShortlist::Separate(_) => {
-                    let shortlist_role = WeightRole {
-                        scope: WeightScope::Draft,
-                        kind: WeightKind::DraftOutput,
-                    };
-                    let shortlist_weight = {
-                        use readout::ProjectionBinding;
-                        let mut prefix = VocabularyPrefix {
-                            planned,
-                            vocabulary,
-                            leading: &mut leading,
-                            weights: &mut *weights,
-                            constants: &mut *constants,
-                        };
-                        prefix.weight(graph, shortlist_role)?
-                    };
-                    let empty_scale = GraphConstant::f32(graph, &[])?;
-                    let ports = readout::ProjectionPorts::Packed {
-                        weight: shortlist_weight,
-                        scale: empty_scale.port().clone(),
-                        scale_extent: Dim::from(0),
-                    };
-                    constants.push(empty_scale);
-                    (Some(ports), 0u64)
-                }
-                crate::DraftShortlist::InPlaceElastic(_) => (None, 1u64),
-            };
-            let shortlist_ports = coarse_ports_owned.as_ref().unwrap_or(&projection);
-            let coarse_logits = readout::project_readout(
+            let shortlist_ports = readout::ShortlistPorts::of(
+                shortlist_plan,
                 graph,
-                readout::ProjectionEntries::PreparedPacked(shortlist.coarse),
-                shortlist_ports,
-                readout::ReadoutInput::PreparedFeatures {
-                    features: projection_features,
-                    canonical_rows: None,
-                    rht_mode: fused_projection_rht,
-                    coarse_mode,
+                WeightScope::Draft,
+                &projection,
+                &mut VocabularyPrefix {
+                    planned,
+                    vocabulary,
+                    leading: &mut leading,
+                    weights: &mut *weights,
+                    constants: &mut *constants,
                 },
+            )?;
+            let shortlisted = readout::shortlist_readout(
+                graph,
+                shortlist,
+                entries.head.borrowed(),
+                (&shortlist_ports, &projection),
+                (projection_features, fused_projection_rht),
                 readout::ProjectionGeometry {
                     rows: Dim::from(outputs),
                     projected: Dim::from(outputs),
@@ -3490,85 +3435,13 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                     hidden: hidden.clone(),
                     columns: vocabulary.clone(),
                 },
-                Argument::from(0.0),
-                None,
-                constants,
-            )?
-            .logits;
-            let k = Dim::from(crate::shortlist::SHORTLIST_K);
-            let top_dims = [
-                ("M", Dim::from(outputs)),
-                ("V", vocabulary.clone()),
-                ("K", k.clone()),
-            ];
-            let mut candidates = graph.local_for(shortlist.selection, "candidates", &top_dims)?;
-            let mut unary = graph.local_for(shortlist.selection, "unary", &top_dims)?;
-            graph.enqueue(
-                shortlist.selection,
-                &top_dims,
-                draft_top_k::WorkflowArgs {
-                    logits: (&coarse_logits).into(),
-                    candidates: candidates.tensor_mut().into(),
-                    unary: unary.tensor_mut().into(),
-                },
-            )?;
-            let token_rows = graph
-                .enqueue(
-                    shortlist.rows,
-                    &[("M", Dim::from(outputs)), ("K", k.clone())],
-                    shortlist_token_rows::WorkflowArgs {
-                        selected: (&candidates
-                            .tensor()
-                            .reshape(&[Dim::from(outputs), k.clone(), Dim::from(2)]))
-                            .into(),
-                    },
-                )?
-                .value;
-            let compact = readout::project_readout(
-                graph,
-                entries.head.borrowed(),
-                &projection,
-                readout::ReadoutInput::PreparedFeatures {
-                    features: projection_features,
-                    canonical_rows: Some(&token_rows),
-                    rht_mode: fused_projection_rht,
-                    coarse_mode: 0,
-                },
-                readout::ProjectionGeometry {
-                    rows: Dim::from(outputs),
-                    projected: Dim::from(outputs),
-                    selected: Dim::from(0),
-                    vocabulary: vocabulary.clone(),
-                    hidden: hidden.clone(),
-                    columns: k.clone(),
-                },
                 self.softcap,
-                None,
                 constants,
-            )?
-            .logits;
+            )?;
             let logits = if matches!(self.method, BlockMethod::DFlash) && !self.class.shaped {
-                ReadoutLogits::Compact {
-                    scores: compact,
-                    token_rows,
-                }
+                ReadoutLogits::Compact(shortlisted)
             } else {
-                let placement_dims = [
-                    ("M", Dim::from(outputs)),
-                    ("V", vocabulary.clone()),
-                    ("S", k),
-                ];
-                let mut placed = graph.local_for(shortlist.placement, "logits", &placement_dims)?;
-                graph.enqueue(
-                    shortlist.placement,
-                    &placement_dims,
-                    place_logits_rows::WorkflowArgs {
-                        scores: (&compact).into(),
-                        token_rows: (&token_rows).into(),
-                        logits: placed.tensor_mut().into(),
-                    },
-                )?;
-                ReadoutLogits::Full(placed.tensor().clone())
+                ReadoutLogits::Full(shortlisted.place(graph, shortlist, (&Dim::from(outputs), vocabulary))?)
             };
             (head_rows, Some(features), logits)
         } else if let Some(basis) = self
@@ -3823,40 +3696,21 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         let mut all = projected.result.tensor().slice_leading(0, outputs);
         let mut all_confidence = confidence.slice_leading(0, outputs);
         let inputs = readout::selection_inputs(graph, self.entries.sample, &Dim::from(outputs), vocabulary)?;
-        if let ReadoutLogits::Compact { scores, token_rows } = &projected.logits {
+        if let ReadoutLogits::Compact(shortlisted) = &projected.logits {
             let shortlist = self
                 .entries
                 .shortlist
                 .as_ref()
                 .ok_or("compact shortlist selection missing shortlist entries")?;
-            let select_dims = [
-                ("M", Dim::from(outputs)),
-                ("W", (vocabulary + 31u64) / 32u64),
-                ("S", Dim::from(crate::shortlist::SHORTLIST_K)),
-            ];
-            graph.enqueue(
-                shortlist.compact_select,
-                &select_dims,
-                select_compact_rows::WorkflowArgs {
-                    scores: scores.into(),
-                    token_rows: token_rows.into(),
-                    mask: inputs.mask.tensor().into(),
-                    constrained: inputs.constrained.tensor().into(),
-                    draws: inputs.draws.tensor().into(),
-                    result: (&mut all).into(),
-                    confidence: (&mut all_confidence).into(),
-                },
+            let selection = shortlisted.select(
+                graph,
+                shortlist,
+                (&Dim::from(outputs), vocabulary),
+                inputs,
+                (&mut all).into(),
+                Some((&mut all_confidence).into()),
             )?;
-            return Ok((
-                SelectionPorts {
-                    shaping: None,
-                    constrained: inputs.constrained,
-                    mask: inputs.mask,
-                    draws: inputs.draws,
-                    temperature: inputs.temperature,
-                },
-                confidence,
-            ));
+            return Ok((selection, confidence));
         }
         let identity = GraphConstant::identity(graph, outputs)?;
         let selection = readout::select(
