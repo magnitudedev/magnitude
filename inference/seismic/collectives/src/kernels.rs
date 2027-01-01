@@ -939,6 +939,13 @@ DONE:
     ld.param.u64 %rd1, [p_logits];
     ld.param.u32 %r1, [p_count];
 
+    // One CTA per contiguous vocabulary row. Row zero also serves decode.
+    mov.u32 %r4, %ctaid.x;
+    mul.wide.u32 %rd2, %r4, %r1;
+    shl.b64 %rd2, %rd2, 2;
+    add.u64 %rd1, %rd1, %rd2;
+    mad.wide.u32 %rd0, %r4, 8, %rd0;
+
     mov.f32 %f0, 0fFF800000;
     mov.u32 %r2, 0xffffffff;
     mov.u32 %r9, 0xffffffff;
