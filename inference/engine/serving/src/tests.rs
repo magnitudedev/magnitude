@@ -433,6 +433,7 @@ async fn post_chat(source: Scripted, request: Value) -> (StatusCode, String) {
 
 const ANTHROPIC: &[(&str, &str)] = &[("anthropic-version", "2023-06-01")];
 const PROGRESS: &[(&str, &str)] = &[("Magnitude-Include-Progress", "true")];
+const ADMITTED_PROGRESS: &[(&str, &str)] = &[("Magnitude-Include-Admitted-Progress", "true")];
 
 fn minimal_request() -> Value {
     json!({
@@ -2639,6 +2640,65 @@ async fn explicit_progress_streams_report_context_overflow_in_stream() {
     assert_eq!(reply.status, StatusCode::OK);
     assert!(reply.body.contains("response.failed"));
     assert!(reply.body.contains("context_length_exceeded"));
+}
+
+#[tokio::test]
+async fn admitted_progress_preserves_binding_and_admission_http_errors() {
+    let failed_sources = || {
+        let mut missing = Scripted::new(Script::text("unused"));
+        missing.binding_failure = Some(ServingError::Model(ModelUnavailable::NotFound(
+            "missing".into(),
+        )));
+        [
+            (missing, StatusCode::NOT_FOUND),
+            (
+                Scripted::new(Script::refused(context_overflow())),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Scripted::new(Script::refused(ServingError::Request(
+                    RequestError::Overloaded,
+                ))),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ]
+    };
+    for ((plain, status), (diagnostic, _)) in failed_sources().into_iter().zip(failed_sources()) {
+        let ordinary = send(app(plain), "/v1/chat/completions", &[], minimal_request()).await;
+        let observed = send(
+            app(diagnostic),
+            "/v1/chat/completions",
+            ADMITTED_PROGRESS,
+            minimal_request(),
+        )
+        .await;
+        assert_eq!(ordinary.status, status);
+        assert_eq!(observed.status, status);
+        assert_eq!(
+            serde_json::from_str::<Value>(&ordinary.body).unwrap(),
+            serde_json::from_str::<Value>(&observed.body).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn admitted_progress_emits_prefill_without_early_loading_stream() {
+    let mut script = Script::text("hello");
+    script.progress = vec![Progress::Queued];
+    script.prefill_duration = Duration::from_millis(250);
+    let reply = send(
+        app(Scripted::new(script)),
+        "/v1/chat/completions",
+        ADMITTED_PROGRESS,
+        minimal_request(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let chunks = stream_json(&reply.body);
+    assert!(chunks.iter().any(|chunk| chunk["progress"]["phase"] == "queued"));
+    assert!(chunks.iter().any(|chunk| chunk["progress"]["phase"] == "prefill"));
+    assert!(chunks.iter().all(|chunk| chunk["progress"]["phase"] != "model_loading"));
+    assert!(reply.body.contains("data: [DONE]"));
 }
 
 #[tokio::test]

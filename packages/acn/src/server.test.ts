@@ -13,6 +13,7 @@ import { IcnBinaryNotFound } from "@magnitudedev/icn"
 import { describe, expect, it, vi } from "vitest"
 import { ACN_INSTANCE_ID } from "./identity"
 import { makeAcnServiceLifecycle } from "./service-lifecycle"
+import { makeInferenceActivity } from "./inference-activity"
 import { installRemoteAccessRoutes, makeRemoteAccess } from "./remote-access"
 import { ACN_PUBLIC_PORT, AcnNetworkTlsError, AcnServerBindError, acnRpcServerOptions, acnStartupFailureDetail, bindHttpServer, formatBindError, installAcnRoutes, launchAcnServer, loopbackFallback, readNetworkAccess, readNetworkTls } from "./server"
 
@@ -153,6 +154,104 @@ describe("ACN public HTTP listener", () => {
       expect((yield* http.get(`${origin}/health`)).status).toBe(503)
       expect((yield* rpc(origin, ACN_INSTANCE_ID)).status).toBe(503)
       expect(dispatched).toBe(1)
+    })).pipe(Effect.provide(Layer.merge(FetchHttpClient.layer, BunContext.layer))))
+  })
+
+  it("captures local HTTP inference in the native debug route without exposing request bodies to other origins", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const http = yield* HttpClient.HttpClient
+      const lifecycle = yield* makeAcnServiceLifecycle()
+      const icn = yield* HttpLayerRouter.make
+      const body = JSON.stringify({model: "test-model", messages: [{role: "user", content: "local prompt"}]})
+      const admitted = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const activity = yield* makeInferenceActivity
+      let blockFirst = true
+      yield* icn.add("POST", "/v1/chat/completions", Effect.gen(function* () {
+        const source = yield* HttpServerRequest.HttpServerRequest
+        const incoming = yield* source.text.pipe(Effect.orDie)
+        if (JSON.parse(incoming).stream === true) {
+          const parsed = JSON.parse(incoming)
+          expect(source.headers["magnitude-include-progress"]).toBeUndefined()
+          expect(source.headers["magnitude-include-admitted-progress"]).toBe("true")
+          expect(parsed.timings_per_token).toBe(true)
+          if (parsed.model === "missing-model") {
+            return HttpServerResponse.unsafeJson({error: {code: "model_not_found", message: "Missing model"}}, {status:404})
+          }
+          const timing = {cache_n:5,prompt_n:15,predicted_n:11,predicted_ms:1000,predicted_per_second:10,prompt_per_second:15,time_to_first_token_ms:2000}
+          const frame = (v: unknown) => "data: "+JSON.stringify(v)+"\n\n"
+          return HttpServerResponse.text(frame({model:"test-model",choices:[],progress:{phase:"prefill",completed_tokens:10,total_tokens:20,cached_tokens:5}})
+            +frame({choices:[{delta:{content:"hello"}}],timings:timing})
+            +frame({choices:[{delta:{},finish_reason:"stop"}],timings:timing})+"data: [DONE]\n\n", {contentType:"text/event-stream"})
+        }
+        expect(incoming).toBe(body)
+        if (blockFirst) {
+          blockFirst = false
+          yield* Deferred.succeed(admitted, undefined)
+          yield* Deferred.await(release)
+        }
+        return HttpServerResponse.unsafeJson({model: "test-model", choices: []})
+      }))
+      const icnOrigin = loopbackOrigin(yield* listen(icn, 0))
+      const router = yield* HttpLayerRouter.make
+      const remote = yield* makeRemoteAccess(LOOPBACK_ONLY)
+      yield* installAcnRoutes(router, lifecycle, remote, false, join(tmpdir(), "magnitude-debug-test-empty"))
+      const origin = loopbackOrigin(yield* listen(router, 0))
+      const headers = {"x-magnitude-debug": "1"}
+      expect((yield* http.get(`${origin}/api/inference-debug`)).status).toBe(403)
+      expect((yield* http.get(`${origin}/api/inference-debug`, {headers: {...headers, origin: "https://untrusted.example"}})).status).toBe(403)
+      for (const forwarded of [{"x-forwarded-for":"192.0.2.1"}, {forwarded:"for=192.0.2.1"}]) {
+        expect((yield* http.get(`${origin}/api/inference-debug`, {headers: {...headers, ...forwarded}})).status).toBe(403)
+        expect((yield* http.execute(HttpClientRequest.post(`${origin}/api/inference-debug/start`, {headers: {...headers, ...forwarded}}))).status).toBe(403)
+      }
+      const initial = yield* http.get(`${origin}/api/inference-debug`, {headers})
+      expect(initial.status).toBe(200)
+      expect((yield* initial.text)).toContain('"enabled":false')
+      yield* lifecycle.becomeReady({
+        rpc: {local: Effect.succeed(HttpServerResponse.empty()), remote: Option.none()},
+        inference: {icn: {origin: new URL(icnOrigin), clientOptions: {headers: {}}}, activity},
+      }, Option.none())
+      const pending = fetch(origin+"/inference/v1/chat/completions", {method:"POST",headers:{"content-type":"application/json"},body}).then(response => response.text())
+      yield* Deferred.await(admitted)
+      try {
+        const live = yield* http.get(origin+"/api/inference-debug", {headers})
+        const status = JSON.parse(yield* live.text)
+        expect(status).toMatchObject({enabled:false,serviceActive:1,requests:[],activeRequests:[{phase:"waiting",bodyState:"unavailable"}]})
+        expect(JSON.stringify(status.activeRequests)).not.toContain("local prompt")
+      } finally {
+        yield* Deferred.succeed(release, undefined)
+      }
+      expect(yield* Effect.promise(() => pending)).toContain("test-model")
+      const idle = yield* http.get(origin+"/api/inference-debug", {headers})
+      expect(JSON.parse(yield* idle.text)).toMatchObject({enabled:false,serviceActive:0,requests:[],activeRequests:[]})
+      const rejected = yield* http.execute(HttpClientRequest.post(origin+"/inference/v1/chat/completions", {
+        body: HttpBody.text(JSON.stringify({model:"missing-model",stream:true}),"application/json"),
+      }))
+      expect(rejected.status).toBe(404)
+      expect(JSON.parse(yield* rejected.text)).toEqual({error:{code:"model_not_found",message:"Missing model"}})
+      const enable = yield* http.execute(HttpClientRequest.post(`${origin}/api/inference-debug/start`, {headers: {...headers, origin: "magnitude://app"}}))
+      expect(enable.status).toBe(200)
+      const response = yield* http.execute(HttpClientRequest.post(`${origin}/inference/v1/chat/completions`, {body: HttpBody.text(body, "application/json")}))
+      expect(response.status).toBe(200)
+      expect(yield* response.text).toContain("test-model")
+      const snapshot = yield* http.get(`${origin}/api/inference-debug`, {headers})
+      const text = yield* snapshot.text
+      expect(text).not.toContain("local prompt")
+      const request = JSON.parse(text).requests[0]
+      expect(request).toMatchObject({phase: "complete", status: 200})
+      const detail = yield* http.get(`${origin}/api/inference-debug/body?id=${request.id}`, {headers})
+      expect(JSON.parse(yield* detail.text).body).toBe(body)
+      const streamed = yield* http.execute(HttpClientRequest.post(origin+"/inference/v1/chat/completions", {body: HttpBody.text(JSON.stringify({model:"test-model",stream:true}),"application/json")}))
+      const output = yield* streamed.text
+      expect(output).not.toContain('"progress"')
+      expect(output).toContain("hello")
+      expect(output.match(/"timings"/g)).toHaveLength(1)
+      const snapshot2 = yield* http.get(origin+"/api/inference-debug", {headers})
+      const row = JSON.parse(yield* snapshot2.text).requests[0]
+      expect(row).toMatchObject({phase:"complete",inputTokens:20,outputTokens:11,cachedTokens:5,generationTokensPerSecond:10,promptTokensPerSecond:15})
+      expect((yield* http.execute(HttpClientRequest.post(`${origin}/api/inference-debug/stop`, {headers}))).status).toBe(200)
+      const cleared = yield* http.get(`${origin}/api/inference-debug/body?id=${request.id}`, {headers})
+      expect(JSON.parse(yield* cleared.text).body).toBe(null)
     })).pipe(Effect.provide(Layer.merge(FetchHttpClient.layer, BunContext.layer))))
   })
 
@@ -318,6 +417,7 @@ describe("ACN network access", () => {
       expect((yield* http.execute(HttpClientRequest.post(`${remote}/auth/session/end`, { headers: { origin: remote } }))).status).toBe(403)
       expect((yield* rpc(remote)).status).toBe(403)
       expect((yield* rpc(remote, { authorization: "Bearer mag-test-key", origin: remote })).status).toBe(403)
+      expect((yield* get(`${remote}/api/inference-debug`, { authorization: "Bearer mag-test-key", "x-magnitude-debug": "1" })).status).toBe(403)
       const unauthenticated = yield* get(`${remote}/inference/v1/models`)
       expect(unauthenticated.status).toBe(401)
       expect(unauthenticated.headers["www-authenticate"]).toContain("Bearer")

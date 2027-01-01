@@ -71,6 +71,7 @@ import { defaultDataDir } from "./data-dir"
 import { ServingUsage, ServingUsageLive } from "./serving-usage"
 import { InferenceActivity, InferenceActivityLive, finishWithBody, type InferenceActivityApi } from "./inference-activity"
 import { makeUsageFetch, makeUsageWebSocket } from "./serving-usage-observer"
+import { prepareDebugTelemetry, stripDebugTelemetry, makeInferenceDebug, readInferenceLogTail, type InferenceDebug } from "./inference-debug"
 import type { InferenceFetch } from "./inference-gateway"
 import { makeAcnIcn } from "./icn"
 import { LocalModelSourcesLive } from "./local-model-sources"
@@ -152,7 +153,7 @@ export class AcnNetworkTlsError extends Data.TaggedError("AcnNetworkTlsError")<{
 }> {}
 
 const CORS_ALLOWED_HEADERS =
-  "Accept, Authorization, Content-Type, Content-Length, Magnitude-Include-Progress, anthropic-version, anthropic-beta, x-api-key, x-magnitude-acn-id, traceparent, tracestate, baggage, b3, x-b3-traceid, x-b3-spanid, x-b3-parentspanid, x-b3-sampled, x-b3-flags"
+  "Accept, Authorization, Content-Type, Content-Length, x-magnitude-debug, Magnitude-Include-Progress, anthropic-version, anthropic-beta, x-api-key, x-magnitude-acn-id, traceparent, tracestate, baggage, b3, x-b3-traceid, x-b3-spanid, x-b3-parentspanid, x-b3-sampled, x-b3-flags"
 const LOCAL_HTTP_ORIGIN =
   /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/
 
@@ -561,10 +562,19 @@ const inferenceServiceUnavailableResponse = (
   }).pipe(Effect.orDie)
 }
 
+// Do not treat a reverse proxy's loopback socket as proof of local operation.
+// Forwarded requests may use inference normally, but their prompt diagnostics
+// are not available to the local capture or exposed back through that proxy.
+const isDirectDebugCaller = (request: HttpServerRequest.HttpServerRequest, network: NetworkAccess) =>
+  isLocalCaller(request, network) && ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"].every(
+    name => request.headers[name] === undefined,
+  )
+
 const makeInferenceProxy = (
   protocol: "openai" | "anthropic" | "codex" | "hermes" | "claude-code",
   network: NetworkAccess,
   lifecycle: AcnServiceLifecycleApi,
+  debug: InferenceDebug,
 ) => (request: HttpServerRequest.HttpServerRequest) => Effect.gen(function* () {
   // The wildcard proxy route is also the most specific OPTIONS route. Handle
   // browser preflight locally instead of forwarding it to an ICN operation.
@@ -607,6 +617,7 @@ const makeInferenceProxy = (
     if (Option.isNone(admitted)) return yield* inferenceServiceUnavailableResponse(protocol, "Stopping")
     finish = admitted.value
   }
+  const observed = isDirectDebugCaller(request, network) ? debug.begin(source) : undefined
   const route: Effect.Effect<Either.Either<Response, unknown>> = protocol === "claude-code"
     ? makeAnthropicGateway(icn, fetchTarget).route(source).pipe(Effect.either)
     : protocol === "codex"
@@ -615,14 +626,22 @@ const makeInferenceProxy = (
         ? makeHermesGateway(icn, fetchTarget).route(source).pipe(Effect.either)
         : Effect.tryPromise({
           try: (signal) => protocol === "openai"
-            ? proxyInferenceWebRequest(source, icn, fetchTarget, signal)
+            ? (async () => {
+                  const telemetry = observed ? await prepareDebugTelemetry(source) : null
+                  const result = await proxyInferenceWebRequest(telemetry?.request ?? source, icn, fetchTarget, signal)
+                  return telemetry ? stripDebugTelemetry(observed!.observe(result), telemetry) : result
+                })()
             : proxyLocalAnthropicInferenceRequest(source, icn, fetchTarget, signal),
           catch: (cause) => new InferenceProxyFailed({ cause }),
         }).pipe(Effect.either)
-  const response = yield* route.pipe(Effect.onInterrupt(() => Effect.sync(finish)))
+  const response = yield* route.pipe(Effect.onInterrupt(() => Effect.sync(() => {
+    observed?.finish("cancelled")
+    finish()
+  })))
   if (response._tag === "Right") {
-    return HttpServerResponse.fromWeb(finishWithBody(response.right, finish))
+    return HttpServerResponse.fromWeb(finishWithBody(protocol === "openai" ? response.right : observed?.observe(response.right) ?? response.right, finish))
   }
+  observed?.finish("error")
   finish()
   yield* Effect.logError("Inference gateway failed", response.left)
   const requestId = `req_acn_gateway_${Date.now()}`
@@ -687,8 +706,10 @@ export const installAcnRoutes = (
   lifecycle: AcnServiceLifecycleApi,
   remote: RemoteAccessApi,
   container = false,
+  dataDir = defaultDataDir(),
 ) => Effect.gen(function* () {
   const network = remote.network
+  const debug = makeInferenceDebug()
   yield* router.addGlobalMiddleware((responseEffect) => Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest
     if (!admitsRequestHost({ host: request.headers.host, authorization: request.headers.authorization,
@@ -715,6 +736,38 @@ export const installAcnRoutes = (
   yield* router.add("GET", "/*", webAppRoute)
   yield* router.add("GET", "/inference", Effect.succeed(HttpServerResponse.text(ROOT_BODY)))
   yield* installRemoteAccessRoutes(router, remote)
+  // Debug prompt contents belong only to the local operator, never a remote
+  // authenticated inference client. Browser origins must belong to this app.
+  const permitsDebug = (request: HttpServerRequest.HttpServerRequest) =>
+    isDirectDebugCaller(request, network) && request.headers["x-magnitude-debug"] === "1" &&
+    (request.headers.origin === undefined || request.headers.origin === DESKTOP_APP_ORIGIN || isSameOrigin(request))
+  const serviceActive = lifecycle.runtimeState.pipe(Effect.flatMap(current =>
+    current._tag === "Ready" ? current.inference.activity?.count ?? Effect.succeed(null) : Effect.succeed(null),
+  ))
+  const debugResponse = (payload: unknown) => HttpServerResponse.unsafeJson(payload, {
+    headers: { "cache-control": "no-store" },
+  })
+  yield* router.add("GET", "/api/inference-debug", Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest
+    if (!permitsDebug(request)) return HttpServerResponse.empty({ status: 403 })
+    const snapshot = debug.snapshot()
+    const log = yield* Effect.promise(() => readInferenceLogTail(join(dataDir, "logs", "inference.log")))
+    return debugResponse({ ...snapshot, serviceActive: yield* serviceActive, engineLog: log })
+  }))
+  yield* router.add("GET", "/api/inference-debug/body", Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest
+    if (!permitsDebug(request)) return HttpServerResponse.empty({ status: 403 })
+    const id = new URL(request.url, "http://localhost").searchParams.get("id")
+    return debugResponse({ body: id === null ? null : debug.body(id) })
+  }))
+  for (const [action, run] of [["start", debug.start], ["stop", debug.stop], ["clear", debug.clear]] as const) {
+    yield* router.add("POST", `/api/inference-debug/${action}`, Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest
+      if (!permitsDebug(request)) return HttpServerResponse.empty({ status: 403 })
+      run()
+      return debugResponse({ ...debug.snapshot(), serviceActive: yield* serviceActive })
+    }))
+  }
   yield* router.add("GET", "/health", Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest
     const state = yield* lifecycle.state
@@ -751,19 +804,19 @@ export const installAcnRoutes = (
       : HttpServerResponse.empty({ status: 409 })
   }))
   yield* router.prefixed("/inference/v1/proxies/codex").add(
-    "*", "/*", makeInferenceProxy("codex", network, lifecycle),
+    "*", "/*", makeInferenceProxy("codex", network, lifecycle, debug),
   )
   yield* router.prefixed("/inference/v1/proxies/hermes").add(
-    "*", "/*", makeInferenceProxy("hermes", network, lifecycle),
+    "*", "/*", makeInferenceProxy("hermes", network, lifecycle, debug),
   )
   yield* router.prefixed("/inference/v1").add(
-    "*", "/*", makeInferenceProxy("openai", network, lifecycle),
+    "*", "/*", makeInferenceProxy("openai", network, lifecycle, debug),
   )
   yield* router.prefixed("/inference/anthropic/proxies/claude-code").add(
-    "*", "/*", makeInferenceProxy("claude-code", network, lifecycle),
+    "*", "/*", makeInferenceProxy("claude-code", network, lifecycle, debug),
   )
   yield* router.prefixed("/inference/anthropic").add(
-    "*", "/*", makeInferenceProxy("anthropic", network, lifecycle),
+    "*", "/*", makeInferenceProxy("anthropic", network, lifecycle, debug),
   )
 })
 
@@ -1037,7 +1090,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
         )
       : memorySessionStore
     const remote = yield* makeRemoteAccess(activeNetwork, sessions)
-    yield* installAcnRoutes(router, lifecycle, remote, inContainer).pipe(
+    yield* installAcnRoutes(router, lifecycle, remote, inContainer, dataDir).pipe(
       Effect.provideService(FileSystem.FileSystem, Context.get(baseInfrastructure, FileSystem.FileSystem)),
     )
     yield* server.serve(router.asHttpEffect()).pipe(
