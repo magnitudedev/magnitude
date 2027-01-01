@@ -71,6 +71,7 @@ fn unbounded(host: &mut Host, vocabulary: usize) -> Stream {
             shaping: Shaping { temperature: 0.0, ..Shaping::default() },
             seed: 0,
             forced_quantum: 0,
+            logprobs: false,
             method: MethodChoice::Plain,
             end_of_generation: EndOfGeneration::Suppress,
             reasoning_budget: None,

@@ -3014,6 +3014,7 @@ fn real_gguf_2gpu_load_mesh_domain_measured_topology_and_worker_serving() {
             },
             seed: 0,
             forced_quantum: 0,
+            logprobs: false,
             method: MethodChoice::Plain,
             end_of_generation: EndOfGeneration::Suppress,
             reasoning_budget: None,

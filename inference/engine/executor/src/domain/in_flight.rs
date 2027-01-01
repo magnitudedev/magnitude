@@ -560,6 +560,40 @@ pub(crate) fn decode_selected(bytes: &[u8]) -> Result<Vec<Selected>, String> {
         .map_err(str::to_owned)
 }
 
+pub(crate) fn decode_logprobs(
+    tokens: &[u8],
+    logprobs: &[u8],
+    rows: usize,
+) -> Result<Vec<crate::SelectionLogprobs>, String> {
+    let top = crate::TOP_LOGPROBS;
+    if tokens.len() < rows * top * 8 || logprobs.len() < rows * (top + 1) * 4 {
+        return Err("selection log-probability byte count is short of its rows".into());
+    }
+    let word = |bytes: &[u8], index: usize| -> [u8; 4] {
+        bytes[index * 4..index * 4 + 4].try_into().expect("four bytes")
+    };
+    (0..rows)
+        .map(|row| {
+            let values = |rank: usize| f32::from_le_bytes(word(logprobs, row * (top + 1) + rank));
+            Ok(crate::SelectionLogprobs {
+                selected: values(0),
+                top: (0..top)
+                    .map(|rank| {
+                        let token = i32::from_le_bytes(word(tokens, (row * top + rank) * 2));
+                        Ok((
+                            crate::TokenId(
+                                u32::try_from(token).map_err(|_| "a top log-probability token is negative")?,
+                            ),
+                            values(rank + 1),
+                        ))
+                    })
+                    .collect::<Result<_, &str>>()?,
+            })
+        })
+        .collect::<Result<Vec<_>, &str>>()
+        .map_err(str::to_owned)
+}
+
 /// The binding right returns only after every submitted use is complete.
 pub enum TargetContinuation<F: ProgramFamily> {
     Ready(StateBindings),

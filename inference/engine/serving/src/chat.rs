@@ -12,7 +12,8 @@ use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use magnitude_chat::output::{
-    Completion, OutputEvent, OutputJournal, Progress, Termination, TimingSnapshot,
+    Completion, OutputEvent, OutputJournal, Progress, Termination, TimingSnapshot, TokenLogprob,
+    TokenLogprobs,
 };
 use magnitude_chat::request::{
     AssistantTurn, Conversation, Entry, OutputFormat, PromptCache, ToolCall, ToolDefinition,
@@ -20,7 +21,8 @@ use magnitude_chat::request::{
 };
 use magnitude_chat::schema::JsonSchema;
 use magnitude_chat::{
-    ChatInput, EndOfGeneration, ReasoningIntent, TokenId, ToolChoice, reasoning::normalize_effort,
+    ChatInput, EndOfGeneration, ReasoningIntent, TOP_LOGPROBS, TokenId, ToolChoice,
+    reasoning::normalize_effort,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value as JsonValue};
@@ -58,12 +60,13 @@ pub use schema::{
     AllowedToolsType, ApplyTemplateRequest, ApplyTemplateResponse, ChatCompletionChoice,
     ChatCompletionChunk, ChatCompletionMessage, ChatCompletionProgress, ChatCompletionRequest,
     ChatCompletionResponse, ChatContentPartRequest, ChatContentRequest, ChatMessageRequest,
-    ChatReasoningRequest, ChatToolCallRequest, ChatToolRequest, ChunkChoice, ChunkDelta,
-    ChunkFunctionDelta, ChunkToolCall, CompletionFunctionCall, CompletionToolCall, CountResponse,
-    FunctionDefinitionRequest, FunctionNameRequest, FunctionToolChoiceRequest, FunctionType,
-    GrammarTriggerResponse, ImageUrlRequest, JsonSchemaRequest, NamedFunctionCallRequest,
-    PromptTokensDetails, ReasoningEffortRequest, ResponseFormatRequest, StopRequest, StreamOptions,
-    Timings, ToolChoiceModeRequest, ToolChoiceRequest, Usage,
+    ChatReasoningRequest, ChatToolCallRequest, ChatToolRequest, ChoiceLogprobs, ChunkChoice,
+    ChunkDelta, ChunkFunctionDelta, ChunkToolCall, CompletionFunctionCall, CompletionToolCall,
+    CountResponse, FunctionDefinitionRequest, FunctionNameRequest, FunctionToolChoiceRequest,
+    FunctionType, GrammarTriggerResponse, ImageUrlRequest, JsonSchemaRequest,
+    NamedFunctionCallRequest, PromptTokensDetails, ReasoningEffortRequest, ResponseFormatRequest,
+    StopRequest, StreamOptions, Timings, TokenLogprobResponse, ToolChoiceModeRequest,
+    ToolChoiceRequest, TopLogprobResponse, Usage,
 };
 
 /// The Chat Completions wire types, in a module of their own for the lint
@@ -199,6 +202,11 @@ mod schema {
         #[serde(default, deserialize_with = "deserialize_bool_or_false")]
         #[schema(default = false)]
         pub timings_per_token: bool,
+        #[serde(default, deserialize_with = "wire::null_as_default")]
+        #[schema(default = false)]
+        pub logprobs: bool,
+        #[schema(nullable = false)]
+        pub top_logprobs: Option<u8>,
     }
 
     #[derive(Debug, Deserialize, ToSchema)]
@@ -452,7 +460,33 @@ mod schema {
         pub delta: ChunkDelta,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[schema(nullable = false)]
+        pub logprobs: Option<ChoiceLogprobs>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[schema(nullable = false)]
         pub finish_reason: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize, ToSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct ChoiceLogprobs {
+        pub content: Vec<TokenLogprobResponse>,
+    }
+
+    #[derive(Debug, Clone, Serialize, ToSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct TokenLogprobResponse {
+        pub token: String,
+        pub logprob: f32,
+        pub bytes: Vec<u8>,
+        pub top_logprobs: Vec<TopLogprobResponse>,
+    }
+
+    #[derive(Debug, Clone, Serialize, ToSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct TopLogprobResponse {
+        pub token: String,
+        pub logprob: f32,
+        pub bytes: Vec<u8>,
     }
 
     #[derive(Debug, Clone, Default, Serialize, ToSchema)]
@@ -514,6 +548,9 @@ mod schema {
     pub struct ChatCompletionChoice {
         pub index: u32,
         pub message: ChatCompletionMessage,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[schema(nullable = false)]
+        pub logprobs: Option<ChoiceLogprobs>,
         pub finish_reason: String,
     }
 
@@ -763,6 +800,7 @@ pub(crate) fn chat_completion_response(
     model: String,
     output: magnitude_chat::output::Output,
     completion: &Completion,
+    logprobs: bool,
 ) -> ChatCompletionResponse {
     let tool_calls = (!output.tool_calls.is_empty()).then(|| {
         output
@@ -792,10 +830,55 @@ pub(crate) fn chat_completion_response(
                 reasoning_content: output.reasoning,
                 tool_calls,
             },
+            logprobs: logprobs.then(|| choice_logprobs(output.logprobs)),
             finish_reason: chat_finish_reason(&completion.termination).to_owned(),
         }],
         usage: usage_values(completion),
         timings: timing_values(&completion.snapshot()),
+    }
+}
+
+fn choice_logprobs(tokens: Vec<TokenLogprobs>) -> ChoiceLogprobs {
+    ChoiceLogprobs {
+        content: logprob_entries(tokens),
+    }
+}
+
+pub(crate) fn logprob_entries(tokens: Vec<TokenLogprobs>) -> Vec<TokenLogprobResponse> {
+    let text = |token: &TokenLogprob| String::from_utf8_lossy(&token.bytes).into_owned();
+    tokens
+        .into_iter()
+        .map(|token| TokenLogprobResponse {
+            token: text(&token.selected),
+            logprob: token.selected.logprob,
+            top_logprobs: token
+                .top
+                .into_iter()
+                .map(|top| TopLogprobResponse {
+                    token: text(&top),
+                    logprob: top.logprob,
+                    bytes: top.bytes,
+                })
+                .collect(),
+            bytes: token.selected.bytes,
+        })
+        .collect()
+}
+
+pub(crate) fn requested_logprobs(
+    requested: bool,
+    top: Option<u8>,
+    switch: &str,
+) -> Result<Option<usize>, ApiError> {
+    match (requested, top) {
+        (false, Some(_)) => Err(ApiError::invalid(format!("top_logprobs requires {switch}"))),
+        (false, None) => Ok(None),
+        (true, top) => match usize::from(top.unwrap_or(0)) {
+            top if top > TOP_LOGPROBS => Err(ApiError::invalid(format!(
+                "top_logprobs must be at most {TOP_LOGPROBS}"
+            ))),
+            top => Ok(Some(top)),
+        },
     }
 }
 
@@ -824,6 +907,7 @@ fn choice_chunk(
         choices: vec![ChunkChoice {
             index: 0,
             delta,
+            logprobs: None,
             finish_reason,
         }],
         timings,
@@ -892,7 +976,7 @@ pub(crate) fn output_delta(event: OutputEvent) -> Result<Option<ChunkDelta>, Ser
             }]),
             ..ChunkDelta::default()
         },
-        OutputEvent::ToolCallFinished { .. } => return Ok(None),
+        OutputEvent::ToolCallFinished { .. } | OutputEvent::Logprobs(_) => return Ok(None),
     }))
 }
 
@@ -953,6 +1037,8 @@ pub(crate) fn validate_apply_template_request(
         cache_salt: None,
         ignore_eos: false,
         timings_per_token: false,
+        logprobs: false,
+        top_logprobs: None,
     })?;
     Ok(finalize_request(validated)?.input)
 }
@@ -1016,6 +1102,7 @@ pub(crate) struct ValidatedChatRequest {
     suppressed_tokens: BTreeSet<TokenId>,
     prompt_cache: PromptCache,
     ignore_eos: bool,
+    logprobs: Option<usize>,
     pub(crate) delivery: ChatDelivery,
 }
 
@@ -1099,6 +1186,7 @@ pub(crate) fn validate_request(
     }
     let response_format = response_format(request.response_format)?;
     let stop = stops(request.stop)?;
+    let logprobs = requested_logprobs(request.logprobs, request.top_logprobs, "logprobs")?;
     let delivery = if request.stream {
         ChatDelivery::Stream(StreamPlan {
             include_progress: false,
@@ -1129,6 +1217,7 @@ pub(crate) fn validate_request(
         suppressed_tokens,
         prompt_cache,
         ignore_eos: request.ignore_eos,
+        logprobs,
         delivery,
     })
 }
@@ -1190,6 +1279,7 @@ pub(crate) fn finalize_request(
         reasoning_budget: budget,
         suppressed_tokens: validated.suppressed_tokens,
         prompt_cache: validated.prompt_cache,
+        logprobs: validated.logprobs,
     })
 }
 
@@ -1858,6 +1948,7 @@ pub async fn chat_completions(
             .await?
             .map_err(|error| ApiError::from(error).with_param("model"))?;
             span.record("model.id", bound.model.as_str());
+            let logprobs = adapted.request.logprobs.is_some();
             let mut stream = bound
                 .invocation
                 .generate(adapted.request.into_generation_request(bound.sampling_defaults));
@@ -1872,6 +1963,7 @@ pub async fn chat_completions(
                         bound.model,
                         output,
                         &completion,
+                        logprobs,
                     ))
                     .into_response();
                     Ok(with_request_id(response, &id))
@@ -1962,13 +2054,25 @@ async fn stream_chat(
                     .then_some(snapshot)
                     .flatten()
                     .map(|snapshot| timing_values(&snapshot));
-                match output_delta(event) {
-                    Ok(Some(delta)) => choice_chunk(&id, created, &model, delta, None, timings),
-                    Ok(None) => continue,
-                    Err(error) => {
-                        emit_error(&sender, ApiError::from(error).body).await;
-                        return;
-                    }
+                match event {
+                    OutputEvent::Logprobs(token) => ChatCompletionChunk {
+                        choices: vec![ChunkChoice {
+                            index: 0,
+                            delta: ChunkDelta::default(),
+                            logprobs: Some(choice_logprobs(vec![token])),
+                            finish_reason: None,
+                        }],
+                        timings,
+                        ..chunk(&id, created, &model)
+                    },
+                    event => match output_delta(event) {
+                        Ok(Some(delta)) => choice_chunk(&id, created, &model, delta, None, timings),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            emit_error(&sender, ApiError::from(error).body).await;
+                            return;
+                        }
+                    },
                 }
             }
             Some(GenerationEvent::Completed(completion)) => {

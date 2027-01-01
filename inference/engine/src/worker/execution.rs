@@ -2233,6 +2233,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             req_id,
             &samples,
             Vec::new(),
+            Vec::new(),
             feature_ref,
             &mut reader,
         ) {
@@ -2331,6 +2332,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         let transition = match started.prepare_round_transition(
             req_id,
             &samples,
+            Vec::new(),
             Vec::new(),
             None,
             &mut reader,
@@ -3468,6 +3470,7 @@ mod tests {
             buf.push_output(vec![OutputToken {
                 index: i as usize,
                 token: TokenId(100 + i),
+                logprobs: None,
             }]);
         }
         buf.set_finish(FinishReason::Length, RequestTimings::default());
@@ -3576,6 +3579,7 @@ mod tests {
             buf.push_output(vec![OutputToken {
                 index: i as usize,
                 token: TokenId(200 + i),
+                logprobs: None,
             }]);
         }
         buf.set_finish(FinishReason::Length, RequestTimings::default());
@@ -3755,6 +3759,7 @@ mod tests {
                 },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -3812,7 +3817,7 @@ mod tests {
             };
             let mut reader = HostFeatureReader::empty();
             let tr = started
-                .prepare_round_transition(RequestId(1), &samples, Vec::new(), None, &mut reader)
+                .prepare_round_transition(RequestId(1), &samples, Vec::new(), Vec::new(), None, &mut reader)
                 .unwrap();
             let (g, _) = started.commit(tr);
             gen1 = g;
@@ -4005,6 +4010,7 @@ mod tests {
                 },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -4044,7 +4050,7 @@ mod tests {
         seq_a = next_a;
         let mut reader = HostFeatureReader::empty();
         let tr = started
-            .prepare_round_transition(RequestId(1), &[TokenId(42)], Vec::new(), None, &mut reader)
+            .prepare_round_transition(RequestId(1), &[TokenId(42)], Vec::new(), Vec::new(), None, &mut reader)
             .unwrap();
         let (gen_a, _) = started.commit(tr);
         retain_sharded_checkpoint(
@@ -4218,6 +4224,7 @@ mod tests {
             },
             seed: 0,
             forced_quantum: 0,
+            logprobs: false,
             method,
             end_of_generation: EndOfGeneration::Stop,
             reasoning_budget: None,
@@ -4401,6 +4408,7 @@ mod tests {
                 },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -5102,6 +5110,7 @@ mod tests {
                 },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -5971,6 +5980,7 @@ mod tests {
             stop_tokens: BTreeSet::new(),
             seed: 0,
             forced_quantum: 0,
+            logprobs: false,
             method: MethodChoice::Mtp { proposals: 2 },
             end_of_generation: EndOfGeneration::Stop,
             reasoning_budget: None,
@@ -6013,6 +6023,7 @@ mod tests {
             .prepare_round_transition(
                 RequestId(1),
                 &[TokenId(42)],
+                Vec::new(),
                 Vec::new(),
                 Some(feat_ref),
                 &mut reader,
@@ -6344,6 +6355,7 @@ mod tests {
             stop_tokens: BTreeSet::new(),
             seed: 0,
             forced_quantum: 0,
+            logprobs: false,
             method,
             end_of_generation: EndOfGeneration::Stop,
             reasoning_budget: None,
@@ -7078,6 +7090,7 @@ mod tests {
             stop_tokens: BTreeSet::new(),
             seed: 0,
             forced_quantum: 0,
+            logprobs: false,
             method: MethodChoice::Mtp { proposals: 2 },
             end_of_generation: EndOfGeneration::Stop,
             reasoning_budget: None,
@@ -7795,6 +7808,7 @@ mod tests {
                 stop_tokens: BTreeSet::new(),
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,

@@ -109,6 +109,7 @@ fn sampled(prompt: &[TokenId], vocabulary: usize, seed: u64) -> Generation {
             },
             seed,
             forced_quantum: 0,
+            logprobs: false,
             method: MethodChoice::Plain,
             end_of_generation: EndOfGeneration::Suppress,
             reasoning_budget: None,

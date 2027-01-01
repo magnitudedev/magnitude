@@ -54,6 +54,7 @@ pub(crate) struct AttestedTarget {
     /// selecting readout exports its token rows through it
     /// (`TokenRowPorts`).
     pub token_copy: Option<NativeKernel<selection_notice::Entry>>,
+    pub logprobs: Option<super::LogprobsKernels>,
     /// A separate draft's taps, when one drafts.
     pub taps: Option<TapKernels>,
     /// The per-layer entry, when the model has per-layer inputs.
@@ -1709,6 +1710,7 @@ impl AttestedPrograms {
                 .clone()
                 .ok_or_else(|| missing("sample_rows", "fixed"))?,
             token_copy: prepared.glue.selection_notice.clone(),
+            logprobs: prepared.glue.logprobs.clone(),
             taps: target_plan
                 .taps()
                 .filter(|t| t.linear_fusion)

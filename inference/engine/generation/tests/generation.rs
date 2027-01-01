@@ -6,8 +6,9 @@ use magnitude_generation::{
     BoundaryRule, CheckpointCompatibility, Constraint, DFlash, Demand, DevicePriming,
     EndOfGeneration, FinishReason, Generation, InputLayout, InputSpan, Method, MethodCheckpoint,
     MethodCheckpointError, MethodChoice, MethodEffects, MethodRequirements, MethodState, Mtp,
-    Options, PrefixReuse, Propose, ReasoningBudget, RequestId, RoundForward, RoundStart, Sampling,
-    SelectSpec, Shaping, StartedRound, TokenId, Verification, WorkKind,
+    Options, OutputToken, PrefixReuse, Propose, ReasoningBudget, RequestId, RoundForward,
+    RoundStart, Sampling, SelectSpec, SelectionLogprobs, Shaping, StartedRound, TokenId,
+    Verification, WorkKind,
 };
 use std::{
     cell::RefCell,
@@ -79,6 +80,7 @@ fn options() -> Options {
         },
         seed: 42,
         forced_quantum: 4,
+        logprobs: false,
         method: MethodChoice::Plain,
         end_of_generation: EndOfGeneration::Stop,
         reasoning_budget: None,
@@ -131,6 +133,15 @@ fn resolve(
     samples: &[u32],
     features: Option<FeatureRef>,
 ) -> (Generation, Vec<Operation>) {
+    resolve_reading(round, samples, Vec::new(), features)
+}
+
+fn resolve_reading(
+    round: StartedRound,
+    samples: &[u32],
+    logprobs: Vec<SelectionLogprobs>,
+    features: Option<FeatureRef>,
+) -> (Generation, Vec<Operation>) {
     let features = features.map(|features| {
         if round.round_forward().prime.as_ref().is_some_and(|prime| prime.boundary) {
             let boundary = FeatureRef::logical(features.domain().clone(), 1, 4).unwrap();
@@ -140,7 +151,7 @@ fn resolve(
     });
     let samples = samples.iter().copied().map(TokenId).collect::<Vec<_>>();
     let transition = round
-        .prepare_round_transition(RequestId(1), &samples, Vec::new(), features, &mut Rows)
+        .prepare_round_transition(RequestId(1), &samples, logprobs, Vec::new(), features, &mut Rows)
         .unwrap();
     let (generation, effects) = round.commit(transition);
     (generation, effects.operations)
@@ -253,6 +264,37 @@ fn a_prompt_chunk_plans_the_chunks_after_it() {
 }
 
 #[test]
+fn a_request_reading_log_probabilities_publishes_each_selection_with_its_own() {
+    let generation = resident(
+        Generation::new(
+            vec![TokenId(1), TokenId(2)],
+            InputLayout::new(2, vec![]).unwrap(),
+            Options { logprobs: true, ..options() },
+            Some(Box::new(Grammar {
+                accepted: vec![],
+                forced: vec![TokenId(10), TokenId(11)],
+                reject: None,
+            })),
+        )
+        .unwrap(),
+    );
+    let read = |selected| SelectionLogprobs { selected, top: vec![(TokenId(10), -0.5)] };
+    let prefill = start(generation, 2);
+    assert!(prefill.round_forward().demand.contains(Demand::LOGPROBS));
+    assert!(prefill
+        .prepare_round_transition(RequestId(1), &[TokenId(10)], Vec::new(), Vec::new(), None, &mut Rows)
+        .is_err());
+    let transition = prefill
+        .prepare_round_transition(RequestId(1), &[TokenId(10)], vec![read(-0.25)], Vec::new(), None, &mut Rows)
+        .unwrap();
+    let (mut generation, _) = prefill.commit(transition);
+    assert_eq!(
+        generation.take(4).unwrap(),
+        [OutputToken { index: 0, token: TokenId(10), logprobs: Some(read(-0.25)) }]
+    );
+}
+
+#[test]
 fn forced_prefill_and_decode_are_committed_rounds_without_selection() {
     let generation = generation(Some(Box::new(Grammar {
         accepted: vec![],
@@ -321,14 +363,14 @@ fn prepared_transition_does_not_change_live_generation_until_commit() {
     let round = start(generation, 2);
     assert!(
         round
-            .prepare_round_transition(RequestId(1), &[TokenId(12)], Vec::new(), None, &mut Rows)
+            .prepare_round_transition(RequestId(1), &[TokenId(12)], Vec::new(), Vec::new(), None, &mut Rows)
             .is_err()
     );
     assert_eq!(round.generation().finish_reason(), None);
     assert_eq!(round.generation().resident_position(), 0);
 
     let prepared = round
-        .prepare_round_transition(RequestId(1), &[TokenId(10)], Vec::new(), None, &mut Rows)
+        .prepare_round_transition(RequestId(1), &[TokenId(10)], Vec::new(), Vec::new(), None, &mut Rows)
         .unwrap();
     assert_eq!(prepared.decision().accepted_rows, 2);
     drop(prepared);
@@ -336,7 +378,7 @@ fn prepared_transition_does_not_change_live_generation_until_commit() {
     assert!(round.generation().generated().is_empty());
 
     let prepared = round
-        .prepare_round_transition(RequestId(1), &[TokenId(10)], Vec::new(), None, &mut Rows)
+        .prepare_round_transition(RequestId(1), &[TokenId(10)], Vec::new(), Vec::new(), None, &mut Rows)
         .unwrap();
     let (generation, effects) = round.commit(prepared);
     assert!(effects.operations.is_empty());
@@ -351,7 +393,7 @@ fn a_started_round_commits_back_into_its_generation() {
     let round = start(generation(None), 2);
     assert_eq!(round.generation().resident_position(), 0);
     let prepared = round
-        .prepare_round_transition(RequestId(1), &[TokenId(10)], Vec::new(), None, &mut Rows)
+        .prepare_round_transition(RequestId(1), &[TokenId(10)], Vec::new(), Vec::new(), None, &mut Rows)
         .unwrap();
     let (generation, effects) = round.commit(prepared);
     assert!(effects.operations.is_empty());
@@ -524,7 +566,10 @@ fn eviction_mid_replay_preserves_reconciliation_target_and_clamps_cached_tokens(
 
 /// An admitted MTP generation that is not yet resident.
 fn mtp_fresh(prompt: &[u32], proposals: u8) -> Generation {
-    let mut configured = options();
+    mtp_configured(prompt, proposals, options())
+}
+
+fn mtp_configured(prompt: &[u32], proposals: u8, mut configured: Options) -> Generation {
     configured.method = MethodChoice::Mtp { proposals };
     Generation::new_with_method(
         prompt.iter().copied().map(TokenId).collect(),
@@ -760,6 +805,35 @@ fn verification_accepts_the_matching_prefix_and_re_enters_accepted_rows() {
     assert_eq!(
         (position, tokens.len()),
         (successor.position(), successor.pending_rows())
+    );
+}
+
+#[test]
+fn a_verification_reading_log_probabilities_publishes_each_accepted_row_with_its_own() {
+    let read = |selected| SelectionLogprobs { selected, top: vec![(TokenId(10), -0.5)] };
+    let generation = resident(mtp_configured(&[1, 2], 3, Options { logprobs: true, ..options() }));
+    let prefill = start(generation, 2);
+    assert!(prefill.round_forward().demand.contains(Demand::LOGPROBS));
+    let (mut generation, _) = resolve_reading(prefill, &[10], vec![read(-0.1)], Some(feature(1)));
+    generation.take(4).unwrap();
+    let (mut generation, first) = draft(generation, 4);
+    reconcile_head(&mut generation, &first[0], &[(11, 0), (12, 0), (13, 0)]);
+    let verify = start(generation, 4);
+    assert_eq!(verify.round_forward().kind, WorkKind::Verify);
+    assert!(verify.round_forward().demand.contains(Demand::LOGPROBS));
+    let (mut generation, _) = resolve_reading(
+        verify,
+        &[11, 12, 20, 30],
+        vec![read(-1.0), read(-2.0), read(-3.0), read(-4.0)],
+        Some(feature(2)),
+    );
+    assert_eq!(
+        generation.take(4).unwrap(),
+        [
+            OutputToken { index: 1, token: TokenId(11), logprobs: Some(read(-1.0)) },
+            OutputToken { index: 2, token: TokenId(12), logprobs: Some(read(-2.0)) },
+            OutputToken { index: 3, token: TokenId(20), logprobs: Some(read(-3.0)) },
+        ]
     );
 }
 
@@ -1116,7 +1190,7 @@ fn staged_causal_reconciliation_advances_after_finished_prefill() {
     generation.resume_at(None).unwrap();
     let round = start(generation, 64);
     let transition = round
-        .prepare_round_transition(RequestId(1), &[TokenId(70)], Vec::new(), None, &mut Rows)
+        .prepare_round_transition(RequestId(1), &[TokenId(70)], Vec::new(), Vec::new(), None, &mut Rows)
         .unwrap();
     assert_eq!(transition.decision().accepted_rows, 64);
     let (generation, _) = round.commit(transition);
@@ -1131,7 +1205,7 @@ fn staged_causal_reconciliation_advances_after_finished_prefill() {
     assert!(forward.selects.is_empty());
     assert_eq!(reconciliation.round_publication_bound(), 0);
     let transition = reconciliation
-        .prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut Rows)
+        .prepare_round_transition(RequestId(1), &[], Vec::new(), Vec::new(), None, &mut Rows)
         .unwrap();
     assert_eq!(transition.decision().accepted_rows, 1);
     let (generation, _) = reconciliation.commit(transition);
@@ -1227,7 +1301,7 @@ fn ignored_end_of_generation_masks_stop_tokens_from_every_selection() {
     assert_ne!(mask[98 / 32] & (1 << (98 % 32)), 0);
     assert!(
         round
-            .prepare_round_transition(RequestId(1), &[TokenId(99)], Vec::new(), None, &mut Rows)
+            .prepare_round_transition(RequestId(1), &[TokenId(99)], Vec::new(), Vec::new(), None, &mut Rows)
             .is_err()
     );
 }
@@ -1635,7 +1709,7 @@ fn continuing_mtp_chunks_never_read_features_on_the_host() {
         let features = feature(id);
         let boundary = FeatureRef::logical(features.domain().clone(), 1, 4).unwrap();
         numerical_owners.push(boundary.clone());
-        let transition = round.prepare_round_transition(RequestId(1), &[], Vec::new(),
+        let transition = round.prepare_round_transition(RequestId(1), &[], Vec::new(), Vec::new(),
             Some(features.with_boundary(boundary).unwrap()), &mut NoRead).unwrap();
         let (next, effects) = round.commit(transition);
         assert!(effects.operations.is_empty());
@@ -2362,7 +2436,7 @@ fn mtp_on_a_fronting_load_decodes_in_front_passes_entering_the_head() {
     // the guesses that stood.
     let complete = |round: StartedRound, samples: &[u32], chain: Vec<Guess>, stood: usize| {
         let samples = samples.iter().copied().map(TokenId).collect::<Vec<_>>();
-        let transition = round.prepare_round_transition(RequestId(1), &samples, chain, Some(feature(1)), &mut Rows).unwrap();
+        let transition = round.prepare_round_transition(RequestId(1), &samples, Vec::new(), chain, Some(feature(1)), &mut Rows).unwrap();
         assert_eq!(transition.decision().ahead.stood(), stood);
         let (generation, effects) = round.commit(transition);
         assert!(effects.operations.is_empty(), "no feature crosses to the host");
@@ -2395,7 +2469,7 @@ fn mtp_on_a_fronting_load_decodes_in_front_passes_entering_the_head() {
         (operation.row_count(), operation.selected_rows(), operation.acceptable_rows(), operation.front_rows()),
         (2, 2, 0, 1)
     );
-    assert!(round.prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut Rows).is_err(), "its exact row's sample");
+    assert!(round.prepare_round_transition(RequestId(1), &[], Vec::new(), Vec::new(), None, &mut Rows).is_err(), "its exact row's sample");
     // The guess held; the next chain is two deep.
     let generation = complete(round, &[11], vec![guess(12, GuessKind::Chained), guess(13, GuessKind::Head)], 1);
     assert_eq!(generation.generated().last(), Some(&TokenId(11)));
@@ -2453,7 +2527,7 @@ fn mtp_on_a_fronting_load_verifies_its_chain_and_drafts_the_next_on_the_host() {
     };
     let complete = |round: StartedRound, samples: &[u32], chain: Vec<Guess>| {
         let samples = samples.iter().copied().map(TokenId).collect::<Vec<_>>();
-        let transition = round.prepare_round_transition(RequestId(1), &samples, chain, Some(feature(1)), &mut Rows).unwrap();
+        let transition = round.prepare_round_transition(RequestId(1), &samples, Vec::new(), chain, Some(feature(1)), &mut Rows).unwrap();
         let (generation, effects) = round.commit(transition);
         assert!(effects.operations.is_empty(), "a pass submits no head transaction behind it");
         generation
@@ -2756,6 +2830,7 @@ fn dflash_reconciled_terminal_checkpoint_primes_resumed_prefill_on_device() {
             RequestId(1),
             &[],
             Vec::new(),
+            Vec::new(),
             Some(feature(42)),
             &mut NoRead,
         )
@@ -2769,6 +2844,7 @@ fn dflash_reconciled_terminal_checkpoint_primes_resumed_prefill_on_device() {
         .prepare_round_transition(
             RequestId(1),
             &[],
+            Vec::new(),
             Vec::new(),
             Some(feature(43)),
             &mut NoRead,
@@ -2813,6 +2889,7 @@ fn dflash_anchored_checkpoint_flushes_once_then_primes_on_device() {
         .prepare_round_transition(
             RequestId(1),
             &[],
+            Vec::new(),
             Vec::new(),
             Some(feature(46)),
             &mut NoRead,
@@ -2921,6 +2998,7 @@ fn mtp_terminal_checkpoint_flushes_once_then_primes_on_device() {
             RequestId(1),
             &[],
             Vec::new(),
+            Vec::new(),
             Some(features.with_boundary(boundary.clone()).unwrap()),
             &mut NoRead,
         )
@@ -2984,6 +3062,7 @@ fn front_mtp_trailing_checkpoint_flushes_once_then_primes_on_device() {
         .prepare_round_transition(
             RequestId(1),
             &[],
+            Vec::new(),
             Vec::new(),
             Some(features.with_boundary(boundary.clone()).unwrap()),
             &mut NoRead,

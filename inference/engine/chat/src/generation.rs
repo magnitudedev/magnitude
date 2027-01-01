@@ -89,6 +89,7 @@ pub struct ModelLimits {
     pub output_capacity: usize,
     pub forced_quantum: usize,
     pub method: MethodPolicy,
+    pub logprobs: bool,
 }
 
 /// Options for generating from `chat` whose model input holds `prompt_tokens`
@@ -108,6 +109,9 @@ pub fn generation_options(
         });
     }
     let invalid = |message: &str| ChatError::InvalidRequest(message.into());
+    if controls.logprobs.is_some() && !limits.logprobs {
+        return Err(invalid("this model's load serves no log-probabilities"));
+    }
     let sampling = &controls.sampling;
     let greedy = sampling.temperature == 0.0;
     let shaping = Shaping {
@@ -170,5 +174,6 @@ pub fn generation_options(
         method: limits.method.resolve(sampling),
         end_of_generation: controls.end_of_generation,
         reasoning_budget,
+        logprobs: controls.logprobs.is_some(),
     })
 }
