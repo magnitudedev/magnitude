@@ -89,6 +89,7 @@ describe("ICN local models", () => {
       hidden: [],
       drafters: [],
       contexts: Option.none(),
+      vision: Option.none(),
       sampling: Option.none(),
     }
     const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
