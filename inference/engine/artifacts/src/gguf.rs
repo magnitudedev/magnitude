@@ -1808,7 +1808,7 @@ impl TensorSlice {
 
 /// One open file of a GGUF component and where its data section sits in the
 /// component directory's data section.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Shard {
     source: Arc<FileSource>,
     /// The file's own data section offset.
@@ -1865,6 +1865,23 @@ impl GgufArtifact {
             shards,
             identity: ArtifactIdentity::for_open(),
         })
+    }
+
+    pub(crate) fn without_tokenizer(&self) -> Self {
+        let Directory { version, byte_order, alignment, data_offset, metadata, tensors } = &self.directory;
+        let metadata = metadata.iter().filter(|entry| !entry.name.starts_with("tokenizer.")).cloned().collect();
+        Self {
+            directory: Directory {
+                version: *version,
+                byte_order: *byte_order,
+                alignment: *alignment,
+                data_offset: *data_offset,
+                metadata,
+                tensors: tensors.clone(),
+            },
+            shards: self.shards.clone(),
+            identity: self.identity,
+        }
     }
 
     pub fn directory(&self) -> &Directory {

@@ -755,7 +755,8 @@ fn work(engine: &'static Engine, slot: FlightSlot) {
 }
 
 /// The buffers pieces that do not land straight are read into, kept for
-/// the pieces after them while any reader is open ([`Self::reading`]), each
+/// the pieces after them while any reader that keeps them is open, or any
+/// request of one that does not is queued or in flight ([`Self::reading`]), each
 /// the least power of two of [`LEAST_READ`]s that holds its piece and
 /// reused only for a piece of that size. Those in use hold at most a link's
 /// depths (or one read) of each size, since no more is in flight, so those
@@ -778,7 +779,7 @@ struct Kept {
     sizes: HashMap<usize, Vec<Buffer>>,
 }
 
-/// One open reader's hold on the buffers ([`Buffers::reading`]): the last
+/// One open reader's or request's hold on the buffers ([`Buffers::reading`]): the last
 /// one dropped releases every buffer kept.
 pub(crate) struct Reading(&'static Buffers);
 

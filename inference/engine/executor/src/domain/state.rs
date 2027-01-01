@@ -1614,6 +1614,34 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// by `admission_reserve_ceiling()` (`bank_hold_ceiling()` on discrete
     /// GPUs) so prefill rows step down instead of evicting the resident bank.
     pub fn fitting_prefill_rows(&self, max_rows: usize) -> usize {
+        let spare_bank = self.whole_bank_resident() && !self.yields_whole_bank(max_rows);
+        self.prefill_rows_beside(max_rows, spare_bank)
+    }
+
+    fn yields_whole_bank(&self, rows: usize) -> bool {
+        let floor_rows = magnitude_kernels::constants::VERIFY_ROWS as usize;
+        rows > floor_rows
+            && self.whole_bank_resident()
+            && self.family.expert_bank().is_some_and(|bank| bank.host_covers_floor())
+            && self.prefill_rows_beside(rows, true) <= floor_rows
+    }
+
+    fn protects_whole_bank(&self, operations: &[Operation]) -> bool {
+        self.whole_bank_resident()
+            && match operations {
+                [Operation::Forward {
+                    kind: WorkKind::Prefill,
+                    tokens,
+                    ..
+                }] => {
+                    tokens.len() > magnitude_kernels::constants::VERIFY_ROWS as usize
+                        && !self.yields_whole_bank(tokens.len())
+                }
+                _ => operations.len() > 1,
+            }
+    }
+
+    fn prefill_rows_beside(&self, max_rows: usize, spare_bank: bool) -> usize {
         use crate::memory::ledger::CacheKind;
         let est = self.resources.ledgers().device().estimate();
         let mut base_reclaimable = est
@@ -1622,7 +1650,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .saturating_add(est.cache_of(CacheKind::Drafter))
             .saturating_add(est.cache_of(CacheKind::Vision))
             .saturating_add(est.releasable_spare());
-        if !self.whole_bank_resident() {
+        if !spare_bank {
             base_reclaimable = base_reclaimable.saturating_add(est.cache_of(CacheKind::Bank));
         }
         if let Some(class) = &self.group_class {
@@ -1645,7 +1673,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 base_reclaimable.saturating_add(self.head_component.own_bytes().unwrap_or(0));
         }
         let room_for = |reclaimable: u64| -> u64 {
-            if self.whole_bank_resident() {
+            if spare_bank {
                 let ceiling = est.admission_reserve_ceiling();
                 let base = est.held_now().max(est.physical_resident());
                 ceiling.saturating_sub(base.saturating_sub(reclaimable))
@@ -1943,6 +1971,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 )));
             }
         }
+        let protect_whole_bank = self.protects_whole_bank(operations);
         let mut capacity = self.prompt_group_places().get();
         if let Some((wm_committed, wm_budget)) = self.multi_place_stepdown_at {
             let dev_est = self.resources.ledgers().device().estimate();
@@ -2141,16 +2170,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     break;
                 }
                 let mandatory_single_place = target_places == 1 && min_places == 1;
-                let can_shrink_or_split = operations.len() > 1
-                    || matches!(
-                        operations,
-                        [Operation::Forward {
-                            kind: WorkKind::Prefill,
-                            tokens,
-                            ..
-                        }] if tokens.len() > magnitude_kernels::constants::VERIFY_ROWS as usize
-                    );
-                let protect_whole_bank = self.whole_bank_resident() && can_shrink_or_split;
                 let allow_bank = if mandatory_single_place {
                     !protect_whole_bank
                 } else {
@@ -2235,6 +2254,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 idle_arena_bytes,
                 quiet,
                 allow_park_drafter,
+                protect_whole_bank,
             );
             match &mut self.group_class {
                 Some(class) => {
@@ -2350,25 +2370,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         idle_arena_bytes: u64,
         quiet: super::Quiet,
         allow_park_drafter: bool,
+        protect_whole_bank: bool,
     ) -> Result<(), DomainError> {
         let device = self.domain.device().clone();
         let limits = self.execution.policy().limits();
         let fronts = self.execution.load().chains_front();
         let split_host = self.resources.ledgers().has_separate_host();
         let batch_prefill_rows = Self::batch_prefill_rows(operations);
-        // Protect a 100%-resident whole expert bank (`RunStage::Resident`) from
-        // eviction when this batch can safely shrink prefill rows (`ShrinkPrefill`
-        // down to the zero-arena `VERIFY_ROWS` floor) or split across requests.
-        let can_shrink_or_split = operations.len() > 1
-            || matches!(
-                operations,
-                [Operation::Forward {
-                    kind: WorkKind::Prefill,
-                    tokens,
-                    ..
-                }] if tokens.len() > magnitude_kernels::constants::VERIFY_ROWS as usize
-            );
-        let protect_whole_bank = self.whole_bank_resident() && can_shrink_or_split;
         let mut reclaimed_device_on_capacity = false;
         let mut reclaimed_host_on_capacity = false;
         let mut parked_drafter = false;

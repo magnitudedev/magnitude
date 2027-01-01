@@ -86,7 +86,7 @@ mod watcher;
 mod yielding;
 
 pub use bank::{GroupLend, ExpertCosts, GroupCost, GroupLayer, LayerTimeline, LoadComplete, Span, StepTimeline, LayerCost, LayerExperts, RecordedRoutes, RoutedStep, StepCost, STEP_TRACE};
-pub(crate) use directory::Ranks;
+pub(crate) use directory::{DecodeTransientBudget, Ranks, DECODE_LOOKAHEAD_LAYERS};
 pub(crate) use horizon::{RegimeEpoch, RegimeWindow, Tally};
 pub(crate) use compute::{Compute, ComputeThreads, HostCompute, Machine};
 pub(crate) use site::{SiteLayer, SiteRecords, SiteScale, SiteScales, SiteShape, SiteTensors, gated, measure as measure_site, measure_cpu_site};

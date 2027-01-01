@@ -2763,6 +2763,7 @@ impl Scratch {
                         if core.directory.held(next_stack, expert).is_some()
                             || core.directory.tier_record(next_stack, expert).is_some()
                             || core.directory.lands(next_stack, expert)
+                            || core.directory.unread_ahead(next_stack, expert)
                             || self.conveyor.state(next_layer, expert).is_some()
                         {
                             continue;

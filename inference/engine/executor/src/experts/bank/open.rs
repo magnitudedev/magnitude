@@ -667,6 +667,7 @@ impl ExpertBank {
             lines,
             scratch_tables,
             commitment: Mutex::new(Commitment::new(slots)),
+            least_slots: std::sync::atomic::AtomicU64::new(plan.planned_slots),
             last_resize: Mutex::new(None),
             resize_thread: StorageThread::start("expert-bank-resize")?,
             rises: Arc::new(Mutex::new(())),
@@ -1056,7 +1057,7 @@ fn watch(
                 // residency-lock contention.
                 let k = plan.selected() as usize;
                 let decode_rows = usize::try_from(plan.decode_rows()).map_err(|_| "decode rows exceed the host")?;
-                let lookahead_layers = 1;
+                let lookahead_layers = crate::experts::DECODE_LOOKAHEAD_LAYERS;
                 let mut stage_slots = Vec::with_capacity(plan.groups().len());
                 for group in 0..plan.groups().len() {
                     let is_draft_group = plan.groups()[group]
@@ -1436,7 +1437,10 @@ fn watch(
         staging: u32::try_from(binding.staging).map_err(|_| "staging records exceed u32")?,
         host,
         carrier,
-        source: ExpertSource::open(&files, &urgent)?,
+        source: match plan.host_covers() {
+            true => ExpertSource::open(&files, &urgent)?.read_by_load(),
+            false => ExpertSource::open(&files, &urgent)?,
+        },
         compute,
         copier,
         steps,

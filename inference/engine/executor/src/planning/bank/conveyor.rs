@@ -394,7 +394,15 @@ impl ExpertBankPlan {
                 structure.window_slots
             ));
         }
-        let lending = structure.lending_with_conveyor(records)?;
+        self.conveying(records)
+    }
+
+    pub(crate) fn with_covered_conveyor(&self) -> Result<Self, String> {
+        self.conveying(self.round_records().min(self.window_slots()))
+    }
+
+    fn conveying(&self, records: u64) -> Result<Self, String> {
+        let lending = self.structure().lending_with_conveyor(records)?;
         let mut next = self.clone();
         next.structured.lending = lending;
         Ok(next)

@@ -451,40 +451,37 @@ impl ExecutionPlanDraft {
         charge: &AssessmentMemoryCharge,
         budget: &super::MemoryBudget,
     ) -> Result<Result<Self, crate::CapacityError>, PlanError> {
-        if self.device.host != Some(HostTier::Linked) {
-            return Ok(Ok(self));
+        let bank = self.bank().clone();
+        let prefill_host = bank.prefill_idle_host_bytes;
+        Ok(self.host_tiered(bank, charge, budget, prefill_host)?.map(|bank| {
+            *self.bank_mut() = bank;
+            self
+        }))
+    }
+
+    pub(crate) fn host_tiered(
+        &self,
+        mut bank: super::ExpertBankPlan,
+        charge: &AssessmentMemoryCharge,
+        budget: &super::MemoryBudget,
+        idle: u64,
+    ) -> Result<Result<super::ExpertBankPlan, crate::CapacityError>, PlanError> {
+        let tiered = self.device.host == Some(HostTier::Linked) && bank.host_ceiling().is_some_and(|ceiling| ceiling > 0);
+        if !tiered || bank.whole() {
+            return Ok(Ok(bank));
         }
-        let Some(ceiling) = self.bank().host_ceiling().filter(|&ceiling| ceiling > 0 && !self.bank().whole()) else {
-            return Ok(Ok(self));
-        };
-        if let Some((required, available, _)) = budget.host_shortfall(&self, charge, 0)? {
+        if let Some((required, available, _)) = budget.host_shortfall(self, charge, 0)? {
             return Ok(Err(crate::CapacityError::new(
                 crate::ResourceKind::HostStaging,
                 required,
                 available,
             )));
         }
-        let bank = self.bank();
-        let host_charge = |slots: u64| bank.host_charge(slots).map_err(PlanError::ResourcePlanning);
-        let prefill_host = bank.prefill_idle_host_bytes;
-        let left = |slots: u64| -> Result<i64, PlanError> {
-            let growth = bank
-                .host_cache(slots)
-                .map_err(PlanError::ResourcePlanning)?
-                .saturating_add(prefill_host);
-            budget.host_left(&self, charge, growth)
-        };
-        // The most host memory admits.
-        let points = rising(0, ceiling, &host_charge)?;
-        let mut most = points[0];
-        for &host in &points {
-            if left(host)? < 0 {
-                break;
-            }
-            most = host;
-        }
-        self.bank_mut().host_slots = most;
-        Ok(Ok(self))
+        bank.size_host_tier(|bank, slots| {
+            let growth = bank.host_cache(slots).map_err(PlanError::ResourcePlanning)?.saturating_add(idle);
+            budget.host_left(self, charge, growth)
+        })?;
+        Ok(Ok(bank))
     }
 
     /// Clone only the draft's `ExpertBankPlan` resized to `slots` (preserving
@@ -504,37 +501,11 @@ impl ExecutionPlanDraft {
             ));
         }
         bank.slots = slots;
+        bank.planned_slots = slots;
         bank.ceiling = bank.ceiling.max(slots).min(bank.max_slots());
         bank.resident = bank.whole_at(slots);
         bank.pass = PassLaunches::FLOOR;
-        if self.device.host != Some(HostTier::Linked) {
-            return Ok(Ok(bank));
-        }
-        let Some(ceiling) = bank.host_ceiling().filter(|&ceiling| ceiling > 0 && !bank.whole()) else {
-            return Ok(Ok(bank));
-        };
-        if let Some((required, available, _)) = budget.host_shortfall(self, charge, 0)? {
-            return Ok(Err(crate::CapacityError::new(
-                crate::ResourceKind::HostStaging,
-                required,
-                available,
-            )));
-        }
-        let host_charge = |host_slots: u64| bank.host_charge(host_slots).map_err(PlanError::ResourcePlanning);
-        let left = |host_slots: u64| -> Result<i64, PlanError> {
-            let growth = bank.host_cache(host_slots).map_err(PlanError::ResourcePlanning)?;
-            budget.host_left(self, charge, growth)
-        };
-        let points = rising(0, ceiling, &host_charge)?;
-        let mut most = points[0];
-        for &host in &points {
-            if left(host)? < 0 {
-                break;
-            }
-            most = host;
-        }
-        bank.host_slots = most;
-        Ok(Ok(bank))
+        self.host_tiered(bank, charge, budget, 0)
     }
 
     /// The host RAM `charge`, the draft's with its tier at its floor, leaves
@@ -1874,12 +1845,8 @@ impl ExecutionPlanDraft {
         let capped = match (bound, bank.tiered()) {
             (HeldBound { limit: Some(WeightBound::Cap(cap)), .. }, true) => {
                 let left = cap - ceiling_price.total;
-                let device_ref = if bank.whole_at(ceiling) { 0 } else { ceiling };
-                let host = |slots: u64| {
-                    bank.host_charge_at_with_paths(device_ref, slots, bank.paths)
-                        .map_err(PlanError::ResourcePlanning)
-                };
-                let (empty, sat) = (host(0)?, bank.host_saturation_at(device_ref));
+                let host = |slots: u64| bank.host_charge(slots).map_err(PlanError::ResourcePlanning);
+                let (empty, sat) = (host(0)?, bank.host_saturation_at(0));
                 let cap = if sat == 0 || host(sat)? - empty <= left {
                     sat
                 } else {
@@ -2838,34 +2805,17 @@ impl ExecutionPlanDraft {
         budget: &super::MemoryBudget,
     ) -> Result<(Self, C), PlanError> {
         let linked = draft.device.host == Some(HostTier::Linked);
+        let mut covered = false;
         let (base_host_slots, host_slack_bytes) = if linked {
             match budget.host {
                 Some(_) => {
                     if draft.host_left(charge.charge(), budget, 0)? <= 0 {
                         (0, Some(0))
                     } else {
-                        let base_host_slots = match draft
-                            .bank()
-                            .host_ceiling()
-                            .filter(|&ceiling| ceiling > 0 && !draft.bank().whole())
-                        {
-                            Some(ceiling) => {
-                                let bank = draft.bank();
-                                let host_charge = |slots: u64| {
-                                    bank.host_charge(slots).map_err(PlanError::ResourcePlanning)
-                                };
-                                let points = rising(0, ceiling, &host_charge)?;
-                                let mut most = points[0];
-                                for &host in &points {
-                                    if draft.host_left(charge.charge(), budget, host)? < 0 {
-                                        break;
-                                    }
-                                    most = host;
-                                }
-                                most
-                            }
-                            None => 0,
-                        };
+                        let mut bank = draft.bank().clone();
+                        bank.size_host_tier(|_, slots| draft.host_left(charge.charge(), budget, slots))?;
+                        covered = bank.host_covers();
+                        let base_host_slots = bank.host_slots;
                         let left_above_tier = draft.host_left(charge.charge(), budget, base_host_slots)?;
                         let left_above_prefill = budget.host_left(&draft, charge.charge(), idle_host)?;
                         (base_host_slots, Some(left_above_tier.min(left_above_prefill).max(0) as u64))
@@ -2919,9 +2869,13 @@ impl ExecutionPlanDraft {
         } else {
             (0, None)
         };
-        let widened_bank = draft
-            .bank()
-            .with_capacity_neutral_conveyor(host_slack_bytes, Some(budget.max_allocation_bytes));
+        let widened_bank = if covered {
+            draft.bank().with_covered_conveyor().map_err(PlanError::ResourcePlanning)?
+        } else {
+            draft
+                .bank()
+                .with_capacity_neutral_conveyor(host_slack_bytes, Some(budget.max_allocation_bytes))
+        };
         if widened_bank.conveyor_records() == draft.bank().conveyor_records() {
             return Ok((draft, charge));
         }
@@ -5513,6 +5467,24 @@ mod tests {
     /// unpriced.
     fn memory_alone() -> Priced<crate::planning::PlanPrices> {
         Priced::Unavailable("the test places from memory alone".into())
+    }
+
+    /// The host bytes `draft` holds where no host tier covers its bank: its
+    /// demand staging and its conveyor whole.
+    fn uncovered_host_bytes(definition: &ModelDefinition, topology: &seismic::DeviceTopology, draft: &ExecutionPlanDraft, budget: &super::MemoryBudget) -> u64 {
+        let mut uncovered = draft.bank().clone();
+        uncovered.host_admitted = 0;
+        let conveyor = (2 * uncovered.round_records()).min(uncovered.window_slots());
+        let mut load = (*draft.load()).clone();
+        load.bank = Some(uncovered.with_conveyor_records(conveyor).unwrap());
+        let programs = load.program_plan(definition, draft.policy().codec).unwrap();
+        let draft = draft.clone().with_load_and_programs(load, programs).with_chain(draft.bank().places).unwrap();
+        crate::assessment::execution_memory_charge_for_budget(definition, &draft, budget)
+            .unwrap()
+            .store_demands(topology, draft.device().executor())
+            .unwrap()
+            .host_store_bytes()
+            .unwrap()
     }
 
     /// The plan's prices on the synthetic machine's measurements.
@@ -8791,12 +8763,7 @@ mod tests {
             .unwrap()
             .expect("ample host RAM settles cleanly");
         let large_bank = large_plan.draft().bank();
-        let large_host_req = large_plan
-            .charge()
-            .store_demands(&topology, large_plan.draft().device().executor())
-            .unwrap()
-            .host_store_bytes()
-            .unwrap();
+        let large_host_req = uncovered_host_bytes(&definition, &topology, large_plan.draft(), &ample_budget);
         assert!(
             large_bank.pass > PassLaunches::FLOOR,
             "ample host RAM should choose pass > 1, got {:?}",
@@ -8820,12 +8787,8 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let (floor_draft, floor_charge, ()) = floor_settled.expect("floor pass settles");
-        let floor_host_req = floor_charge
-            .store_demands(&topology, floor_draft.device().executor())
-            .unwrap()
-            .host_store_bytes()
-            .unwrap();
+        let (floor_draft, _, ()) = floor_settled.expect("floor pass settles");
+        let floor_host_req = uncovered_host_bytes(&definition, &topology, &floor_draft, &floor_only_budget);
         let floor_slots_settled = floor_draft.bank().slots;
         assert!(
             floor_slots_settled >= large_bank.slots,
@@ -10742,12 +10705,10 @@ mod tests {
             "settled pass=8 with ample device room must keep pass_chunk_div=1"
         );
 
-        // Root cause 2 check: discrete Plain load widens conveyor well past
-        // baseline 8 with ZERO extra VRAM charge!
-        assert!(
-            settled_bank.conveyor_records() >= 64,
-            "discrete Plain load with 62 GiB host RAM must widen conveyor_records >= 64 (got {})",
-            settled_bank.conveyor_records()
+        assert_eq!(
+            settled_bank.conveyor_records(),
+            settled_bank.round_records(),
+            "a tier of 62 GiB host RAM covers the bank, so its conveyor keeps one round"
         );
         let widened_vram = planned
             .charge()
@@ -10799,12 +10760,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let tight_bank = tight_planned.draft().load().expert_bank().unwrap();
-        assert!(
-            tight_bank.conveyor_records() < settled_bank.conveyor_records(),
-            "tight host RAM must bound discrete conveyor widening ({} < {})",
-            tight_bank.conveyor_records(),
-            settled_bank.conveyor_records()
-        );
+        assert_eq!(tight_bank.conveyor_records(), 8, "tight host RAM keeps the baseline conveyor, neither covered nor widened");
     }
 
     /// Regression for issue #378 (Bugs A & B): a 1M-context streamed MoE model

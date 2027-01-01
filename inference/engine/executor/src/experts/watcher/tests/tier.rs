@@ -415,8 +415,13 @@ fn a_request_between_a_turns_jobs_finds_residency_as_at_a_turns_end() {
         let thread = std::thread::spawn(move || {
             let held = residency::lock_counted(&requested, || waits.store(true, std::sync::atomic::Ordering::Release));
             let directory = &held.core.directory;
-            let layers = 0..held.core.layers.len();
-            let found = (layers.clone().map(|layer| directory.held_count(layer)).collect::<Vec<_>>(), layers.map(|layer| directory.alone(layer)).collect::<Vec<_>>());
+            let layers = held.core.layers.len();
+            let counted = |count: &dyn Fn(usize) -> usize| (0..layers).map(count).collect::<Vec<_>>();
+            let found = (
+                counted(&|layer| directory.held_count(layer)),
+                counted(&|layer| directory.alone(layer)),
+                counted(&|layer| directory.leaving(layer)),
+            );
             let step = begin(&shared, &[StepRoute::Decode], false).unwrap().pop().unwrap().decoding([row(1000, None)].into_iter(), 0);
             // Its route chooses nothing at every layer, published before
             // the lock is released, as a route publishes before any read.

@@ -1058,6 +1058,7 @@ pub(super) struct LayerFacts {
     /// The experts its host records hold alone (a host tier's, exclusive of
     /// the bank), as the watcher last published them.
     pub(super) alone: usize,
+    pub(super) leaving: usize,
     pub(super) read: Option<u64>,
     pub(super) pulled: Option<u64>,
     pub(super) union: Option<GroupUnion>,
@@ -2815,6 +2816,7 @@ impl Telemetry {
                                 compute: None,
                                 held: 0,
                                 alone: 0,
+                                leaving: 0,
                                 read: None,
                                 pulled: None,
                                 union: None,
@@ -4490,24 +4492,27 @@ impl Telemetry {
         }
     }
 
-    /// Publish the experts each layer holds, `held`, to the size rule, and
-    /// those its host records hold alone.
-    pub(super) fn publish_held(&self, held: &[usize], alone: &[usize]) {
+    /// Publish the experts each layer holds, `held`, to the size rule, those
+    /// its host records hold alone, and those `leaving` the bank for them.
+    pub(super) fn publish_held(&self, held: &[usize], alone: &[usize], leaving: &[usize]) {
         let mut recorded = self.lock();
         let layers = &mut recorded.facts.layers;
         assert_eq!(held.len(), layers.len(), "held length must match streamed layers");
         assert_eq!(alone.len(), layers.len(), "alone length must match streamed layers");
-        for ((layer, &held), &alone) in layers.iter_mut().zip(held).zip(alone) {
+        assert_eq!(leaving.len(), layers.len(), "leaving length must match streamed layers");
+        for (((layer, &held), &alone), &leaving) in layers.iter_mut().zip(held).zip(alone).zip(leaving) {
             layer.held = held;
             layer.alone = alone;
+            layer.leaving = leaving;
         }
     }
 
-    /// Per layer, the experts its bank holds and those its host records hold
-    /// alone, as last published together.
-    pub(super) fn holdings(&self) -> (Vec<usize>, Vec<usize>) {
+    /// Per layer, the experts its bank holds, those its host records hold
+    /// alone and those leaving the bank for them, as last published together.
+    pub(super) fn holdings(&self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
         let recorded = self.lock();
-        recorded.facts.layers.iter().map(|layer| (layer.held, layer.alone)).unzip()
+        let counted = |count: fn(&LayerFacts) -> usize| recorded.facts.layers.iter().map(count).collect();
+        (counted(|layer| layer.held), counted(|layer| layer.alone), counted(|layer| layer.leaving))
     }
 }
 

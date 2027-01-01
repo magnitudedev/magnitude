@@ -1,4 +1,4 @@
-use super::engine::Need;
+use super::engine::{Need, Reading};
 use super::handle::{first_failures, RequestState};
 use super::{Deadline, Ended, Standing, Want};
 use crate::accounting::{Book, Wait};
@@ -167,6 +167,7 @@ pub(crate) struct Queued {
     pub(crate) file: Arc<SourceFile>,
     pub(crate) volume: VolumeReads,
     pub(crate) need: Arc<Need>,
+    buffers: Option<Arc<Reading>>,
     pub(crate) pieces: VecDeque<Piece>,
     /// Running sum of `(piece.end - piece.start).max(1)` across `pieces`.
     pub(crate) remaining_bytes: u64,
@@ -189,9 +190,14 @@ impl Queued {
             file,
             volume,
             need,
+            buffers: None,
             pieces,
             remaining_bytes,
         }
+    }
+
+    pub(crate) fn holding(self, buffers: Option<Arc<Reading>>) -> Self {
+        Self { buffers, ..self }
     }
 }
 
@@ -204,6 +210,7 @@ pub(crate) struct Taken {
     pub(crate) file: Arc<SourceFile>,
     pub(crate) volume: VolumeReads,
     pub(crate) need: Arc<Need>,
+    _buffers: Option<Arc<Reading>>,
     pub(crate) piece: Piece,
     pub(crate) standing: Standing,
     pub(crate) class: PriorityClass,
@@ -562,6 +569,7 @@ impl Queue {
             file: request.file.clone(),
             volume: request.volume.clone(),
             need: request.need.clone(),
+            _buffers: request.buffers.clone(),
             piece,
             standing,
             class,

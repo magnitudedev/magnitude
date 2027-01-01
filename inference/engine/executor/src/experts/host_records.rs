@@ -15,10 +15,11 @@
 //! owning the layers' landing maps (`experts::map::LandingMap`). A landing
 //! maps its record where it ends, off residency's lock, through the
 //! [`Grant`] its claim took: the one map write the claim allows. The states:
-//! - kept: it holds an expert whole, mapped, alone (the bank lacks it) or
-//!   banked (the bank holds it too: a copy a promotion or a seed left, or
-//!   a landing that raced one, which the tier gives up at once,
-//!   [`HostRecords::surrender`]);
+//! - kept: it holds an expert whole, mapped, alone (the bank lacks it),
+//!   copied (the bank holds it too, from a step on whose predecessors still
+//!   read it here) or banked (every step left reads the bank's: a copy a
+//!   promotion or a seed left, or a landing that raced one, which the tier
+//!   gives up at once, [`HostRecords::surrender`]);
 //! - graced: unmapped from the first step not yet begun, `until`, so
 //!   layer `l`'s entries of a step from its mapping's on (`from`) and
 //!   before `until` may still read it (only layer `l`'s route resolves its
@@ -162,11 +163,22 @@ pub(super) enum Demand {
 
 /// What a kept record holds, which orders it for taking: a copy of an
 /// expert the bank holds too, which the tier gives up first (it serves
-/// nothing the bank does not), or an expert the tier holds alone.
+/// nothing the bank does not), one the steps before the named one may still
+/// read here, or an expert the tier holds alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kept {
     Banked,
+    Copied(Step),
     Alone,
+}
+
+impl Kept {
+    fn taken(self) -> Self {
+        match self {
+            Self::Banked => Self::Banked,
+            Self::Copied(_) | Self::Alone => Self::Alone,
+        }
+    }
 }
 
 /// How the steps that resolve the records' map see an unmapping, which
@@ -470,7 +482,7 @@ impl Host {
 /// expert's rank beside its landing's `read`, and the expert (where `rank`
 /// ties, never by where it lies).
 fn taking<K: Ord + Copy>(kept: Kept, staged: Staged, read: Option<Step>, rank: &impl Rank<K>) -> (Kept, K, Staged) {
-    (kept, rank(staged, read), staged)
+    (kept.taken(), rank(staged, read), staged)
 }
 
 /// Maximum number of evicted `(layer, expert)` entries buffered between
@@ -512,6 +524,7 @@ pub(super) struct HostRecords {
     /// Monotonic counter bumped whenever any record enters `self.banked`,
     /// invalidating cached `Kept::Alone` displaced victims.
     banked_gen: u64,
+    copied: BTreeSet<u32>,
     answering: Vec<u32>,
     kept: HashMap<Staged, u32>,
     landing: HashMap<Staged, u32>,
@@ -561,8 +574,8 @@ pub(super) struct HostRecords {
     /// Each layer's landing map, of the group's own layers, whose one
     /// writer these records are; none without a device.
     maps: Vec<Option<LandingMap>>,
-    /// Bumped as any layer's count of experts kept alone changes
-    /// ([`Self::holdings`]).
+    /// Bumped as any layer's count of experts kept alone or writing back
+    /// changes ([`Self::holdings`]).
     holdings: u64,
     /// A demand's victims, first in taking order as last prepared
     /// ([`Self::prepare_demand`]), each with the expert it kept then: a
@@ -637,6 +650,7 @@ impl HostRecords {
             graced_by_staged: HashMap::new(),
             banked: BTreeSet::new(),
             banked_gen: 0,
+            copied: BTreeSet::new(),
             answering: Vec::new(),
             kept: HashMap::new(),
             landing: HashMap::new(),
@@ -703,7 +717,7 @@ impl HostRecords {
     /// Whether `staged` is owned by this rank's host tier (always `true` when
     /// unsharded).
     #[inline]
-    fn owns(&self, staged: Staged) -> bool {
+    pub fn owns(&self, staged: Staged) -> bool {
         self.unowned.is_empty() || !self.unowned.contains(&staged)
     }
 
@@ -785,6 +799,7 @@ impl HostRecords {
                         self.alone[staged.0] -= 1;
                         self.holdings += 1;
                     }
+                    Kept::Copied(_) => assert!(self.copied.remove(&record), "a copied record is listed copied"),
                     Kept::Banked => assert!(self.banked.remove(&record), "a banked record is listed banked"),
                 }
                 if matches!(old, Host::Answering(..)) {
@@ -804,6 +819,7 @@ impl HostRecords {
             Host::WritingBack { staged } => {
                 self.writing_back.remove(&staged);
                 self.holding[staged.0] -= 1;
+                self.holdings += 1;
             }
             Host::Absent => self.present += 1,
         }
@@ -828,6 +844,7 @@ impl HostRecords {
                         self.alone[staged.0] += 1;
                         self.holdings += 1;
                     }
+                    Kept::Copied(_) => assert!(self.copied.insert(record), "record {record} is listed copied once"),
                     Kept::Banked => {
                         assert!(self.banked.insert(record), "record {record} is listed banked once");
                         self.banked_gen = self.banked_gen.wrapping_add(1);
@@ -850,6 +867,7 @@ impl HostRecords {
             Host::WritingBack { staged } => {
                 assert!(self.writing_back.insert(staged, record).is_none(), "{staged:?} writes back twice");
                 self.holding[staged.0] += 1;
+                self.holdings += 1;
             }
             Host::Absent => self.present -= 1,
         }
@@ -1011,6 +1029,18 @@ impl HostRecords {
         self.kept.get(&staged).copied()
     }
 
+    /// The owned experts no record a prompt group cannot borrow keeps whole.
+    pub fn unkept(&self) -> impl Iterator<Item = Staged> + '_ {
+        let lent = self.records[..self.lent as usize].iter().filter_map(|record| record.present());
+        self.lacking
+            .iter()
+            .chain(self.landing.keys())
+            .chain(self.graced_by_staged.keys())
+            .copied()
+            .chain(lent)
+            .filter(|&staged| self.owns(staged))
+    }
+
     /// Whether a record keeps `staged` whole, alone or banked.
     pub fn keeps(&self, staged: Staged) -> bool {
         self.kept.contains_key(&staged)
@@ -1034,7 +1064,10 @@ impl HostRecords {
         match (self.kept.get(&staged), self.landing.get(&staged)) {
             (Some(&record), _) => self.records[record as usize].whole().is_some_and(|whole| whole.from.step() <= last),
             (None, Some(&record)) => matches!(self.records[record as usize], Host::Landing { from, .. } if from.step() <= last),
-            (None, None) => self.inbound.claimed(staged) && self.graced_record(staged).is_none(),
+            (None, None) if self.inbound.claimed(staged) => self.graced_record(staged).is_none_or(|record| {
+                record >= self.lent && matches!(self.records[record as usize], Host::Graced { whole, .. } if whole.from.step() <= last)
+            }),
+            (None, None) => self.writes_back(staged),
         }
     }
 
@@ -1084,8 +1117,8 @@ impl HostRecords {
         self.holding[layer]
     }
 
-    /// The count of changes to what its layers keep alone: equal counts,
-    /// equal counts kept alone.
+    /// The count of changes to what its layers keep alone or write back:
+    /// equal counts, equal counts of both.
     pub fn holdings(&self) -> u64 {
         self.holdings
     }
@@ -1294,15 +1327,20 @@ impl HostRecords {
         if record < self.lent {
             return None;
         }
+        let (whole, answer) = self.regain(record);
+        let held = Whole { holds: whole.holds + 1, ..whole };
+        self.set(record, self.answering(held, answer));
+        Some(record)
+    }
+
+    fn regain(&self, record: u32) -> (Whole, Option<Point>) {
         let Host::Graced { whole, answer, .. } = self.records[record as usize] else {
             unreachable!("a graced record is listed graced");
         };
         if let Some(map) = &self.maps[whole.staged.0] {
             map.map_from(whole.staged.1, record, whole.from);
         }
-        let held = Whole { holds: whole.holds + 1, ..whole };
-        self.set(record, self.answering(held, answer));
-        Some(record)
+        (whole, answer)
     }
 
     /// A copy that held `record` ended: once no copy holds it, a transient
@@ -1351,10 +1389,8 @@ impl HostRecords {
         let (whole, past) = match content {
             Host::Kept(whole) => (whole, past),
             Host::Answering(whole, answering) => (whole, answering.max(past)),
-            Host::Graced { whole, answer, .. } => {
-                if let Some(map) = &self.maps[whole.staged.0] {
-                    map.map_from(whole.staged.1, record, whole.from);
-                }
+            Host::Graced { .. } => {
+                let (whole, answer) = self.regain(record);
                 (whole, answer.map_or(past, |answer| answer.max(past)))
             }
             other => panic!("host record {record} answers a request, holding {other:?}"),
@@ -1479,13 +1515,21 @@ impl HostRecords {
         false
     }
 
-    /// The experts the tier lacks that `skip` does not pass over, in layer
-    /// and expert order.
-    pub fn lacking_unskipped<'a>(&'a self, skip: impl Fn(Staged) -> bool + 'a) -> impl Iterator<Item = Staged> + 'a {
-        self.lacking.iter().copied().filter(move |&staged| !skip(staged))
+    pub fn writes_back(&self, staged: Staged) -> bool {
+        self.writing_back.contains_key(&staged)
     }
 
-    /// Up to `count` experts the tier lacks that `skip` does not pass over,
+    pub fn writing_back(&self) -> impl Iterator<Item = Staged> + '_ {
+        self.writing_back.keys().copied()
+    }
+
+    /// The experts the tier lacks, but those writing back, that `skip` does
+    /// not pass over, in layer and expert order.
+    pub fn lacking_unskipped<'a>(&'a self, skip: impl Fn(Staged) -> bool + 'a) -> impl Iterator<Item = Staged> + 'a {
+        self.lacking.iter().copied().filter(move |&staged| !self.writes_back(staged) && !skip(staged))
+    }
+
+    /// Up to `count` of the experts [`Self::lacking_unskipped`] names,
     /// ordered round-robin across layers so partial-tier and overflow idle
     /// warming distributes coverage evenly across all layers rather than
     /// saturating early layers while leaving later layers cold.
@@ -1501,7 +1545,7 @@ impl HostRecords {
             let mut progressed = false;
             for iter in &mut by_layer {
                 for &staged in iter.by_ref() {
-                    if !skip(staged) {
+                    if !self.writes_back(staged) && !skip(staged) {
                         out.push(staged);
                         progressed = true;
                         break;
@@ -2689,24 +2733,44 @@ impl HostRecords {
     /// from now, ranked beside that read; without one only the file holds
     /// it, or the write-back the eviction took a landing for.
     pub fn evicted(&mut self, staged: Staged, read: Option<Step>) {
-        let Some(&record) = self.kept.get(&staged) else {
-            return;
-        };
-        let content = self.records[record as usize];
-        let whole = content.whole().expect("a record keeping an expert keeps it whole");
-        self.set(record, content.with(Whole { kept: Kept::Alone, read: whole.read.max(read), ..whole }));
+        let alone = |whole: Whole| Whole { kept: Kept::Alone, read: whole.read.max(read), ..whole };
+        if let Some(&record) = self.kept.get(&staged) {
+            let content = self.records[record as usize];
+            let whole = content.whole().expect("a record keeping an expert keeps it whole");
+            self.set(record, content.with(alone(whole)));
+        } else if let Some(record) = self.graced_record(staged) {
+            let (whole, answer) = self.regain(record);
+            self.set(record, self.answering(alone(whole), answer));
+        }
     }
 
     /// The bank holds `staged` now (a promotion or a seed committed it): a
     /// record keeping it holds a banked copy, so the tier never holds alone
     /// what the bank holds, and gives it up ([`Self::surrender`]).
     pub fn banked(&mut self, staged: Staged) {
-        let Some(&record) = self.kept.get(&staged) else {
+        self.beside_bank(staged, Kept::Banked);
+    }
+
+    pub fn copied(&mut self, staged: Staged, until: Step) {
+        self.beside_bank(staged, Kept::Copied(until));
+    }
+
+    pub fn copies(&self) -> impl Iterator<Item = (Staged, Step)> + '_ {
+        self.copied.iter().map(|&record| match self.records[record as usize].whole() {
+            Some(Whole { staged, kept: Kept::Copied(until), .. }) => (staged, until),
+            other => unreachable!("record {record} is listed copied, holding {other:?}"),
+        })
+    }
+
+    fn beside_bank(&mut self, staged: Staged, kept: Kept) {
+        let Some(record) = self.kept.get(&staged).copied().or_else(|| self.graced_record(staged)) else {
             return;
         };
-        let content = self.records[record as usize];
-        let whole = content.whole().expect("a record keeping an expert keeps it whole");
-        self.set(record, content.with(Whole { kept: Kept::Banked, ..whole }));
+        let content = match self.records[record as usize] {
+            Host::Graced { whole, until, answer } => Host::Graced { whole: Whole { kept, ..whole }, until, answer },
+            content => content.with(Whole { kept, ..content.whole().expect("a record keeping an expert keeps it whole") }),
+        };
+        self.set(record, content);
     }
 
     /// Relocate unheld kept record `src` (`< self.lent`) into ready record
@@ -2732,10 +2796,17 @@ impl HostRecords {
         self.records[dst as usize] = Host::Kept(Whole { from: whole.from.min(from), ..whole });
         let previous = self.kept.insert(whole.staged, dst);
         assert_eq!(previous, Some(src), "{:?} was kept in {src}", whole.staged);
-        if whole.kept == Kept::Banked {
-            assert!(self.banked.remove(&src), "banked record {src} is listed banked");
-            assert!(self.banked.insert(dst), "relocate destination {dst} is listed banked once");
-            self.banked_gen = self.banked_gen.wrapping_add(1);
+        match whole.kept {
+            Kept::Alone => {}
+            Kept::Copied(_) => {
+                assert!(self.copied.remove(&src), "copied record {src} is listed copied");
+                assert!(self.copied.insert(dst), "relocate destination {dst} is listed copied once");
+            }
+            Kept::Banked => {
+                assert!(self.banked.remove(&src), "banked record {src} is listed banked");
+                assert!(self.banked.insert(dst), "relocate destination {dst} is listed banked once");
+                self.banked_gen = self.banked_gen.wrapping_add(1);
+            }
         }
         self.unprepare();
     }
@@ -3665,6 +3736,41 @@ mod tests {
         assert!(!covering.surrenders() && covering.surrender(&Unbegun::at(5)).is_empty() && covering.keeps((0, 1)));
     }
 
+    #[test]
+    fn a_tier_takes_back_a_graced_copy_the_bank_evicts() {
+        let (mut tier, maps) = mapped(3, 1, ONE, Resolution::AfterStore);
+        let record = tier.land((0, 1));
+        tier.banked((0, 1));
+        assert_eq!(tier.surrender(&Unbegun::at(5)), [(0, 1)]);
+        assert_eq!((maps.held((0, 1)), tier.graced()), (None, 1));
+        tier.evicted((0, 1), Some(4));
+        assert_eq!((maps.held((0, 1)), tier.graced()), (Some(record), 0));
+        assert!(tier.holds_alone((0, 1)));
+        assert!(!tier.retire(at(5), &played()), "no grace is left to end");
+        assert_eq!((tier.kept_record((0, 1)), tier.ready()), (Some(record), 2));
+    }
+
+    #[test]
+    fn a_tier_holds_alone_nothing_the_bank_holds() {
+        let (mut tier, maps) = mapped(2, 1, ONE, Resolution::AfterStore);
+        let record = tier.land((0, 1));
+        tier.copied((0, 1), 5);
+        assert_eq!((tier.alone(), tier.copies().collect::<Vec<_>>()), (&[0][..], vec![((0, 1), 5)]));
+        assert!(!tier.surrenders() && maps.held((0, 1)) == Some(record), "steps before the bank's entry read it");
+        assert_eq!(tier.displaced(reads(&[]), 2), Some(Some((Kept::Alone, None))), "taken as one held alone");
+        tier.evicted((0, 1), None);
+        assert_eq!((tier.alone(), tier.copies().count()), (&[1][..], 0), "the bank gave it up");
+        for kept in [Kept::Copied(5), Kept::Banked] {
+            refill(&mut tier, 2, reads(&[]), &Unbegun::at(5));
+            assert_eq!((tier.graced(), tier.alone()), (1, &[0][..]));
+            tier.beside_bank((0, 1), kept);
+            tier.answer(record, at(4));
+            assert_eq!((maps.held((0, 1)), tier.alone()), (Some(record), &[0][..]), "a request takes back what the bank holds too");
+            tier.evicted((0, 1), None);
+            assert_eq!(tier.alone(), [1]);
+        }
+    }
+
     /// A landing displaces nothing while a ready record lies past the
     /// reserve; past a full one, it displaces the kept record the refill
     /// would unmap first, a banked copy before any held alone.
@@ -4363,6 +4469,7 @@ mod tests {
         });
         assert_eq!(tier.located((0, 10)), Located::Graced(0));
         assert_eq!(tier.located((0, 11)), Located::Graced(1));
+        assert!(tier.serves((0, 11), 6) && !tier.serves((0, 10), 6));
         // Plain `hold` returns None while `claim` returns `Claim::Kept` — the
         // exact mismatch that previously livelocked `serve_async_dma`.
         assert_eq!(tier.hold((0, 11)), None);
@@ -4624,6 +4731,18 @@ mod tests {
             Located::Kept(base_lent + 1),
             "committed extension seed remains Host::Kept"
         );
+    }
+
+    #[test]
+    fn unkept_names_every_owned_expert_outside_the_unlent_records() {
+        let mut host = HostRecords::new(8, 2, vec![(0, 4, None), (1, 4, None)], Resolution::BeforeStamp, (2, 0), inbound(2));
+        for (record, staged) in [(0, (0, 0)), (2, (0, 1)), (3, (1, 2))] {
+            host.keep(record, staged);
+        }
+        let unkept = |host: &HostRecords| host.unkept().collect::<Vec<_>>();
+        assert_eq!(unkept(&host), [(0, 2), (0, 3), (1, 0), (1, 1), (1, 3), (0, 0)], "a lent record keeps its expert only until a lease");
+        host.restrict_owned_experts(|layer, _expert| layer == 0);
+        assert_eq!(unkept(&host), [(0, 2), (0, 3), (0, 0)]);
     }
 
     #[test]

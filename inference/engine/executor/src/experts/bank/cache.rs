@@ -94,10 +94,13 @@ impl BankCache {
     /// once all whole empty blocks have returned and no async release is in
     /// flight, so `self.releasing` / `shed` / `active_shrink` never leak.
     pub(crate) fn reconcile_records_releasing(&self, tier: BankTier) {
-        let ledger = self.ledgers.lock().expect("bank ledgers")[tier.index()].clone();
-        if let Some(ledger) = ledger {
+        if let Some(ledger) = self.ledger(tier) {
             ledger.reconcile_pool_releasing(ledger.records_class());
         }
+    }
+
+    pub(crate) fn ledger(&self, tier: BankTier) -> Option<Ledger> {
+        self.ledgers.lock().expect("bank ledgers")[tier.index()].clone()
     }
 
     /// Install `reclaimer` for `tier` before any cache entry of `tier` is
