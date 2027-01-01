@@ -76,4 +76,63 @@ __device__ __forceinline__ unsigned long long warp_span_row(const int *spans, un
     return listed;
 }
 
+__device__ __forceinline__ unsigned warp_listed(const int *spans, unsigned long long count, unsigned long long stride,
+                                                unsigned long long bound, int lane) {
+    unsigned listed = 0;
+    for (unsigned long long span = lane; span < count; span += 32)
+        listed += span_length(spans[span * stride], spans[span * stride + bound]);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) listed += __shfl_xor_sync(0xffffffffu, listed, offset);
+    return listed;
+}
+
+__device__ __forceinline__ bool warp_list_prefix(const int *spans, const int *of, unsigned long long count,
+                                                 unsigned long long stride, unsigned long long bound, int lane) {
+    bool parted = false;
+    for (unsigned long long base = 0; base < count; base += 32) {
+        const unsigned long long span = base + static_cast<unsigned long long>(lane);
+        int lo = 0, of_lo = 0;
+        unsigned length = 0, of_length = 0;
+        if (span < count) {
+            lo = spans[span * stride];
+            length = span_length(lo, spans[span * stride + bound]);
+            of_lo = of[span * stride];
+            of_length = span_length(of_lo, of[span * stride + bound]);
+        }
+        const unsigned listed = __ballot_sync(0xffffffffu, length > 0);
+        const unsigned within = __ballot_sync(0xffffffffu, length == 0 || (lo == of_lo && length <= of_length));
+        const unsigned same = __ballot_sync(0xffffffffu, length == of_length && (length == 0 || lo == of_lo));
+        if (parted) {
+            if (listed != 0) return false;
+            continue;
+        }
+        if (same == 0xffffffffu) continue;
+        const int first = __ffs(~same) - 1;
+        if ((within >> first & 1u) == 0 || (listed >> first) > 1u) return false;
+        parted = true;
+    }
+    return true;
+}
+
+struct AscendingRows {
+    const int *spans;
+    unsigned long long stride, bound;
+    unsigned long long span, before;
+    int lo;
+    unsigned length;
+
+    __device__ __forceinline__ AscendingRows(const int *spans, unsigned long long stride, unsigned long long bound)
+        : spans(spans), stride(stride), bound(bound), span(0), before(0), lo(0), length(0) {}
+
+    __device__ __forceinline__ int row(unsigned long long ordinal) {
+        while (ordinal - before >= length) {
+            before += length;
+            lo = spans[span * stride];
+            length = span_length(lo, spans[span * stride + bound]);
+            ++span;
+        }
+        return lo + static_cast<int>(ordinal - before);
+    }
+};
+
 } // namespace indexer
