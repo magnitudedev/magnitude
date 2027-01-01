@@ -1357,9 +1357,160 @@ fn embedding_rows_read_the_slots_their_directory_names(format: Format) {
 // GGUF formats: a module of tests a format (`gguf::<format>::`), generated
 // from the registry.
 
+fn rounds_rows_take_the_bits_of_one_row_steps(format: Format) {
+    let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let mut rng = Rng(23);
+    let (most, d, n, bf16) = (magnitude_kernels::constants::VERIFY_ROWS as usize, 2816, 2048, Element::bf16());
+    let [first, second, third] = [(); 3].map(|()| weight(&device, format, n, d, &mut rng));
+    let empty = first.tensor.slice_leading(0, 0).unwrap();
+    let hidden = (0..most * d).map(|_| rng.uniform(-3.0, 3.0)).collect::<Vec<_>>();
+    let norm = bf16_tensor(&device, &[d as u64], &(0..d).map(|_| rng.uniform(0.25, 1.25)).collect::<Vec<_>>());
+    let (absent, no_limit) = (f32_tensor(&device, &[0], &[]), i32_tensor(&device, &[0, 0], &[]));
+    let statics = |given: &[(&str, usize)]| {
+        given.iter().fold(NativeSpecialization::new(), |statics, (name, value)| statics.with_static(*name, *value as u64))
+    };
+    let rows = |at: usize, m: usize| f32_tensor(&device, &[m as u64, d as u64], &hidden[at * d..(at + m) * d]);
+    let every = |m: usize| i32_tensor(&device, &[m as u64], &(0..m as i32).collect::<Vec<_>>());
+    let compare = |name: &str, run: &dyn Fn(usize, usize) -> Vec<Vec<f32>>| {
+        let alone = (0..most).map(|at| run(at, 1)).collect::<Vec<_>>();
+        let mut parted = Vec::new();
+        for m in 2..=most {
+            for (part, round) in run(0, m).iter().enumerate() {
+                for (at, row) in round.chunks_exact(round.len() / m).enumerate() {
+                    let apart = row.iter().zip(&alone[at][part]).filter(|(round, alone)| round.to_bits() != alone.to_bits()).count();
+                    if apart > 0 {
+                        parted.push(format!("output {part}, row {at} of {m}: {apart} values"));
+                    }
+                }
+            }
+        }
+        assert!(parted.is_empty(), "{name} {format:?}, rows apart from the row alone:\n{}", parted.join("\n"));
+    };
+
+    let element = format.resident();
+    let project = declared::prepared(
+        &device,
+        &project_rows::native_entry_with(project_rows::Elements { A: bf16, W: element, Y: Element::f32() }),
+        &statics(&[("G", 1), ("K", d), ("N", n), ("WS", 0), ("RHT", 0)]),
+    )
+    .unwrap();
+    compare("project_rows", &|at, m| {
+        let source = bf16_tensor(&device, &[m as u64, d as u64], &hidden[at * d..(at + m) * d]);
+        let args = project_rows::Args { source: &source, weight: &first.tensor, weight_scale: &absent, weight_bound: &absent, rht: &no_limit };
+        vec![read_f32(&project.call(&charges, args).unwrap().value)]
+    });
+
+    let expand = declared::prepared(
+        &device,
+        &dense_expand::native_entry_with(dense_expand::Elements { NW: bf16, GW: element, UW: element, A: bf16 }),
+        &statics(&[("H", d), ("F", n), ("PT", 1), ("NM", d), ("GS", 0), ("US", 0), ("LB", 0), ("RHT", 0)]),
+    )
+    .unwrap();
+    compare("dense_expand", &|at, m| {
+        let args = dense_expand::Args {
+            residual: &rows(at, m),
+            norm: &norm,
+            gate_weight: &first.tensor,
+            up_weight: &second.tensor,
+            out_rows: &every(m),
+            eps: EPSILON,
+            activation: 1,
+            glu_limit: &no_limit,
+            gate_scale: &absent,
+            up_scale: &absent,
+            gate_bound: &absent,
+            up_bound: &absent,
+            rht: &no_limit,
+        };
+        vec![read_bf16(&expand.call(&charges, args).unwrap().value)]
+    });
+
+    let attention = declared::prepared(
+        &device,
+        &magnitude_kernels::attention_project::native_entry_with(magnitude_kernels::attention_project::Elements {
+            NW: bf16,
+            QW: element,
+            GW: element,
+            KW: element,
+            VW: element,
+            IQW: element,
+            IKW: element,
+            A: bf16,
+            Y: bf16,
+            IY: bf16,
+        }),
+        &statics(&[
+            ("D", d),
+            ("PT", 1),
+            ("NM", d),
+            ("Q", n),
+            ("GR", 0),
+            ("K", n),
+            ("V", n),
+            ("IQ", 0),
+            ("IK", 0),
+            ("QS", 0),
+            ("GS", 0),
+            ("KS", 0),
+            ("VS", 0),
+            ("RHT", 0),
+        ]),
+    )
+    .unwrap();
+    compare("attention_project", &|at, m| {
+        let args = magnitude_kernels::attention_project::Args {
+            hidden: &rows(at, m),
+            input_norm: &norm,
+            query_weight: &first.tensor,
+            gate_weight: &empty,
+            key_weight: &second.tensor,
+            value_weight: &third.tensor,
+            indexer_query_weight: &empty,
+            indexer_key_weight: &empty,
+            epsilon: EPSILON,
+            project_mode: 0,
+            query_scale: &absent,
+            gate_scale: &absent,
+            key_scale: &absent,
+            value_scale: &absent,
+            query_bound: &absent,
+            gate_bound: &absent,
+            key_bound: &absent,
+            value_bound: &absent,
+            indexer_query_bound: &absent,
+            indexer_key_bound: &absent,
+            rht: &no_limit,
+        };
+        let projected = attention.call(&charges, args).unwrap();
+        [&projected.r0, &projected.r2, &projected.r3].map(read_bf16).to_vec()
+    });
+
+    let readout = declared::prepared(
+        &device,
+        &readout_head_rows::native_entry_with(readout_head_rows::Elements { NW: bf16, OW: element, A: bf16 }),
+        &statics(&[("V", n), ("D", d), ("PT", 1), ("NM", d), ("WS", 0), ("RHT", 0)]),
+    )
+    .unwrap();
+    compare("readout_head_rows", &|at, m| {
+        let args = readout_head_rows::Args {
+            hidden: &rows(at, m),
+            norm: &norm,
+            weight: &first.tensor,
+            out_rows: &every(m),
+            epsilon: EPSILON,
+            softcap: 30.0,
+            weight_scale: &absent,
+            rht: &no_limit,
+        };
+        vec![read_f32(&readout.call(&charges, args).unwrap().value)]
+    });
+}
+
 gguf_format_tests! {
     mma16;
     every: [
+        rounds_rows_take_the_bits_of_one_row_steps
         dense_expand_matches_host_model
         dense_output_matches_host_model
         grouped_project_rows_match_host_model
