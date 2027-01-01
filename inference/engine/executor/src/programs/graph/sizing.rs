@@ -1945,6 +1945,7 @@ impl SizingDraft {
                     for node in &self.nodes {
                         heap_nodes.push(PlanHeapNode {
                             buffers: node.shape.buffers,
+                            records: node.shape.records,
                             arguments: node.shape.arguments,
                             words: node.shape.words,
                             launches: node.shape.launches,

@@ -2020,7 +2020,7 @@ fn each_scheduled_launch_call(
             words: super::word_bytes(dispatch.words),
             scalar_results: scalars,
             groups: launch.groups,
-            grid: launch.grid.map(|buffer| typed[dispatch.kernel.argument(buffer)]),
+            grid: launch.grid.map(|buffer| typed[dispatch.kernel.argument(usize::from(buffer))]),
         };
         visit(&direct, dispatch.rounds > 1, barrier)?;
     }
@@ -2064,7 +2064,7 @@ fn each_launch(
                     words: super::word_bytes(dispatch.words),
                     scalar_results: scalars,
                     groups: launch.groups,
-                    grid: launch.grid.map(|buffer| typed[dispatch.kernel.argument(buffer)]),
+                    grid: launch.grid.map(|buffer| typed[dispatch.kernel.argument(usize::from(buffer))]),
                 }
             });
             visit(launch.as_ref().map(|launch| (launch, repeating))).map_err(CallError::Execution)?;
@@ -2136,7 +2136,7 @@ fn bindings(
             if let Some(grid) =
                 encoded_launch(dispatch.launches[ordinal], encoded, index, ordinal).and_then(|launch| launch.grid)
             {
-                let arg = dispatch.kernel.argument(grid);
+                let arg = dispatch.kernel.argument(usize::from(grid));
                 let (allocation, offset) = buffers[arg];
                 let dep: WeakDep = allocation.weak();
                 if seen_indirect.insert(dep.as_ptr() as *const () as usize) {
