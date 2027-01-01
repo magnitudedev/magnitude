@@ -962,6 +962,11 @@ impl Side for Reached {}
 pub struct HostTimeline<S: Side> {
     device: Device,
     semaphore: vk::Semaphore,
+    /// Highest value ever scheduled to be signalled on `semaphore` (updated
+    /// strictly before `vkSignalSemaphore` or `DirectBatch::signal_timeline`),
+    /// bounding `vkGetSemaphoreCounterValue` against silent WDDM TDR `u64::MAX`
+    /// / out-of-range counter values.
+    max_value: AtomicU64,
     side: std::marker::PhantomData<fn() -> S>,
 }
 
@@ -980,6 +985,7 @@ impl<S: Side> HostTimeline<S> {
         Ok(Self {
             device: device.clone(),
             semaphore,
+            max_value: AtomicU64::new(0),
             side: std::marker::PhantomData,
         })
     }
@@ -1013,6 +1019,7 @@ impl<S: Side> HostTimeline<S> {
         if self.value()? >= value {
             return Ok(());
         }
+        self.max_value.fetch_max(value, Ordering::SeqCst);
         let info = vk::SemaphoreSignalInfo::default()
             .semaphore(self.semaphore)
             .value(value);
@@ -1027,17 +1034,19 @@ impl<S: Side> HostTimeline<S> {
 
     /// The value reached; the device's loss where it cannot say.
     pub fn value(&self) -> Result<u64, ExecutionError> {
-        self.device
-            .inner
-            .vk("vkGetSemaphoreCounterValue", |device| unsafe {
-                device.get_semaphore_counter_value(self.semaphore)
-            })
+        self.device.inner.semaphore_counter(self.semaphore, || {
+            Some(self.max_value.load(Ordering::SeqCst))
+        })
     }
 
     /// Wait at most `timeout` for the timeline to reach `value`; whether it
     /// did, or the device's loss where it cannot say.
     pub fn wait(&self, value: u64, timeout: std::time::Duration) -> Result<bool, ExecutionError> {
-        self.device.inner.wait_semaphore(self.semaphore, value, timeout)
+        self.device
+            .inner
+            .wait_semaphore(self.semaphore, value, timeout, || {
+                Some(self.max_value.load(Ordering::SeqCst).max(value))
+            })
     }
 }
 
@@ -1236,6 +1245,7 @@ impl<T: Timing> DirectBatch<T> {
     /// `timeline` reaches `value` once the batch's queue submission
     /// completes. Precondition: the batch records nothing after this.
     pub fn signal_timeline(&mut self, timeline: &HostTimeline<Reached>, value: u64) {
+        timeline.max_value.fetch_max(value, Ordering::SeqCst);
         self.signals.push((timeline.semaphore, value));
     }
 

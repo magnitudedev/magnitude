@@ -243,6 +243,10 @@ impl Drop for TimelineSemaphore {
 pub struct TransferQueue {
     device: Device,
     semaphore: Arc<TimelineSemaphore>,
+    /// Highest timeline value submitted on `semaphore`, bounding
+    /// `vkGetSemaphoreCounterValue` against silent WDDM TDR `u64::MAX` /
+    /// out-of-range counter values.
+    submitted: std::sync::atomic::AtomicU64,
     state: Mutex<State>,
 }
 
@@ -280,6 +284,7 @@ impl TransferQueue {
                 inner: Arc::clone(&device.inner),
                 raw: semaphore,
             }),
+            submitted: std::sync::atomic::AtomicU64::new(0),
             state: Mutex::new(State { pool, flying: Vec::new(), free: Vec::new() }),
         })
     }
@@ -441,6 +446,8 @@ impl TransferQueue {
             .wait_semaphore_infos(&wait_infos)
             .command_buffer_infos(&commands)
             .signal_semaphore_infos(&signals);
+        self.submitted
+            .fetch_max(value, std::sync::atomic::Ordering::SeqCst);
         if let Err(error) = self.device.submit_side(&[submit]) {
             state.free.push(command);
             return Err(error);
@@ -452,12 +459,9 @@ impl TransferQueue {
     /// The command buffers of completed batches, free again, and their
     /// foreign wait-semaphore owners released once the GPU has retired them.
     fn reclaim(&self, state: &mut State) -> Result<(), ExecutionError> {
-        let reached = self
-            .device
-            .inner
-            .vk("vkGetSemaphoreCounterValue", |device| unsafe {
-                device.get_semaphore_counter_value(self.semaphore.raw())
-            })?;
+        let reached = self.device.inner.semaphore_counter(self.semaphore.raw(), || {
+            Some(self.submitted.load(std::sync::atomic::Ordering::SeqCst))
+        })?;
         let (done, flying): (Vec<_>, Vec<_>) = state.flying.drain(..).partition(|(value, _, _)| *value <= reached);
         state.flying = flying;
         state.free.extend(done.into_iter().map(|(_, command, _owners)| command));
@@ -474,7 +478,15 @@ impl TransferQueue {
     /// Wait at most `timeout` for batch `value`; whether it completed, or
     /// why the device can make no progress.
     pub fn wait(&self, value: u64, timeout: Duration) -> Result<bool, ExecutionError> {
-        self.device.inner.wait_semaphore(self.semaphore.raw(), value, timeout)
+        self.device
+            .inner
+            .wait_semaphore(self.semaphore.raw(), value, timeout, || {
+                Some(
+                    self.submitted
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        .max(value),
+                )
+            })
     }
 }
 
@@ -496,7 +508,11 @@ impl Drop for TransferQueue {
             || self
                 .device
                 .inner
-                .wait_timeline_bounded(self.semaphore.raw(), last, false, || last)
+                .wait_timeline_bounded(self.semaphore.raw(), last, false, || {
+                    self.submitted
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        .max(last)
+                })
                 .is_ok();
         if drained {
             unsafe {

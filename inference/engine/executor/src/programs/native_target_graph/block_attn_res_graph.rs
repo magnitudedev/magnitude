@@ -6851,7 +6851,7 @@ fn queue_exit_step(
     tap_buf: Option<&Tensor>,
     queue_compute: &mut impl FnMut(
         ReadyNativeGraphRun<'_>,
-        Box<dyn FnOnce(&NativeGraphOutputs) -> Result<(), String> + '_>,
+        Box<dyn FnOnce(&NativeGraphOutputs, &mut crate::experts::QueuedParks) -> Result<(), String> + '_>,
     ) -> Result<(), String>,
 ) -> Result<Tensor, String> {
     let mut bindings = ex.bound.bindings();
@@ -6899,7 +6899,7 @@ fn queue_exit_step(
             ex.plan.new_outputs(charges).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-    queue_compute(ready, Box::new(|_| Ok(())))?;
+    queue_compute(ready, Box::new(|_, _| Ok(())))?;
     Ok(bufs.ffn_in_buf.clone())
 }
 
@@ -6907,7 +6907,7 @@ fn queue_exit_step(
 pub(crate) enum BarComputeAction<'a> {
     Queue {
         ready: ReadyNativeGraphRun<'a>,
-        register: Box<dyn FnOnce(&NativeGraphOutputs) -> Result<(), String> + 'a>,
+        register: Box<dyn FnOnce(&NativeGraphOutputs, &mut crate::experts::QueuedParks) -> Result<(), String> + 'a>,
     },
     /// Queue a unified CUDA 3-tier streamed decode graph, flush the command
     /// sequence, commit the flight generation to `DecodeReactor`, and track
@@ -6915,7 +6915,7 @@ pub(crate) enum BarComputeAction<'a> {
     UnifiedDecode {
         flight: ReservedUnifiedFlight,
         ready: ReadyNativeGraphRun<'a>,
-        register: Box<dyn FnOnce(&NativeGraphOutputs) -> Result<(), String> + 'a>,
+        register: Box<dyn FnOnce(&NativeGraphOutputs, &mut crate::experts::QueuedParks) -> Result<(), String> + 'a>,
     },
     /// Flush every step's `Front` submission and, on boundary-parked backends
     /// under `tier_copy_dma`, wait for completion and expose `layer` through
@@ -7024,7 +7024,7 @@ fn queue_attn_and_mix_step(
         .map_err(|e| e.to_string())?;
     on_compute(BarComputeAction::Queue {
         ready,
-        register: Box::new(|_| Ok(())),
+        register: Box::new(|_, _| Ok(())),
     })
 }
 
@@ -7127,18 +7127,19 @@ fn queue_routed_decode_step(
     let ready = active
         .attach(bindings, stage.plan.new_outputs(charges).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    let register: Box<dyn FnOnce(&NativeGraphOutputs) -> Result<(), String>> =
+    let register: Box<dyn FnOnce(&NativeGraphOutputs, &mut crate::experts::QueuedParks) -> Result<(), String>> =
         if let Some(br) = &step.bank_run {
             let parks = stage.parks.clone();
             let bank_arc = br.bank.clone();
             let seq_val = br.sequence;
-            Box::new(move |outputs| {
+            Box::new(move |outputs, queued| {
                 for &(node, port) in &parks {
                     let Some(value) = outputs.park(port) else { continue };
                     match node {
                         super::GraphTimeline::Park(super::GraphPark { scope, kind }) => {
                             let layer = bank_arc.streamed_layer(scope)?;
-                            bank_arc.parks().register(
+                            queued.register(
+                                bank_arc.parks_arc(),
                                 value,
                                 seq_val,
                                 crate::experts::ParkSite { layer, kind },
@@ -7146,14 +7147,14 @@ fn queue_routed_decode_step(
                         }
                         super::GraphTimeline::Publish(scope) => {
                             let layer = bank_arc.streamed_layer(scope)?;
-                            bank_arc.parks().publish(value, layer, seq_val);
+                            queued.publish(bank_arc.parks_arc(), value, layer, seq_val);
                         }
                     }
                 }
                 Ok(())
             })
         } else {
-            Box::new(|_| Ok(()))
+            Box::new(|_, _| Ok(()))
         };
     if let Some(flight) = reserved_unified {
         on_compute(BarComputeAction::UnifiedDecode {
@@ -7306,7 +7307,7 @@ fn queue_sealed_chain_inner(
             .attach(bindings, e.plan.new_outputs(charges).map_err(|err| err.to_string())?)
             .map_err(|err| err.to_string())?;
         if step.media_overlays.is_empty() {
-            queue_compute!(ready, Box::new(|_| Ok(())))?;
+            queue_compute!(ready, Box::new(|_, _| Ok(())))?;
         } else {
             let mut seq = device.native_sequence(NativeQueue::Compute);
             let _ = ready.queue(&mut seq).map_err(|err| err.to_string())?;
@@ -7484,7 +7485,8 @@ fn queue_sealed_chain_inner(
                 let register_grouped_parks = |br: &BlockAttnResBankRun<'_>,
                                               stage: &super::block_attn_res::PreparedStreamedStage,
                                               window: Option<u64>,
-                                              outputs: &NativeGraphOutputs|
+                                              outputs: &NativeGraphOutputs,
+                                              queued: &mut crate::experts::QueuedParks|
                  -> Result<(), String> {
                     for &(node, port) in &stage.parks {
                         let Some(value) = outputs.park(port) else { continue };
@@ -7499,7 +7501,8 @@ fn queue_sealed_chain_inner(
                                     (_, kind) => kind,
                                 };
                                 let layer = br.bank.streamed_layer(scope)?;
-                                br.bank.parks().register(
+                                queued.register(
+                                    br.bank.parks_arc(),
                                     value,
                                     br.sequence,
                                     crate::experts::ParkSite { layer, kind },
@@ -7507,7 +7510,7 @@ fn queue_sealed_chain_inner(
                             }
                             super::GraphTimeline::Publish(scope) => {
                                 let layer = br.bank.streamed_layer(scope)?;
-                                br.bank.parks().publish(value, layer, br.sequence);
+                                queued.publish(br.bank.parks_arc(), value, layer, br.sequence);
                             }
                         }
                     }
@@ -7551,8 +7554,8 @@ fn queue_sealed_chain_inner(
                         .map_err(|e| e.to_string())?;
                     on_compute(BarComputeAction::Queue {
                         ready,
-                        register: Box::new(move |outputs| {
-                            register_grouped_parks(br, front_s, None, outputs)
+                        register: Box::new(move |outputs, queued| {
+                            register_grouped_parks(br, front_s, None, outputs, queued)
                         }),
                     })?;
                 }
@@ -7649,17 +7652,27 @@ fn queue_sealed_chain_inner(
                                     let mut seq = device.native_sequence(NativeQueue::Fill);
                                     let outputs =
                                         ready.queue(&mut seq).map_err(|e| e.to_string())?;
-                                    register_grouped_parks(br, fill_prep, Some(window), &outputs)?;
+                                    let mut fill_parks = crate::experts::QueuedParks::default();
+                                    register_grouped_parks(
+                                        br,
+                                        fill_prep,
+                                        Some(window),
+                                        &outputs,
+                                        &mut fill_parks,
+                                    )?;
+                                    let active_parks = fill_parks.activate();
                                     let _ = seq.submit().map_err(|e| e.to_string())?;
+                                    active_parks.commit();
                                 } else {
                                     queue_compute!(
                                         ready,
-                                        Box::new(move |outputs| {
+                                        Box::new(move |outputs, queued| {
                                             register_grouped_parks(
                                                 br,
                                                 fill_prep,
                                                 Some(window),
                                                 outputs,
+                                                queued,
                                             )
                                         }),
                                     )?;
@@ -7742,7 +7755,7 @@ fn queue_sealed_chain_inner(
                                         .map_err(|e| e.to_string())?,
                                 )
                                 .map_err(|e| e.to_string())?;
-                            queue_compute!(ready, Box::new(|_| Ok(())))?;
+                            queue_compute!(ready, Box::new(|_, _| Ok(())))?;
                         }
                         if filled && tier_copy_dma {
                             on_compute(BarComputeAction::EndDmaPassSet)?;
@@ -7805,7 +7818,7 @@ fn queue_sealed_chain_inner(
                                     .map_err(|e| e.to_string())?,
                             )
                             .map_err(|e| e.to_string())?;
-                        queue_compute!(ready, Box::new(|_| Ok(())))?;
+                        queue_compute!(ready, Box::new(|_, _| Ok(())))?;
                     }
                 }
             }

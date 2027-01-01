@@ -1692,6 +1692,12 @@ impl ExpertBank {
         &self.watcher.shared().parks
     }
 
+    /// Cloned `Arc` handle to [`Self::parks`] for deferred submission-scoped
+    /// registration (`super::QueuedParks`).
+    pub(crate) fn parks_arc(&self) -> Arc<super::Parks> {
+        Arc::clone(&self.watcher.shared().parks)
+    }
+
     /// Step `sequence`'s run of streamed layer `layer`'s block was sampled
     /// (`spans`, `marks` at its ends), whose device time its completion
     /// observes into the layer's block line.
