@@ -54,21 +54,25 @@ extern "C" __global__ void __launch_bounds__(256)
 
 // A launch's WorkList selection (none when B is 0) and its list scratch:
 // each query tile holds the key tiles its rows read, each row at most the
-// bitmap's 32 * B * BR keys in at most R + 1 runs.
+// bitmap's 32 * B * BR keys in at most R + 1 runs, and at most the tiles of
+// R spans of the T history rows and of the M fresh ones.
 #define PREFILL_LIST_CAPACITY                                                                               \
-    static_cast<attention::u32>(attention::prefill::QT *                                                    \
-        ((32 * SEISMIC_DIM_B * SEISMIC_DIM_BR + attention::prefill::KEYS - 1) / attention::prefill::KEYS + SEISMIC_DIM_R + 1))
-// The worklist scratch: the query tiles' (span, first) lists, their counts,
-// then the rows' span ordinals.
+    static_cast<attention::u32>(min(static_cast<attention::u64>(attention::prefill::QT *                    \
+        ((32 * SEISMIC_DIM_B * SEISMIC_DIM_BR + attention::prefill::KEYS - 1) / attention::prefill::KEYS + SEISMIC_DIM_R + 1)), \
+        static_cast<attention::u64>(SEISMIC_DIM_R * ((SEISMIC_DIM_T + attention::prefill::KEYS - 1) / attention::prefill::KEYS) + \
+            (SEISMIC_DIM_M + attention::prefill::KEYS - 1) / attention::prefill::KEYS)))
+// The worklist scratch: the query tiles' lists, their counts, then the rows'
+// span ordinals.
 #define PREFILL_LIST_TILES \
     static_cast<attention::u64>((SEISMIC_DIM_M + attention::prefill::QT - 1) / attention::prefill::QT)
+#define PREFILL_LIST_INTS (PREFILL_LIST_TILES * PREFILL_LIST_CAPACITY * attention::prefill::LISTED_INTS)
 #define PREFILL_WORKLIST() reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST))
 #define SELECTION()                                                                                         \
     attention::prefill::Selection {                                                                         \
         reinterpret_cast<const attention::u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_SELECTION)),                    \
-            PREFILL_WORKLIST() + PREFILL_LIST_TILES * PREFILL_LIST_CAPACITY * 2 + PREFILL_LIST_TILES,       \
+            PREFILL_WORKLIST() + PREFILL_LIST_INTS + PREFILL_LIST_TILES,                                    \
             PREFILL_WORKLIST(),                                                                             \
-            reinterpret_cast<const attention::u32 *>(PREFILL_WORKLIST() + PREFILL_LIST_TILES * PREFILL_LIST_CAPACITY * 2), \
+            reinterpret_cast<const attention::u32 *>(PREFILL_WORKLIST() + PREFILL_LIST_INTS),               \
             static_cast<attention::u32>(SEISMIC_DIM_B), static_cast<int>(SEISMIC_DIM_BR),                   \
             PREFILL_LIST_CAPACITY                                                                           \
     }
@@ -199,9 +203,9 @@ extern "C" __global__ void __launch_bounds__(attention::W) attention_prefill_k8v
 // (`attention::prefill::list`).
 extern "C" __global__ void __launch_bounds__(256) attention_prefill_k8v4_list(SEISMIC_KERNEL_PARAMS) {
     attention::prefill::list(ATTENTION_INPUTS(),
-                             PREFILL_WORKLIST() + PREFILL_LIST_TILES * PREFILL_LIST_CAPACITY * 2 + PREFILL_LIST_TILES,
+                             PREFILL_WORKLIST() + PREFILL_LIST_INTS + PREFILL_LIST_TILES,
                              PREFILL_WORKLIST(),
-                             reinterpret_cast<attention::u32 *>(PREFILL_WORKLIST() + PREFILL_LIST_TILES * PREFILL_LIST_CAPACITY * 2),
+                             reinterpret_cast<attention::u32 *>(PREFILL_WORKLIST() + PREFILL_LIST_INTS),
                              reinterpret_cast<const attention::u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_SELECTION)),
                              static_cast<attention::u32>(SEISMIC_DIM_B), static_cast<int>(SEISMIC_DIM_BR),
                              PREFILL_LIST_CAPACITY, static_cast<int>(blockIdx.x));

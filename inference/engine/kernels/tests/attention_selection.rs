@@ -15,22 +15,6 @@ include!("attention_common/fixtures.rs");
 
 const BLOCK_ROWS: usize = 4;
 
-/// A pseudo-random per-row block bitmap of `words` words reading about
-/// three blocks in five.
-fn bitmap(rows: usize, words: usize, seed: u64) -> Vec<u32> {
-    let mut noise = Noise(seed);
-    (0..rows * words)
-        .map(|_| (0..32).filter(|_| noise.next() < 0.2).fold(0u32, |word, bit| word | 1 << bit))
-        .collect()
-}
-
-fn reads(bits: &[u32], words: usize, block_rows: usize) -> impl Fn(usize, usize) -> bool + '_ {
-    move |row, ordinal| {
-        let block = ordinal / block_rows;
-        block / 32 < words && bits[row * words + block / 32] >> (block % 32) & 1 != 0
-    }
-}
-
 fn portable(case: &Case, bits: &[u32], words: usize) -> Vec<f32> {
     use seismic_lang::{
         entry::ElementBindings,
@@ -283,7 +267,7 @@ fn case() -> (Geometry, Case) {
 fn portable_worklist_prefill_reads_only_selected_blocks() {
     let (_, case) = case();
     let words = 3;
-    let bits = bitmap(case.rows, words, 5);
+    let bits = bitmap(case.rows, words, 0.6, 5);
     let expected = case.expected_reading(&reads(&bits, words, BLOCK_ROWS)).0;
     check("portable", &portable(&case, &bits, words), &expected);
 }
@@ -291,9 +275,11 @@ fn portable_worklist_prefill_reads_only_selected_blocks() {
 #[test]
 fn native_worklist_prefill_reads_only_selected_blocks() {
     let (geometry, case) = case();
-    for (block_rows, words, seed) in [(BLOCK_ROWS, 3usize, 5u64), (BLOCK_ROWS, 1, 7), (1, 11, 9), (1, 5, 11)] {
+    for (block_rows, words, density, seed) in
+        [(BLOCK_ROWS, 3usize, 0.6, 5u64), (BLOCK_ROWS, 1, 0.6, 7), (BLOCK_ROWS, 3, 0.03, 13), (1, 11, 0.6, 9), (1, 5, 0.6, 11)]
+    {
         // Smaller `words` covers fewer blocks: keys past them are not read.
-        let bits = bitmap(case.rows, words, seed);
+        let bits = bitmap(case.rows, words, density, seed);
         let expected = case.expected_reading(&reads(&bits, words, block_rows)).0;
         for device in devices() {
             for (config, specialization) in specializations(&device, geometry, words) {

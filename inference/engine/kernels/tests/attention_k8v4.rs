@@ -177,6 +177,10 @@ impl Encoded {
     /// fresh row read as its encoding decoded, and the planes after the
     /// rows' appends (encoded prepared keys and values).
     fn expected(&self) -> (Vec<f32>, Planes) {
+        self.expected_reading(&|_, _| true)
+    }
+
+    fn expected_reading(&self, reads: &dyn Fn(usize, usize) -> bool) -> (Vec<f32>, Planes) {
         let geometry = self.case.geometry;
         let w = geometry.w();
         let mut decoded = self.case.clone();
@@ -185,7 +189,7 @@ impl Encoded {
             decoded.history_key[vector * w..][..w].copy_from_slice(&key);
             decoded.history_value[vector * w..][..w].copy_from_slice(&value);
         }
-        let (gated, keys, values) = decoded.expected_holding(&|_, _| true, &|vector, key| {
+        let (gated, keys, values) = decoded.expected_holding(reads, &|vector, key| {
             held(vector, if key { KEY_BITS } else { VALUE_BITS })
         });
         let mut planes = self.planes.clone();
@@ -2484,6 +2488,53 @@ fn prefill_matches_portable_body_on(device: &Device, encoded: &Encoded) {
             &bound,
             &expected,
         );
+    }
+}
+
+#[test]
+fn cuda_worklist_prefill_reads_only_selected_blocks() {
+    let Some(device) = seismic_native_tests::every_device()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Cuda)
+    else {
+        return;
+    };
+    const BLOCK_ROWS: usize = 4;
+    for geometry in [QWEN35B, GEMMA26_FULL] {
+        let encoded = Encoded::new(Case::new(geometry, 512, 2, &prefill_rows(44, 300), 41));
+        let rows = encoded.case.rows;
+        for (words, density) in [(3usize, 0.6), (3, 0.03), (2, 0.2)] {
+            let bits = bitmap(rows, words, density, 43);
+            let expected = encoded.expected_reading(&reads(&bits, words, BLOCK_ROWS));
+            for config in prefill_configs(BackendName::Cuda, geometry) {
+                let kernel = declared::prepared(
+                    &device,
+                    &attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements { A: Element::bf16() }),
+                    &prefill_specialization(&device, geometry, &config)
+                        .with_static("B", words as u64)
+                        .with_static("L", 0),
+                )
+                .unwrap();
+                let mut bound = Bound::new(&device, &encoded);
+                bound.selection = u32_tensor(&device, &[rows, words], &bits);
+                bound.block_slots = block_slots(&device, BLOCK_ROWS);
+                bound.history_tiles = i32_tensor(&device, &[0, 1], &[]);
+                let gated = kernel
+                    .call(&bound.charges, prefill_args!(bound, encoded.case))
+                    .unwrap()
+                    .value;
+                check(
+                    &format!(
+                        "cuda WorkList prefill width {} words {words} density {density} {config:?}",
+                        geometry.w()
+                    ),
+                    &encoded,
+                    &gated,
+                    &bound,
+                    &expected,
+                );
+            }
+        }
     }
 }
 
