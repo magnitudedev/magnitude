@@ -14,8 +14,9 @@
 //!   then the model store's read line ([`PointRequest::Storage`]), the
 //!   device's convert at its reference form ([`PointRequest::Convert`]) on
 //!   unified memory where the bank places, or the host memory's line
-//!   ([`PointRequest::HostMemory`]) and a CPU site's lines at its reference
-//!   form ([`PointRequest::CpuSite`]) where a bank has a host tier (a
+//!   ([`PointRequest::HostMemory`]), a CPU site's lines at its reference
+//!   form ([`PointRequest::CpuSite`]), and the link's tier-copy and contention
+//!   figures ([`PointRequest::TierCopy`]) where a bank has a host tier (a
 //!   discrete device), which a streamed load's bank is priced by, then the
 //!   rest of the walk. They are measured first, whatever a load asks: their
 //!   samples share [`MEASUREMENT_SECONDS`](super::executor_costs::MEASUREMENT_SECONDS) of sampling among them alone
@@ -82,7 +83,9 @@ pub enum PointRequest {
     /// (`MemoryCosts`): a host tier's record read from host memory, a
     /// standing request where a bank can have one.
     HostMemory { readers: u64 },
-    /// The blocks a host tier's copy takes over the link (`TierCopyCosts`).
+    /// The blocks, transfer lines, zero-copy rate, and contention figures a
+    /// host tier's copy takes over the link (`TierCopyCosts`): a standing
+    /// request where a bank can have a host tier (a discrete device).
     TierCopy,
     /// What the executor's recorded graphs hold (`GraphMemory`): a standing
     /// request, every fit's graphs, priced at its backend's bound
@@ -331,9 +334,10 @@ fn walk_outstanding(topology: &DeviceTopology, executor: &Executor, store: &dyn 
 /// then what a streamed load's bank is priced by: the read line of the
 /// volume the model store `storage` lies on, the device's convert at its
 /// reference form on unified memory (where the bank places without a host
-/// tier), or the host memory's line with every CPU reading and a CPU site's
-/// lines at its reference form where a bank has a host tier (a discrete
-/// device); then the rest of the walk, whose figures are priced
+/// tier), or the host memory's line with every CPU reading, a CPU site's
+/// lines at its reference form, and the link's tier-copy figures where a
+/// bank has a host tier (a discrete device); then the rest of the walk,
+/// whose figures are priced
 /// closer without it. Each is of the machine alone, so what is measured is
 /// fixed per backend, and their samples share [`MEASUREMENT_SECONDS`](super::executor_costs::MEASUREMENT_SECONDS) of
 /// sampling ([`JobDeadlines`]).
@@ -344,6 +348,7 @@ pub fn standing(topology: &DeviceTopology, executor: &Executor, storage: &Path) 
         true => CpuForm::reference(executor.backend()).map_err(|error| error.to_string())?,
         false => None,
     };
+    let tier_copy = tiered.then_some(PointRequest::TierCopy);
     let convert = match tiered {
         true => None,
         false => ConvertForm::reference(executor.backend()).map_err(|error| error.to_string())?,
@@ -353,6 +358,7 @@ pub fn standing(topology: &DeviceTopology, executor: &Executor, storage: &Path) 
         .chain(convert.map(PointRequest::Convert))
         .chain(memory)
         .chain(site.map(PointRequest::CpuSite))
+        .chain(tier_copy)
         .chain([PointRequest::Costs(CostWalk::Whole)])
         .collect())
 }
@@ -1064,22 +1070,29 @@ mod tests {
         let measured = standing(&topology, &executor, &storage).unwrap().into_iter().filter(|request| request.outstanding(&topology, &executor, &records, costs)).collect::<Vec<_>>();
         assert_eq!(outstanding, measured);
         // A discrete device has a host tier (`Placer::Tier`), so its standing
-        // requests measure HostMemory and CpuSite and never `routed_land`'s
-        // Convert; a unified device has no host tier (`Placer::Bank`), so its
-        // standing requests measure Convert and never HostMemory or CpuSite.
+        // requests measure HostMemory, CpuSite, and TierCopy (ahead of refining
+        // `Costs(Whole)`) and never `routed_land`'s Convert; a unified device
+        // has no host tier (`Placer::Bank`), so its standing requests measure
+        // Convert and never HostMemory, CpuSite, or TierCopy.
         let recorded = seismic::fixtures::recorded::rtx3090();
         let cuda = recorded.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Cuda).unwrap();
+        let cuda_standing = standing(&recorded, cuda, &storage).unwrap();
         let convert = PointRequest::Convert(ConvertForm::reference(cuda.backend()).unwrap().unwrap());
-        assert!(!standing(&recorded, cuda, &storage).unwrap().contains(&convert));
+        assert!(!cuda_standing.contains(&convert));
         let site = PointRequest::CpuSite(CpuForm::reference(cuda.backend()).unwrap().unwrap());
-        assert!(standing(&recorded, cuda, &storage).unwrap().contains(&site));
+        assert!(cuda_standing.contains(&site));
+        let tier_pos = cuda_standing.iter().position(|r| *r == PointRequest::TierCopy).expect("discrete CUDA standing requests include TierCopy");
+        let whole_pos = cuda_standing.iter().position(|r| *r == PointRequest::Costs(CostWalk::Whole)).expect("standing requests include Costs(Whole)");
+        assert!(tier_pos < whole_pos, "TierCopy must be measured ahead of refining Costs(Whole): {cuda_standing:?}");
 
         let unified = seismic::fixtures::recorded::m4_pro();
         let metal = unified.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Metal).unwrap();
+        let metal_standing = standing(&unified, metal, &storage).unwrap();
         let metal_convert = PointRequest::Convert(ConvertForm::reference(metal.backend()).unwrap().unwrap());
-        assert!(standing(&unified, metal, &storage).unwrap().contains(&metal_convert));
+        assert!(metal_standing.contains(&metal_convert));
         let metal_site = PointRequest::CpuSite(CpuForm::reference(metal.backend()).unwrap().unwrap());
-        assert!(!standing(&unified, metal, &storage).unwrap().contains(&metal_site));
+        assert!(!metal_standing.contains(&metal_site));
+        assert!(!metal_standing.contains(&PointRequest::TierCopy));
 
         for executor in topology.executors() {
             if let Some(form) = ConvertForm::reference(executor.backend()).unwrap() {
@@ -1228,6 +1241,12 @@ mod tests {
         };
         assert_eq!(cpu_pending.outstanding().standing, vec![PointRequest::CpuSite(cpu_form.clone())]);
         assert!(cpu_pending.outstanding().requests().all(|r| r.outstanding(&recorded, cuda, &empty_store, None)));
+
+        let Priced::Pending(tier_pending) = TierCopyCosts::priced(&recorded, cuda, &empty_store) else {
+            panic!("empty store must leave TierCopyCosts pending");
+        };
+        assert_eq!(tier_pending.outstanding().standing, vec![PointRequest::TierCopy]);
+        assert!(tier_pending.outstanding().requests().all(|r| r.outstanding(&recorded, cuda, &empty_store, None)));
 
         let _ = std::fs::remove_dir_all(&root);
     }

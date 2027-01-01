@@ -670,12 +670,12 @@ impl ExecutionPlanDraft {
             Ok(ceiling) => ceiling,
             Err(NoBank::Unstreamed(reason)) => {
                 let mut outcome = self.place_whole_resident(definition, bound, held, budget, confirm, &mut figures, &reason)?;
-                let startup_headroom = if budget.live_below_capacity() {
+                let startup_headroom = if budget.allows_startup_fallback() && budget.live_below_capacity() {
                     budget.device.capacity.saturating_sub(budget.device.available)
                 } else {
                     0
                 };
-                let elastic_state_headroom = if budget.live_below_capacity() {
+                let elastic_state_headroom = if budget.allows_startup_fallback() && budget.live_below_capacity() {
                     figures
                         .resident
                         .as_ref()
@@ -1256,7 +1256,8 @@ impl ExecutionPlanDraft {
             let fit = budget.fit_whole_resident(&resident, charge.charge(), places)?;
             figures.resident = Some(Need { fit: Some(fit), terms: NeedTerms::of(&resident, charge.charge())? });
             if let Some(deficit_bytes) = fit.short {
-                if budget.live_below_capacity()
+                if budget.allows_startup_fallback()
+                    && budget.live_below_capacity()
                     && budget.fits_resident_capacity(&resident, charge.charge(), places)?
                 {
                     let startup_fit = budget.fit_startup(&resident, charge.charge())?;
@@ -4167,9 +4168,10 @@ impl<C: HeldCharge> Unplaced<C> {
 
 /// A load's confirm of each plan against `budget`: every plan, banked or
 /// resident, must fit `budget` — either its full served-context workload, or
-/// (when live headroom is below structural capacity and the full workload fits
-/// structural capacity) its actual startup demand, since KV history grows
-/// elastically on demand after load.
+/// (when live headroom is below structural capacity, the full workload fits
+/// structural capacity, and either the plan carries an elastic expert bank or
+/// `budget.allows_startup_fallback()` holds) its actual startup demand, since
+/// KV history grows elastically on demand after load.
 fn load_confirm<'a>(
     budget: &'a super::MemoryBudget,
 ) -> impl FnMut(&ExecutionPlanDraft, &AssessmentMemoryCharge) -> Result<Result<(), NonZeroU64>, PlanError> + 'a {
@@ -4178,7 +4180,9 @@ fn load_confirm<'a>(
         if whole.short.is_none() {
             return Ok(Ok(()));
         }
-        if budget.live_below_capacity() && budget.fits_capacity(draft, charge)? {
+        let startup_allowed =
+            draft.load().expert_bank().is_some() || budget.allows_startup_fallback();
+        if startup_allowed && budget.live_below_capacity() && budget.fits_capacity(draft, charge)? {
             return Ok(budget.fit_startup(draft, charge)?.short.map_or(Ok(()), Err));
         }
         Ok(Err(whole.short.expect("whole.short is Some")))
@@ -11857,6 +11861,127 @@ mod tests {
             }
             Placed::Short(_) => {}
         }
+    }
+
+    /// Dense (non-banked) resident admission must enforce `budget.allows_startup_fallback()`:
+    /// - On discrete GPUs (`allows_startup_fallback() == false`), when live VRAM
+    ///   headroom sits strictly between startup demand and full-context resident
+    ///   demand, `placed()` MUST fail with `PlanError::Resource` so live preview
+    ///   steps down Auto context or sheds an Auto drafter instead of silently
+    ///   spilling into WDDM Shared GPU Memory.
+    /// - On macOS Metal (`allows_startup_fallback() == true`), OS-reclaimable
+    ///   unified RAM still admits the plan via startup fallback.
+    #[test]
+    fn dense_resident_startup_fallback_respects_allows_startup_fallback() {
+        use crate::planning::fixtures::{fixture_definition_of, fixture_manifest};
+
+        let mut definition = fixture_definition_of(512);
+        definition.decoder.context_limit = 262_144;
+        let blocks = &mut definition.decoder.blocks;
+        let first = blocks[0].clone();
+        blocks.extend(std::iter::repeat_n(first, 7));
+        let manifest = fixture_manifest(&definition);
+        let limits = crate::ResourceLimits {
+            max_launch_rows: 16,
+            max_prefill_rows: 256,
+            max_launch_slots: 1,
+            max_selected_rows: 16,
+            max_drafting_slots: 1,
+            exported_logits_rows: 0,
+            max_images_per_request: magnitude_artifacts::MAX_IMAGES_PER_REQUEST,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+
+        // 1. Discrete CUDA GPU (`allows_startup_fallback() == false`): must fail cleanly.
+        let (_, _, cuda_device) = recorded(
+            seismic::fixtures::recorded::rtx3090(),
+            BackendName::Cuda,
+            64 << 30,
+            RTX3090_CUDA_GRAPHS,
+        );
+        let cuda_prepared = ExecutionPlanner::prepare(
+            &cuda_device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+        )
+        .unwrap();
+        let cuda_resident = cuda_prepared.held_whole_at(&definition, 1).unwrap();
+        let cuda_charge = cuda_resident.memory_charge(&definition).unwrap();
+        let cuda_resident_dev = cuda_charge
+            .resident_store_demands(cuda_prepared.device().topology(), cuda_prepared.device().executor(), true)
+            .unwrap()
+            .allocation_bytes();
+        let cuda_startup_dev = cuda_charge
+            .startup_store_demands(cuda_prepared.device().topology(), cuda_prepared.device().executor())
+            .unwrap()
+            .allocation_bytes();
+        assert!(cuda_resident_dev > cuda_startup_dev);
+
+        let mut cuda_live = super::MemoryBudget::of_stable(cuda_prepared.device()).unwrap();
+        assert!(!cuda_live.allows_startup_fallback());
+        cuda_live.device.capacity = cuda_resident_dev + (512 << 20);
+        cuda_live.device.available = cuda_startup_dev + (cuda_resident_dev - cuda_startup_dev) / 2;
+        assert!(cuda_live.live_below_capacity());
+        let cuda_err = cuda_prepared
+            .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &cuda_live)
+            .err()
+            .expect("discrete GPU dense resident must refuse startup fallback above live VRAM");
+        assert!(
+            matches!(cuda_err, PlanError::Resource(_)),
+            "expected PlanError::Resource on discrete live shortage, got {cuda_err:?}"
+        );
+
+        // 2. macOS Metal (`allows_startup_fallback() == true`): startup fallback still succeeds.
+        let (_, _, metal_device) = recorded(
+            seismic::fixtures::recorded::m4_pro(),
+            BackendName::Metal,
+            0,
+            seismic::GraphCost::None,
+        );
+        let metal_prepared = ExecutionPlanner::prepare(
+            &metal_device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+        )
+        .unwrap();
+        let metal_resident = metal_prepared.held_whole_at(&definition, 1).unwrap();
+        let metal_charge = metal_resident.memory_charge(&definition).unwrap();
+        let metal_resident_dev = metal_charge
+            .resident_store_demands(metal_prepared.device().topology(), metal_prepared.device().executor(), true)
+            .unwrap()
+            .allocation_bytes();
+        let metal_startup_dev = metal_charge
+            .startup_store_demands(metal_prepared.device().topology(), metal_prepared.device().executor())
+            .unwrap()
+            .allocation_bytes();
+        assert!(metal_resident_dev > metal_startup_dev);
+
+        let mut metal_live = super::MemoryBudget::of_stable(metal_prepared.device()).unwrap();
+        assert!(metal_live.allows_startup_fallback());
+        metal_live.device.capacity = metal_resident_dev + (512 << 20);
+        metal_live.device.available = metal_startup_dev + (metal_resident_dev - metal_startup_dev) / 2;
+        if let Some(ram) = metal_live.unified_host_ram.as_mut() {
+            ram.capacity = metal_live.device.capacity + (4 << 30);
+            ram.available = ram.capacity;
+        }
+        assert!(metal_live.live_below_capacity());
+        let metal_placed = metal_prepared
+            .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &metal_live)
+            .expect("macOS Metal dense resident must still admit startup fallback");
+        assert!(matches!(metal_placed, Placed::Whole(_)));
     }
 
     /// Regression for Finding B (M5 Pro 48 GB `qwen3.8` `FloorShort { over: 1.83 GB }`):

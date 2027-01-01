@@ -727,6 +727,7 @@ impl Reading {
             u64::try_from(self.immediate_supply().max(0)).expect("a store's bytes fit u64");
         self.reserve_policy_spec(u64::MAX)
             .compute(super::headroom::StoreHeadroomInput {
+                mode: crate::platform::FitMode::Live,
                 total: self.total,
                 capacity: self.capacity(),
                 budget: immediate_budget,

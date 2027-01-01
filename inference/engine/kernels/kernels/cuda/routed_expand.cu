@@ -124,8 +124,8 @@ __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
         } else if constexpr (Shape::NB == 1) {                                                              \
             if (SEISMIC_DIM_M == 1) {                                                                       \
                 constexpr bool USE_SHARED_ROW =                                                             \
-                    projection::shared_row_fits<SEISMIC_DIM_H, packets::W0, packets::W1, packets::W2,       \
-                                                packets::W3>();                                             \
+                    projection::shared_row_fits_paired<SEISMIC_DIM_H, packets::W0, packets::W1,             \
+                                                       packets::W2, packets::W3>();                         \
                 if constexpr (USE_SHARED_ROW) {                                                             \
                     if constexpr (projection::FP4_MMA && (SHARED_RECIPE == 1 || SHARED_RECIPE == 2))        \
                         projection::gemv_segment_ready<Shape>(                                              \
@@ -213,7 +213,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
         const auto up = PACKETS_RECORD(KERNEL_W1, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), expert));
         const auto scaled_epi = EXPERT_SCALED(epi, expert);
         constexpr bool USE_SHARED_ROW =
-            projection::shared_row_fits<SEISMIC_DIM_H, packets::W0, packets::W1, packets::W2, packets::W3>();
+            projection::shared_row_fits_paired<SEISMIC_DIM_H, packets::W0, packets::W1, packets::W2, packets::W3>();
         if constexpr (USE_SHARED_ROW) {
             if constexpr (projection::FP4_MMA && (ROUTED_RECIPE == 1 || ROUTED_RECIPE == 2))
                 routed_expand_run_choice<Shape>(shared, projection::packed_shared_row(row, SEISMIC_DIM_H), group, gate,

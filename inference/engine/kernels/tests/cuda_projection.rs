@@ -9,9 +9,9 @@ mod common;
 mod declared;
 
 use magnitude_kernels::{
-    dense_expand, dense_output, dense_up, embedding_rows, gated_delta_project, project_rows,
-    readout_features_rows, readout_head_rows, readout_project_rows, readout_selected_rows,
-    sample_rows, shape_rows, short_conv_project,
+    attention_project, dense_expand, dense_output, dense_up, embedding_rows, gated_delta_project,
+    project_rows, readout_features_rows, readout_head_rows, readout_project_rows,
+    readout_selected_rows, sample_rows, shape_rows, short_conv_project,
 };
 mod cuda_common;
 
@@ -2873,5 +2873,160 @@ fn cuda_elastic_residual_super_word_boundary_gemm() {
                 assert!(ran > 0, "elastic boundary {format:?} N={n} K={k} M={m} admitted 0 mappings");
             }
         }
+    }
+}
+
+/// Regression for deduplicated IQ2/IQ3/IQ1 SMEM table reserves, `records_block_tables`,
+/// and `SegmentsPointReaders` at Muse-Glimmer's `H = 6656` width:
+/// - `dense_expand` (`(IQ3_XXS, IQ3_XXS)`, `(IQ2_XS, IQ2_XS)`, mixed `(IQ1_M, Q3_K)`)
+/// - `attention_project` (`(IQ3_XXS, IQ3_XXS, IQ3_XXS)`, `(IQ2_XS, IQ2_XS, IQ2_XS)`)
+///
+/// M=1 (`shared_row`) must run without trapping and match row 0 of M=2 bit-for-bit.
+#[test]
+fn cuda_iq2_iq3_deduplicated_shared_row_and_records_tables() {
+    use magnitude_ggml::Encoding;
+    let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let mut rng = Rng(907);
+    let h = 6656usize;
+    let f = 128usize;
+    let absent = f32_tensor(&device, &[0], &[]);
+    let no_rht = i32_tensor(&device, &[0, 0], &[]);
+
+    let residual_f32: Vec<f32> = (0..2 * h).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let norm_f32: Vec<f32> = (0..h).map(|_| rng.uniform(0.5, 1.5)).collect();
+    let residual = f32_tensor(&device, &[2, h as u64], &residual_f32);
+    let norm = f32_tensor(&device, &[h as u64], &norm_f32);
+    let out_rows_1 = i32_tensor(&device, &[1], &[0]);
+    let out_rows_2 = i32_tensor(&device, &[2], &[0, 1]);
+
+    for (gate_fmt, up_fmt) in [
+        (Format::rounded(Encoding::Iq3Xxs), Format::rounded(Encoding::Iq3Xxs)),
+        (Format::rounded(Encoding::Iq2Xs), Format::rounded(Encoding::Iq2Xs)),
+        (Format::rounded(Encoding::Iq1M), Format::rounded(Encoding::Q3K)),
+    ] {
+        let gate = weight(&device, gate_fmt, f, h, &mut rng);
+        let up = weight(&device, up_fmt, f, h, &mut rng);
+        let entry = dense_expand::native_entry_with(dense_expand::Elements {
+            NW: Element::f32(),
+            GW: gate_fmt.resident(),
+            UW: up_fmt.resident(),
+            A: Element::bf16(),
+        });
+        let spec = declared::declared(
+            &device,
+            &entry,
+            |dim| match dim {
+                "H" | "NM" => h as u64,
+                "F" => f as u64,
+                "PT" => 1,
+                "GS" | "US" | "LB" | "RHT" => 0,
+                other => panic!("unexpected static {other}"),
+            },
+            &[("INT8", 0), ("K64", 0), ("OPERAND", 0)],
+        )
+        .unwrap();
+        let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+        let call = |out_rows: &Tensor| {
+            read_bf16(
+                &kernel
+                    .call(
+                        &charges,
+                        dense_expand::Args {
+                            residual: &residual,
+                            norm: &norm,
+                            gate_weight: &gate.tensor,
+                            up_weight: &up.tensor,
+                            out_rows,
+                            eps: EPSILON,
+                            activation: 0,
+                            glu_limit: &no_rht,
+                            gate_scale: &absent,
+                            up_scale: &absent,
+                            gate_bound: &absent,
+                            up_bound: &absent,
+                            rht: &no_rht,
+                        },
+                    )
+                    .unwrap()
+                    .value,
+            )
+        };
+        let m1 = call(&out_rows_1);
+        let m2 = call(&out_rows_2);
+        assert_eq!(m1, &m2[..f], "dense_expand ({gate_fmt:?}, {up_fmt:?}) H={h} M=1 vs M=2 row 0");
+        assert!(m1.iter().all(|v| v.is_finite()));
+    }
+
+    let hidden_m1 = f32_tensor(&device, &[1, h as u64], &residual_f32[..h]);
+    let hidden_m2 = f32_tensor(&device, &[2, h as u64], &residual_f32);
+    let (q_n, kv_n) = (128usize, 64usize);
+    for fmt in [Format::rounded(Encoding::Iq3Xxs), Format::rounded(Encoding::Iq2Xs)] {
+        let qw = weight(&device, fmt, q_n, h, &mut rng);
+        let kw = weight(&device, fmt, kv_n, h, &mut rng);
+        let vw = weight(&device, fmt, kv_n, h, &mut rng);
+        let empty_w = qw.tensor.slice_leading(0, 0).unwrap();
+        let entry = attention_project::native_entry_with(attention_project::Elements {
+            A: Element::bf16(),
+            Y: Element::bf16(),
+            IY: Element::bf16(),
+            NW: Element::f32(),
+            QW: fmt.resident(),
+            GW: fmt.resident(),
+            KW: fmt.resident(),
+            VW: fmt.resident(),
+            IQW: fmt.resident(),
+            IKW: fmt.resident(),
+        });
+        let spec = declared::declared(
+            &device,
+            &entry,
+            |dim| match dim {
+                "D" | "NM" => h as u64,
+                "PT" => 1,
+                "Q" => q_n as u64,
+                "K" | "V" => kv_n as u64,
+                "GR" | "IQ" | "IK" | "QS" | "GS" | "KS" | "VS" | "RHT" => 0,
+                other => panic!("unexpected static {other}"),
+            },
+            &[("INT8", 0), ("K64", 0), ("OPERAND", 0), ("GEMM_SPLIT", 1)],
+        )
+        .unwrap();
+        let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+        let call = |hidden: &Tensor| {
+            kernel
+                .call(
+                    &charges,
+                    attention_project::Args {
+                        hidden,
+                        input_norm: &norm,
+                        query_weight: &qw.tensor,
+                        gate_weight: &empty_w,
+                        key_weight: &kw.tensor,
+                        value_weight: &vw.tensor,
+                        indexer_query_weight: &empty_w,
+                        indexer_key_weight: &empty_w,
+                        epsilon: EPSILON,
+                        project_mode: 0,
+                        query_scale: &absent,
+                        gate_scale: &absent,
+                        key_scale: &absent,
+                        value_scale: &absent,
+                        query_bound: &absent,
+                        gate_bound: &absent,
+                        key_bound: &absent,
+                        value_bound: &absent,
+                        indexer_query_bound: &absent,
+                        indexer_key_bound: &absent,
+                        rht: &no_rht,
+                    },
+                )
+                .unwrap()
+        };
+        let r1 = call(&hidden_m1);
+        let r2 = call(&hidden_m2);
+        assert_eq!(read_bf16(&r1.r0), &read_bf16(&r2.r0)[..q_n], "attention_project {fmt:?} Q M=1 vs M=2");
+        assert_eq!(read_bf16(&r1.r2), &read_bf16(&r2.r2)[..kv_n], "attention_project {fmt:?} K M=1 vs M=2");
+        assert_eq!(read_bf16(&r1.r3), &read_bf16(&r2.r3)[..kv_n], "attention_project {fmt:?} V M=1 vs M=2");
     }
 }

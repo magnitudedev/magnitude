@@ -2346,6 +2346,136 @@ fn cuda_shared_row_respects_device_smem_limit() {
         &gather_dims_40k,
     );
     assert_eq!(l_gather, vec![("readout_project_rows_gather_choice".to_owned(), 0)]);
+
+    // 8. Exact deduplicated IQ2/IQ3/IQ1 table reserves on SM 12.0 (102,400 B/SM, HALF_SM_SHARED=51,200 B):
+    //    - Muse-Glimmer ffn_down shape (K=19968, N=6656, unbiased plain):
+    //      * iq3xxs (2 KiB) and iq2xs (2 KiB): 39936 + 9216 + 2048 = 51200 <= 51200 -> fits shared_row!
+    //      * iq3s (4 KiB) and iq2s (8 KiB): 53248 / 57344 > 51200 -> skips shared_row (0 B) for >=2 CTAs/SM.
+    let iq3xxs = Element::stored("iq3xxs", seismic::Layout::Mma16).unwrap();
+    let iq3s = Element::stored("iq3s", seismic::Layout::Mma16).unwrap();
+    let iq2xs = Element::stored("iq2xs", seismic::Layout::Mma16).unwrap();
+    let iq2s = Element::stored("iq2s", seismic::Layout::Mma16).unwrap();
+    let iq1m = Element::stored("iq1m", seismic::Layout::Mma16).unwrap();
+    let q3k = Element::stored("q3k", seismic::Layout::Mma16).unwrap();
+
+    for (label, w, expected_smem) in [
+        ("iq3xxs", iq3xxs, 39936u64),
+        ("iq2xs", iq2xs, 39936u64),
+        ("iq3s", iq3s, 0u64),
+        ("iq2s", iq2s, 0u64),
+    ] {
+        let elems = [("A", bf16), ("W", w), ("Y", bf16)];
+        let (launches, count) =
+            inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &elems, &glimmer_dims);
+        assert_eq!(count, 1, "project_rows {label} K=19968 M=1: plain skips stage");
+        assert_eq!(
+            launches,
+            vec![("project_rows_gemv".to_owned(), expected_smem)],
+            "project_rows {label} K=19968 M=1: exact table reserve"
+        );
+    }
+
+    //    - Deduplicated paired `dense_expand` (rms, H=40960, limit=101376):
+    //      * homogeneous (iq3xxs, iq3xxs): 81920 + 9216 + 2048 = 93184 <= 101376 -> fits shared_row
+    //      * homogeneous (iq2xs, iq2xs):   81920 + 9216 + 2048 = 93184 <= 101376 -> fits shared_row
+    //      * homogeneous (iq1m, iq1m):     81920 + 9216 + 4096 = 95232 <= 101376 -> fits shared_row
+    //      * mixed (iq1m, q3k): raw 16 KiB block_points<IQ1S>: 81920 + 9216 + 16384 = 107520 > 101376 -> stage + 0 B
+    let expand_40k = [
+        ("M", 1),
+        ("O", 1),
+        ("H", 40960),
+        ("PT", 1),
+        ("NM", 40960),
+        ("F", 6656),
+        ("GS", 0),
+        ("US", 0),
+        ("GB", 0),
+        ("UB", 0),
+        ("LB", 0),
+        ("RHT", 0),
+    ];
+    for (label, gw, uw) in [("iq3xxs", iq3xxs, iq3xxs), ("iq2xs", iq2xs, iq2xs), ("iq1m", iq1m, iq1m)] {
+        let elems = [("NW", f32_el), ("GW", gw), ("UW", uw), ("A", bf16)];
+        let (launches, count) =
+            inspect_launches::<magnitude_kernels::dense_expand::Entry>(&cuda_5090, &elems, &expand_40k);
+        assert_eq!(count, 1, "dense_expand ({label}, {label}) H=40960 M=1: deduplicated table fits shared_row");
+        assert_eq!(launches, vec![("dense_expand_gemv".to_owned(), 81920)]);
+    }
+    let mixed_iq1m_elems = [("NW", f32_el), ("GW", iq1m), ("UW", q3k), ("A", bf16)];
+    let (l_mixed_iq1m, c_mixed_iq1m) =
+        inspect_launches::<magnitude_kernels::dense_expand::Entry>(&cuda_5090, &mixed_iq1m_elems, &expand_40k);
+    assert_eq!(c_mixed_iq1m, 2, "dense_expand (iq1m, q3k) H=40960 M=1: mixed pair uses 16 KiB raw IQ1S table -> stage + gemv");
+    assert_eq!(
+        l_mixed_iq1m,
+        vec![("dense_expand_stage".to_owned(), 0), ("dense_expand_gemv".to_owned(), 0)]
+    );
+
+    //    - Deduplicated segmented `attention_project` (rms, D=40960, 3 active Q/K/V segments, limit=101376):
+    //      * (iq3xxs, iq3xxs, iq3xxs): 81920 + 9216 + 2048 = 93184 <= 101376 -> 1 launch (shared_row)
+    //      * (iq2s, iq2s, iq2s):       81920 + 9216 + 8192 = 99328 <= 101376 -> 1 launch (shared_row)
+    let attn_40k = [
+        ("M", 1),
+        ("D", 40960),
+        ("PT", 1),
+        ("NM", 40960),
+        ("Q", 4096),
+        ("GR", 0),
+        ("K", 1024),
+        ("V", 1024),
+        ("IQ", 0),
+        ("IK", 0),
+        ("QS", 0),
+        ("GS", 0),
+        ("KS", 0),
+        ("VS", 0),
+        ("QB", 0),
+        ("GB", 0),
+        ("KB", 0),
+        ("VB", 0),
+        ("IQB", 0),
+        ("IKB", 0),
+        ("RHT", 0),
+    ];
+    for (label, w) in [("iq3xxs", iq3xxs), ("iq2s", iq2s)] {
+        let elems = [
+            ("A", bf16),
+            ("Y", bf16),
+            ("IY", bf16),
+            ("NW", f32_el),
+            ("QW", w),
+            ("GW", bf16),
+            ("KW", w),
+            ("VW", w),
+            ("IQW", bf16),
+            ("IKW", bf16),
+        ];
+        let (launches, count) =
+            inspect_launches::<magnitude_kernels::attention_project::Entry>(&cuda_5090, &elems, &attn_40k);
+        assert_eq!(count, 1, "attention_project ({label}) D=40960 M=1: deduplicated table fits shared_row");
+        assert_eq!(launches, vec![("attention_project_gemv".to_owned(), 81920)]);
+    }
+
+    //    - Muse-Glimmer `dense_expand` (H=6656): M=1 uses 13,312 B shared_row, M=4 (DFlash2 verify) uses 0 B.
+    let glimmer_expand_m1 = [
+        ("M", 1), ("O", 1), ("H", 6656), ("PT", 1), ("NM", 6656), ("F", 19968),
+        ("GS", 0), ("US", 0), ("GB", 0), ("UB", 0), ("LB", 0), ("RHT", 0),
+    ];
+    let glimmer_expand_m4 = [
+        ("M", 4), ("O", 4), ("H", 6656), ("PT", 1), ("NM", 6656), ("F", 19968),
+        ("GS", 0), ("US", 0), ("GB", 0), ("UB", 0), ("LB", 0), ("RHT", 0),
+    ];
+    let glimmer_iq3_elems = [("NW", f32_el), ("GW", iq3xxs), ("UW", iq3xxs), ("A", bf16)];
+    let (l_m1, c_m1) =
+        inspect_launches::<magnitude_kernels::dense_expand::Entry>(&cuda_5090, &glimmer_iq3_elems, &glimmer_expand_m1);
+    assert_eq!(c_m1, 1);
+    assert_eq!(l_m1, vec![("dense_expand_gemv".to_owned(), 13312)]);
+    let (l_m4, c_m4) =
+        inspect_launches::<magnitude_kernels::dense_expand::Entry>(&cuda_5090, &glimmer_iq3_elems, &glimmer_expand_m4);
+    assert_eq!(c_m4, 2);
+    assert_eq!(
+        l_m4,
+        vec![("dense_expand_stage".to_owned(), 0), ("dense_expand_gemv".to_owned(), 0)]
+    );
 }
 
 #[test]

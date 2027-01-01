@@ -188,6 +188,50 @@ describe("local model serving projection", () => {
       failure: nativeFailure,
     })
   })
+
+  it("clamps capabilities.vision to false when visionChoice is Disabled even if assessment still reports vision: true", () => {
+    const entry = customSource(nativeCustomModel({
+      modelId: testModelId,
+      origin: { _tag: "Found", source: { _tag: "HuggingFaceCache" } },
+      state: {
+        _tag: "Ready",
+        installation: { _tag: "Resolved", installedBytes: 1, ownership: "External", primaryPath: "/models/test.gguf" },
+        model: readyModel,
+      },
+    }))
+    const projected = projectPresentLocalModel({
+      entry,
+      explore: Option.none(),
+      allExplore: [],
+      assessment: {
+        _tag: "Assessed",
+        assessment: fitsAssessment,
+        capabilities: {
+          vision: true,
+          tools: true,
+          structuredOutput: true,
+          reasoning: {
+            supported: false,
+            efforts: [],
+            defaultEffort: Option.none(),
+          },
+        },
+        drafter: undefined,
+        drafterWithheld: false,
+      },
+      instances: [],
+      related: [],
+      drafterChoice: { _tag: "Auto" },
+      visionChoice: { _tag: "Disabled" },
+    })
+
+    const model = Option.getOrThrow(projected)
+    expect(model.visionChoice).toEqual({ _tag: "Disabled" })
+    expect(model.servingState._tag).toBe("Assessed")
+    if (model.servingState._tag !== "Assessed") return
+    expect(model.servingState.capabilities.vision).toBe(false)
+    expect(model.servingState.capabilities.tools).toBe(true)
+  })
 })
 
 describe("automatic assessment projection", () => {

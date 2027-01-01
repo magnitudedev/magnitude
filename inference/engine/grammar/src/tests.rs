@@ -1704,3 +1704,41 @@ number ::= [0-9]+
         "direct scanner overlap must stay word-level: {report:?}"
     );
 }
+
+/// Regression: production worker threads run under `seismic_threads`'s
+/// abort-on-panic hook (`Panics::ENDS`). `Regexes::ask` must enter
+/// `seismic_threads::recoverable` (not raw `std::panic::catch_unwind`) so any
+/// upstream `derivre 0.3.12` `trie_rec` panic during overlapping `anyOf` +
+/// unconstrained `additionalProperties` tool-schema compilation unwinds cleanly
+/// into a sound fallback instead of aborting the server process with `SIGABRT`.
+#[test]
+fn overlapping_anyof_compilation_survives_production_panic_policy() {
+    const OVERLAPPING_ANYOF_TOOL_GRAMMAR: &str = r#"root ::= text tool-call
+text ::= | "<" u1 | [^<] text
+u1 ::= | "<" u1 | "t" u2 | [^<t] text
+u2 ::= | "<" u1 | [^<>] text
+tool-call ::= "<t>" tool-0 "</t>"
+tool-0 ::= "{\"name\":\"query_records\",\"arguments\":" tool-0-arg "}"
+tool-0-arg ::= "{" "\"nullable_any\"" ":" (value | "null") "," "\"mixed_container\"" ":" (closed-obj | object | array | "null") "," "\"extra_meta\"" ":" nested-object "}"
+closed-obj ::= "{" "\"id\"" ":" string "," "\"tags\"" ":" str-array "}"
+str-array ::= "[" (string ("," string)*)? "]"
+nested-object ::= "{" (string ":" object ("," string ":" object)*)? "}"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+array ::= "[" (value ("," value)*)? "]"
+value ::= object | array | string | number | "true" | "false" | "null"
+string ::= "\"" ([^"\\] | "\\" ["\\/bfnrt])* "\""
+number ::= "-"? [0-9]+ ("." [0-9]+)?
+"#;
+
+    let compiled = seismic_threads::spawn("grammar-ends-policy", || {
+        compile(OVERLAPPING_ANYOF_TOOL_GRAMMAR)
+    })
+    .expect("spawn production-policy thread")
+    .join()
+    .expect("thread must not panic or abort on overlapping anyOf tool schema")
+    .expect("overlapping anyOf tool schema must compile cleanly");
+    assert!(
+        !compiled.grammar.lark().is_empty(),
+        "compiled grammar must be non-empty"
+    );
+}

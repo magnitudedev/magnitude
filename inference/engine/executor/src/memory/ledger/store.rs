@@ -1883,10 +1883,12 @@ mod tests {
         let live_left = 16 * seismic::fixtures::GB;
         sample.grant = Some(seismic::memory::Grant::of(live_left));
 
+        let expected_cap = LUNAR_LAKE_WINDOWS_DEDICATED + LUNAR_LAKE_WINDOWS_HOST / 2;
+        assert!(LUNAR_LAKE_WINDOWS_HEAP > expected_cap);
         let grant = try_device_grant(&topology, vulkan, &sample).expect("discrete/unified Vulkan grant");
         match grant {
             DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left, .. } => {
-                assert_eq!(capacity, LUNAR_LAKE_WINDOWS_HEAP);
+                assert_eq!(capacity, expected_cap);
                 assert_eq!(left, live_left);
                 assert_eq!(dedicated, LUNAR_LAKE_WINDOWS_DEDICATED);
                 assert_eq!(dedicated_left, LUNAR_LAKE_WINDOWS_DEDICATED);
@@ -1896,7 +1898,7 @@ mod tests {
 
         let (_, reading) = DeviceLedgers::unified_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
             .read_granted(&sample, grant);
-        assert_eq!(reading.device.capacity(), LUNAR_LAKE_WINDOWS_HEAP);
+        assert_eq!(reading.device.capacity(), expected_cap);
         assert_eq!(reading.device.budget(), live_left);
     }
 

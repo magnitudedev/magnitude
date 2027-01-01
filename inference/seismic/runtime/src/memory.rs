@@ -65,9 +65,11 @@ pub(crate) fn store_charges(
 /// it there: in host RAM its footprint
 /// ([`seismic_native_target::process::host_footprint`], plus any unified-memory
 /// CUDA driver holdings NVML reports for an external process); in a discrete
-/// GPU's own memory what NVML counts of it ([`seismic_cuda::process_footprint`]).
-/// Unobserved in every other store, and wherever the system reports no
-/// figure: no figure is guessed.
+/// GPU's own memory what NVML counts of it ([`seismic_cuda::process_footprint`])
+/// on non-Windows platforms, or DXGI local video memory `CurrentUsage`
+/// ([`seismic_discovery::dxgi_local_video_memory`]) for the current process on
+/// Windows WDDM. Unobserved in every other store, and wherever the system
+/// reports no figure: no figure is guessed.
 pub fn process_footprint(process: ProcessId, store: &StoreIdentity) -> ProcessFootprint {
     match store {
         StoreIdentity::HostRam => {
@@ -83,11 +85,71 @@ pub fn process_footprint(process: ProcessId, store: &StoreIdentity) -> ProcessFo
                 )
             }
         }
-        StoreIdentity::DeviceMemory(PhysicalIdentity::Uuid(uuid)) => seismic_cuda::process_footprint(process, *uuid),
+        StoreIdentity::DeviceMemory(PhysicalIdentity::Uuid(uuid)) => {
+            #[cfg(target_os = "windows")]
+            {
+                wddm_process_footprint(
+                    process,
+                    ProcessId::current(),
+                    || windows_device_luid(*uuid),
+                    seismic_discovery::dxgi_local_video_memory,
+                )
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                seismic_cuda::process_footprint(process, *uuid)
+            }
+        }
         StoreIdentity::DeviceMemory(PhysicalIdentity::Host { .. } | PhysicalIdentity::Registry(_)) | StoreIdentity::Volume(_) => {
             ProcessFootprint::Unobserved
         }
     }
+}
+
+/// Resolve a Windows WDDM adapter LUID for the device store `uuid` from CUDA
+/// or Vulkan device descriptors, cached once without creating any GPU context
+/// or logical device.
+#[cfg(target_os = "windows")]
+fn windows_device_luid(uuid: [u8; 16]) -> Option<[u8; 8]> {
+    if let Some(luid) = seismic_cuda::device_luid(uuid) {
+        return Some(luid);
+    }
+    static VULKAN_LUIDS: std::sync::OnceLock<Vec<([u8; 16], [u8; 8])>> = std::sync::OnceLock::new();
+    VULKAN_LUIDS
+        .get_or_init(|| {
+            seismic_vulkan::discover()
+                .map(|devices| {
+                    devices
+                        .into_iter()
+                        .filter_map(|description| {
+                            description.info.luid.map(|luid| (description.info.uuid, luid))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .iter()
+        .find_map(|&(device_uuid, luid)| (device_uuid == uuid).then_some(luid))
+}
+
+/// Per-process Windows WDDM local VRAM footprint via DXGI `CurrentUsage`
+/// (`IDXGIAdapter3::QueryVideoMemoryInfo` reports the calling process alone,
+/// so external PIDs remain `Unobserved`).
+#[cfg(any(target_os = "windows", test))]
+fn wddm_process_footprint(
+    process: ProcessId,
+    current: ProcessId,
+    luid: impl FnOnce() -> Option<[u8; 8]>,
+    dxgi: impl FnOnce([u8; 8]) -> Option<seismic_discovery::DxgiVideoMemory>,
+) -> ProcessFootprint {
+    if process != current {
+        return ProcessFootprint::Unobserved;
+    }
+    let Some(luid) = luid() else {
+        return ProcessFootprint::Unobserved;
+    };
+    dxgi(luid)
+        .map_or(ProcessFootprint::Unobserved, |info| ProcessFootprint::Observed(info.current_usage))
 }
 
 fn combine_host_footprint(
@@ -562,6 +624,46 @@ mod tests {
         );
         assert_eq!(
             combine_host_footprint(ProcessFootprint::Unobserved, [ProcessFootprint::Observed(40)]),
+            ProcessFootprint::Unobserved,
+        );
+    }
+
+    #[test]
+    fn wddm_process_footprint_observes_current_process_dxgi_usage_and_ignores_other_pids() {
+        let current = ProcessId::current();
+        let other = ProcessId::of(current.get().wrapping_add(1));
+        let adapter_luid = [0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0];
+
+        assert_eq!(
+            wddm_process_footprint(
+                current,
+                current,
+                || Some(adapter_luid),
+                |luid| {
+                    assert_eq!(luid, adapter_luid);
+                    Some(seismic_discovery::DxgiVideoMemory {
+                        budget: 14 << 30,
+                        current_usage: 4_500 << 20,
+                    })
+                },
+            ),
+            ProcessFootprint::Observed(4_500 << 20),
+        );
+        assert_eq!(
+            wddm_process_footprint(
+                other,
+                current,
+                || panic!("non-current PID must not query DXGI"),
+                |_| panic!("non-current PID must not query DXGI"),
+            ),
+            ProcessFootprint::Unobserved,
+        );
+        assert_eq!(
+            wddm_process_footprint(current, current, || None, |_| panic!("missing LUID must not query DXGI")),
+            ProcessFootprint::Unobserved,
+        );
+        assert_eq!(
+            wddm_process_footprint(current, current, || Some(adapter_luid), |_| None),
             ProcessFootprint::Unobserved,
         );
     }
