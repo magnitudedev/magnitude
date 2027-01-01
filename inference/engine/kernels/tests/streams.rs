@@ -2130,8 +2130,9 @@ fn cuda_stream_mix_down_gemv_parts_odd_segments_and_subparts() {
 
 /// Verifies Qwen4 NVFP4 `stream_mix_up` (`H = 2048, S = 4, LR = 256`,
 /// `UW = q8g32s`, `NW = bf16`, `A = bf16`) across `collapsed` (`M <= 8`),
-/// `collapsed16` (`9 <= M <= 16`), and fallback (`M > 16`) matches the host
-/// ascending stream collapse at both default and `OPERAND = 0` specializations.
+/// `collapsed16` (`9 <= M <= 16`), `collapsed_gemm_small` (`17 <= M <= 64`) and
+/// `collapsed_gemm` (`M > 64`) matches the host ascending stream collapse at
+/// both default and `OPERAND = 0` specializations.
 #[test]
 fn cuda_stream_mix_up_collapsed_qwen4_parity() {
     let Some(device) = devices()
@@ -2192,7 +2193,7 @@ fn cuda_stream_mix_up_collapsed_qwen4_parity() {
     .unwrap();
     let exact_kernel = exact_entry.prepare(&device, &exact_spec).unwrap();
     let sigmoid = |v: f64| 1.0 / (1.0 + (-v).exp());
-    for rows in [1usize, 4, 8, 9, 16, 17] {
+    for rows in [1usize, 4, 8, 9, 16, 17, 130] {
         let low = bf16(&pattern(rows * r, 5 + rows as u32, 0.25));
         let hidden = pattern(rows * width, 11 + rows as u32, 4.0);
         let inverse = (0..rows * s)

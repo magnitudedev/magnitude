@@ -385,11 +385,15 @@ native stream_mix_up for metal from "metal/stream_mix_up.metal":
 # CUDA: up to VERIFY_ROWS (`S in 2..=32`, `H % 16 == 0`, `LR % 64 == 0`,
 # `LR <= 1024`), `stream_mix_up_collapsed` / `collapsed16` fuse all streams'
 # projections over one 16-column tile per block into collapsed `[M, H]` with
-# zero `per_stream` scratch or collapse launch; wider or prefill calls write
-# `per_stream` partials and collapse them in stream order.
+# zero `per_stream` scratch or collapse launch. Past VERIFY_ROWS a packed `up`
+# of 2, 4 or 8 streams (`H % 64 == 0`) does the same in the GEMM
+# (`stream_mix_up_collapsed_gemm`): a block's eight weight tiles are the same
+# 128 / S columns of every stream, summed in shared memory. Every other call
+# writes `per_stream` partials and collapses them in stream order.
 native stream_mix_up for cuda from "cuda/stream_mix_up.cu":
     static (H, S, LR, US, RHT)
-    scratch per_stream bytes (M * S * H * 4) when S > 1 and (M > VERIFY_ROWS or S > 32 or H % 16 != 0 or LR % 64 != 0 or LR > 1024 or operands(UW) != 0)
+    let COLLAPSED_LAYOUT = 2 * (128 * 96 + 8 * 16 * row_bytes(UW, codes, 64)) + 2 * 128 * 16 * ceil_div(row_bytes(UW, coefficients, 256), 16) + 8 * 16 * 16 * ceil_div(4 * (64 / max(1, min(axis(UW, COEFF_GROUP), 64))) * (2 - (2 - axis(UW, COEFF)) * (1 - min(1, axis(UW, COEFF_BIAS)))), 16)
+    scratch per_stream bytes (M * S * H * 4) when S > 1 and ((M <= VERIFY_ROWS and (S > 32 or H % 16 != 0 or LR % 64 != 0 or LR > 1024 or operands(UW) != 0)) or (M > VERIFY_ROWS and (SPLIT != 1 or (S != 2 and S != 4 and S != 8) or H % 64 != 0 or dense_bytes(UW) != 0 or operands(UW) != 0)))
     scratch rht_staged bytes (M * LR * 2) when RHT != 0 and (M > VERIFY_ROWS or S == 1 or S > 32 or H % 16 != 0 or LR % 64 != 0 or LR > 1024 or operands(UW) != 0)
     project dense single (up_weight)
     restate arithmetic SPLIT in [1, 2] default 1
@@ -406,7 +410,19 @@ native stream_mix_up for cuda from "cuda/stream_mix_up.cu":
         threadgroups (ceil_div(H, 16), 1, 1)
         threads_per_threadgroup (min(S, 4) * 32, 1, 1)
         shared_bytes (M * LR * 2 + min(S, 4) * M * 17 * 4 + M * S * 4 + min(1, S / 5) * M * 16 * 4)
-    launch stream_mix_up_collapse when S > 1 and (M > VERIFY_ROWS or S > 32 or H % 16 != 0 or LR % 64 != 0 or LR > 1024 or operands(UW) != 0):
+    launch stream_mix_up_collapsed_gemm_small replaces gemm_small when SPLIT == 1 and (S == 2 or S == 4 or S == 8) and H % 64 == 0 and dense_bytes(UW) == 0 and operands(UW) == 0:
+        reads (INT8, K64, OPERAND)
+        threadgroups (S * H / 128, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (3 * (64 * 144 + 10240) + 2048)
+    launch stream_mix_up_collapsed_gemm replaces gemm when SPLIT == 1 and (S == 2 or S == 4 or S == 8) and H % 64 == 0 and dense_bytes(UW) == 0 and operands(UW) == 0:
+        params (ROTATE in [2, 1, 4] default 2, RESIDENT_BLOCKS in [1, 2] default 1)
+        where (RESIDENT_BLOCKS == 1 or (INT8 == 1 and COLLAPSED_LAYOUT <= device.shared_bytes_per_unit / 2))
+        reads (INT8, K64, OPERAND)
+        threadgroups (S * H / 128, ceil_div(M, 128), 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes ((2 - RESIDENT_BLOCKS) * (2 * (128 * 144 + 10240) + 2048) + (RESIDENT_BLOCKS - 1) * COLLAPSED_LAYOUT)
+    launch stream_mix_up_collapse when S > 1 and ((M <= VERIFY_ROWS and (S > 32 or H % 16 != 0 or LR % 64 != 0 or LR > 1024 or operands(UW) != 0)) or (M > VERIFY_ROWS and (SPLIT != 1 or (S != 2 and S != 4 and S != 8) or H % 64 != 0 or dense_bytes(UW) != 0 or operands(UW) != 0))):
         threadgroups (ceil_div(H, 1024), min(M, 32768), 1)
         threads_per_threadgroup (256, 1, 1)
 
