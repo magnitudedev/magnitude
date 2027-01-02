@@ -112,6 +112,7 @@ mod resident_weights;
 mod resources;
 
 pub use completion::{Completed, Completion, CompletionWake};
+pub use magnitude_state::mongrelkv;
 pub use experts::derived::{import_host_slots, import_slots, import_slots_with_demand};
 /// A process whose footprint a grant is credited by (`memory::ledger::Grant`).
 pub use seismic::ProcessId;

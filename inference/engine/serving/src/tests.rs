@@ -4829,6 +4829,663 @@ mod issue_520_qwen_vision_http {
             );
         }
     }
+
+    #[tokio::test]
+    async fn mongrel_kv_http_api_security_isolation_and_http_400_fail_closed() {
+        let conformance = (|| {
+            if let Some(env_dir) = std::env::var_os("MONGRELKV_CONFORMANCE_DIR") {
+                let p = std::path::PathBuf::from(env_dir);
+                if p.join("vectors.json").is_file() {
+                    return std::fs::canonicalize(p).expect("canonicalize MONGRELKV_CONFORMANCE_DIR");
+                }
+            }
+            let rel = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../mongrelkv/conformance");
+            if rel.join("vectors.json").is_file() {
+                return std::fs::canonicalize(rel).expect("canonicalize conformance dir");
+            }
+            let cargo_home = std::env::var_os("CARGO_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cargo"))
+                });
+            if let Some(home) = cargo_home {
+                if let Ok(repos) = std::fs::read_dir(home.join("git/checkouts")) {
+                    for repo in repos.flatten() {
+                        if !repo.file_name().to_string_lossy().starts_with("mongrelkv-") {
+                            continue;
+                        }
+                        if let Ok(revs) = std::fs::read_dir(repo.path()) {
+                            for rev in revs.flatten() {
+                                let cand = rev.path().join("conformance");
+                                if cand.join("vectors.json").is_file() {
+                                    return std::fs::canonicalize(cand)
+                                        .expect("canonicalize cargo checkout conformance dir");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            panic!(
+                "MongrelKV conformance fixtures missing at {} and Cargo git checkouts (set MONGRELKV_CONFORMANCE_DIR)",
+                rel.display()
+            );
+        })();
+        assert!(
+            conformance.join("positive/mkkv_v2_mixed_l23q8_restq4.mkkv").is_file(),
+            "MongrelKV conformance fixtures missing at {}",
+            conformance.display()
+        );
+        let valid_page = conformance.join("positive/mkkv_v2_mixed_l23q8_restq4.mkkv");
+        let bad_magic = conformance.join("negative/bad_magic.bin");
+        let corrupt_crc = conformance.join("negative/mkkv_corrupt_crc32.mkkv");
+
+        // 1. Standard requests attempting to spoof `"mongrelkv:"` cache_salt MUST be escaped
+        //    to `"standard:mongrelkv:..."` across all 3 protocols.
+        let chat_spoof = chat_request(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "cache_salt": "mongrelkv:deadbeef"
+        }))
+        .unwrap();
+        assert_eq!(
+            chat_spoof.controls.prompt_cache,
+            PromptCache::Allowed {
+                partition: Some("standard:mongrelkv:deadbeef".into())
+            }
+        );
+        assert!(chat_spoof.controls.mongrel_kv.is_none());
+
+        let resp_spoof = responses_request(json!({
+            "model": "m",
+            "input": "hi",
+            "cache_salt": "mongrelkv:deadbeef"
+        }))
+        .unwrap();
+        assert_eq!(
+            resp_spoof.controls.prompt_cache,
+            PromptCache::Allowed {
+                partition: Some("standard:mongrelkv:deadbeef".into())
+            }
+        );
+
+        let anth_spoof = anthropic_request(json!({
+            "model": "m",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "cache_salt": "mongrelkv:deadbeef"
+        }))
+        .unwrap();
+        assert_eq!(
+            anth_spoof.controls.prompt_cache,
+            PromptCache::Allowed {
+                partition: Some("standard:mongrelkv:deadbeef".into())
+            }
+        );
+
+        // 2. Disabled by default: returns HTTP 400 without invoking the model!
+        let disabled_source = Arc::new(Scripted::new(Script::text("ok")));
+        let disabled_app = router(Serving::new(disabled_source.clone()));
+        let disabled_reply = send(
+            disabled_app,
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "mongrel_kv": {
+                    "page_path": valid_page.to_str().unwrap()
+                }
+            }),
+        )
+        .await;
+        assert_eq!(disabled_reply.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            disabled_source.observed.invocations.load(Ordering::Relaxed),
+            0,
+            "disabled MongrelKV must reject before invoking model"
+        );
+
+        // 3. Enabled with confined allowlist directory (`--enable-mongrel-kv-dir`).
+        let mut cfg = magnitude_engine::mongrelkv::MongrelKvConfig::disabled();
+        cfg.allowed_page_dirs = vec![conformance.clone()];
+        let enabled_source = Arc::new(Scripted::new(Script::text("hydrated-answer")));
+        let make_app = || {
+            router(Serving::new(enabled_source.clone()).with_mongrel_kv(cfg.clone()))
+        };
+
+        // 3a. Valid disk page succeeds with HTTP 200 and attaches isolated salt + pinned payload!
+        let ok_reply = send(
+            make_app(),
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "question"}],
+                "mongrel_kv": {
+                    "page_path": valid_page.to_str().unwrap(),
+                    "tenant_id": "tenant-1"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(ok_reply.status, StatusCode::OK, "body: {}", ok_reply.body);
+        {
+            let reqs = enabled_source.observed.requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            let payload = reqs[0]
+                .1
+                .controls
+                .mongrel_kv
+                .as_ref()
+                .expect("verified MongrelKV payload forwarded");
+            assert_eq!(payload.n_tokens, 4);
+            assert_eq!(payload.format_tag, magnitude_engine::mongrelkv::FORMAT_TAG_MKKV);
+            assert!(payload.isolation_salt.starts_with("mongrelkv:"));
+            assert_eq!(
+                reqs[0].1.controls.prompt_cache,
+                PromptCache::Allowed {
+                    partition: Some(payload.isolation_salt.clone())
+                }
+            );
+        }
+
+        // 3b. Path traversal (`..`), bad magic, corrupt CRC32, enable_thinking=true, and
+        //     disallowed inline base64 ALL return HTTP 400!
+        let bad_cases = vec![
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "q"}],
+                "mongrel_kv": { "page_path": "../etc/passwd" }
+            }),
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "q"}],
+                "mongrel_kv": { "page_path": bad_magic.to_str().unwrap() }
+            }),
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "q"}],
+                "mongrel_kv": {
+                    "page_path": corrupt_crc.to_str().unwrap(),
+                    "expected_crc32": 1280629799u32
+                }
+            }),
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "q"}],
+                "enable_thinking": true,
+                "mongrel_kv": { "page_path": valid_page.to_str().unwrap() }
+            }),
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "q"}],
+                "mongrel_kv": { "page_base64": "TUtLVg==" }
+            }),
+        ];
+        for (idx, body) in bad_cases.into_iter().enumerate() {
+            let reply = send(make_app(), "/v1/chat/completions", &[], body).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::BAD_REQUEST,
+                "bad case {idx} must return HTTP 400, got {}: {}",
+                reply.status,
+                reply.body
+            );
+        }
+        assert_eq!(
+            enabled_source.observed.requests.lock().unwrap().len(),
+            1,
+            "none of the invalid requests may reach the model"
+        );
+
+        // 4. Inline base64 succeeds when explicitly enabled and returns HTTP 400 on bad base64.
+        use base64::Engine as _;
+        let raw_bytes = std::fs::read(&valid_page).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+        let mut inline_cfg = magnitude_engine::mongrelkv::MongrelKvConfig::disabled();
+        inline_cfg.allow_inline_pages = true;
+        let inline_source = Arc::new(Scripted::new(Script::text("inline-ok")));
+        let inline_ok = send(
+            router(Serving::new(inline_source.clone()).with_mongrel_kv(inline_cfg.clone())),
+            "/v1/responses",
+            &[],
+            json!({
+                "model": "test-model",
+                "input": "hello",
+                "mongrel_kv": { "page_base64": b64 }
+            }),
+        )
+        .await;
+        assert_eq!(inline_ok.status, StatusCode::OK, "body: {}", inline_ok.body);
+        assert_eq!(inline_source.observed.requests.lock().unwrap().len(), 1);
+
+        let inline_bad = send(
+            router(Serving::new(inline_source.clone()).with_mongrel_kv(inline_cfg.clone())),
+            "/anthropic/v1/messages",
+            &[],
+            json!({
+                "model": "test-model",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hello"}],
+                "mongrel_kv": { "page_base64": "!!!not-base64!!!" }
+            }),
+        )
+        .await;
+        assert_eq!(inline_bad.status, StatusCode::BAD_REQUEST);
+
+        // 5. Unsigned inline manifest_json without a server HMAC key MUST fail closed (HTTP 400),
+        //    and conflicting HTTP request system prompt vs mongrel_kv.system_prompt_sha256 MUST fail closed.
+        let unsigned_manifest_reply = send(
+            router(Serving::new(inline_source.clone()).with_mongrel_kv(inline_cfg.clone())),
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "mongrel_kv": {
+                    "page_base64": b64,
+                    "manifest_json": "{}"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(unsigned_manifest_reply.status, StatusCode::BAD_REQUEST);
+
+        let sys_conflict_reply = send(
+            router(Serving::new(inline_source.clone()).with_mongrel_kv(inline_cfg.clone())),
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "test-model",
+                "messages": [
+                    {"role": "system", "content": "actual system prompt"},
+                    {"role": "user", "content": "hello"}
+                ],
+                "mongrel_kv": {
+                    "page_base64": b64,
+                    "system_prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(sys_conflict_reply.status, StatusCode::BAD_REQUEST);
+
+        // 6. Multimodal image attachments + MongrelKV MUST fail closed pre-stream (HTTP 400).
+        let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let multimodal_reply = send(
+            router(Serving::new(inline_source.clone()).with_mongrel_kv(inline_cfg.clone())),
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "test-model",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{tiny_png_b64}")}}
+                    ]
+                }],
+                "mongrel_kv": { "page_base64": b64 }
+            }),
+        )
+        .await;
+        assert_eq!(multimodal_reply.status, StatusCode::BAD_REQUEST);
+        assert_eq!(inline_source.observed.requests.lock().unwrap().len(), 1);
+
+        // 7. [P0-1] Force `ReasoningIntent::Disabled` + `reasoning_budget = None` on all 3
+        //    endpoints when `mongrel_kv` is attached, and fail closed HTTP 400 on every
+        //    thinking/reasoning/budget/adaptive/chat_template_kwargs bypass vector!
+        {
+            let check_src = Arc::new(Scripted::new(Script::text("no-think")));
+            let make_inline_app = || {
+                router(Serving::new(check_src.clone()).with_mongrel_kv(inline_cfg.clone()))
+            };
+            // All 3 endpoints must explicitly force ReasoningIntent::Disabled (never ModelDefault).
+            for (endpoint, body) in [
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/responses",
+                    json!({
+                        "model": "test-model",
+                        "input": "q",
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/anthropic/v1/messages",
+                    json!({
+                        "model": "test-model",
+                        "max_tokens": 16,
+                        "messages": [{"role": "user", "content": "q"}],
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+            ] {
+                let r = send(make_inline_app(), endpoint, &[], body).await;
+                assert_eq!(r.status, StatusCode::OK, "{endpoint}: {}", r.body);
+            }
+            {
+                let reqs = check_src.observed.requests.lock().unwrap();
+                assert_eq!(reqs.len(), 3);
+                for (i, (_, gen_req)) in reqs.iter().enumerate() {
+                    assert_eq!(
+                        gen_req.input.reasoning,
+                        ReasoningIntent::Disabled,
+                        "endpoint {i} must force ReasoningIntent::Disabled (not ModelDefault)"
+                    );
+                    assert_eq!(
+                        gen_req.controls.reasoning_budget, None,
+                        "endpoint {i} must clear reasoning_budget"
+                    );
+                }
+            }
+
+            // Adversarial thinking/reasoning/budget bypasses across all 3 endpoints -> HTTP 400!
+            let thinking_bypasses = vec![
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": {"enable_thinking": true},
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": {"thinking": true},
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": {"thinking_mode": "thinking"},
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": {"reasoning_effort": "high"},
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "thinking_budget_tokens": 1024,
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "reasoning": {"max_tokens": 1024},
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/responses",
+                    json!({
+                        "model": "test-model",
+                        "input": "q",
+                        "reasoning": {"effort": "high"},
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/responses",
+                    json!({
+                        "model": "test-model",
+                        "input": "q",
+                        "reasoning": {"summary": "auto"},
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/anthropic/v1/messages",
+                    json!({
+                        "model": "test-model",
+                        "max_tokens": 16,
+                        "thinking": {"type": "adaptive"},
+                        "messages": [{"role": "user", "content": "q"}],
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/anthropic/v1/messages",
+                    json!({
+                        "model": "test-model",
+                        "max_tokens": 16,
+                        "thinking": {"type": "enabled", "budget_tokens": 1024},
+                        "messages": [{"role": "user", "content": "q"}],
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/anthropic/v1/messages",
+                    json!({
+                        "model": "test-model",
+                        "max_tokens": 16,
+                        "output_config": {"effort": "high"},
+                        "messages": [{"role": "user", "content": "q"}],
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "budget_tokens": 512 },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "preserve_thinking": true },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "output_config": {"effort": "high"} },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "mongrel_kv": { "page_base64": b64, "tenant_id": "tenant\u{0000}spoof" }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "mongrel_kv": { "page_base64": b64, "base_fingerprint": "fp\u{0000}spoof" }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "cache_salt": "salt\u{0000}spoof",
+                        "messages": [{"role": "user", "content": "q"}]
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "reasoning": {},
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/responses",
+                    json!({
+                        "model": "test-model",
+                        "input": "q",
+                        "reasoning": {},
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "clear_thinking": false },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "reasoning": {} },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "effort_name": "high" },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "reasoning_budget_tokens": 128 },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+            ];
+            for (idx, (endpoint, body)) in thinking_bypasses.into_iter().enumerate() {
+                let r = send(make_inline_app(), endpoint, &[], body).await;
+                assert_eq!(
+                    r.status,
+                    StatusCode::BAD_REQUEST,
+                    "thinking bypass {idx} on {endpoint} must fail closed HTTP 400, got {}: {}",
+                    r.status,
+                    r.body
+                );
+            }
+            assert_eq!(
+                check_src.observed.requests.lock().unwrap().len(),
+                3,
+                "no thinking bypass request may reach the model"
+            );
+        }
+
+        // 8. [P0-2] Omitting a system message MUST hash `""` (never skip manifest
+        //    `system_prompt_sha256` comparison or trust a caller-spoofed digest!).
+        {
+            let bound_page = conformance.join("security/bound_page.mkkv");
+            let bound_manifest_str =
+                std::fs::read_to_string(conformance.join("security/bound_page.manifest.json"))
+                    .unwrap();
+            let bound_manifest: Value = serde_json::from_str(&bound_manifest_str).unwrap();
+            let manifest_sys_sha = bound_manifest["system_prompt_sha256"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // 8a. Server has NO expected_system_prompt_sha256 configured, but the signed
+            //     page's manifest binds a non-empty system prompt -> omitting system message
+            //     must hash "" != manifest_sys_sha and fail closed HTTP 400!
+            let mut bound_cfg = magnitude_engine::mongrelkv::MongrelKvConfig::disabled();
+            bound_cfg.allowed_page_dirs = vec![conformance.clone()];
+            bound_cfg.security_policy.manifest_hmac_key =
+                Some(b"mongrelkv-conformance-bundle-key".to_vec());
+            let bound_src = Arc::new(Scripted::new(Script::text("bound-ok")));
+            let r_omit = send(
+                router(Serving::new(bound_src.clone()).with_mongrel_kv(bound_cfg.clone())),
+                "/v1/chat/completions",
+                &[],
+                json!({
+                    "model": "test-model",
+                    "messages": [{"role": "user", "content": "user only without system prompt"}],
+                    "mongrel_kv": {
+                        "page_path": bound_page.to_str().unwrap()
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(
+                r_omit.status,
+                StatusCode::BAD_REQUEST,
+                "omitting system message against system-prompt-bound manifest must fail closed: {}",
+                r_omit.body
+            );
+
+            // 8b. Even when server pins expected_system_prompt_sha256 = manifest_sys_sha,
+            //     a caller with NO system message spoofing mongrel_kv.system_prompt_sha256
+            //     MUST fail closed HTTP 400!
+            bound_cfg.security_policy.expected_system_prompt_sha256 =
+                Some(manifest_sys_sha.clone());
+            bound_cfg.security_policy.require_system_prompt_sha256 = true;
+            let r_spoof = send(
+                router(Serving::new(bound_src.clone()).with_mongrel_kv(bound_cfg)),
+                "/v1/chat/completions",
+                &[],
+                json!({
+                    "model": "test-model",
+                    "messages": [{"role": "user", "content": "spoofed digest without system message"}],
+                    "mongrel_kv": {
+                        "page_path": bound_page.to_str().unwrap(),
+                        "system_prompt_sha256": manifest_sys_sha
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(
+                r_spoof.status,
+                StatusCode::BAD_REQUEST,
+                "spoofed mongrel_kv.system_prompt_sha256 with omitted system message must fail closed: {}",
+                r_spoof.body
+            );
+            assert_eq!(bound_src.observed.requests.lock().unwrap().len(), 0);
+        }
+    }
 }
 
 #[tokio::test]

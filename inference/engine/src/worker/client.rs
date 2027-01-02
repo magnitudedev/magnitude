@@ -37,6 +37,8 @@ pub struct RequestOptions {
     pub retention: PrefixRetention,
     /// Output batches buffered for this request, on each side.
     pub output_capacity: usize,
+    /// Optional verified & integrity-pinned MongrelKV binary page injection payload.
+    pub mongrel_kv: Option<magnitude_state::mongrelkv::VerifiedMongrelKvPayload>,
 }
 
 /// One event of a request's ordered outcome stream. Exactly one terminal
@@ -940,6 +942,7 @@ impl EngineClient {
                         constraint: request.constraint,
                         retention: request.retention,
                         output_capacity,
+                        mongrel_kv: request.mongrel_kv,
                     })),
                 ))
             },

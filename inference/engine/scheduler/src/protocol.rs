@@ -29,6 +29,10 @@ pub struct AdmitRequest {
 
 pub enum WorkerCommand {
     Admit(AdmitRequest),
+    AdmitWithMongrelKv {
+        request: AdmitRequest,
+        payload: magnitude_state::mongrelkv::VerifiedMongrelKvPayload,
+    },
     Stop { request: RequestId },
     Status { request: RequestId },
     /// The memory heap's classified holdings and standing.

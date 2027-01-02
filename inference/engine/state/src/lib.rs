@@ -9,6 +9,8 @@ mod codec;
 mod domain;
 mod layout;
 mod mesh;
+pub mod mongrelkv;
+mod mongrelkv_cache;
 
 pub use advance::{
     CodecConversionStep, OwnedAdvanceBindings, OwnedAdvanceResolution, OwnedChainAdvance,
@@ -1458,6 +1460,8 @@ impl ShrinkRelease {
 /// when empty, only through the store's [`StoreBindings`].
 pub struct StateStore {
     device: Device,
+    /// Shared charges handle retained for lazy MongrelKV staging/cache allocations (0 bytes at startup).
+    charges: seismic::Charges,
     /// The granule pool for history slabs: each backed history slab is one of
     /// its granules.
     pool: Pool,
@@ -1481,6 +1485,8 @@ pub struct StateStore {
     backing: RefCell<StoreBacking>,
     banks: BankPool,
     zero_seed: BankHandle,
+    /// Lazy MongrelKV pinned staging slab, `Transfer` queue, and bounded device hydrated LRU cache.
+    mongrelkv_runtime: RefCell<mongrelkv_cache::MongrelKvDeviceRuntime>,
 }
 
 /// One store's demand for `rows` free rows in one stored history domain.
@@ -1735,6 +1741,7 @@ impl StateStore {
         }
         let store = Rc::new(Self {
             device: charges.device(),
+            charges: charges.share(),
             pool,
             recurrent_pool,
             separate_recurrent_pool,
@@ -1749,6 +1756,7 @@ impl StateStore {
             backing: RefCell::new(StoreBacking::new(history, recurrent)),
             banks,
             zero_seed,
+            mongrelkv_runtime: RefCell::new(mongrelkv_cache::MongrelKvDeviceRuntime::new()),
         });
         Ok((store.clone(), StoreBindings { store }))
     }

@@ -424,6 +424,7 @@ impl Session {
             constraint,
             retention,
             output_capacity,
+            mongrel_kv,
         } = admission;
         let invalid = |reason: String| RequestError::InvalidRequest { reason };
         if output_capacity == 0 {
@@ -433,7 +434,11 @@ impl Session {
             .validated(&self.loaded.definition)
             .map_err(|error| invalid(error.to_string()))?;
         let limit = self.loaded.definition.decoder.context_limit;
-        let required = input.tokens().len() as u64;
+        let required = (input.tokens().len() as u64).saturating_add(
+            mongrel_kv
+                .as_ref()
+                .map_or(0, |payload| u64::from(payload.n_tokens)),
+        );
         if required >= limit {
             return Err(RequestError::ContextLengthExceeded { required, limit });
         }
@@ -448,15 +453,20 @@ impl Session {
                 input.prompt_coordinates(),
             )
             .map_err(invalid)?;
-        Ok((
-            WorkerCommand::Admit(AdmitRequest {
-                seed,
-                input,
-                retention,
-                output_capacity,
-            }),
+        let admit_req = AdmitRequest {
+            seed,
+            input,
+            retention,
             output_capacity,
-        ))
+        };
+        let command = match mongrel_kv {
+            Some(payload) => WorkerCommand::AdmitWithMongrelKv {
+                request: admit_req,
+                payload,
+            },
+            None => WorkerCommand::Admit(admit_req),
+        };
+        Ok((command, output_capacity))
     }
 
     fn refuse(&self, id: HostRequestId, error: RequestError) -> Result<(), TransportError> {

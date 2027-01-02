@@ -159,6 +159,7 @@ fn generate(engine: &ReadyEngine, tokens: usize) -> Result<(Vec<TokenId>, Finish
                 constraint: None,
                 retention: PrefixRetention::Transient,
                 output_capacity: 16,
+                mongrel_kv: None,
             })
             .await
             .map_err(|error| error.to_string())?;

@@ -636,8 +636,12 @@ fn sources() -> Vec<(String, PathBuf)> {
     while let Some(directory) = pending.pop() {
         for dependency in packages[&directory]["dependencies"].as_array().unwrap() {
             let Some(path) = dependency["path"].as_str() else { continue };
-            if dependency["kind"].is_null() && reached.insert(PathBuf::from(path)) {
-                pending.push(PathBuf::from(path));
+            let dep_dir = PathBuf::from(path);
+            if dependency["kind"].is_null()
+                && packages.contains_key(&dep_dir)
+                && reached.insert(dep_dir.clone())
+            {
+                pending.push(dep_dir);
             }
         }
     }

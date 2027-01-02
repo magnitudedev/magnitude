@@ -78,7 +78,7 @@ use magnitude_serving::properties::{
     DefaultGenerationSettings, Modalities, PropsResponse, TemplateCapabilitiesResponse,
 };
 use magnitude_serving::responses::{ResponseCreateRequest, ResponseStreamEvent};
-use magnitude_serving::{ApiErrorBody, ErrorResponse};
+use magnitude_serving::{ApiErrorBody, ErrorResponse, MongrelKvRequest};
 
 const STREAM_EXTENSION: &str = "x-magnitude-stream";
 static NEXT_HTTP_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -2055,6 +2055,7 @@ mod document {
             ApplyTemplateResponse,
             GrammarTriggerResponse,
             ChatCompletionRequest,
+            MongrelKvRequest,
             ResponseCreateRequest,
             magnitude_serving::responses::ResponseObject,
             ChatMessageRequest,
@@ -2320,7 +2321,7 @@ fn build_openapi() -> Result<OpenApiDocument, OpenApiExportError> {
 }
 
 fn preserve_typed_request_client_contract(document: &mut OpenApiDocument) {
-    const TYPED_REQUEST_SCHEMAS: [&str; 26] = [
+    const TYPED_REQUEST_SCHEMAS: [&str; 27] = [
         "AllowedToolRequest",
         "AllowedToolsChoiceRequest",
         "AllowedToolsRequest",
@@ -2337,6 +2338,7 @@ fn preserve_typed_request_client_contract(document: &mut OpenApiDocument) {
         "JsonSchemaRequest",
         "Message",
         "MessagesRequest",
+        "MongrelKvRequest",
         "NamedFunctionCallRequest",
         "ResponseCreateRequest",
         "ResponseFunctionCall",

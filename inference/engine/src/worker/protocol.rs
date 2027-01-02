@@ -82,6 +82,8 @@ pub struct Admission {
     /// Output batches the request's publication queue holds; also the host's
     /// initial credit.
     pub output_capacity: usize,
+    /// Optional verified & integrity-pinned MongrelKV binary page injection payload.
+    pub mongrel_kv: Option<magnitude_state::mongrelkv::VerifiedMongrelKvPayload>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

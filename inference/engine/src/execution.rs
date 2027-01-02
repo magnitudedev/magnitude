@@ -5618,6 +5618,7 @@ fn warm_up(
         return Err(failed(unread));
     }
     domain.close(request).map_err(failed)?;
+    domain.warmup_mongrelkv();
     tracing::info!(
         "warm-up forward in {:.0} ms",
         began.elapsed().as_secs_f64() * 1000.0

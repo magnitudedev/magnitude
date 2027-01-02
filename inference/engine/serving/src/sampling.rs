@@ -7,6 +7,7 @@ use std::num::NonZeroU32;
 
 use magnitude_chat::request::{GenerationControls, PromptCache, SamplingControls};
 use magnitude_chat::{ChatInput, EndOfGeneration, GenerationRequest, TokenId};
+use magnitude_engine::mongrelkv::VerifiedMongrelKvPayload;
 
 use crate::error::ApiError;
 
@@ -115,6 +116,7 @@ pub struct PreparedGenerationRequest {
     pub(crate) reasoning_budget: Option<NonZeroU32>,
     pub(crate) suppressed_tokens: BTreeSet<TokenId>,
     pub(crate) prompt_cache: PromptCache,
+    pub(crate) mongrel_kv: Option<VerifiedMongrelKvPayload>,
 }
 
 impl PreparedGenerationRequest {
@@ -131,6 +133,7 @@ impl PreparedGenerationRequest {
                 reasoning_budget: self.reasoning_budget,
                 suppressed_tokens: self.suppressed_tokens,
                 prompt_cache: self.prompt_cache,
+                mongrel_kv: self.mongrel_kv,
             },
         }
     }

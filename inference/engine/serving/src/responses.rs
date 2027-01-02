@@ -129,6 +129,10 @@ mod schema {
         /// (Unicode scalar values).
         #[schema(nullable = false, min_length = 1)]
         pub cache_salt: Option<String>,
+        /// Optional MongrelKV binary memory page (`MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2).
+        #[serde(default)]
+        #[schema(nullable = false)]
+        pub mongrel_kv: Option<crate::mongrelkv::MongrelKvRequest>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1393,6 +1397,14 @@ fn invalid(error: magnitude_chat::ChatError) -> ApiError {
 }
 
 pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, ApiError> {
+    let disabled = magnitude_engine::mongrelkv::MongrelKvConfig::disabled();
+    adapt_with_config(request, &disabled)
+}
+
+pub fn adapt_with_config(
+    request: ResponseCreateRequest,
+    mongrel_kv_config: &magnitude_engine::mongrelkv::MongrelKvConfig,
+) -> Result<AdaptedResponseRequest, ApiError> {
     let mut projection = response_projection(&request);
     let model = crate::source::normalize_model(request.model);
     if request.store == Some(true) {
@@ -1467,7 +1479,16 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
         )
         .map_err(invalid)?
     };
-    let reasoning = match request.reasoning.and_then(|value| value.effort) {
+    let empty_reasoning = request
+        .reasoning
+        .as_ref()
+        .is_some_and(|value| value.effort.is_none() && value.summary.is_none());
+    let summary_requested = request
+        .reasoning
+        .as_ref()
+        .and_then(|value| value.summary.as_ref())
+        .is_some();
+    let mut reasoning = match request.reasoning.and_then(|value| value.effort) {
         Some(effort) => ReasoningIntent::Effort {
             effort: effort.normalize()?.into(),
         },
@@ -1499,6 +1520,20 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
         seed: request.seed,
         ..SamplingRequest::default()
     })?;
+    let thinking_enabled = empty_reasoning
+        || summary_requested
+        || matches!(reasoning, ReasoningIntent::Enabled)
+        || matches!(&reasoning, ReasoningIntent::Effort { effort } if effort.as_str() != "none");
+    let (prompt_cache, mongrel_kv) = crate::mongrelkv::resolve_request(
+        mongrel_kv_config,
+        request.mongrel_kv,
+        PromptCache::Allowed { partition },
+        thinking_enabled,
+        &conversation,
+    )?;
+    if mongrel_kv.is_some() {
+        reasoning = ReasoningIntent::Disabled;
+    }
     Ok(AdaptedResponseRequest {
         model,
         request: PreparedGenerationRequest {
@@ -1515,7 +1550,8 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
             end_of_generation: EndOfGeneration::Stop,
             reasoning_budget: None,
             suppressed_tokens: BTreeSet::new(),
-            prompt_cache: PromptCache::Allowed { partition },
+            prompt_cache,
+            mongrel_kv,
         },
         projection,
     })
@@ -1917,7 +1953,7 @@ pub async fn responses(
             .into_response();
         return Ok(with_request_id(response, &request_id));
     }
-    let adapted = adapt(request)?;
+    let adapted = adapt_with_config(request, state.mongrel_kv())?;
     let id = state.next_id("resp_icn_");
     let created_at = unix_timestamp();
     let bound = or_shutdown(
@@ -2003,7 +2039,7 @@ pub(crate) async fn start_response_stream(
     headers: &HeaderMap,
     request: ResponseCreateRequest,
 ) -> Result<ResponseStream, ApiError> {
-    let adapted = adapt(request)?;
+    let adapted = adapt_with_config(request, state.mongrel_kv())?;
     let id = state.next_id("resp_icn_");
     let created_at = unix_timestamp();
     let include_progress = include_progress(headers);
@@ -2216,8 +2252,16 @@ impl WebsocketHistory {
         }
         let generate = object.remove("generate").and_then(|value| value.as_bool()) != Some(false);
         object.remove("type");
+        let has_mongrel_kv = object.get("mongrel_kv").is_some_and(|v| !v.is_null());
         let (previous, mut input) = match object.remove("previous_response_id") {
             None | Some(Value::Null) => (None, Vec::new()),
+            Some(Value::String(_)) if has_mongrel_kv => {
+                return Err(ApiError::invalid(
+                    "previous_response_id cannot be combined with mongrel_kv",
+                )
+                .with_param("mongrel_kv")
+                .with_code("mongrel_kv_invalid"));
+            }
             Some(Value::String(previous_id)) => match &self.latest {
                 Some((id, input)) if *id == previous_id => (Some(previous_id), input.clone()),
                 _ => return Err(previous_response_not_found(&previous_id)),
@@ -3344,5 +3388,32 @@ mod websocket_tests {
             panic!("unresolved compaction_trigger must never be recorded as reusable history");
         };
         assert_eq!(err.body.code, "previous_response_not_found");
+    }
+
+    #[test]
+    fn websocket_rejects_previous_response_id_with_mongrel_kv() {
+        let mut history = WebsocketHistory::default();
+        history.record(
+            "resp-1".to_owned(),
+            vec![serde_json::json!({ "role": "user", "content": "hello" })],
+            vec![serde_json::json!({
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "hi", "annotations": [] }]
+            })],
+        );
+        let err = history
+            .resolve(serde_json::json!({
+                "type": "response.create",
+                "model": "local-model",
+                "previous_response_id": "resp-1",
+                "mongrel_kv": { "page_path": "p.mkkv" },
+                "input": [{ "role": "user", "content": "continue" }]
+            }))
+            .err()
+            .expect("previous_response_id + mongrel_kv must fail closed on WebSocket");
+        assert_eq!(err.body.code, "mongrel_kv_invalid");
     }
 }

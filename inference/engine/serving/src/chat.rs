@@ -199,6 +199,11 @@ mod schema {
         #[serde(default, deserialize_with = "deserialize_bool_or_false")]
         #[schema(default = false)]
         pub timings_per_token: bool,
+        /// Optional MongrelKV binary memory page (`MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2)
+        /// to hydrate directly into KV/recurrent state (opt-in via `--enable-mongrel-kv-dir`).
+        #[serde(default)]
+        #[schema(nullable = false)]
+        pub mongrel_kv: Option<crate::mongrelkv::MongrelKvRequest>,
     }
 
     #[derive(Debug, Deserialize, ToSchema)]
@@ -953,6 +958,7 @@ pub(crate) fn validate_apply_template_request(
         cache_salt: None,
         ignore_eos: false,
         timings_per_token: false,
+        mongrel_kv: None,
     })?;
     Ok(finalize_request(validated)?.input)
 }
@@ -1015,6 +1021,7 @@ pub(crate) struct ValidatedChatRequest {
     sampling: ValidatedSamplingRequest,
     suppressed_tokens: BTreeSet<TokenId>,
     prompt_cache: PromptCache,
+    mongrel_kv: Option<crate::mongrelkv::MongrelKvRequest>,
     ignore_eos: bool,
     pub(crate) delivery: ChatDelivery,
 }
@@ -1026,10 +1033,18 @@ pub(crate) struct AdaptedChatRequest {
 }
 
 pub(crate) fn adapt_request(request: ChatCompletionRequest) -> Result<AdaptedChatRequest, ApiError> {
+    let disabled = magnitude_engine::mongrelkv::MongrelKvConfig::disabled();
+    adapt_request_with_config(request, &disabled)
+}
+
+pub(crate) fn adapt_request_with_config(
+    request: ChatCompletionRequest,
+    mongrel_kv_config: &magnitude_engine::mongrelkv::MongrelKvConfig,
+) -> Result<AdaptedChatRequest, ApiError> {
     let validated = validate_request(request)?;
     let model = normalize_model(validated.model.clone());
     let delivery = validated.delivery;
-    let request = finalize_request(validated)?;
+    let request = finalize_request_with_config(validated, mongrel_kv_config)?;
     Ok(AdaptedChatRequest {
         model,
         request,
@@ -1128,6 +1143,7 @@ pub(crate) fn validate_request(
         sampling,
         suppressed_tokens,
         prompt_cache,
+        mongrel_kv: request.mongrel_kv,
         ignore_eos: request.ignore_eos,
         delivery,
     })
@@ -1153,15 +1169,56 @@ fn suppressed_tokens(logit_bias: BTreeMap<String, f32>) -> Result<BTreeSet<Token
 }
 
 pub(crate) fn finalize_request(
-    mut validated: ValidatedChatRequest,
+    validated: ValidatedChatRequest,
 ) -> Result<PreparedGenerationRequest, ApiError> {
-    let (reasoning, budget) = reasoning_intent(
+    let disabled = magnitude_engine::mongrelkv::MongrelKvConfig::disabled();
+    finalize_request_with_config(validated, &disabled)
+}
+
+pub(crate) fn finalize_request_with_config(
+    mut validated: ValidatedChatRequest,
+    mongrel_kv_config: &magnitude_engine::mongrelkv::MongrelKvConfig,
+) -> Result<PreparedGenerationRequest, ApiError> {
+    let explicit_thinking = validated.enable_thinking == Some(true);
+    let raw_empty_reasoning = validated
+        .reasoning
+        .as_ref()
+        .is_some_and(|r| r.effort.is_none() && r.enabled.is_none() && r.max_tokens.is_none());
+    let raw_has_budget = validated.thinking_budget_tokens.is_some()
+        || validated
+            .reasoning
+            .as_ref()
+            .and_then(|r| r.max_tokens)
+            .is_some();
+    let raw_template_enables =
+        crate::mongrelkv::template_args_enable_thinking(&validated.template_args);
+    let (mut reasoning, mut budget) = reasoning_intent(
         validated.reasoning_effort,
         validated.reasoning,
         validated.enable_thinking,
         validated.thinking_budget_tokens,
         &mut validated.template_args,
     )?;
+    let thinking_enabled = explicit_thinking
+        || raw_empty_reasoning
+        || raw_has_budget
+        || raw_template_enables
+        || budget.is_some()
+        || matches!(reasoning, ReasoningIntent::Enabled)
+        || matches!(&reasoning, ReasoningIntent::Effort { effort } if effort.as_str() != "none");
+    let (prompt_cache, mongrel_kv) = crate::mongrelkv::resolve_request(
+        mongrel_kv_config,
+        validated.mongrel_kv,
+        validated.prompt_cache,
+        thinking_enabled,
+        &validated.conversation,
+    )?;
+    if mongrel_kv.is_some() {
+        // Force thinking explicitly disabled so thinking-by-default models (Qwen3/Qwen4/Gemma4)
+        // never activate reasoning under `ReasoningIntent::ModelDefault`.
+        reasoning = ReasoningIntent::Disabled;
+        budget = None;
+    }
     let tools = Tools::new(
         validated.tools,
         validated.tool_choice,
@@ -1189,7 +1246,8 @@ pub(crate) fn finalize_request(
         },
         reasoning_budget: budget,
         suppressed_tokens: validated.suppressed_tokens,
-        prompt_cache: validated.prompt_cache,
+        prompt_cache,
+        mongrel_kv,
     })
 }
 
@@ -1741,17 +1799,25 @@ const MAX_CACHE_SALT_CHARS: usize = 1024;
 
 /// A request's validated `cache_salt`, the partition its prompt cache is
 /// shared within: when given, a non-empty string of at most
-/// [`MAX_CACHE_SALT_CHARS`] characters. Every protocol validates it here.
+/// [`MAX_CACHE_SALT_CHARS`] characters. Every protocol validates it here and
+/// escapes any standard caller salt beginning with `"mongrelkv:"` per
+/// `spec/SECURITY.md` §5 so untrusted requests cannot probe or poison
+/// MongrelKV-isolated prefix blocks.
 pub(crate) fn cache_salt(salt: Option<String>) -> Result<Option<String>, ApiError> {
     if let Some(salt) = &salt {
         require_non_empty(salt, "cache_salt")?;
+        if salt.as_bytes().contains(&0) {
+            return Err(ApiError::invalid("cache_salt must not contain NUL bytes"));
+        }
         if salt.chars().count() > MAX_CACHE_SALT_CHARS {
             return Err(ApiError::invalid(format!(
                 "cache_salt must be at most {MAX_CACHE_SALT_CHARS} characters"
             )));
         }
     }
-    Ok(salt)
+    Ok(magnitude_engine::mongrelkv::sanitize_standard_cache_salt(
+        salt,
+    ))
 }
 
 pub(crate) fn require_non_empty(value: &str, field: &str) -> Result<(), ApiError> {
@@ -1792,7 +1858,7 @@ pub async fn chat_completions(
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
-    let adapted = adapt_request(request)?;
+    let adapted = adapt_request_with_config(request, state.mongrel_kv())?;
     let id = state.next_id("chatcmpl-icn-");
     let created = unix_timestamp();
     let span = tracing::Span::current();
@@ -2040,7 +2106,7 @@ pub async fn count_chat_tokens(
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Json<CountResponse>, ApiError> {
     let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
-    let adapted = adapt_request(request)?;
+    let adapted = adapt_request_with_config(request, state.mongrel_kv())?;
     let host = state
         .models
         .host(ModelLookup::Inference(adapted.model.as_deref()))

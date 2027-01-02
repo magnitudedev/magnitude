@@ -103,11 +103,49 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// ([`ResumeState::forkable_at`]).
     pub fn open_state_at(
         &mut self,
-        mut unchained: Unchained<'_>,
+        unchained: Unchained<'_>,
         request: RequestId,
         from: Option<(&ResumeState, usize)>,
         rows: u64,
     ) -> Result<Vec<Operation>, DomainError> {
+        let (_position, encodes) =
+            self.open_state_with_mongrelkv(unchained, request, from, rows, None)?;
+        Ok(encodes)
+    }
+
+    /// Open `request` resident and optionally hydrate a verified MongrelKV page
+    /// (`MKKV` v1/v2, `MHSP` v1/v2, or `CHSP` v1/v2) atomically into the live target
+    /// [`StateStore`] before returning `(resident_position, encodes)`.
+    ///
+    /// When `mongrel_kv` is `None`, incurs zero MongrelKV overhead and behaves identically
+    /// to [`Self::open_state_at`]. When `Some`, performs worker-side TOCTOU re-verification,
+    /// architecture/geometry/RoPE validation, isolated pure-GQA prefix slab reuse,
+    /// partial-overlap slice-injection with RoPE `delta_pos`, and two-phase slab/bank
+    /// hydration before publishing resident state; any error rolls back cleanly without
+    /// mutating live slabs.
+    pub fn open_state_with_mongrelkv(
+        &mut self,
+        unchained: Unchained<'_>,
+        request: RequestId,
+        from: Option<(&ResumeState, usize)>,
+        rows: u64,
+        mongrel_kv: Option<&magnitude_state::mongrelkv::VerifiedMongrelKvPayload>,
+    ) -> Result<(usize, Vec<Operation>), DomainError> {
+        self.open_state_with_mongrelkv_retention(unchained, request, from, rows, mongrel_kv, true)
+    }
+
+    /// Variant of [`Self::open_state_with_mongrelkv`] with explicit control over
+    /// retaining/reusing isolated pure-GQA MongrelKV prefix slabs (disabled for
+    /// `PrefixRetention::Transient` requests).
+    pub fn open_state_with_mongrelkv_retention(
+        &mut self,
+        mut unchained: Unchained<'_>,
+        request: RequestId,
+        from: Option<(&ResumeState, usize)>,
+        rows: u64,
+        mongrel_kv: Option<&magnitude_state::mongrelkv::VerifiedMongrelKvPayload>,
+        retain_isolated_prefix: bool,
+    ) -> Result<(usize, Vec<Operation>), DomainError> {
         let entry = self.requests.get(&request).expect("invariant violated: an opened request has no installed input");
         assert!(
             matches!(entry.residency, RequestResidency::Dormant),
@@ -120,6 +158,89 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             "invariant violated: request {} resumes at row {resumes}, past the {rows} rows it opens with",
             request.0
         );
+        // Validate MongrelKV pos_offset & decoupled continuation-token bounds up front before
+        // reserving. Continuation prompt tokens run at `[hydrated_end, hydrated_end + suffix_len)`
+        // without requiring `hydrated_end < input.tokens().len()` or dummy placeholder tokens.
+        let mut open_rows = rows;
+        let mut isolated_prefix_key: Option<super::IsolatedMongrelPrefixKey> = None;
+        let mut isolated_hit_pos: Option<usize> = None;
+        let supports_pure_gqa = self.head_store.is_none()
+            && self.target_store.supports_unbounded_interior_fork();
+        if let Some(payload) = mongrel_kv {
+            // Single worker-side TOCTOU verification (passed pre-verified into `StateStore`
+            // so 50+ MB blobs are never SHA-256 hashed twice).
+            payload
+                .verify_pinned_integrity()
+                .map_err(|e| DomainError::Input(e.to_string()))?;
+            let pos_offset = payload.pos_offset as usize;
+            let input_len = entry.input.tokens().len();
+            if input_len <= pos_offset {
+                return Err(DomainError::Input(format!(
+                    "MongrelKV pos_offset={pos_offset} leaves no continuation token within prompt length {input_len}"
+                )));
+            }
+            let page_end = u64::from(payload.pos_offset)
+                .checked_add(u64::from(payload.n_tokens))
+                .ok_or_else(|| DomainError::Input("MongrelKV pos_offset + n_tokens overflow".into()))?;
+            let is_pure_gqa_mkkv = supports_pure_gqa
+                && payload.format_tag == magnitude_state::mongrelkv::FORMAT_TAG_MKKV;
+            if payload.pos_offset > 0 {
+                let valid_resume = if is_pure_gqa_mkkv {
+                    resumes >= u64::from(payload.pos_offset) && resumes <= page_end
+                } else {
+                    resumes == u64::from(payload.pos_offset)
+                };
+                if !valid_resume {
+                    return Err(DomainError::Input(format!(
+                        "MongrelKV pos_offset={} requires a matching warmed prefix at position {} (got {resumes})",
+                        payload.pos_offset, payload.pos_offset
+                    )));
+                }
+            } else if resumes > 0 && (!is_pure_gqa_mkkv || resumes > page_end) {
+                return Err(DomainError::Input(format!(
+                    "MongrelKV pos_offset=0 cannot resume from position {resumes} (page_end={page_end}, pure_gqa_mkkv={is_pure_gqa_mkkv})"
+                )));
+            }
+            let total_prompt_end = (input_len as u64)
+                .checked_add(u64::from(payload.n_tokens))
+                .ok_or_else(|| {
+                    DomainError::Input("MongrelKV n_tokens + prompt length overflow".into())
+                })?;
+            let context_limit = self.execution.resources().target_state().context_rows as u64;
+            if total_prompt_end > context_limit {
+                return Err(DomainError::Input(format!(
+                    "MongrelKV hydrated span + continuation prompt ({total_prompt_end}) exceeds context capacity ({context_limit})"
+                )));
+            }
+            open_rows = open_rows.max(total_prompt_end);
+
+            if retain_isolated_prefix
+                && is_pure_gqa_mkkv
+                && payload.isolation_salt.starts_with("mongrelkv:")
+            {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                for tok in &entry.input.tokens()[..pos_offset] {
+                    h.update(tok.0.to_le_bytes());
+                }
+                let prefix_tokens_sha256: [u8; 32] = h.finalize().into();
+                let key = super::IsolatedMongrelPrefixKey {
+                    isolation_salt: payload.isolation_salt.clone(),
+                    pos_offset: payload.pos_offset,
+                    n_tokens: payload.n_tokens,
+                    captured_token_origin: payload.captured_token_origin,
+                    prefix_tokens_sha256,
+                };
+                if resumes < page_end {
+                    if let Some(pos) = self.mongrel_prefix_slabs.borrow().peek_position(&key) {
+                        if pos as u64 == page_end {
+                            isolated_hit_pos = Some(pos);
+                        }
+                    }
+                }
+                isolated_prefix_key = Some(key);
+            }
+        }
         let needs_vision = !entry.images.is_empty();
         // Conclude any queued speculative successor before reserving or
         // reclaiming memory: `open_state_at` holds `Unchained<'_>` (no active
@@ -134,9 +255,108 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if self.head_component.idle_taken() {
             self.reclaim_taken_optional(OptionalComponent::Drafter);
         }
-        let reserved = crate::memory::ledger::RequestRows::of(&self.execution).opening(rows);
+        let reserved = crate::memory::ledger::RequestRows::of(&self.execution).opening(open_rows);
         let changes = self.resources.ledgers().changes().clone();
-        let encodes = if let Some((state, resume_pos)) = from {
+        let mut hydrated_from_isolated_slab = false;
+        let encodes = if let (Some(hit_pos), Some(key), Some(payload)) = (
+            isolated_hit_pos,
+            isolated_prefix_key.as_ref(),
+            mongrel_kv,
+        ) {
+            // Isolated pure-GQA MongrelKV prefix slab hit: fork the retained
+            // `StateCheckpoint` zero-copy and credit its resident prefix bytes
+            // atomically on the ledger (zero decode, zero H2D DMA).
+            let res = changes.change(|keeping| -> Result<Vec<Operation>, DomainError> {
+                self.keep_components(&keeping, needs_vision);
+                let claiming = keeping.claims();
+                let hit_rows = hit_pos as u64;
+                let prefix_transfer = {
+                    let ledger = self.resources.ledgers().device();
+                    (
+                        ledger
+                            .history_pool_state_bytes(hit_rows)
+                            .min(self.state_slabs.history_prefix_held()),
+                        ledger
+                            .recurrent_pool_state_bytes(hit_rows)
+                            .min(self.state_slabs.recurrent_prefix_held()),
+                    )
+                };
+                let mut reservation = match self.resources.ledgers().device().reserve_resuming(
+                    &claiming,
+                    &self.request_slot,
+                    request,
+                    reserved,
+                    prefix_transfer,
+                ) {
+                    Ok(reservation) => reservation,
+                    Err(short) => {
+                        self.idle_kept();
+                        return Err(DomainError::request_short(short));
+                    }
+                };
+                let Some(target) = self.mongrel_prefix_slabs.borrow_mut().fork(key) else {
+                    drop(reservation);
+                    self.idle_kept();
+                    return Err(DomainError::invariant(
+                        "isolated MongrelKV prefix slab vanished during open",
+                    ));
+                };
+                let position = target.position();
+                reservation.grow(position as u64);
+                let pos_offset = payload.pos_offset as usize;
+                let n_tokens = payload.n_tokens as usize;
+                let (token_history, image_features, encodes) = {
+                    let entry = self.requests.get(&request).expect("request checked above");
+                    let mut token_history = Vec::with_capacity(position);
+                    if pos_offset > 0 {
+                        token_history.extend_from_slice(&entry.input.tokens()[..pos_offset]);
+                    }
+                    token_history.resize(position, crate::TokenId(0));
+                    let mut image_features = BTreeMap::new();
+                    let mut encodes = Vec::new();
+                    for (identity, image) in &entry.images {
+                        match classify_image_resume(entry, identity, position, from) {
+                            ImageResume::AlreadyConsumed => {}
+                            ImageResume::ReuseFeatures(features) => {
+                                image_features.insert(identity.clone(), features);
+                            }
+                            ImageResume::NeedsEncode => {
+                                encodes.push(Operation::Encode {
+                                    request,
+                                    image: image.clone(),
+                                });
+                            }
+                        }
+                    }
+                    (token_history, image_features, encodes)
+                };
+                let graph_replays_at_open = self.graph_replays();
+                let graph_record_seconds_at_open = self.domain.device().graph_record_seconds();
+                let idle_class_rebuilds_at_open = self.served.borrow().idle_class_rebuilds;
+                self.requests
+                    .get_mut(&request)
+                    .expect("request checked above")
+                    .residency = RequestResidency::Resident(ResidentRequest {
+                    claim: reservation,
+                    target: Some(target),
+                    head: None,
+                    tokens: input::TokenHistory::starting(&token_history),
+                    boundary: None,
+                    graph_replays_at_open,
+                    graph_record_seconds_at_open,
+                    idle_class_rebuilds_at_open,
+                    image_features,
+                    verifying: false,
+                    publishing: false,
+                    hydrated_shift: n_tokens,
+                });
+                self.settle_state_slabs();
+                self.restore_kept_reserves(&claiming);
+                Ok(encodes)
+            })?;
+            hydrated_from_isolated_slab = true;
+            res
+        } else if let Some((state, resume_pos)) = from {
             // Resuming from a cached prefix: `0..resume_pos` KV slabs are
             // already resident on the ledger as `CacheKind::Prefix` and
             // transfer in place upon `fork_resume_state_at` +
@@ -224,6 +444,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     image_features,
                     verifying: false,
                     publishing: false,
+                    hydrated_shift: 0,
                 });
                 self.settle_state_slabs();
                 self.restore_kept_reserves(&claiming);
@@ -297,6 +518,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     image_features,
                     verifying: false,
                     publishing: false,
+                    hydrated_shift: 0,
                 });
             });
             encodes
@@ -311,11 +533,137 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             });
             return Err(error);
         }
+        // Two-phase atomic MongrelKV hydration into the resident target StateStore
+        // (skipped when satisfied directly from an isolated pure-GQA prefix slab).
+        let resident_position = if hydrated_from_isolated_slab {
+            self.requests
+                .get(&request)
+                .and_then(RequestEntry::resident)
+                .and_then(|r| r.target.as_ref())
+                .map_or(0, SequenceState::position)
+        } else if let Some(payload) = mongrel_kv {
+            // Reuse the cached decoder `HydrationTargetContract` instead of re-deriving
+            // `ModelStateLayout` on every hydrated open.
+            let contract = {
+                let mut cache = self.hydration_contract.borrow_mut();
+                if cache.is_none() {
+                    let derived = magnitude_state::ModelStateLayout::derive(
+                        &self.definition.decoder,
+                        &[],
+                        magnitude_state::KvCodec::Dense,
+                        0,
+                    )
+                    .and_then(|l| {
+                        magnitude_state::mongrelkv::HydrationTargetContract::from_decoder(
+                            &self.definition.decoder,
+                            &l,
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                    *cache = Some(derived);
+                }
+                cache
+                    .as_ref()
+                    .expect("initialized above")
+                    .clone()
+                    .map_err(DomainError::Input)
+            };
+            let mut retain_checkpoint: Option<(
+                super::IsolatedMongrelPrefixKey,
+                magnitude_state::StateCheckpoint,
+            )> = None;
+            let hydrated_res = contract.and_then(|contract| {
+                let entry = self
+                    .requests
+                    .get_mut(&request)
+                    .expect("request resident");
+                let RequestResidency::Resident(resident) = &mut entry.residency else {
+                    unreachable!("request just opened resident");
+                };
+                let base_state = resident
+                    .target
+                    .take()
+                    .expect("target state present on fresh open");
+                // Payload was already verified by `verify_pinned_integrity()` above.
+                match self.target_store.hydrate_mongrelkv_preverified(
+                    &mut unchained.bindings().target,
+                    base_state,
+                    payload,
+                    &contract,
+                ) {
+                    Ok(hydrated) => {
+                        let new_pos = hydrated.state.position();
+                        let pos_offset = payload.pos_offset as usize;
+                        let n_tokens = payload.n_tokens as usize;
+                        let mut token_history = Vec::with_capacity(new_pos);
+                        if pos_offset > 0 {
+                            let warmed = entry.input.tokens().get(..pos_offset).ok_or_else(|| {
+                                DomainError::Input(format!(
+                                    "MongrelKV pos_offset {pos_offset} exceeds prepared input token count {}",
+                                    entry.input.tokens().len()
+                                ))
+                            })?;
+                            token_history.extend_from_slice(warmed);
+                        }
+                        if let Some(ref mhsp_tokens) = hydrated.report.prefix_tokens {
+                            if mhsp_tokens.len() == n_tokens {
+                                token_history
+                                    .extend(mhsp_tokens.iter().copied().map(crate::TokenId));
+                            } else {
+                                token_history.resize(new_pos, crate::TokenId(0));
+                            }
+                        } else {
+                            token_history.resize(new_pos, crate::TokenId(0));
+                        }
+                        if hydrated.report.skipped_swa_domains.is_empty() {
+                            if let Some(key) = isolated_prefix_key.take() {
+                                retain_checkpoint = Some((key, hydrated.state.checkpoint()));
+                            }
+                        }
+                        resident.target = Some(hydrated.state);
+                        resident.claim.grow(new_pos as u64);
+                        resident.tokens = input::TokenHistory::starting(&token_history);
+                        resident.boundary = None;
+                        resident.hydrated_shift = n_tokens;
+                        Ok(new_pos)
+                    }
+                    Err(error) => Err(DomainError::Input(error.to_string())),
+                }
+            });
+            match hydrated_res {
+                Ok(new_pos) => {
+                    if let Some((key, checkpoint)) = retain_checkpoint {
+                        self.mongrel_prefix_slabs
+                            .borrow_mut()
+                            .insert(key, checkpoint);
+                    }
+                    self.settle_state_slabs();
+                    new_pos
+                }
+                Err(error) => {
+                    // Roll back residency cleanly so no leaked slabs or reservation survive.
+                    self.change_state(|this, _| {
+                        this.requests
+                            .get_mut(&request)
+                            .expect("request checked above")
+                            .residency = RequestResidency::Dormant;
+                        this.idle_kept();
+                    });
+                    return Err(error);
+                }
+            }
+        } else {
+            self.requests
+                .get(&request)
+                .and_then(RequestEntry::resident)
+                .and_then(|r| r.target.as_ref())
+                .map_or(0, SequenceState::position)
+        };
         self.activate_components();
         if encodes.is_empty() {
             self.idle_optional();
         }
-        Ok(encodes)
+        Ok((resident_position, encodes))
     }
 
     /// A test's open of `request` about to write the load's served context:
