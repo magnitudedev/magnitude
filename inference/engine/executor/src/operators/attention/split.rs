@@ -474,6 +474,18 @@ impl<D: Clone> AttentionBlock<D> {
     }
 }
 
+impl AttentionBlock<u64> {
+    /// Limit only the temporary score row. The key plane and the bitmap
+    /// retain their full extents, including for fragmented histories.
+    pub(crate) fn limit_selection_scores(&mut self, columns: u64) {
+        if let Some(read) = &mut self.selection {
+            if read.scored && read.block == 4 && read.source.top == 512 {
+                read.source.scores = read.source.scores.min(columns.max(read.source.top));
+            }
+        }
+    }
+}
+
 impl AttentionBlock {
     /// `Q`: the rows the query projection (a low-rank query's up) yields:
     /// the attended query rows, or an absorbed query's heads at their own

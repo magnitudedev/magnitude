@@ -35,19 +35,27 @@ export interface PendingUpload {
   readonly previewUrl: Option.Option<string>
 }
 
+/** A file being read before it joins the composer's uploads. */
+export interface PreparingUpload {
+  readonly pasted?: boolean
+  readonly key: string
+  readonly name: string
+  readonly size: number
+}
+
 const megabytes = (bytes: number) => `${Math.round(bytes / (1024 * 1024))} MB`
-const uploadBytes = (pending: PendingUpload) => Math.floor((pending.upload.data.length * 3) / 4)
+const uploadBytes = (item: PendingUpload | PreparingUpload) => "upload" in item ? Math.floor((item.upload.data.length * 3) / 4) : item.size
 
 /** Why a file cannot join a message's attachments, if it cannot: too many files, too large a file, or too much together. */
 export const uploadProblem = (
-  current: ReadonlyArray<PendingUpload>,
+  current: ReadonlyArray<PendingUpload | PreparingUpload>,
   file: { readonly name: string; readonly size: number; readonly image: boolean },
   text: PresentationText = englishPresentation,
 ): Option.Option<string> => {
   if (current.length >= MAX_MESSAGE_UPLOAD_COUNT) return Option.some(text("A message can carry up to {count} files, so {name} was not attached.", { count: MAX_MESSAGE_UPLOAD_COUNT, name: file.name }))
   const limit = file.image ? MAX_IMAGE_FILE_UPLOAD_BYTES : MAX_FILE_UPLOAD_BYTES
   if (file.size > limit) return Option.some(text(file.image ? "{name} is larger than {limit}, the most an image can be, so it was not attached." : "{name} is larger than {limit}, the most a file can be, so it was not attached.", { name: file.name, limit: megabytes(limit) }))
-  if (current.reduce((sum, pending) => sum + uploadBytes(pending), 0) + file.size > MAX_MESSAGE_UPLOAD_BYTES) {
+  if (current.reduce((sum, item) => sum + uploadBytes(item), 0) + file.size > MAX_MESSAGE_UPLOAD_BYTES) {
     return Option.some(text("Attachments to one message can total up to {limit}, so {name} was not attached.", { limit: megabytes(MAX_MESSAGE_UPLOAD_BYTES), name: file.name }))
   }
   return Option.none()
@@ -81,6 +89,9 @@ export const selectedSession = Atom.keepAlive(Atom.make<SessionId | null>(null))
 /** Each conversation's composer draft, kept while the user moves between conversations. */
 export const sessionDraft = Atom.family((id: SessionId | null) => Atom.keepAlive(Atom.make<SessionDraft>(emptyDraft)))
 
+/** The files being read for each conversation's draft, also after the user moves to another conversation. */
+export const preparingUploads = Atom.family((id: SessionId | null) => Atom.keepAlive(Atom.make<ReadonlyArray<PreparingUpload>>([])))
+
 /** The message this draft sends, with a new ID. */
 export const sessionSend = (
   sessionId: SessionId,
@@ -105,9 +116,9 @@ export const sessionSend = (
 export const hasPendingImageUpload = (uploads: ReadonlyArray<PendingUpload>): boolean =>
   uploads.some((pending) => pending.upload.type === "raw_image_file" || pending.upload.type === "raw_image_clipboard")
 
-/** Whether a draft has anything to send. */
-export const draftSendable = (draft: SessionDraft) =>
-  draft.text.trim().length > 0 || draft.uploads.length > 0 || draft.saved.length > 0 || draft.mentions.length > 0
+/** Whether a draft has anything to send, and all of it: a message never leaves without a file that is still being read. */
+export const draftSendable = (draft: SessionDraft, preparing: ReadonlyArray<PreparingUpload>) =>
+  preparing.length === 0 && (draft.text.trim().length > 0 || draft.uploads.length > 0 || draft.saved.length > 0 || draft.mentions.length > 0)
 
 const formatMentionToken = (part: Extract<UserPart, { _tag: "file_mention" | "directory_mention" | "skill" }>): string => {
   switch (part._tag) {

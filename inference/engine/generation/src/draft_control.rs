@@ -60,14 +60,16 @@ const COST_SAMPLES: usize = 3;
 /// across engine lifetime; least-recently-measured buckets are evicted past
 /// this bound.
 const MAX_COST_BUCKETS: usize = 64;
-/// Base round interval before an unexercised proven non-plain verify width on
-/// a streamed MoE target expires for a re-probe (backing off exponentially up
-/// to [`MAX_VERIFY_REPROBE_ROUNDS`] on confirmed-slow re-probes).
+/// Base round interval before an unexercised proven non-plain verify or draft
+/// width expires for a bounded re-probe (backing off exponentially up to
+/// [`MAX_VERIFY_REPROBE_ROUNDS`] on confirmed-slow re-probes).
 ///
-/// Strictly exceeds Trigger A's `RUNTIME_YIELD_PLAIN_STREAK` (32) so genuinely
-/// losing drafters accumulate an uninterrupted plain streak and yield cleanly,
-/// while guaranteeing that HostTier (SSD -> RAM) or OS page-cache warming
-/// within a constant `regime_epoch` can never permanently lock out drafting.
+/// Applies to both unbanked/resident and streamed/banked targets. Strictly
+/// exceeds Trigger A's `RUNTIME_YIELD_PLAIN_STREAK` (32) so genuinely losing
+/// drafters accumulate an uninterrupted plain streak and yield cleanly, while
+/// guaranteeing that warm-up pipeline compilation, transient OS/thermal
+/// stalls, HostTier (SSD -> RAM) warming, or OS page-cache warming within a
+/// constant `regime_epoch` can never permanently lock out drafting.
 const VERIFY_REPROBE_BASE_ROUNDS: u64 = 64;
 /// Upper cap on the exponential re-probe interval (`64 -> 128 -> 256 -> 512`),
 /// matching Trigger A's base re-probe cadence (`512` steps) so every Trigger A
@@ -303,7 +305,7 @@ impl Durations {
     }
 
     fn record(&mut self, round: u64, seconds: f64, covering: bool) {
-        self.record_inner(round, seconds, covering, false);
+        self.record_inner(round, seconds, covering, false, false);
     }
 
     fn projected_seconds(&self, sample: &Measured) -> f64 {
@@ -329,6 +331,7 @@ impl Durations {
         seconds: f64,
         covering: bool,
         corroborated_warmup: bool,
+        staleness_reprobe: bool,
     ) {
         if self.projection_scale != 1.0 {
             let scale = self.projection_scale;
@@ -342,8 +345,8 @@ impl Durations {
         }
         let was_proven = self.proven();
         let prev_cost = (self.len > 0).then(|| self.cost());
-        let reprobe_due = self.is_reprobe_due(round);
         let drifted = self.drift.observe(seconds, corroborated_warmup);
+        let mut reprobe_confirmed_slow = false;
         if drifted {
             // Statistical downward drift detected (e.g. cold -> warm transition):
             // drop stale cold samples so the warmer regime takes effect immediately
@@ -354,11 +357,38 @@ impl Durations {
             self.confirmed_against_round = 0;
             self.stale_probes = 0;
             self.settled_round = round;
-        } else if self.len > 0 && seconds >= self.cost() {
-            // Confirmed as slow as prior median on this round.
+        } else if let Some(before) =
+            prev_cost.filter(|&before| staleness_reprobe && seconds < before * 0.95)
+        {
+            // Meaningful (> 5%) speedup on an explicit staleness re-probe that
+            // was too modest for a single-sample `-3σ` cliff (e.g. warm-up
+            // 44 ms -> steady-state 38 ms on a resident MoE): replace the stale
+            // 3-sample ring with `[prior_median, new]` (`len = 2`, unproven,
+            // lower median = `seconds`) so the very next round immediately
+            // confirms whether the speedup is sustained (proving
+            // `[prior, new, new]`) or a single-round blip (returning to
+            // `[prior, new, prior]`).
+            let anchor = Measured {
+                round: self.latest(),
+                seconds: before,
+                covering: false,
+            };
+            self.samples[0] = anchor;
+            self.len = 1;
+            self.drift = DriftDetector::default();
+            self.drift.observe(anchor.seconds, false);
+            self.drift.observe(seconds, false);
+        } else if self.len > 0
+            && prev_cost.is_some_and(|before| {
+                seconds >= if staleness_reprobe { before * 0.95 } else { before }
+            })
+        {
+            // Confirmed as slow as prior median on this round (within the 5%
+            // noise floor on explicit staleness re-probes).
             self.confirmed_against_round = round;
-            if reprobe_due {
+            if staleness_reprobe {
                 self.stale_probes = self.stale_probes.saturating_add(1).min(3);
+                reprobe_confirmed_slow = true;
             }
         }
         let len = usize::from(self.len);
@@ -379,10 +409,15 @@ impl Durations {
         // proven median strictly improves (smooth residency warm-up without a
         // sudden >2.5x cliff), so wider cold widths re-probe as residency warms.
         if (!was_proven && self.proven())
-            || (was_proven && prev_cost.is_some_and(|before| self.cost() < before))
+            || (was_proven
+                && !reprobe_confirmed_slow
+                && prev_cost.is_some_and(|before| self.cost() < before))
         {
             self.settled_round = round;
-            if was_proven {
+            if was_proven
+                || (self.proven()
+                    && prev_cost.is_some_and(|before| self.cost() <= before * 1.05))
+            {
                 self.stale_probes = 0;
             }
         }
@@ -639,8 +674,17 @@ pub struct LaunchCosts {
 }
 
 impl LaunchCosts {
-    fn record(costs: &mut BTreeMap<usize, Durations>, round: u64, size: usize, seconds: f64, covering: bool) {
-        costs.entry(size).or_default().record(round, seconds, covering);
+    fn record(
+        costs: &mut BTreeMap<usize, Durations>,
+        round: u64,
+        size: usize,
+        seconds: f64,
+        covering: bool,
+        staleness_reprobe: bool,
+    ) {
+        let entry = costs.entry(size).or_default();
+        let due = staleness_reprobe && entry.is_reprobe_due(round);
+        entry.record_inner(round, seconds, covering, due, due);
     }
 
     /// Pure (`F == 0`) target verify measurement for `rows` total rows, if any.
@@ -1216,8 +1260,9 @@ impl<'a> RoundCosts<'a> {
     /// Single-owner check for whether `rows` currently has a proven, live
     /// (non-warmed-up, non-reprobe-due) verify measurement in this regime.
     ///
-    /// Used by probe gates (`has_proven_reachable_wider`, `knee_probe_verify`,
-    /// look-verify) so a stale cold-SSD verify measurement triggers a single
+    /// Used by probe gates (`wider_unsettled`, `knee_probe_verify`,
+    /// look-verify) so a stale cold/warm-up verify measurement on EITHER an
+    /// unbanked/resident or streamed/banked target triggers a bounded
     /// `look = true` re-probe once `reprobe_interval()` elapses without
     /// mutating steady-state `fastest` / `kept`.
     fn has_proven_live_verify(&self, rows: usize) -> bool {
@@ -1225,11 +1270,50 @@ impl<'a> RoundCosts<'a> {
         self.streamed_verify_for(rows).is_some_and(|(tc, d)| {
             d.proven()
                 && d.is_fresh(self.round)
-                && !(is_non_plain && self.is_streamed() && d.is_reprobe_due(self.round))
+                && !(is_non_plain && d.is_reprobe_due(self.round))
                 && self
                     .verify_prior
                     .is_none_or(|prior| !is_non_plain || !self.is_warmed_up(prior, rows, tc, d))
         })
+    }
+
+    /// Whether `generated`'s active draft timing (in `own_draft()`, or every
+    /// inherited entry in `lesser_draft()` when `own_draft()` has none yet)
+    /// has expired for a bounded staleness re-probe.
+    fn is_draft_reprobe_due(&self, generated: usize) -> bool {
+        if generated == 0 {
+            return false;
+        }
+        if let Some(d) = self.own_draft().and_then(|own| own.get(&generated)) {
+            return d.is_reprobe_due(self.round);
+        }
+        let mut found = false;
+        for lesser in self.lesser_draft() {
+            if let Some(d) = lesser.get(&generated) {
+                found = true;
+                if !d.is_reprobe_due(self.round) {
+                    return false;
+                }
+            }
+        }
+        found
+    }
+
+    /// Analytical `LaunchPrices` draft duration for `generated` when valid for
+    /// this target residency.
+    fn launch_price_draft_seconds(&self, generated: usize) -> Option<f64> {
+        self.launch_prices
+            .filter(|_| self.verify_prior.is_some() || self.launch_prices_verify_valid())
+            .and_then(|prices| {
+                prices
+                    .draft_seconds(
+                        self.sequences.max(1) as u32,
+                        generated.min(usize::from(u8::MAX)) as u8,
+                        self.context_class as u32,
+                    )
+                    .ok()
+                    .flatten()
+            })
     }
 
     /// Target measurements in the current regime at no longer a context and of
@@ -1595,19 +1679,7 @@ impl<'a> RoundCosts<'a> {
         if generated == 0 {
             return 0.0;
         }
-        let prior = self
-            .launch_prices
-            .filter(|_| self.verify_prior.is_some() || self.launch_prices_verify_valid())
-            .and_then(|prices| {
-                prices
-                    .draft_seconds(
-                        self.sequences.max(1) as u32,
-                        generated.min(usize::from(u8::MAX)) as u8,
-                        self.context_class as u32,
-                    )
-                    .ok()
-                    .flatten()
-            });
+        let prior = self.launch_price_draft_seconds(generated);
         let plain_rows = self.sequences.max(1);
         let banked_draft = self.draft_regime_id.0.is_some();
         let has_live_draft = self.own_draft().is_some_and(|own| {
@@ -2227,6 +2299,10 @@ struct DraftLoadState {
     /// measurements are inapplicable by construction.
     target_costs: BTreeMap<(TargetRegimeId, usize, usize), TargetCosts>,
     rounds: u64,
+    /// Round of the most recent non-PLD neural target verify completion used
+    /// to pace Phase 2 staleness re-probes without PLD verify rounds resetting
+    /// the neural re-probe clock.
+    last_neural_verify_round: u64,
     depths: Vec<(DepthMeans, Calibration)>,
     /// Online acceptance means by depth for zero-cost prompt-lookup (`PLD`)
     /// suffix proposals, calibrated independently from neural draft depths.
@@ -2297,6 +2373,7 @@ impl Default for DraftLoadState {
             pld_exit_rate: PldExitRate::default(),
             target_costs: BTreeMap::new(),
             rounds: 0,
+            last_neural_verify_round: 0,
             depths: Vec::new(),
             pld_depths: Vec::new(),
             look_run: 1,
@@ -2545,6 +2622,7 @@ impl DraftLoad {
                 state.streamed_plain_backoff = 0;
                 state.streamed_plain_settling = false;
                 state.last_plain_seconds = None;
+                state.last_neural_verify_round = 0;
             }
         }
         let carry_over = continuous_transition && !state.target_costs.is_empty();
@@ -2574,6 +2652,16 @@ impl DraftLoad {
     pub fn set_drafter_yielded(&self, yielded: bool) {
         let mut state = self.lock();
         if state.drafter_yielded != yielded {
+            if state.drafter_yielded && !yielded {
+                // While yielded, non-fusing drafters (e.g. MTP with
+                // `fuses_taps() == false`) skip `generate_with_pld` on
+                // unanchored plain rounds, so `state.rounds` does not advance
+                // across the 512+ yielded decode steps. Advance `state.rounds`
+                // by `MAX_VERIFY_REPROBE_ROUNDS` on restore so the restored
+                // request always runs a live re-probe instead of reusing
+                // pre-yield timings.
+                state.rounds = state.rounds.saturating_add(MAX_VERIFY_REPROBE_ROUNDS);
+            }
             state.drafter_yielded = yielded;
             state.plain_streak = 0;
             state.neural_streak = 0;
@@ -2603,6 +2691,7 @@ impl DraftLoad {
         state.streamed_plain_backoff = 0;
         state.streamed_plain_settling = false;
         state.last_plain_seconds = None;
+        state.last_neural_verify_round = 0;
     }
 
     /// Whether the expert bank is currently reported as running cover reads.
@@ -3092,19 +3181,20 @@ impl Drop for PldPendingOutcomeInner {
 }
 
 /// State of a deferred switch from plain decoding to drafting (see [`Switch`]).
+/// Carries `(choice, probe_verify, staleness_reprobe)` across unanchored rounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SwitchStage {
     /// No switch is in flight.
     Ready,
     /// Chosen by this round, which drafts nothing and whose queued decode
     /// publishes its feature: the next round prepares, as that decode.
-    QueuedBehind(RoundChoice, Option<usize>),
+    QueuedBehind(RoundChoice, Option<usize>, bool),
     /// This round is preparing to draft: its target step publishes its feature
     /// for the next round's draft.
-    Preparing(RoundChoice, Option<usize>),
+    Preparing(RoundChoice, Option<usize>, bool),
     /// The preparing round ended; the next round drafts this choice if anchored
     /// and within its limit.
-    Prepared(RoundChoice, Option<usize>),
+    Prepared(RoundChoice, Option<usize>, bool),
 }
 
 /// One request's draft width controller.
@@ -3171,6 +3261,11 @@ pub struct DraftController {
     pld_pending_catchup: Option<(DraftRegimeId, usize, usize)>,
     last_round_was_cover_plain: bool,
     last_round_was_plain_probe: bool,
+    /// Set `true` ONLY when `wider_unsettled` Phase 2 triggers an explicit
+    /// staleness re-probe from `fastest == 0` (carried through `SwitchStage`
+    /// when unanchored). Never set on plain looks, `Switch` transitions, PLD
+    /// rounds, or active-drafting (`fastest > 0`) `look` rounds.
+    last_round_was_staleness_reprobe: bool,
     /// Pass 2 follow-up of a 2-pass plain probe started from drafting
     /// (`Switch::Leave`): Pass 1 absorbs the unpipelined transition (skipped
     /// from `pure_verify(1)`), and Pass 2 pipelines behind Pass 1 to measure
@@ -3258,6 +3353,7 @@ impl DraftController {
             pld_pending_catchup: None,
             last_round_was_cover_plain: false,
             last_round_was_plain_probe: false,
+            last_round_was_staleness_reprobe: false,
             plain_probe_followup: false,
             look_surplus_seconds: 0.0,
         }
@@ -3283,6 +3379,7 @@ impl DraftController {
         self.last_round_was_pld = false;
         self.last_round_was_cover_plain = false;
         self.last_round_was_plain_probe = false;
+        self.last_round_was_staleness_reprobe = false;
         self.pld_pending_catchup = None;
         if let Some(lease) = self.singleton_probe.take() {
             let mut load = self.load.lock();
@@ -3945,6 +4042,7 @@ impl DraftController {
         self.last_round_was_pld = false;
         self.last_round_was_cover_plain = false;
         self.last_round_was_plain_probe = false;
+        self.last_round_was_staleness_reprobe = false;
         if self.load.lock().cover_reading {
             let mut load = self.load.lock();
             if let Some(lease) = self.singleton_probe.take() {
@@ -4100,15 +4198,16 @@ impl DraftController {
         match std::mem::replace(&mut self.switch, SwitchStage::Ready) {
             // The round after the choice prepares: it is the decode queued
             // publishing its feature, and drafts nothing.
-            SwitchStage::QueuedBehind(choice, probe_verify) if !anchored => {
-                self.switch = SwitchStage::Preparing(choice, probe_verify);
+            SwitchStage::QueuedBehind(choice, probe_verify, staleness_reprobe) if !anchored => {
+                self.switch = SwitchStage::Preparing(choice, probe_verify, staleness_reprobe);
                 self.choice = RoundChoice { generated: 0, verified: 0, look: choice.look };
                 self.timing.expected = ExpectedLaunch::Target;
                 return DraftDecision::Plain;
             }
             // The round after the one that prepared drafts the choice, where
             // the request still has room for it.
-            SwitchStage::Preparing(choice, probe_verify) | SwitchStage::Prepared(choice, probe_verify)
+            SwitchStage::Preparing(choice, probe_verify, staleness_reprobe)
+            | SwitchStage::Prepared(choice, probe_verify, staleness_reprobe)
                 if anchored && choice.generated <= limit =>
             {
                 if let Some(lease) = &self.singleton_probe {
@@ -4117,6 +4216,7 @@ impl DraftController {
                 self.chosen = Some(true);
                 self.choice = choice;
                 self.probe_verify = probe_verify;
+                self.last_round_was_staleness_reprobe = staleness_reprobe;
                 self.timing.expected = ExpectedLaunch::Draft(choice.generated);
                 self.last_round_was_neural = true;
                 return DraftDecision::Neural(choice.generated);
@@ -4384,7 +4484,7 @@ impl DraftController {
                                 look: true,
                             };
                             if choice.generated > generated {
-                                self.switch = SwitchStage::QueuedBehind(choice, None);
+                                self.switch = SwitchStage::QueuedBehind(choice, None, false);
                             }
                             self.choice = RoundChoice { generated, ..choice };
                             self.timing.expected = if generated > 0 {
@@ -4454,33 +4554,158 @@ impl DraftController {
                 .map_or(0.0, |(_, gain, _)| *gain)
         };
         // Dual of `plain_unsettled`: once plain `M = 1` is proven in the
-        // current regime, if `M = 1` wins (`fastest == 0`) and no *reachable*
-        // wider candidate (`0 < g <= limit`, `rows = sequences * (1 + g)`) has
-        // been proven in this regime, probe the best reachable wider width that
-        // beats `M = 1` under the physical monotonicity bound `V(k) >= V(1)`.
-        // Scoping proof to reachable `g <= limit` ensures an unreachable proven
-        // width (e.g. slow `pure(8)` when `limit == 1`) never suppresses
-        // probing an unproven reachable width (`pure(2)`), while proving one
-        // reachable width stops probing without sweeping every width on the
-        // ladder.
+        // current regime and `M = 1` wins (`fastest == 0`), settle or
+        // periodically re-probe reachable wider widths across both resident/
+        // unbanked and streamed/banked targets:
+        // 1. Unproven width: when no reachable width is proven yet, settle the
+        //    highest optimistic-rate viable width; on unbanked/resident targets
+        //    once `plain_streak >= 8`, settle the narrowest cost-locked
+        //    (`gain(g) == 0.0`) unproven viable width strictly narrower than
+        //    `narrowest_proven_verify` so slow wide widths (`V(8)`) never block
+        //    settling `V(2)` or `V(4)` without hijacking `LOOK_SHARE` during
+        //    temporary low-acceptance dips.
+        // 2. Bounded periodic staleness re-probe: pace against
+        //    `last_neural_verify_round` (so PLD verify rounds never starve
+        //    neural re-probing), rank expired viable candidates narrowest-first
+        //    `(stale_count ASC, g ASC)`, and back off using only confirmed-slow
+        //    probes at widths `<= chosen_g` (`64 -> 128 -> 256 -> 512`, so slow
+        //    wide `V(8)` never backs off narrow `V(2)`/`V(4)`).
+        #[derive(Clone, Copy)]
+        enum WiderProbe {
+            Unproven(usize),
+            StalenessReprobe(usize),
+        }
+        impl WiderProbe {
+            fn width(self) -> usize {
+                match self {
+                    Self::Unproven(g) | Self::StalenessReprobe(g) => g,
+                }
+            }
+        }
         let plain_proven = plain.is_some_and(|p| p.proven() && p.is_fresh(round));
-        let has_proven_reachable_wider = (1..=limit)
-            .any(|v| costs.has_proven_live_verify(costs.sequences.max(1) * (1 + v)));
-        let wider_unsettled = (fastest == 0 && plain_proven && !has_proven_reachable_wider)
+        let wider_probe = (fastest == 0 && plain_proven)
             .then(|| {
-                let plain_verify = costs.verify(costs.sequences.max(1));
-                self.widths(limit)
+                let plain_rows = costs.sequences.max(1);
+                let plain_verify = costs.verify(plain_rows);
+                let enter_switch_share = costs
+                    .switching(true)
+                    .and_then(|s| costs.switch(s))
+                    .map_or(0.0, |s| costs.switch_weight * s);
+                let draft_floor_for = |g: usize| {
+                    if costs.is_draft_reprobe_due(g) {
+                        costs.launch_price_draft_seconds(g).unwrap_or(0.0)
+                    } else {
+                        costs.draft(g)
+                    }
+                };
+                let viable_widths: Vec<(usize, f64)> = self
+                    .widths(limit)
                     .filter(|&g| g > 0)
                     .filter_map(|g| {
                         let expected = 1.0 + right[..g.min(right.len())].iter().sum::<f64>();
-                        let min_round = (costs.draft(g) + plain_verify).max(1e-9);
+                        // Use live `D(g)` unless its draft measurement has
+                        // expired for staleness re-probe, in which case fall
+                        // back to the analytical prior (or 0) so a cold-
+                        // poisoned draft duration cannot lock itself out of
+                        // periodic re-probing.
+                        let min_round =
+                            (draft_floor_for(g) + plain_verify + enter_switch_share).max(1e-9);
                         let max_rate = expected / min_round;
                         (max_rate > rate).then_some((g, max_rate))
                     })
-                    .max_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
-                    .map(|(g, _)| g)
+                    .collect();
+                if viable_widths.is_empty() {
+                    return None;
+                }
+                let is_proven_verify = |rows: usize| {
+                    costs.streamed_verify_for(rows).is_some_and(|(tc, d)| {
+                        d.proven()
+                            && d.is_fresh(round)
+                            && costs
+                                .verify_prior
+                                .is_none_or(|prior| !costs.is_warmed_up(prior, rows, tc, d))
+                    })
+                };
+                let narrowest_proven_verify =
+                    (1..=limit).find(|&v| is_proven_verify(plain_rows * (1 + v)));
+                if narrowest_proven_verify.is_none() {
+                    if let Some((g, _)) = viable_widths
+                        .iter()
+                        .copied()
+                        .filter(|&(g, _)| !is_proven_verify(plain_rows * (1 + g)))
+                        .max_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+                    {
+                        return Some(WiderProbe::Unproven(g));
+                    }
+                } else if let Some(bound) = narrowest_proven_verify
+                    .filter(|_| costs.verify_prior.is_none() && state.plain_streak >= 8)
+                {
+                    if let Some((g, _)) = viable_widths
+                        .iter()
+                        .copied()
+                        .filter(|&(g, _)| {
+                            let rows = plain_rows * (1 + g);
+                            g < bound
+                                && !is_proven_verify(rows)
+                                && gain(g) == 0.0
+                                && (costs.verify(rows) > plain_verify
+                                    || costs.is_draft_reprobe_due(g))
+                        })
+                        .min_by_key(|&(g, _)| g)
+                    {
+                        return Some(WiderProbe::Unproven(g));
+                    }
+                }
+                let expired_candidates: Vec<(usize, u8)> = viable_widths
+                    .iter()
+                    .copied()
+                    .filter_map(|(g, _)| {
+                        let rows = plain_rows * (1 + g);
+                        let v_entry = costs.streamed_verify_for(rows);
+                        let v_due = v_entry.is_some_and(|(_, d)| d.is_reprobe_due(round));
+                        let d_due = costs.is_draft_reprobe_due(g);
+                        if !v_due && !d_due {
+                            return None;
+                        }
+                        let v_stale = v_entry.map_or(0, |(_, d)| d.stale_probes);
+                        let d_stale = costs
+                            .own_draft()
+                            .and_then(|own| own.get(&g))
+                            .map_or(0, |d| d.stale_probes);
+                        Some((g, v_stale.max(d_stale)))
+                    })
+                    .collect();
+                let (chosen_g, chosen_stale) = expired_candidates
+                    .into_iter()
+                    .min_by_key(|&(g, stale_count)| (stale_count, g))?;
+                // Back off using confirmed-slow probes at widths `<= chosen_g`
+                // only (never wider widths like slow MoE `V(8)`), preserving
+                // strict `64 -> 128 -> 256 -> 512` exponential backoff on
+                // genuinely losing drafters without letting slow wide widths
+                // starve narrow `V(2)` / `V(4)`.
+                let narrower_or_equal_stale: u32 = (1..=chosen_g)
+                    .filter_map(|v| {
+                        let rows = plain_rows * (1 + v);
+                        costs.streamed_verify_for(rows).and_then(|(tc, d)| {
+                            (d.proven()
+                                && d.is_fresh(round)
+                                && costs
+                                    .verify_prior
+                                    .is_none_or(|prior| !costs.is_warmed_up(prior, rows, tc, d)))
+                            .then_some(u32::from(d.stale_probes))
+                        })
+                    })
+                    .sum();
+                let backoff_probes = u32::from(chosen_stale).max(narrower_or_equal_stale);
+                let backoff_interval = (VERIFY_REPROBE_BASE_ROUNDS << backoff_probes.min(3))
+                    .min(MAX_VERIFY_REPROBE_ROUNDS);
+                if round.saturating_sub(state.last_neural_verify_round) < backoff_interval {
+                    return None;
+                }
+                Some(WiderProbe::StalenessReprobe(chosen_g))
             })
             .flatten();
+        let wider_unsettled = wider_probe.map(WiderProbe::width);
         // When the fastest verify width exceeds the per-layer VRAM working-set
         // knee (`vram_knee_rows`) and no non-plain verify width at or below
         // that knee has been freshly proven in this regime, probe the widest
@@ -4637,7 +4862,11 @@ impl DraftController {
             .blocks
             .iter()
             .any(|b| b.run_look && b.matched < b.tokens.len());
-        let generated = if singleton_probe_ready.is_some() || pld_entry_probe_ready {
+        let generated = if knee_probe.is_some()
+            || wider_unsettled.is_some()
+            || singleton_probe_ready.is_some()
+            || pld_entry_probe_ready
+        {
             self.run_look = false;
             kept
         } else {
@@ -4980,7 +5209,13 @@ impl DraftController {
             }
             self.chosen = Some(generated > 0);
         }
-        let probe_verify = (!measuring && knee_probe.is_none()).then_some(wider_unsettled).flatten();
+        let probe_verify = (!measuring && singleton_probe_choice.is_none() && knee_probe.is_none())
+            .then_some(wider_unsettled)
+            .flatten();
+        let staleness_reprobe = !measuring
+            && singleton_probe_choice.is_none()
+            && knee_probe.is_none()
+            && matches!(wider_probe, Some(WiderProbe::StalenessReprobe(_)));
         let choice = RoundChoice {
             generated,
             verified: 0,
@@ -4993,9 +5228,10 @@ impl DraftController {
         // queued behind it prepares, and the round after drafts this choice.
         let generated = if anchored { generated } else { 0 };
         if choice.generated > generated {
-            self.switch = SwitchStage::QueuedBehind(choice, probe_verify);
+            self.switch = SwitchStage::QueuedBehind(choice, probe_verify, staleness_reprobe);
         } else {
             self.probe_verify = probe_verify;
+            self.last_round_was_staleness_reprobe = staleness_reprobe;
         }
         self.choice = RoundChoice { generated, ..choice };
         self.timing.expected = if generated > 0 {
@@ -5235,7 +5471,10 @@ impl DraftController {
                                 return false;
                             }
                             let rows = self.sequences * (1 + v);
-                            if costs.has_proven_live_verify(rows) {
+                            if costs
+                                .streamed_verify_for(rows)
+                                .is_some_and(|(_, d)| d.proven() && d.is_fresh(costs.round))
+                            {
                                 costs.verify(rows) <= ceiling
                             } else if let (Some(p_base), Some(p_v)) = (
                                 costs.launch_price_verify_seconds(base_rows),
@@ -5293,8 +5532,8 @@ impl DraftController {
     /// the round: a depth no block scored in it goes unscored for a round.
     pub fn committed(&mut self, tokens: &[TokenId]) {
         // The round ended: a round that does not choose prepares nothing.
-        if let SwitchStage::Preparing(choice, probe_verify) = self.switch {
-            self.switch = SwitchStage::Prepared(choice, probe_verify);
+        if let SwitchStage::Preparing(choice, probe_verify, staleness_reprobe) = self.switch {
+            self.switch = SwitchStage::Prepared(choice, probe_verify, staleness_reprobe);
         }
         // A round that verified proposals and committed them all extends
         // the run; any other ends it.
@@ -5562,7 +5801,56 @@ impl DraftController {
                 self.summary.draft_seconds += draft_s;
                 self.summary.draft_samples += 1;
                 let drafts = load.draft_costs.entry(draft_key).or_default();
-                LaunchCosts::record(drafts, round, size, draft_s, covering);
+                LaunchCosts::record(
+                    drafts,
+                    round,
+                    size,
+                    draft_s,
+                    covering,
+                    self.last_round_was_staleness_reprobe,
+                );
+            } else if let Some(took) = took {
+                // Even when `Switch::Enter` is unmeasured (so `took` may carry
+                // switch overhead and must never inflate `draft_costs`), `took`
+                // is a strict upper bound on the true draft duration: if it is
+                // strictly faster than an existing (e.g. cold-poisoned) entry,
+                // record it so a warm re-probe clears stale draft timings
+                // immediately instead of waiting for another full backoff cycle.
+                let upper_bound = took.min(seconds.unwrap_or(f64::INFINITY));
+                let active_draft_cost = {
+                    let costs = RoundCosts::of(
+                        &load,
+                        self.context_class,
+                        self.sequences,
+                        self.after_drafting,
+                    );
+                    costs
+                        .own_draft()
+                        .and_then(|own| own.get(&size))
+                        .filter(|d| d.measured())
+                        .map(Durations::cost)
+                        .or_else(|| {
+                            costs
+                                .lesser_draft()
+                                .filter_map(|lesser| lesser.get(&size).filter(|d| d.measured()))
+                                .map(Durations::cost)
+                                .reduce(f64::max)
+                        })
+                };
+                if active_draft_cost.is_some_and(|cost| upper_bound <= cost) {
+                    self.last_round_draft_seconds = upper_bound;
+                    self.summary.draft_seconds += upper_bound;
+                    self.summary.draft_samples += 1;
+                    let drafts = load.draft_costs.entry(draft_key).or_default();
+                    LaunchCosts::record(
+                        drafts,
+                        round,
+                        size,
+                        upper_bound,
+                        covering,
+                        self.last_round_was_staleness_reprobe,
+                    );
+                }
             }
             prune_draft_costs(&mut load.draft_costs, draft_key);
             return;
@@ -5659,24 +5947,30 @@ impl DraftController {
             }
         };
         let total_rows = timing_key.compulsory_rows + timing_key.front_rows;
-        let corroborated_warmup = streamed
-            && total_rows > self.sequences.max(1)
-            && {
+        let (staleness_reprobe, corroborated_warmup, prior_modeled_verify) =
+            if total_rows > self.sequences.max(1) {
                 let costs = RoundCosts::of(
                     load_state,
                     self.context_class,
                     self.sequences,
                     self.after_drafting,
                 );
-                costs.own_target().is_some_and(|own| {
-                    own.outcomes.get(&timing_key).is_some_and(|d| {
-                        d.is_reprobe_due(round)
-                            || load_state
+                let modeled = costs.verify(total_rows);
+                let (reprobe, warmup) = costs
+                    .own_target()
+                    .and_then(|own| own.outcomes.get(&timing_key).map(|d| (own, d)))
+                    .map_or((false, false), |(own, d)| {
+                        let reprobe = self.last_round_was_staleness_reprobe && d.proven();
+                        let warmed_up = streamed
+                            && load_state
                                 .verify_prior
                                 .as_ref()
-                                .is_some_and(|prior| costs.is_warmed_up(prior, total_rows, own, d))
-                    })
-                })
+                                .is_some_and(|prior| costs.is_warmed_up(prior, total_rows, own, d));
+                        (reprobe, reprobe || warmed_up)
+                    });
+                (reprobe, warmup, (modeled.is_finite() && modeled > 0.0).then_some(modeled))
+            } else {
+                (false, false, None)
             };
         let target = load_state.target_costs.entry(target_key).or_default();
         // Capture exact pre-record singleton evidence identity before
@@ -5740,14 +6034,26 @@ impl DraftController {
             // its drafter's launch, not in a decode pipeline.
             (1, 0, _) => None,
             // Pure (`F == 0`) and mixed (`F > 0`) verify passes: record under
-            // their own typed `TargetTimingKey`, passing `corroborated_warmup`
-            // so a warm re-probe clears stale cold samples immediately.
+            // their own typed `TargetTimingKey`, passing explicit
+            // `staleness_reprobe` / `corroborated_warmup` so only Phase 2
+            // staleness re-probes or corroborated streamed warm-ups clear stale
+            // cold samples, and track `last_neural_verify_round` for non-PLD
+            // verify completions.
             (_, _, _) => {
-                target
-                    .outcomes
-                    .entry(timing_key)
-                    .or_default()
-                    .record_inner(round, seconds, covering, corroborated_warmup);
+                target.outcomes.entry(timing_key).or_default().record_inner(
+                    round,
+                    seconds,
+                    covering,
+                    corroborated_warmup,
+                    staleness_reprobe,
+                );
+                if !self.last_round_was_pld && total_rows > self.sequences.max(1) {
+                    let improved_on_reprobe = self.last_round_was_staleness_reprobe
+                        && prior_modeled_verify.is_some_and(|before| seconds < before * 0.95);
+                    if !improved_on_reprobe {
+                        load_state.last_neural_verify_round = round;
+                    }
+                }
                 None
             }
         };
@@ -5908,7 +6214,7 @@ mod pld_tests {
         // Recording a warm re-probe at 300ms with corroborated_warmup=true drops the
         // single cold 577ms sample immediately even when count == 1 < COST_SAMPLES.
         let d = target.outcomes.get_mut(&TargetTimingKey::pure(8)).unwrap();
-        d.record_inner(11, 0.300, false, true);
+        d.record_inner(11, 0.300, false, true, false);
         assert_eq!(d.len, 1);
         assert!((d.cost() - 0.300).abs() < 1e-6);
     }

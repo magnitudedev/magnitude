@@ -44,7 +44,8 @@ use crate::{
 use magnitude_family_contracts::{
     ActivationFunction, Decoder, DenseFfn, ExitNorm, GateFunction, HeadNorm, HeadWeights, Indexer,
     IndexerInput, IndexerKeys, NGramGate, NGramMedia, Pool, PoolNorm, RecurrentHeadMapping, Rotary,
-    RouteNormalization, RowRounding, SublayerIndex, TapPoint, WeightKind, WeightRole, WeightScope,
+    RouteNormalization, RowRounding, SublayerIndex, TapPoint, TokenMap, WeightKind, WeightRole,
+    WeightScope,
 };
 use magnitude_kernels::selection_notice;
 use magnitude_state::{CodecSpec, ComponentSpec, LayerRef};
@@ -875,8 +876,8 @@ fn indexer_shape_key(
 }
 
 fn token_map_digest<'a>(
-    map: &'a [u32],
-    cached: &mut Option<(&'a [u32], [u8; 32])>,
+    map: &'a TokenMap,
+    cached: &mut Option<(&'a TokenMap, [u8; 32])>,
 ) -> [u8; 32] {
     if let Some((prev, digest)) = cached {
         if *prev == map {
@@ -884,19 +885,7 @@ fn token_map_digest<'a>(
         }
     }
     use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64];
-    let mut chunks = map.chunks_exact(16);
-    for chunk in &mut chunks {
-        for (dst, &id) in buf.chunks_exact_mut(4).zip(chunk) {
-            dst.copy_from_slice(&id.to_le_bytes());
-        }
-        hasher.update(buf);
-    }
-    for &id in chunks.remainder() {
-        hasher.update(id.to_le_bytes());
-    }
-    let digest: [u8; 32] = hasher.finalize().into();
+    let digest: [u8; 32] = Sha256::digest(map.le_bytes()).into();
     *cached = Some((map, digest));
     digest
 }
@@ -905,7 +894,7 @@ fn block_geometry_shape<'a>(
     paired: &PairedBlock<'a>,
     vision: bool,
     site: Option<operators::attention::DecoderSite<'_>>,
-    token_map_cache: &mut Option<(&'a [u32], [u8; 32])>,
+    token_map_cache: &mut Option<(&'a TokenMap, [u8; 32])>,
 ) -> Result<BlockGeometryShape, String> {
     let mixer = match paired.mixer {
         Mixer::Attention(operator) => {
@@ -1072,7 +1061,7 @@ fn block_geometry_shape<'a>(
             offsets: hash.offsets.clone(),
             token_map_digest: hash
                 .token_map
-                .as_deref()
+                .as_ref()
                 .map(|map| token_map_digest(map, token_map_cache)),
             fill: hash.fill,
             boundary: hash.boundary,
@@ -1125,7 +1114,7 @@ pub(super) fn block_graph_shapes(
     }
     let bank = load.expert_bank();
     let mut bank_cursor = 0usize;
-    let mut token_map_cache: Option<(&[u32], [u8; 32])> = None;
+    let mut token_map_cache: Option<(&TokenMap, [u8; 32])> = None;
     let mut shapes = Vec::with_capacity(block_count);
     for (index, (block, mut weights)) in geometry.blocks.iter().zip(block_weights).enumerate() {
         let paired = paired_block(block).map_err(|error| error.to_string())?;

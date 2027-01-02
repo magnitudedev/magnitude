@@ -5,6 +5,7 @@ import { Option } from "effect"
 import { useAgentClient } from "@magnitudedev/client-common"
 import { SESSION_TITLE_MAX_LENGTH, type SessionId } from "@magnitudedev/sdk"
 import { displayFolderPath, folderLabel } from "./folder"
+import { renameKey } from "./keyboard"
 import { renameOf } from "./rename"
 
 const TITLE_CLASS = "min-w-0 font-heading text-[13.5px] font-medium leading-6 tracking-tight"
@@ -48,8 +49,9 @@ export function ChatTitle({
           onChange={(event) => setEditing({ ...current, title: event.target.value })}
           onBlur={save}
           onKeyDown={(event) => {
-            if (event.key === "Enter") save()
-            if (event.key === "Escape") setEditing(null)
+            const action = renameKey(event.key, event.nativeEvent.isComposing, event.keyCode)
+            if (action === "save") save()
+            if (action === "cancel") setEditing(null)
           }}
           className={`${TITLE_CLASS} chat-title-input min-w-12 max-w-full [field-sizing:content]`}
         />

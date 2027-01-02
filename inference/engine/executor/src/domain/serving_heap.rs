@@ -549,11 +549,9 @@ pub(super) enum YieldReason {
 /// bank-ceiling relief, capacity shortfalls, and pre-claim eviction guards.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BankReclaimNeed {
-    /// Reclaim the exact byte amount (capacity shortfall or bank hold-ceiling excess).
+    /// Reclaim the exact byte amount (capacity shortfall, bank hold-ceiling
+    /// excess, or what an upcoming claim would itself reclaim).
     Exact(u64),
-    /// Reclaim enough elastic bank bytes to clear an upcoming `addition`-byte device
-    /// claim against both `budget()` and `admission_reserve_ceiling()`.
-    ForClaim(u64),
     /// Reclaim the excess of `held()` above `cap()` when standing under OS
     /// `Cause::Pressure` (0 otherwise).
     PressureShortage,
@@ -1609,7 +1607,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             // ceiling with zero hard enforcement — dense resident models must
             // also reclaim `Spare`, yieldable optional `Drafter`, `GraphSlots`,
             // and `Prefix` when DWM/apps squeeze live DXGI headroom below
-            // `wddm_local_cache_reserve`.
+            // `wddm_local_resident_reserve`.
             if self.resources.ledgers().device().estimate().is_wddm_local() {
                 self.wants_idle_class_gap.set(false);
                 let _ = self.reclaim_over_bank_ceiling(bindings)?;
@@ -1745,21 +1743,35 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let compute_dev_pressure = |domain: &Self, reclaimed_so_far: u64| {
             let device = domain.resources.ledgers().device();
             let dev_est = device.estimate();
-            let dev_ceiling = dev_est.bank_hold_ceiling();
+            let dev_ceiling = if has_bank {
+                dev_est.bank_hold_ceiling()
+            } else {
+                dev_est.wddm_resident_budget()
+            };
             let dev_limit = dev_est.cap().map_or(dev_ceiling, |cap| dev_ceiling.min(cap));
             let wddm_live_excess = if dev_est.is_wddm_local() {
                 domain.domain.device().device_local_headroom().map_or(0, |live| {
-                    crate::memory::supply::wddm_local_cache_reserve(live.budget)
+                    let reserve = if has_bank {
+                        crate::memory::supply::wddm_local_cache_reserve(live.budget)
+                    } else {
+                        crate::memory::supply::wddm_local_resident_reserve(live.budget)
+                    };
+                    reserve
                         .saturating_sub(live.left)
                         .saturating_sub(reclaimed_so_far)
                 })
             } else {
                 0
             };
+            let reserve_excess = if has_bank {
+                dev_est.bank_reserve_excess()
+            } else {
+                dev_est.wddm_resident_reserve_excess()
+            };
             let dev_over = dev_est
                 .held_now()
                 .saturating_sub(dev_limit)
-                .max(dev_est.bank_reserve_excess())
+                .max(reserve_excess)
                 .max(wddm_live_excess);
             let (spare_yields, gs_yields, prefix_yields) = if has_bank {
                 (
@@ -1803,24 +1815,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     },
                 ));
             }
-            // 2. When a runtime-yieldable optional drafter is resident:
-            //    - On banked loads, if over-ceiling relief would otherwise
-            //      detach warm `IdleClass` (`GraphSlots`) or evict retained KV
-            //      `Prefix`, shrink elastic `CacheKind::Bank` slots above
-            //      `floor` FIRST so transient over-ceiling dips never kill a
-            //      2-3x drafter while shrinkable MoE bank slots sit untouched.
-            //      Only yield the drafter if pressure still persists after
-            //      shrinking elastic `Bank` to `floor`.
-            //    - On dense (non-banked) WDDM resident loads, yield the
-            //      optional drafter directly under over-ceiling pressure before
-            //      detaching `GraphSlots` or evicting `Prefix` (and even when
-            //      no `GraphSlots`/`Prefix` sit in VRAM).
             let (mut remaining_over, mut gs_yields, mut prefix_yields) = {
                 let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
                 (over, gs, pfx)
             };
-            if remaining_over > 0 && self.drafter_is_runtime_yieldable() {
-                if !has_bank {
+            if !has_bank {
+                // Dense (non-banked) WDDM resident load: yield any resident,
+                // runtime-yieldable optional drafter BEFORE detaching warm
+                // `IdleClass` (`GraphSlots`) or evicting retained KV `Prefix`
+                // (and even when no `GraphSlots`/`Prefix` sit in VRAM).
+                if remaining_over > 0 && self.drafter_is_runtime_yieldable() {
                     let freed = self.yield_drafter_under_pressure(bindings, "wddm ceiling")?;
                     if freed > 0 {
                         reclaimed = reclaimed.saturating_add(freed);
@@ -1829,87 +1833,94 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         gs_yields = gs;
                         prefix_yields = pfx;
                     }
-                } else if (gs_yields || prefix_yields)
-                    && self
-                        .resources
-                        .ledgers()
-                        .device()
-                        .reclaim_would_evict_graph_slots_or_prefix(
-                            remaining_over,
-                            crate::memory::ledger::ReliefBoundary::BankIdle,
-                            |ck| {
-                                (gs_yields && ck == CacheKind::GraphSlots)
-                                    || (prefix_yields && ck == CacheKind::Prefix)
-                            },
-                            false,
-                        )
-                {
-                    let bank_freed = self.reclaim_elastic_bank_before_drafter_yield(
-                        BankReclaimNeed::Exact(remaining_over),
+                }
+                if remaining_over > 0 && (gs_yields || prefix_yields) {
+                    let device = self.resources.ledgers().device();
+                    reclaimed = reclaimed.saturating_add(device.reclaim_kinds(
+                        remaining_over,
+                        crate::memory::ledger::ReliefBoundary::Idle,
+                        |ck| {
+                            (gs_yields && ck == CacheKind::GraphSlots)
+                                || (prefix_yields && ck == CacheKind::Prefix)
+                        },
+                    ));
+                }
+            } else {
+                // 2. On banked loads, reclaim lower-value yielding `GraphSlots`
+                //    and `Prefix` (`Value <= Value(Bank)`) BEFORE shrinking
+                //    `CacheKind::Bank` or yielding the drafter.
+                //    `Estimate::yielding_cache()` already assigns these bytes
+                //    to `CacheKind::Bank` in `derive_with_device_reserve` /
+                //    `grow_room()`, so shrinking `Bank` while leaving yielding
+                //    `GraphSlots`/`Prefix` intact creates an endless idle
+                //    shrink->regrow sawtooth as `next_bank_move` immediately
+                //    regrows back into them. Higher-value caches (`!gs_yields`,
+                //    `!prefix_yields`, e.g. hot KV prefixes) are never touched.
+                if remaining_over > 0 && (gs_yields || prefix_yields) {
+                    let device = self.resources.ledgers().device();
+                    reclaimed = reclaimed.saturating_add(device.reclaim_kinds(
+                        remaining_over,
                         crate::memory::ledger::ReliefBoundary::BankIdle,
-                    )?;
-                    if bank_freed > 0 {
-                        reclaimed = reclaimed.saturating_add(bank_freed);
-                        let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
-                        remaining_over = over;
-                        gs_yields = gs;
-                        prefix_yields = pfx;
-                    }
-                    if remaining_over > 0
-                        && (gs_yields || prefix_yields)
-                        && self
-                            .resources
-                            .ledgers()
-                            .device()
-                            .reclaim_would_evict_graph_slots_or_prefix(
-                                remaining_over,
-                                crate::memory::ledger::ReliefBoundary::BankIdle,
-                                |ck| {
-                                    (gs_yields && ck == CacheKind::GraphSlots)
-                                        || (prefix_yields && ck == CacheKind::Prefix)
-                                },
-                                false,
-                            )
-                    {
-                        let freed = self.yield_drafter_under_pressure(bindings, "bank hold ceiling")?;
-                        if freed > 0 {
-                            reclaimed = reclaimed.saturating_add(freed);
-                            let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
-                            remaining_over = over;
-                            gs_yields = gs;
-                            prefix_yields = pfx;
+                        |ck| {
+                            (gs_yields && ck == CacheKind::GraphSlots)
+                                || (prefix_yields && ck == CacheKind::Prefix)
+                        },
+                    ));
+                }
+                // 3. Flush any already-free whole `Records` pool blocks
+                //    (`bank_spare`) before shrinking live expert slots or
+                //    considering a drafter yield.
+                if let Some(bank) = self.family.expert_bank() {
+                    if !bank.records_releasing(crate::planning::BankTier::Bank) {
+                        let device = self.resources.ledgers().device();
+                        let after = device.estimate();
+                        let remaining = after
+                            .bank_reserve_excess()
+                            .max(wddm_live_excess.saturating_sub(reclaimed));
+                        if remaining > 0 && after.bank_spare() > 0 {
+                            reclaimed = reclaimed.saturating_add(
+                                bank.return_free_blocks(crate::planning::BankTier::Bank, remaining)?,
+                            );
                         }
                     }
                 }
-            }
-            // 3. Only if holdings still exceed the ceiling after yielding any
-            //    optional drafter, reclaim yielding `GraphSlots` / `Prefix`.
-            let device = self.resources.ledgers().device();
-            if remaining_over > 0 && (gs_yields || prefix_yields) {
-                let boundary = if has_bank {
-                    crate::memory::ledger::ReliefBoundary::BankIdle
+                // 4. Only if genuine non-yielding over-ceiling pressure STILL
+                //    exceeds all shrinkable elastic `CacheKind::Bank` slots
+                //    above `floor` (and any `IdleClass` already waiting on a
+                //    quiet gap to detach), shrink elastic `Bank` to `floor` and
+                //    yield any resident runtime-yieldable optional drafter.
+                //    When elastic `Bank` alone covers the non-yielding excess,
+                //    leave the shrink to `next_bank_move` (single-owner target
+                //    derivation) so the drafter stays resident and zero
+                //    shrink->regrow oscillation occurs.
+                let (remaining_over, _, _, _, _, _) = compute_dev_pressure(self, reclaimed);
+                let pending_idle = if self.wants_idle_class_gap.get() {
+                    let device_store = self.resources.ledgers().device().store();
+                    self.idle_class.bytes_in(&device_store)
                 } else {
-                    crate::memory::ledger::ReliefBoundary::Idle
+                    0
                 };
-                reclaimed = reclaimed.saturating_add(device.reclaim_kinds(
-                    remaining_over,
-                    boundary,
-                    |ck| {
-                        (gs_yields && ck == CacheKind::GraphSlots)
-                            || (prefix_yields && ck == CacheKind::Prefix)
-                    },
-                ));
-            }
-            if let Some(bank) = self.family.expert_bank() {
-                if !bank.records_releasing(crate::planning::BankTier::Bank) {
-                    let after = device.estimate();
-                    let remaining = after
-                        .bank_reserve_excess()
-                        .max(wddm_live_excess.saturating_sub(reclaimed));
-                    if remaining > 0 && after.bank_spare() > 0 {
-                        reclaimed = reclaimed.saturating_add(
-                            bank.return_free_blocks(crate::planning::BankTier::Bank, remaining)?,
-                        );
+                let net_over = remaining_over.saturating_sub(pending_idle);
+                if net_over > 0 && self.drafter_is_runtime_yieldable() {
+                    let bank_cache = self
+                        .resources
+                        .ledgers()
+                        .device()
+                        .estimate()
+                        .cache_of(CacheKind::Bank);
+                    if net_over > bank_cache {
+                        if bank_cache > 0 {
+                            let bank_freed = self.reclaim_elastic_bank_before_drafter_yield(
+                                BankReclaimNeed::Exact(net_over),
+                                crate::memory::ledger::ReliefBoundary::BankIdle,
+                            )?;
+                            reclaimed = reclaimed.saturating_add(bank_freed);
+                        }
+                        let (still_over, _, _, _, _, _) = compute_dev_pressure(self, reclaimed);
+                        if still_over.saturating_sub(pending_idle) > 0 {
+                            let freed = self.yield_drafter_under_pressure(bindings, "bank hold ceiling")?;
+                            reclaimed = reclaimed.saturating_add(freed);
+                        }
                     }
                 }
             }
@@ -3576,18 +3587,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     fn elastic_bank_reclaim_bytes(&self, need: BankReclaimNeed) -> u64 {
         match need {
             BankReclaimNeed::Exact(bytes) => bytes,
-            BankReclaimNeed::ForClaim(addition) => {
-                let est = self.resources.ledgers().device().estimate();
-                let over_budget = est
-                    .held_now()
-                    .saturating_add(addition)
-                    .saturating_sub(est.budget());
-                let over_reserve = est
-                    .physical_resident()
-                    .saturating_add(addition)
-                    .saturating_sub(est.admission_reserve_ceiling());
-                addition.max(over_budget).max(over_reserve)
-            }
             BankReclaimNeed::PressureShortage => {
                 let device = self.resources.ledgers().device();
                 match device.standing() {
@@ -4415,11 +4414,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return true;
         }
         let est = self.resources.ledgers().device().estimate();
-        if est.bank_reserve_excess() > 0 {
+        let has_bank = self.family.expert_bank().is_some();
+        let reserve_excess = if has_bank {
+            est.bank_reserve_excess()
+        } else if est.is_wddm_local() {
+            est.wddm_resident_reserve_excess()
+        } else {
+            est.bank_reserve_excess()
+        };
+        if reserve_excess > 0 {
             return false;
         }
-        let base_ceiling = if self.family.expert_bank().is_some() || est.is_wddm_local() {
+        let base_ceiling = if has_bank {
             est.bank_hold_ceiling()
+        } else if est.is_wddm_local() {
+            est.wddm_resident_budget()
         } else {
             est.budget()
         };

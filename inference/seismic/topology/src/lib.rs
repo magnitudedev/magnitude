@@ -38,7 +38,7 @@ pub use model::{
     DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId, ExecutorKind, Grant,
     GrantKind, GrantSource, Host, Identity, InterconnectKind, KindId, Limits, NativeAllocations,
     PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reported, ReportedBy, Revision, Store,
-    StoreId, StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId,
+    StoreId, StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId, WddmMode,
     WDDM_TARGET_POOL_OBJECTS,
 };
 pub use placement::{

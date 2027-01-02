@@ -4,9 +4,10 @@ import Markdown, { type Components, defaultUrlTransform } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import { FileIcon } from "@phosphor-icons/react"
 import { ChatCodeBlock } from "./code-block"
+import { remarkFileLinks } from "./file-links"
 import { remarkMath, renderLatex } from "./math"
 
-const REMARK_PLUGINS = [remarkGfm, remarkMath]
+const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkFileLinks]
 
 /** Memoized KaTeX equation renderer so completed formulas are not re-rendered on each streamed token. */
 const ChatMath = memo(function ChatMath({ latex, display }: { latex: string; display: boolean }) {
@@ -39,16 +40,6 @@ export const filePathOf = (href: string | undefined): string | undefined => {
   if (decoded.startsWith("/") || decoded.startsWith("~/") || /^[A-Za-z]:[\\/]/.test(decoded)) return decoded
   return undefined
 }
-
-/**
- * Links to local paths with spaces, such as `[notes](/Users/sam/Q4 notes.pdf)`, written the way markdown
- * accepts them (`](</Users/sam/Q4 notes.pdf>)`), outside fenced code. Models write file links this way and
- * paths often have spaces.
- */
-export const bracketFilePaths = (content: string) =>
-  content.split(/(^```[^\n]*\n[\s\S]*?^```)/m).map((part, index) => index % 2 === 1
-    ? part
-    : part.replace(/\]\(((?:\/|~\/|[A-Za-z]:[\\/])[^()\n<>"]*\s[^()\n<>"]*)\)/g, (_, path: string) => `](<${path}>)`)).join("")
 
 /** A link's target as written when it names a local file (a Windows path reads as a scheme), else markdown's safe default, which drops `javascript:` and the like. */
 const linkTarget = (url: string) => filePathOf(url) !== undefined ? url : defaultUrlTransform(url)
@@ -116,7 +107,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   return (
     <div className="chat-prose text-sm leading-6">
       <Markdown remarkPlugins={REMARK_PLUGINS} components={components} urlTransform={linkTarget}>
-        {bracketFilePaths(content)}
+        {content}
       </Markdown>
     </div>
   )

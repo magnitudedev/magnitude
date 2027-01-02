@@ -164,3 +164,17 @@ def test_a_posix_hosts_receiver_is_allowed_a_descriptor_per_file(monkeypatch, tm
     assert [descriptors for _, descriptors in calls] == [needed] * 3  # where a local receiver runs
     shells = [[o for o in mode if o.startswith("--rsync-path=")] for mode, _ in calls]
     assert shells == [[f"--rsync-path=ulimit -Sn {needed} 2>/dev/null; exec rsync"], [], []]
+
+
+def test_windows_rsync_translates_drive_paths_for_target_and_copy_dest(monkeypatch, tmp_path):
+    from magnitude_rig.connection import Remote
+    calls = []
+    monkeypatch.setattr(sync, "_rsync", lambda mode, arguments, remote, descriptors: calls.append((mode, arguments)))
+    remote = Remote("win", False, True, "Windows", "x86_64", "python",
+                    r"C:\Users\m\.cache", r"C:\Users\m\models", r"C:\Users\m\.cache\a.zip",
+                    {}, ("cpu", "vulkan"), True)
+    sync.push(remote, ["a.rs"], tmp_path, r"C:\Users\m\.cache\runs\1\stage-a/src",
+              alike=r"C:\Users\m\.cache\checkouts\slot-0/src")
+    mode, arguments = calls[0]
+    assert "--copy-dest=/cygdrive/c/Users/m/.cache/checkouts/slot-0/src" in mode
+    assert arguments[-1] == "win:/cygdrive/c/Users/m/.cache/runs/1/stage-a/src/"

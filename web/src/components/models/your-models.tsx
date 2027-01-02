@@ -11,6 +11,7 @@ import { ContextText, LabMark, PlacementBar, RepositoryLink, Speed, cardClass } 
 import { ActiveControlDot, formatSortSummary, LOCAL_SORT_OPTIONS, ModelSortMenu } from "./sort-filter"
 import type { QuantView } from "./view"
 import { FailureDetails } from "../failure-details"
+import { composingKey } from "../chat/keyboard"
 import type { NoticeContent } from "../error-notice"
 
 /** A model on this computer, with where it lives and what Magnitude could tell about its source. */
@@ -114,7 +115,7 @@ function FindToggle({ value, onChange, placeholder }: { value: string; onChange:
     <MagnifyingGlassIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-400" />
     <Input autoFocus value={value} onChange={event => onChange(event.target.value)} placeholder={placeholder} className="h-7 w-44 pl-8 text-xs"
       onBlur={() => { if (value === "") setOpen(false) }}
-      onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onChange(""); setOpen(false) } }} />
+      onKeyDown={event => { if (event.key === "Escape" && !composingKey(event.nativeEvent.isComposing, event.keyCode)) { event.stopPropagation(); onChange(""); setOpen(false) } }} />
   </span>
 }
 

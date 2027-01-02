@@ -13,7 +13,8 @@ use crate::fixtures::{
     CUDA_DEVICE_GRANULARITY, GB,
     GB10_CUDA_TOTAL, GB10_HOST, GB10_UUID, GB10_VULKAN_HEAP, LUNAR_LAKE_HEAP,
     LUNAR_LAKE_MAX_ALLOCATION, LUNAR_LAKE_UUID, LUNAR_LAKE_WINDOWS_DEDICATED,
-    LUNAR_LAKE_WINDOWS_HEAP, LUNAR_LAKE_WINDOWS_LUID, M4_PRO_REGISTRY, M4_PRO_WORKING_SET,
+    LUNAR_LAKE_WINDOWS_HEAP, LUNAR_LAKE_WINDOWS_HOST, LUNAR_LAKE_WINDOWS_LUID, M4_PRO_REGISTRY,
+    M4_PRO_WORKING_SET,
     RADEON_780M_WINDOWS_HEAPS, RADEON_780M_WINDOWS_UUID, RTX3090_CUDA_TOTAL, RTX3090_CUDA_USABLE,
     RTX3090_HOST, RTX3090_VULKAN_DRIVER, RTX3090_VULKAN_HEAP, RTX4070_HEAP, RTX4070_UUID,
     RTX_SPARK_N1X_WINDOWS_DEDICATED, RTX_SPARK_N1X_WINDOWS_UUID, RYZEN_7530U_WINDOWS_HEAPS, RYZEN_7530U_WINDOWS_UUID, RYZEN_IGPU_HEAPS, RYZEN_IGPU_UUID,
@@ -388,6 +389,10 @@ fn lunar_lake_on_windows_uses_shared_system_ram_beyond_128mb_dedicated() {
         Reported::new(LUNAR_LAKE_WINDOWS_DEDICATED, ReportedBy::DxgiDedicatedMemory)
     );
     let vulkan = topology.resolve(ExecutorSelector::Vulkan { uuid: gpu }).unwrap();
+    // LUNAR_LAKE_WINDOWS_HEAP (19.28 GB) exceeds WDDM's DXGI dedicated + shared
+    // (128 MiB + 16 GB); the unified HostBudget grant must cap at 128 MiB + 16 GB.
+    let expected_shared = LUNAR_LAKE_WINDOWS_HOST / 2;
+    assert!(LUNAR_LAKE_WINDOWS_HEAP > LUNAR_LAKE_WINDOWS_DEDICATED + expected_shared);
     for kind in Contract::ALL {
         assert_eq!(
             placement(&topology, vulkan, kind),
@@ -403,7 +408,7 @@ fn lunar_lake_on_windows_uses_shared_system_ram_beyond_128mb_dedicated() {
                 (
                     StoreKind::HostRam,
                     grant(
-                        LUNAR_LAKE_WINDOWS_HEAP - LUNAR_LAKE_WINDOWS_DEDICATED,
+                        expected_shared,
                         ReportedBy::VulkanHeapsBeyondDedicated,
                         GrantKind::HostBudget,
                     )
@@ -411,6 +416,81 @@ fn lunar_lake_on_windows_uses_shared_system_ram_beyond_128mb_dedicated() {
             ]
         );
     }
+}
+
+#[test]
+fn panther_lake_b390_57pct_shared_override_is_capped_to_wddm_half_ram_plus_dedicated() {
+    // Real Intel Arc B390 Win11 (32 GiB LPDDR5x, igvk64.dll 32.0.101.9033):
+    // Intel Core Ultra default 57% Shared GPU Memory Override reports
+    // SharedSystemMemory = 19,324,372,377 (57% of 33,902,407,680) and
+    // Vulkan heap[0] = 19,324,372,377, while WDDM hard-cliffs at
+    // 50% RAM + 128 MiB dedicated (~16.125 GiB).
+    const B390_HOST: u64 = 33_902_407_680;
+    const B390_DEDICATED: u64 = 128 << 20;
+    const B390_SHARED_57PCT: u64 = 19_324_372_377;
+    let mut reports = windows_host(B390_HOST, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(crate::reports::AdapterReport {
+        luid: LUNAR_LAKE_WINDOWS_LUID,
+        dedicated: B390_DEDICATED,
+        shared: B390_SHARED_57PCT,
+    });
+    reports.vulkan.push(vulkan(
+        uuid(LUNAR_LAKE_UUID),
+        "Intel(R) Arc(TM) B390 GPU",
+        "vulkan driver 5 version 101.9033.0",
+        true,
+        &[(B390_SHARED_57PCT, true)],
+        &[&["DL", "DL", "DL|HV|HC", "DL|HV|HC|C"]],
+        LUNAR_LAKE_MAX_ALLOCATION,
+        Some(LUNAR_LAKE_WINDOWS_LUID),
+    ));
+    let topo = topology(&reports);
+    assert_consistent(&topo);
+    let gpu = uuid(LUNAR_LAKE_UUID);
+    let arc = device_memory(&topo, gpu);
+    let exec = topo.resolve(ExecutorSelector::Vulkan { uuid: gpu }).unwrap();
+    let expected_shared = B390_HOST / 2;
+    assert_eq!(
+        placement(&topo, exec, Contract::DeviceOnly),
+        [
+            (
+                arc,
+                grant(B390_DEDICATED, ReportedBy::DxgiDedicatedMemory, GrantKind::HostBudget)
+            ),
+            (
+                StoreKind::HostRam,
+                grant(
+                    expected_shared,
+                    ReportedBy::VulkanHeapsBeyondDedicated,
+                    GrantKind::HostBudget,
+                )
+            ),
+        ]
+    );
+    let total_granted: u64 = topo
+        .grant_sources()
+        .filter(|(path, _, _)| path.executor() == exec.id())
+        .map(|(_, bytes, _)| bytes)
+        .sum();
+    assert_eq!(total_granted, B390_DEDICATED + expected_shared);
+}
+
+#[test]
+fn strix_halo_windows_preserves_full_bios_carveout_plus_shared_grant() {
+    let topo = topology(&strix_halo_windows());
+    assert_consistent(&topo);
+    let gpu = uuid(STRIX_HALO_WINDOWS_UUID);
+    let exec = topo.resolve(ExecutorSelector::Vulkan { uuid: gpu }).unwrap();
+    let expected_total: u64 = STRIX_HALO_WINDOWS_HEAPS.iter().sum();
+    let total_granted: u64 = topo
+        .grant_sources()
+        .filter(|(path, _, _)| path.executor() == exec.id())
+        .map(|(_, bytes, _)| bytes)
+        .sum();
+    assert_eq!(
+        total_granted, expected_total,
+        "Strix Halo Windows BIOS carve-out (96 GB + 16 GB = 112 GB) must preserve full 110.08 GB Vulkan heaps"
+    );
 }
 
 #[test]
@@ -1367,6 +1447,11 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
         discrete.is_wddm(),
         "discrete Windows Vulkan GPU with DXGI-matched adapter LUID must report is_wddm()"
     );
+    assert!(
+        discrete.uses_wddm_scheduler(),
+        "native Windows WDDM Vulkan GPU must report uses_wddm_scheduler()"
+    );
+    assert_eq!(discrete.wddm_mode(), crate::WddmMode::Native);
     let sw_vk = topo
         .executors()
         .iter()
@@ -1376,6 +1461,11 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
         !sw_vk.is_wddm(),
         "software CPU Vulkan executor must never report is_wddm()"
     );
+    assert!(
+        !sw_vk.uses_wddm_scheduler(),
+        "software CPU Vulkan executor must never report uses_wddm_scheduler()"
+    );
+    assert_eq!(sw_vk.wddm_mode(), crate::WddmMode::None);
 
     let strix_win = crate::fixtures::recorded::strix_halo_windows();
     let integrated_win = strix_win
@@ -1387,6 +1477,8 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
         integrated_win.is_wddm(),
         "integrated Windows Vulkan GPU with DXGI-matched adapter LUID must report is_wddm()"
     );
+    assert!(integrated_win.uses_wddm_scheduler());
+    assert_eq!(integrated_win.wddm_mode(), crate::WddmMode::Native);
 
     let linux_rtx = crate::fixtures::recorded::rtx3090();
     let linux_vk = linux_rtx
@@ -1398,13 +1490,22 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
         !linux_vk.is_wddm(),
         "Linux Vulkan GPU without adapter LUID must report is_wddm() == false"
     );
+    assert!(
+        !linux_vk.uses_wddm_scheduler(),
+        "Linux Vulkan GPU without adapter LUID must report uses_wddm_scheduler() == false"
+    );
+    assert_eq!(linux_vk.wddm_mode(), crate::WddmMode::None);
 }
 
-/// Issue #986: On WSL2, NVIDIA's `libcuda.so` passthrough can return a
-/// non-zero Windows host LUID from `cuDeviceGetLuid` while Linux discovery
-/// leaves `Reports::adapters` empty (no Windows DXGI). Because WDDM requires
-/// a matched DXGI adapter in `Reports::adapters`, WSL2 CUDA must report
-/// `is_wddm() == false` and attach no `DxgiLocalBudget` `grant_source()`.
+/// Issue #986 + #1034: On WSL2 (`/dev/dxg`), NVIDIA's `libcuda.so` passthrough
+/// (and WSL2 Vulkan over `/dev/dxg`) returns a Windows host adapter LUID while
+/// Linux discovery leaves `Reports::adapters` empty (no Windows DXGI).
+/// Because Windows DXGI / VidMm memory accounting requires a matched DXGI
+/// adapter in `Reports::adapters`, WSL2 reports `is_wddm() == false` and
+/// attaches no `DxgiLocalBudget` `grant_source()` (#986). Because GPU
+/// submissions still execute under Windows WDDM VidSch, WSL2 reports
+/// `wddm_mode() == WddmMode::Paravirtual` and `uses_wddm_scheduler() == true`
+/// (#1034).
 #[test]
 fn wsl2_cuda_with_luid_and_no_dxgi_adapters_is_not_wddm() {
     let mut reports = rtx3090_host();
@@ -1418,6 +1519,9 @@ fn wsl2_cuda_with_luid_and_no_dxgi_adapters_is_not_wddm() {
         usable: Ok(17_066_360_832),
     };
     reports.cuda.push(cuda_report);
+    let mut vk_report = rtx3090_vulkan(uuid);
+    vk_report.memory.luid = Some(luid);
+    reports.vulkan.push(vk_report);
     assert!(
         reports.adapters.is_empty(),
         "Linux / WSL2 reports no Windows DXGI adapters"
@@ -1426,9 +1530,14 @@ fn wsl2_cuda_with_luid_and_no_dxgi_adapters_is_not_wddm() {
     let topo = topology(&reports);
     assert_consistent(&topo);
     let cuda = executor(&topo, BackendName::Cuda, &PhysicalIdentity::Uuid(uuid));
+    assert_eq!(cuda.wddm_mode(), crate::WddmMode::Paravirtual);
     assert!(
         !cuda.is_wddm(),
-        "WSL2 CUDA with LUID and empty DXGI adapters must not be classified as WDDM"
+        "WSL2 CUDA with LUID and empty DXGI adapters must not be classified as native DXGI WDDM (#986)"
+    );
+    assert!(
+        cuda.uses_wddm_scheduler(),
+        "WSL2 CUDA with Windows host LUID still executes under WDDM VidSch (#1034)"
     );
     let device_path = topo
         .access_path(cuda.paths(Contract::DeviceOnly)[0])
@@ -1441,6 +1550,22 @@ fn wsl2_cuda_with_luid_and_no_dxgi_adapters_is_not_wddm() {
     let grant = device_path.grant().expect("discrete CUDA path is granted");
     assert_eq!(grant.bytes.value, 17_066_360_832);
     assert_eq!(grant.bytes.by, ReportedBy::CudaUsableMemory);
+
+    let vk = executor(&topo, BackendName::Vulkan, &PhysicalIdentity::Uuid(uuid));
+    assert_eq!(vk.wddm_mode(), crate::WddmMode::Paravirtual);
+    assert!(
+        !vk.is_wddm(),
+        "WSL2 Vulkan with LUID and empty DXGI adapters must not be classified as native DXGI WDDM"
+    );
+    assert!(
+        vk.uses_wddm_scheduler(),
+        "WSL2 Vulkan with Windows host LUID still executes under WDDM VidSch"
+    );
+    assert_eq!(
+        vk.limits().allocations().target_pool_objects,
+        0,
+        "WSL2 Vulkan with no matched DXGI adapter keeps target_pool_objects == 0"
+    );
 }
 
 /// Unified Vulkan devices retain the physical sum of their heaps on static

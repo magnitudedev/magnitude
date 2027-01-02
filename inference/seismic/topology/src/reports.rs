@@ -528,7 +528,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: false,
             prefers_direct_prefill: false,
             has_side_queue: false,
-            wddm: false,
+            wddm: crate::WddmMode::None,
             properties: reports.cpu.properties,
         });
         if let Ok(placements) = placements {
@@ -584,7 +584,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: metal.tensor_operations,
             prefers_direct_prefill: false,
             has_side_queue: false,
-            wddm: false,
+            wddm: crate::WddmMode::None,
             properties: metal.properties,
         });
         let Ok(placements) = placements else {
@@ -662,9 +662,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: false,
             prefers_direct_prefill: cuda.prefers_direct_prefill,
             has_side_queue: true,
-            wddm: cuda
-                .luid
-                .is_some_and(|luid| reports.adapters.iter().any(|adapter| adapter.luid == luid)),
+            wddm: wddm_mode(cuda.luid, &reports.adapters),
             properties: cuda.properties,
         });
         let Ok((usable, contracts)) = placement else {
@@ -762,11 +760,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     plan_placements(&vulkan.kinds, matches!(decided, Decided::Host))?;
                 Ok((decided, contracts))
             });
-        let wddm = vulkan.kind != ExecutorKind::Cpu
-            && vulkan
-                .memory
-                .luid
-                .is_some_and(|luid| reports.adapters.iter().any(|adapter| adapter.luid == luid));
+        let wddm = if vulkan.kind == ExecutorKind::Cpu {
+            crate::WddmMode::None
+        } else {
+            wddm_mode(vulkan.memory.luid, &reports.adapters)
+        };
         let mut executor = builder.executor(ExecutorReport {
             physical,
             selector: ExecutorSelector::Vulkan { uuid: vulkan.uuid },
@@ -783,7 +781,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     least,
                     granularity: 1,
                     max_allocation: vulkan.max_allocation,
-                    target_pool_objects: if wddm {
+                    target_pool_objects: if wddm.is_native() {
                         crate::WDDM_TARGET_POOL_OBJECTS
                     } else {
                         0
@@ -821,6 +819,14 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                         raw_total.min(drm.vram_total.saturating_add(drm.gtt_total))
                     }
                     _ => raw_total,
+                };
+                let bounded_total = match wddm_unified_memory_cap(
+                    &reports.adapters,
+                    heaps.luid,
+                    reports.host.value,
+                ) {
+                    Some(wddm_cap) => bounded_total.min(wddm_cap),
+                    None => bounded_total,
                 };
                 let total = Reported::new(bounded_total, ReportedBy::VulkanHeaps);
                 Some(host_class_paths(
@@ -1113,6 +1119,19 @@ fn host_class_paths(
     paths
 }
 
+/// Classify an executor's WDDM governance from its backend-reported adapter
+/// LUID and the host's enumerated Windows DXGI adapters:
+/// - `Native`: LUID matches a Windows DXGI adapter (native Windows WDDM).
+/// - `Paravirtual`: LUID reported without a matched DXGI adapter (WSL2 `/dev/dxg`).
+/// - `None`: no WDDM LUID (native Linux, macOS, Windows TCC).
+fn wddm_mode(luid: Option<[u8; 8]>, adapters: &[AdapterReport]) -> crate::WddmMode {
+    match luid {
+        Some(luid) if adapters.iter().any(|adapter| adapter.luid == luid) => crate::WddmMode::Native,
+        Some(_) => crate::WddmMode::Paravirtual,
+        None => crate::WddmMode::None,
+    }
+}
+
 /// The dedicated memory the OS reports for the adapter of `luid`, when it
 /// reports some.
 fn dedicated(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
@@ -1133,6 +1152,31 @@ fn shared_system_memory(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Op
         .find(|adapter| adapter.luid == luid)
         .map(|adapter| adapter.shared)
         .filter(|bytes| *bytes > 0)
+}
+
+/// Static Windows WDDM ceiling for a unified (`DeviceMemory::Host`) GPU:
+/// `adapter.dedicated + min(adapter.shared, host_total / 2)` when the matched
+/// DXGI adapter reports non-zero `SharedSystemMemory`.
+///
+/// Preserves OS-unmanaged BIOS/VGM carve-outs (`adapter.dedicated`, e.g.
+/// Strix Halo 96 GiB + 16 GiB = 112 GiB) while capping unified iGPU drivers
+/// that advertise >50% `SharedSystemMemory` (such as Intel Core Ultra Series
+/// 2/3 Lunar Lake / Arrow Lake / Panther Lake default 57% Shared GPU Memory
+/// Override, where `igvk64.dll` / WDDM `dxgmms2.sys` hard-cliffs with
+/// `VK_ERROR_DEVICE_LOST` at `50% RAM + dedicated` even while
+/// `DXGI_ADAPTER_DESC1.SharedSystemMemory` and `VK_EXT_memory_budget` report
+/// 57%).
+fn wddm_unified_memory_cap(
+    adapters: &[AdapterReport],
+    luid: Option<[u8; 8]>,
+    host_total: u64,
+) -> Option<u64> {
+    let luid = luid?;
+    let adapter = adapters.iter().find(|adapter| adapter.luid == luid)?;
+    if adapter.shared == 0 {
+        return None;
+    }
+    Some(adapter.dedicated.saturating_add(adapter.shared.min(host_total / 2)))
 }
 
 /// The BIOS-carved VRAM (`mem_info_vram_total`) reported by the Linux DRM

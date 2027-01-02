@@ -3496,6 +3496,68 @@ mod cache_scope_tests {
         assert_eq!(checked.group_demand.most(), pass);
     }
 
+    #[test]
+    fn certified_engram_graphs_hold_no_copy_of_the_token_map() {
+        use crate::planning::fixtures::{LIMITS, engram_fixture_definition, stored_table_manifest};
+        use crate::{
+            ComponentSelection, ExecutionPath, ModelLoadPlan, PassLaunches, PlannedMethod,
+            ResourceCapacity, ResourcePlanner, resident_layout,
+        };
+        use magnitude_family_contracts::Operator;
+        use magnitude_state::KvCodec;
+        use std::sync::Arc;
+
+        let definition = engram_fixture_definition();
+        let map = definition
+            .decoder
+            .blocks
+            .iter()
+            .flat_map(|block| &block.sublayers)
+            .find_map(|sublayer| match &sublayer.op {
+                Operator::NGramInput(ngram) => ngram.hash.token_map.clone(),
+                _ => None,
+            })
+            .expect("the fixture's Engram input hashes mapped tokens");
+        let load = ModelLoadPlan::derive(
+            &stored_table_manifest(&definition),
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            resident_layout(ExecutionPath::Native, BackendName::Cuda),
+            PlannedMethod::Plain,
+            LIMITS,
+        )
+        .unwrap();
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+            ResourceCapacity {
+                domain_bytes: 1 << 30,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .unwrap();
+        let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
+        let holders = Arc::strong_count(map.le_bytes());
+        let certified = super::checked_target_family(
+            BackendName::Cuda,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            LIMITS,
+            PassLaunches::whole_chain(LIMITS),
+        )
+        .unwrap();
+        let shared = Arc::strong_count(map.le_bytes()) - holders;
+        assert!(shared > 1, "the certified graphs share {shared} token maps with their definition");
+        drop(certified);
+        assert_eq!(Arc::strong_count(map.le_bytes()), holders);
+    }
+
     /// Regression for issue #808: on windowed + pooled-indexer models (like
     /// DeepSeek-V4.1-Flash), `LayerRef::Target(block)` is a context-invariant
     /// 128-row sliding window while the pooled history and sparse-indexer row

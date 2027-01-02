@@ -1,5 +1,8 @@
 import { useUiText, type UiTranslator } from "./i18n/draft"
-import { translate, useLocale, useLanguagePreference, setLanguagePreference, type LanguagePreference } from "./i18n/draft"; import { ChatPage } from "./components/chat"
+import { translate, useLocale, useLanguagePreference, setLanguagePreference, type LanguagePreference } from "./i18n/draft"
+
+import { ChatPage } from "./components/chat"
+import { composingKey } from "./components/chat/keyboard"
 import { SidePanel } from "./components/panel/side-panel"
 import { SkillsSettings } from "./components/skills-settings"
 import { ErrorBoundary } from "./components/error-boundary"
@@ -976,7 +979,7 @@ export function AppShell({ page, chatFontSize = DEFAULT_CHAT_FONT_SIZE, navigate
     data-chat-font-size={chatFontSize}
     style={{ "--sidebar": `${effectiveSidebar}px`, "--chat-max-width": CHAT_WIDTH_CSS[chatWidth] } as CSSProperties}
     onKeyDown={event => {
-      if (drawer && event.key === "Escape") setDrawer(false)
+      if (drawer && event.key === "Escape" && !composingKey(event.nativeEvent.isComposing, event.keyCode)) setDrawer(false)
     }}>
     {narrow && drawer && <button aria-label={t("dismissNavigation")} className="absolute inset-0 z-[6] bg-black/40" onClick={() => setDrawer(false)} />}
     <nav id="workspace-sidebar" className="workspace-nav" data-drawer={narrow} aria-label={t("workspace")} inert={hidden} aria-hidden={hidden}>

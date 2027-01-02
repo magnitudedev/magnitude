@@ -1693,6 +1693,20 @@ fn tools_and_json_schema_handle_thinking_modes_and_interrupted_thoughts() {
     let gemma_off_json = parse(&gemma_off_prep, "```json\n{\"answer\":\"ok\"}\n```").unwrap();
     assert_eq!(gemma_off_json.reasoning, "");
     assert_eq!(gemma_off_json.content.trim(), r#"{"answer":"ok"}"#);
+    let mut gemma_off_schema = gemma_off.clone();
+    gemma_off_schema.tools.clear();
+    let mut gemma_off_required = gemma_off;
+    gemma_off_required.tool_choice = ToolChoice::Required;
+    let gemma_call = "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,note:<|\"|>hi<|\"|>}<tool_call|>";
+    for (prepared, reply) in [
+        (gemma.prepare(&gemma_off_schema).unwrap(), "```json\n{\"answer\":\"ok\"}\n```"),
+        (gemma_off_prep, gemma_call),
+        (gemma.prepare(&gemma_off_required).unwrap(), gemma_call),
+    ] {
+        assert_eq!(parse(&prepared, reply).unwrap().reasoning, "", "{reply}");
+        let thought = format!("<|channel>thought\nPlan.<channel|>{reply}");
+        assert!(parse(&prepared, &thought).is_err(), "{thought}");
+    }
 
     // 5. DeepSeek V4 additional_context: response_format injected for AUTO/NONE, omitted for REQUIRED.
     let dsv4_source = r#"{%- set dsml_token = "｜DSML｜" -%}

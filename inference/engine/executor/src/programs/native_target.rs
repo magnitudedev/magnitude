@@ -338,6 +338,11 @@ struct StepSubmitter<'p> {
     /// Most recent measured completion wait duration, used to scale the
     /// non-blocking poll budget to a bounded fraction of layer duration.
     last_wait: Option<std::time::Duration>,
+    /// Park registrations and site-request publications deferred from runs
+    /// currently buffered in `self.sequence`: activated immediately before
+    /// `sequence.submit()` and unwound automatically if submission fails or
+    /// fails partway after draining its committed prefix.
+    pending_parks: crate::experts::QueuedParks,
     retained: Vec<Box<dyn std::any::Any + Send>>,
     #[cfg(test)]
     fail_next_flush: Option<SubmitError>,
@@ -404,6 +409,7 @@ impl<'p> StepSubmitter<'p> {
             queued_landed: 0,
             landed: Vec::new(),
             last_wait: None,
+            pending_parks: crate::experts::QueuedParks::default(),
             retained: Vec::new(),
             #[cfg(test)]
             fail_next_flush: None,
@@ -537,6 +543,7 @@ impl<'p> StepSubmitter<'p> {
 
     /// Normalize `error` against `split_host`, observe every remaining
     /// completion outcome (never short-circuiting so all in-flight runs drain),
+    /// escalate to `DeviceLost` if any drained completion observed device loss,
     /// and settle `StoredTable` reads without poisoning tables when the device
     /// is proven drained.
     fn finalize_refusal(
@@ -547,12 +554,25 @@ impl<'p> StepSubmitter<'p> {
     ) -> SubmitError {
         let error = error.normalize_resource(split_host);
         let mut remaining_drained = true;
+        let mut drain_device_lost: Option<SubmitError> = None;
         for outcome in remaining_outcomes {
-            remaining_drained &= outcome.is_drained();
+            match outcome {
+                seismic::CompletionOutcome::Completed
+                | seismic::CompletionOutcome::DrainedWithError(_) => {}
+                seismic::CompletionOutcome::Undrained(err) => {
+                    remaining_drained = false;
+                    if !error.is_device_lost()
+                        && drain_device_lost.is_none()
+                        && err.is_device_lost()
+                    {
+                        drain_device_lost = Some(SubmitError::from_call_for(err, split_host));
+                    }
+                }
+            }
         }
         let drained = !self.wait_failed && remaining_drained && !error.is_device_lost();
         self.abandon_unsubmitted(drained, &error);
-        error
+        drain_device_lost.unwrap_or(error)
     }
 
     /// The refusal of a chain whose runs failed to queue (`queue_chain`):
@@ -594,7 +614,7 @@ impl<'p> StepSubmitter<'p> {
     fn queue(
         &mut self,
         ready: seismic::ReadyNativeGraphRun<'_>,
-        register: impl FnOnce(&NativeGraphOutputs),
+        register: impl FnOnce(&NativeGraphOutputs, &mut crate::experts::QueuedParks),
     ) -> Result<NativeGraphOutputs, SubmitError> {
         let outputs = self.enqueue(ready, register)?;
         self.flush_if_due()?;
@@ -608,10 +628,10 @@ impl<'p> StepSubmitter<'p> {
     fn enqueue(
         &mut self,
         ready: seismic::ReadyNativeGraphRun<'_>,
-        register: impl FnOnce(&NativeGraphOutputs),
+        register: impl FnOnce(&NativeGraphOutputs, &mut crate::experts::QueuedParks),
     ) -> Result<NativeGraphOutputs, SubmitError> {
-        self.enqueue_as_with_unified(ready, false, None, |outputs| {
-            register(outputs);
+        self.enqueue_as_with_unified(ready, false, None, |outputs, parks| {
+            register(outputs, parks);
             Ok(())
         })
         .map(|(outputs, _)| outputs)
@@ -622,7 +642,7 @@ impl<'p> StepSubmitter<'p> {
         ready: seismic::ReadyNativeGraphRun<'_>,
         sampled: bool,
         unified: Option<ReservedUnifiedFlight>,
-        register: impl FnOnce(&NativeGraphOutputs) -> Result<(), SubmitError>,
+        register: impl FnOnce(&NativeGraphOutputs, &mut crate::experts::QueuedParks) -> Result<(), SubmitError>,
     ) -> Result<(NativeGraphOutputs, Option<seismic::NativeSpans>), SubmitError> {
         assert!(
             self.pending_unified.is_none(),
@@ -641,7 +661,7 @@ impl<'p> StepSubmitter<'p> {
                 None,
             ),
         };
-        register(&outputs)?;
+        register(&outputs, &mut self.pending_parks)?;
         if let Some(flight) = unified {
             self.pending_unified = Some(flight);
         }
@@ -683,7 +703,7 @@ impl<'p> StepSubmitter<'p> {
     fn fill(
         &mut self,
         ready: seismic::ReadyNativeGraphRun<'_>,
-        register: impl FnOnce(&NativeGraphOutputs),
+        register: impl FnOnce(&NativeGraphOutputs, &mut crate::experts::QueuedParks),
     ) -> Result<(), SubmitError> {
         self.flush()?;
         if self.device.backend() != seismic::BackendName::Cuda {
@@ -698,13 +718,18 @@ impl<'p> StepSubmitter<'p> {
         let outputs = ready
             .queue(&mut sequence)
             .map_err(|err| SubmitError::from_call_for(err, split_host))?;
-        register(&outputs);
-        self.completions.push((
-            0,
-            sequence
-                .submit()
-                .map_err(|err| SubmitError::from_call_for(err, split_host))?,
-        ));
+        let mut fill_parks = crate::experts::QueuedParks::default();
+        register(&outputs, &mut fill_parks);
+        let active_parks = fill_parks.activate();
+        let completion = sequence
+            .submit()
+            .map_err(|err| SubmitError::from_call_for(err, split_host))?;
+        if completion.has_issue_failure() {
+            self.wait_completion(Some(completion))?;
+            unreachable!("a completion with an issue failure must return Err from wait()");
+        }
+        active_parks.commit();
+        self.completions.push((0, completion));
         Ok(())
     }
 
@@ -912,6 +937,7 @@ impl<'p> StepSubmitter<'p> {
     fn flush_tracked_pass(&mut self, mut tracked: TrackedPrefillPass) -> Result<(), SubmitError> {
         self.queued = 0;
         let sequence = std::mem::replace(&mut self.sequence, self.device.native_sequence(NativeQueue::Compute));
+        let active_parks = std::mem::take(&mut self.pending_parks).activate();
         match self.submit_sequence_with_unified(sequence, "tracked GPU pass issue failed partway") {
             Ok(Some(completion)) if completion.has_issue_failure() => {
                 tracked.quarantine();
@@ -919,6 +945,7 @@ impl<'p> StepSubmitter<'p> {
                 unreachable!("a completion with an issue failure must return Err from wait()");
             }
             Ok(Some(completion)) => {
+                active_parks.commit();
                 tracked.submitted = true;
                 if tracked.closes_generation {
                     tracked.bank.track_pass_completion(tracked.key, completion);
@@ -945,7 +972,9 @@ impl<'p> StepSubmitter<'p> {
     /// the chain's release: every pass queued is submitted.
     fn flush(&mut self) -> Result<(), SubmitError> {
         let sequence = std::mem::replace(&mut self.sequence, self.device.native_sequence(NativeQueue::Compute));
+        let pending_parks = std::mem::take(&mut self.pending_parks);
         self.queued = 0;
+        let active_parks = pending_parks.activate();
         #[cfg(test)]
         if let Some(error) = self.fail_next_flush.take() {
             drop(sequence);
@@ -957,6 +986,7 @@ impl<'p> StepSubmitter<'p> {
                 unreachable!("a completion with an issue failure must return Err from wait()");
             }
             Some(completion) => {
+                active_parks.commit();
                 self.flush_epoch += 1;
                 self.completions.push((self.flush_epoch, completion));
                 self.finish_flush();
@@ -1985,7 +2015,7 @@ impl NativeTargetProgram {
             .map_err(SubmitError::Invariant)?;
         let active_output = active_output.run_outputs(|outputs| {
             let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
-            submitter.enqueue(ready, |_| {})
+            submitter.enqueue(ready, |_, _| {})
         })?;
         let owner = active_output.publish();
         submitter.flush_if_due()?;
@@ -2221,7 +2251,7 @@ impl NativeTargetProgram {
         let ready = active
             .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
             .map_err(SubmitError::from)?;
-        submitter.queue(ready, |_| {})?;
+        submitter.queue(ready, |_, _| {})?;
         if let Some((token, slot)) = written {
             per_layer.token_rows.hold(token, slot);
         }
@@ -2920,7 +2950,7 @@ impl NativeTargetProgram {
                     .map_err(SubmitError::Invariant)?
                     .run_outputs(|outputs| {
                         let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
-                        submitter.enqueue(ready, |_| {})
+                        submitter.enqueue(ready, |_, _| {})
                     })?;
                 graph_output.hold(active_out);
                 submitter.flush_if_due()?;
@@ -2956,7 +2986,7 @@ impl NativeTargetProgram {
                             .map_err(SubmitError::from)?,
                     )
                     .map_err(SubmitError::from)?;
-                submitter.queue(ready, |_| {})?;
+                submitter.queue(ready, |_, _| {})?;
             }
             let overlay_bufs: Vec<(usize, usize, Vec<f32>)> = Vec::new();
 
@@ -3186,8 +3216,8 @@ impl NativeTargetProgram {
                         BarComputeAction::Queue { ready, register } => {
                             let mut reg_err: Option<String> = None;
                             submitter
-                                .queue(ready, |outputs| {
-                                    if let Err(err) = register(outputs) {
+                                .queue(ready, |outputs, parks| {
+                                    if let Err(err) = register(outputs, parks) {
                                         reg_err = Some(err);
                                     }
                                 })
@@ -3203,8 +3233,8 @@ impl NativeTargetProgram {
                             register,
                         } => {
                             submitter
-                                .enqueue_as_with_unified(ready, false, Some(flight), |outputs| {
-                                    register(outputs).map_err(invalid)
+                                .enqueue_as_with_unified(ready, false, Some(flight), |outputs, parks| {
+                                    register(outputs, parks).map_err(invalid)
                                 })
                                 .map_err(|e| e.to_string())?;
                             submitter.flush_if_due().map_err(|e| e.to_string())
@@ -3459,7 +3489,7 @@ impl NativeTargetProgram {
             }
             let entry_at = rotation.entry(region.place, &entry.plan, |outputs| {
                 let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
-                submitter.enqueue(ready, |_| {})
+                submitter.enqueue(ready, |_, _| {})
             })?;
             submitter.flush_if_due()?;
             entry_at
@@ -3504,7 +3534,7 @@ impl NativeTargetProgram {
             let ready = slot
                 .attach(bindings, overlay.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
                 .map_err(SubmitError::from)?;
-            submitter.queue(ready, |_| {})?;
+            submitter.queue(ready, |_, _| {})?;
         }
         if self.trace.batch {
             eprintln!(
@@ -3843,8 +3873,11 @@ impl NativeTargetProgram {
             .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
             .map_err(SubmitError::from)?;
         let mut registered = Ok(());
-        submitter.fill(ready, |outputs| {
-            registered = run.bank.as_ref().map_or(Ok(()), |bank| bank.register_fill_parks(graph, index, window, outputs));
+        submitter.fill(ready, |outputs, parks| {
+            registered = run
+                .bank
+                .as_ref()
+                .map_or(Ok(()), |bank| bank.register_fill_parks(graph, index, window, outputs, parks));
         })?;
         registered.map_err(invalid)
     }
@@ -3966,7 +3999,7 @@ impl NativeTargetProgram {
         let ready = active
             .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
             .map_err(SubmitError::from)?;
-        submitter.queue(ready, |_| {})?;
+        submitter.queue(ready, |_, _| {})?;
         if let Some(tracked) = tracked_pass {
             submitter.flush_tracked_pass(tracked)?;
         }
@@ -4446,8 +4479,8 @@ impl NativeTargetProgram {
             let mut reserved_unified = reserved_unified;
             let (next, spans) = rotation.run_free(&graph.plan, |outputs| {
                 let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
-                submitter.enqueue_as_with_unified(ready, sampled, reserved_unified.take(), |outputs| {
-                    bank.map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs).map_err(invalid))
+                submitter.enqueue_as_with_unified(ready, sampled, reserved_unified.take(), |outputs, parks| {
+                    bank.map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs, parks).map_err(invalid))
                 })
             })?;
             submitter.flush_if_due()?;
@@ -4533,7 +4566,7 @@ impl NativeTargetProgram {
             let ready = slot
                 .attach(bindings, copy.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
                 .map_err(SubmitError::from)?;
-            submitter.queue(ready, |_| {})?;
+            submitter.queue(ready, |_, _| {})?;
         }
         let last_commit = Instant::now();
         // Every consumer of the final hidden rows is queued, so its output
@@ -5417,7 +5450,7 @@ mod stored_table_refusal_drain_tests {
             let entry_at = rotation
                 .entry(0, &plan, |outputs| {
                     let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
-                    submitter.enqueue(ready, |_| {})
+                    submitter.enqueue(ready, |_, _| {})
                 })
                 .expect("entry enqueues");
             submitter.flush_if_due().expect("entry flushes");
@@ -5440,7 +5473,7 @@ mod stored_table_refusal_drain_tests {
                         .map_err(SubmitError::from)?;
                     let (next, _) = rotation.run_free(&plan, |outputs| {
                         let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
-                        submitter.enqueue_as_with_unified(ready, false, None, |_| Ok(()))
+                        submitter.enqueue_as_with_unified(ready, false, None, |_, _| Ok(()))
                     })?;
                     submitter.flush_if_due()?;
                     rotation.recycle(next)?;
@@ -5477,7 +5510,7 @@ mod stored_table_refusal_drain_tests {
             let at = rotation
                 .entry(0, &plan, |outputs| {
                     let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
-                    submitter.enqueue(ready, |_| {})
+                    submitter.enqueue(ready, |_, _| {})
                 })
                 .expect("retry entry enqueues");
             submitter.flush_if_due().expect("retry entry flushes");
@@ -5490,6 +5523,156 @@ mod stored_table_refusal_drain_tests {
             pool.available_output(),
             2,
             "retry must return all floor output slots cleanly"
+        );
+    }
+
+    /// Reproduces a mid-prefill `vkBeginCommandBuffer (secondary)` OOM
+    /// (`ExecutionError::DeviceRefused` -> `SubmitError::Capacity`) during
+    /// `StepSubmitter::flush()` after earlier layers' parks were committed and
+    /// the current batch queued new scratch-round parks: verifies that
+    /// uncommitted parks never leak into `Parks`, flush refusal unwinds the
+    /// failed batch's parks immediately while preserving earlier committed
+    /// parks for drain, and `finalize_refusal` keeps retryable `Capacity` on
+    /// clean drains while escalating to `DeviceLost` if a drained completion
+    /// observed device loss.
+    #[test]
+    fn mid_prefill_flush_capacity_refusal_unwinds_queued_parks_and_propagates_retryable_capacity() {
+        use crate::experts::{ParkKind, ParkSite, Parks};
+
+        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+        let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+            .expect("CPU backend opens");
+        let charges = seismic::Charges::tally(&device);
+        let parks = Parks::for_test(&device);
+
+        let implementation = magnitude_kernels::selection_notice::native_implementation(&device)
+            .expect("selection_notice implementation")
+            .expect("CPU supports selection_notice");
+        let copy = magnitude_kernels::selection_notice::native_for_device(
+            &device,
+            &implementation
+                .default_specialization(&seismic::NativeSpecialization::new())
+                .expect("default specialization"),
+        )
+        .expect("selection_notice compiles");
+        let mut graph = device.native_graph();
+        let src_port = graph.port(seismic::Element::i32(), &[2, 2]).expect("src port");
+        let mut dst = graph
+            .local_for(&copy, "notice", &[("M", 2)])
+            .expect("dst local");
+        graph
+            .enqueue(
+                &copy,
+                magnitude_kernels::selection_notice::WorkflowArgs {
+                    selection: src_port.tensor().into(),
+                    notice: dst.tensor_mut().into(),
+                },
+            )
+            .expect("enqueue");
+        graph.export(dst.tensor()).expect("export");
+        let plan = graph.seal().expect("seal");
+        let src_tensor = seismic::Tensor::zeros(&charges, seismic::Element::i32(), &[2, 2])
+            .expect("src tensor");
+
+        let mut submitter = StepSubmitter::new(&device, None, true);
+
+        // 1. Layer 0 commits cleanly with park values [1, 3].
+        let mut slot = plan.new_slot(&charges).expect("slot");
+        let mut bindings = plan.bindings();
+        bindings.set(&charges, &src_port, &src_tensor).expect("bind");
+        let ready = slot
+            .attach(bindings, plan.new_outputs(&charges).expect("outputs"))
+            .expect("attach");
+        let p = Arc::clone(&parks);
+        submitter
+            .enqueue(ready, move |_, queued| {
+                queued.register(Arc::clone(&p), 1, 2, ParkSite { layer: 0, kind: ParkKind::Round(0) });
+                queued.register(p, 3, 2, ParkSite { layer: 0, kind: ParkKind::Round(1) });
+            })
+            .expect("enqueue layer 0");
+        assert!(
+            parks.pending_values_for_test().is_empty(),
+            "parks must stay deferred in StepSubmitter before flush()"
+        );
+        submitter.flush().expect("layer 0 flushes cleanly");
+        assert_eq!(
+            parks.pending_values_for_test(),
+            vec![1, 3],
+            "committed flush must keep layer 0's parks registered"
+        );
+
+        // 2. Layer 1 queues parks [5, 7, 9], then flush() fails with
+        //    vkBeginCommandBuffer (secondary) ERROR_OUT_OF_DEVICE_MEMORY.
+        let mut slot = plan.new_slot(&charges).expect("slot 2");
+        let mut bindings = plan.bindings();
+        bindings.set(&charges, &src_port, &src_tensor).expect("bind 2");
+        let ready = slot
+            .attach(bindings, plan.new_outputs(&charges).expect("outputs 2"))
+            .expect("attach 2");
+        let p = Arc::clone(&parks);
+        submitter
+            .enqueue(ready, move |_, queued| {
+                queued.register(Arc::clone(&p), 5, 2, ParkSite { layer: 0, kind: ParkKind::Round(0) });
+                queued.register(Arc::clone(&p), 7, 2, ParkSite { layer: 0, kind: ParkKind::Round(1) });
+                queued.register(p, 9, 2, ParkSite { layer: 0, kind: ParkKind::Round(2) });
+            })
+            .expect("enqueue layer 1");
+        submitter.fail_next_flush = Some(SubmitError::from_execution(
+            ExecutionError::DeviceRefused {
+                required: 0,
+                reading: RefusalReading::HeapBudget {
+                    budget: 9_601_863_424,
+                    usage: 8_612_888_801,
+                },
+            },
+        ));
+        let err = submitter
+            .flush()
+            .expect_err("injected OOM capacity refusal must propagate");
+        assert!(
+            matches!(err, SubmitError::Capacity(_)),
+            "expected retryable SubmitError::Capacity, got {err:?}"
+        );
+        assert_eq!(
+            parks.pending_values_for_test(),
+            vec![1, 3],
+            "failed flush must immediately unwind its batch's parks while keeping earlier committed parks intact"
+        );
+
+        // 3. finalize_refusal preserves retryable Capacity on clean / DrainedWithError drains.
+        let preserved = submitter.finalize_refusal(
+            err,
+            false,
+            [seismic::CompletionOutcome::DrainedWithError(
+                seismic::CallError::Execution(ExecutionError::DeviceRefused {
+                    required: 0,
+                    reading: RefusalReading::Host,
+                }),
+            )],
+        );
+        assert!(
+            matches!(preserved, SubmitError::Capacity(_)),
+            "cleanly drained refusal must remain retryable Capacity, got {preserved:?}"
+        );
+
+        // 4. finalize_refusal escalates Capacity to DeviceLost if a drained completion
+        //    observed silent-TDR / device loss.
+        let submitter_lost = StepSubmitter::new(&device, None, true);
+        let escalated = submitter_lost.finalize_refusal(
+            SubmitError::from_execution(ExecutionError::DeviceRefused {
+                required: 0,
+                reading: RefusalReading::Host,
+            }),
+            false,
+            [seismic::CompletionOutcome::Undrained(
+                seismic::CallError::Execution(ExecutionError::DeviceLost(
+                    "vkGetSemaphoreCounterValue: timeline semaphore counter returned u64::MAX".into(),
+                )),
+            )],
+        );
+        assert!(
+            escalated.is_device_lost(),
+            "Undrained DeviceLost during refusal drain must escalate over Capacity, got {escalated:?}"
         );
     }
 }

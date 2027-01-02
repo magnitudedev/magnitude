@@ -371,6 +371,19 @@ Patch 0063 collapses `KIND_ANY_OF` directly to `KIND_ANY` in `common_chat_schema
 avoiding redundant overlapping `value | null` GBNF alternations for unconstrained optional schemas
 such as `{"anyOf": [{}, {"type": "null"}]}` (#996).
 
+Patch 0064 makes a Gemma 4 reply constrained by a JSON schema or a required call start directly after
+the thought its generation prompt closes. Patch 0057 matched the closed prefix as the start of the
+reply and left the optional thought after it, so with `enable_thinking: false` the grammar admitted a
+second, unconstrained thought. The parser and the grammar now read none there.
+
+Patch 0065 gives each definition a `$ref` names its own grammar rule. The converter named the rule
+by the reference's text and reused any rule of that name, but one converter serves every tool of a
+request, and a `$defs` name is only unique in its own schema: of two tools that each define
+`#/$defs/Item`, one was held to the other's arguments. Within one schema, names that differ only in
+characters a rule name cannot hold (`天气` and `城市`, `A_B` and `A B`) collided the same way.
+Equivalent definitions still share their rules: those that write the same grammar and whose
+references lead to equivalent definitions, also when they refer to themselves or to each other.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

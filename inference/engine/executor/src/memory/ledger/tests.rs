@@ -8010,27 +8010,29 @@ fn pressure_probes_detect_graph_slots_or_prefix_eviction_in_exact_value_order() 
 
     // 3. Claim fitting in free (1 GiB) or free + Table (2 GiB) must NOT flag.
     assert!(
-        !ledger.claim_would_evict_graph_slots_or_prefix(CommittedKind::GroupClass, GB, true, false),
+        ledger.claim_would_evict_graph_slots_or_prefix(CommittedKind::GroupClass, GB, true, false).is_none(),
         "1 GiB claim fits in free room"
     );
     assert!(
-        !ledger.claim_would_evict_graph_slots_or_prefix(
+        ledger.claim_would_evict_graph_slots_or_prefix(
             CommittedKind::GroupClass,
             2 * GB,
             true,
             false
-        ),
+        )
+        .is_none(),
         "2 GiB claim covered by 1 GiB free + 1 GiB Table must not flag"
     );
     // 4. Claim of 2.5 GiB spills past free + Table into GraphSlots -> MUST flag.
-    assert!(
+    assert_eq!(
         ledger.claim_would_evict_graph_slots_or_prefix(
             CommittedKind::GroupClass,
             2 * GB + GB / 2,
             true,
             false
         ),
-        "2.5 GiB claim spilling into GraphSlots must flag"
+        Some(GB + GB / 2),
+        "2.5 GiB claim spilling into GraphSlots must flag what it reclaims past 1 GiB free"
     );
 
     // 5. ReliefPlan::yields_graph_slots_or_prefix matches the exact same order.
