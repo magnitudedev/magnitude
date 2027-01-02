@@ -89,7 +89,8 @@ describe("ICN local models", () => {
       hidden: [],
       drafters: [],
       contexts: Option.none(),
-      vision: Option.none(), sampling: Option.none(),
+      vision: Option.none(),
+      sampling: Option.none(),
     }
     const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const localModels = yield* IcnLocalModels
@@ -128,4 +129,3 @@ describe("ICN automatic model assessments", () => {
     expect(reads.count).toBe(1)
   })
 })
-

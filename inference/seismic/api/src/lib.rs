@@ -511,7 +511,7 @@ pub use seismic_topology::{
     ExecutorId, ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity,
     InterconnectKind, Kind, KindId, KindMemory, Limits, NativeKind, PhysicalDevice,
     PhysicalDeviceId, PhysicalIdentity, Reach, Reported, ReportedBy, Revision, Store, StoreId,
-    StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId,
+    StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId, WddmMode,
 };
 mod measurer;
 pub use measurer::{KernelIdentity, Measurer, PointKey, PointSubject};
@@ -936,10 +936,16 @@ impl Device {
     pub fn fills_beside_compute(&self) -> bool {
         self.inner.fills_beside_compute()
     }
-    /// Whether this opened device runs under Windows WDDM
-    /// ([`Executor::is_wddm`]).
+    /// Whether this opened device participates in native Windows DXGI / VidMm
+    /// WDDM memory management ([`Executor::is_wddm`]).
     pub fn is_wddm(&self) -> bool {
         self.inner.is_wddm()
+    }
+    /// Whether this opened device's GPU submissions are scheduled by Windows
+    /// WDDM VidSch (native Windows WDDM and WSL2 `/dev/dxg`,
+    /// [`Executor::uses_wddm_scheduler`]).
+    pub fn uses_wddm_scheduler(&self) -> bool {
+        self.inner.uses_wddm_scheduler()
     }
     /// Whether this opened logical device has observed a terminal device loss
     /// (e.g. `VK_ERROR_DEVICE_LOST` from a GPU driver timeout / TDR).

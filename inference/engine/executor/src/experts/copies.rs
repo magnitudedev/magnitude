@@ -577,7 +577,6 @@ impl Copies {
                 if let Some(id) = stage_transfer {
                     transport.fault_transfer(id, "copy issuer stopped".to_string());
                 }
-                transport.drain_deferred_syncs();
             }
             drop(items);
             self.inner.events.notify();
@@ -1721,6 +1720,33 @@ mod tests {
             !err_after.refused_before_issue(),
             "partial-prefix failure must never be reported as refused_before_issue"
         );
+    }
+
+    #[test]
+    fn a_post_the_issuers_stop_overtook_is_refused_under_the_residency_lock() {
+        use crate::experts::transport::{DestSlot, ExpertKey, ExpertTransport};
+
+        seismic::testing::setup_only();
+        let (device, _) = cpu_copies();
+        let transport = ExpertTransport::new_registry_only();
+        let copies = Copies::with_plane(
+            IoPlane::new_default(),
+            Transfer::new(&device).expect("CPU transfer"),
+            Arc::new(Events::default()),
+            Some(Arc::downgrade(&transport)),
+        );
+        let slot = DestSlot { group: 0, slot: 1 };
+        let hint = transport.register_hint(ExpertKey { group: 0, layer: 1, expert: 3 }, 5, slot);
+        copies.drain_stopped();
+
+        let residency_scope = seismic::memory::enter_no_blocking_allocation();
+        let promote = copies.post(TransferPriority::Promote, Vec::new(), None, None);
+        let stage = copies.post(TransferPriority::Stage { step: 5, layer: 1, p: 0.9 }, Vec::new(), Some(hint), None);
+        drop(residency_scope);
+        assert!(copies.completed(promote).is_err());
+        assert!(copies.completed(stage).is_err());
+        assert!(!transport.can_reuse_slot(slot), "a refused copy's slot is quarantined");
+        assert!(copies.idle());
     }
 
     /// Regression test for Bug #11: dropping/stopping consecutive `Copies`

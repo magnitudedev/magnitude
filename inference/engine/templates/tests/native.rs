@@ -219,6 +219,68 @@ fn required_tools_fail_explicitly_and_every_schema_prepares() {
     );
 }
 
+#[test]
+fn equivalent_recursive_definitions_are_written_once_for_all_tools() {
+    let template = Template::new(QWEN35, &Default::default()).unwrap();
+    // Each tool brings its own copy of a definition that refers to itself and of
+    // two that refer to each other, under other names of the same length in every
+    // second tool.
+    let grammar = |count: usize| {
+        let mut request = request();
+        request.tools = (0..count)
+            .map(|index| {
+                let [filter, folder, file] = if index % 2 == 0 {
+                    ["Filter", "Folder", "File"]
+                } else {
+                    ["Clause", "Drawer", "Item"]
+                };
+                let of = |name: &str| json!({"$ref": format!("#/$defs/{name}")});
+                json!({"type":"function","function":{
+                    "name": format!("tool_{index}"),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"filter": of(filter), "folder": of(folder)},
+                        "required": ["filter", "folder"],
+                        "$defs": {
+                            filter: {"type": "object", "properties": {
+                                "field": {"type": "string"},
+                                "all": {"type": "array", "items": of(filter)},
+                                "not": of(filter)
+                            }},
+                            folder: {"type": "object", "properties": {
+                                "files": {"type": "array", "items": of(file)}
+                            }},
+                            file: {"type": "object", "properties": {
+                                "name": {"type": "string"},
+                                "parent": of(folder)
+                            }, "required": ["name"]}
+                        }
+                    }
+                }})
+            })
+            .collect();
+        template
+            .prepare(&request)
+            .unwrap()
+            .description()
+            .grammar
+            .clone()
+    };
+    let definition_rules = |grammar: &str| {
+        grammar
+            .lines()
+            .filter(|rule| rule.starts_with("ref-"))
+            .count()
+    };
+    let (one, two, ten) = (grammar(1), grammar(2), grammar(10));
+    assert!(definition_rules(&one) > 0);
+    assert_eq!(definition_rules(&two), definition_rules(&one));
+    assert_eq!(definition_rules(&ten), definition_rules(&one));
+    // A further tool adds its own rules and nothing else.
+    let per_tool = two.len() - one.len();
+    assert_eq!(ten.len(), one.len() + 9 * per_tool);
+}
+
 /// Qwen3.5's prompt opens reasoning and the model ends without closing it. The
 /// stream has already published that text as reasoning; ending the output
 /// closes the reasoning instead of reading it again as content.

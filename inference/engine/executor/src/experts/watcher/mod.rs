@@ -114,7 +114,7 @@ pub(in crate::experts) mod tests;
 pub(in crate::experts) use self::core::{
     At, Extents, Group, Layer, ListRecords, LoadWords, PlacedLayerWords, PlacedWords, Pool, StoredPart, StoredTensor,
 };
-pub(crate) use parks::{ParkKind, ParkSite, Parks};
+pub(crate) use parks::{ParkKind, ParkSite, Parks, QueuedParks};
 pub(crate) use passes::{DEPTHS, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL};
 pub(in crate::experts) use link::Copier;
 pub(crate) use resize::{Candidates, Evicted, Evicting, Join, ShrinkOutcome};

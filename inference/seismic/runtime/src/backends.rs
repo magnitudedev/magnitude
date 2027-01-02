@@ -253,6 +253,38 @@ pub fn unmeasured_graph_cost(backend: seismic_lang::registry::BackendName) -> Gr
     }
 }
 
+/// Total static `HostBudget` grant across a unified (`DeviceMemory::Host`)
+/// Vulkan executor's `DeviceOnly` placement paths (`None` for discrete devices
+/// or ungranted/non-`HostBudget` executors). Single owner of the topology's
+/// WDDM/DRM-bounded unified Vulkan ceiling passed into the opened device.
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn unified_vulkan_heap_cap(
+    topology: &DeviceTopology,
+    info: &Executor,
+) -> Option<u64> {
+    let unified_host = topology
+        .physical_device(info.physical())
+        .is_some_and(|physical| physical.memory() == seismic_topology::DeviceMemory::Host);
+    if !unified_host {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut has_host_budget = false;
+    for id in info.paths(Contract::DeviceOnly) {
+        let Some(path) = topology.access_path(*id) else {
+            continue;
+        };
+        let Some(grant) = path.grant() else {
+            continue;
+        };
+        if grant.kind == seismic_topology::GrantKind::HostBudget {
+            has_host_budget = true;
+            total = total.saturating_add(grant.bytes.value);
+        }
+    }
+    (has_host_budget && total > 0).then_some(total)
+}
+
 /// Opens one executor of `topology`, revalidating its native identity, with
 /// its allocations charged to `memory`.
 pub(crate) fn open(
@@ -371,7 +403,8 @@ pub(crate) fn open(
             // executor's identity, in the user's store.
             let identity = topology.executor_identity(info.id()).expect("the executor is of its topology");
             let probed = crate::probes::stored(&*probes, &identity, seismic_vulkan::probe::REVISION);
-            let opened = VulkanOpened::open(uuid, &info, memory.clone(), &probed)?;
+            let unified_heap_cap = unified_vulkan_heap_cap(&topology, &info);
+            let opened = VulkanOpened::open(uuid, &info, memory.clone(), &probed, unified_heap_cap)?;
             let vulkan =
                 DeviceFormer::new(seismic_vulkan::toolchain::VulkanToolchain::new(opened.service().clone()), &store);
             graph_cost = given.map_or_else(
@@ -1242,6 +1275,43 @@ mod tests {
         });
         assert!(matches!(refused, Err(ExecutionError::DeviceRefused { required: 2, .. })));
         assert_eq!(tried, vec![1, 2]);
+    }
+
+    #[test]
+    fn unified_vulkan_heap_cap_matches_wddm_and_carveout_topology_grants() {
+        let lnl = seismic_topology::fixtures::recorded::lunar_lake_windows();
+        let lnl_gpu = seismic_topology::PhysicalIdentity::Uuid(seismic_topology::fixtures::uuid(
+            seismic_topology::fixtures::LUNAR_LAKE_UUID,
+        ));
+        let lnl_vk = seismic_topology::fixtures::executor(&lnl, BackendName::Vulkan, &lnl_gpu);
+        assert_eq!(
+            super::unified_vulkan_heap_cap(&lnl, lnl_vk),
+            Some(
+                seismic_topology::fixtures::LUNAR_LAKE_WINDOWS_DEDICATED
+                    + seismic_topology::fixtures::LUNAR_LAKE_WINDOWS_HOST / 2
+            ),
+            "Windows Lunar Lake unified Vulkan must pass DXGI-bounded cap (128 MiB + 16 GB), not raw 19.28 GB heap"
+        );
+
+        let strix = seismic_topology::fixtures::recorded::strix_halo_windows();
+        let strix_gpu = seismic_topology::PhysicalIdentity::Uuid(seismic_topology::fixtures::uuid(
+            seismic_topology::fixtures::STRIX_HALO_WINDOWS_UUID,
+        ));
+        let strix_vk = seismic_topology::fixtures::executor(&strix, BackendName::Vulkan, &strix_gpu);
+        assert_eq!(
+            super::unified_vulkan_heap_cap(&strix, strix_vk),
+            Some(seismic_topology::fixtures::STRIX_HALO_WINDOWS_HEAPS.iter().sum()),
+            "Strix Halo Windows unified Vulkan must preserve full BIOS carve-out + shared heaps"
+        );
+
+        let rtx = seismic_topology::fixtures::topology(&seismic_topology::fixtures::rtx3090());
+        let rtx_gpu = seismic_topology::PhysicalIdentity::Uuid(seismic_topology::fixtures::rtx3090_uuid());
+        let rtx_vk = seismic_topology::fixtures::executor(&rtx, BackendName::Vulkan, &rtx_gpu);
+        assert_eq!(
+            super::unified_vulkan_heap_cap(&rtx, rtx_vk),
+            None,
+            "discrete Vulkan GPUs must not receive a unified heap cap"
+        );
     }
 
     /// A stored tuning result is valid only for the programs it measured:

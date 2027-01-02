@@ -86,6 +86,12 @@ enum IndexChange {
         model: InventoryModel,
         evidence: Option<CacheEvidence>,
     },
+    /// One managed snapshot reconciled: stale entries for that snapshot are dropped and the
+    /// newly grouped snapshot entries are published atomically without touching other entries.
+    SnapshotReconciled {
+        removed: Vec<InventoryEntryId>,
+        published: Vec<(InventoryModel, Option<CacheEvidence>)>,
+    },
     /// One model removed.
     Removed(InventoryEntryId),
 }
@@ -1222,6 +1228,207 @@ impl ManagedModelStore {
         Ok(id)
     }
 
+    /// Reconcile the inventory state for a single managed Hugging Face snapshot after a download
+    /// publishes files into it, using the same per-snapshot discovery and grouping logic as full
+    /// managed scans.
+    ///
+    /// Replaces only `planned_model_id` and terminal (`Available`, `InvalidArtifact`,
+    /// `IncompatibleArtifact`) `MagnitudeCache` entries belonging to `(repository, commit)`,
+    /// preserving all other repositories, snapshots, external roots, and unrelated concurrent
+    /// `Downloading` / `Interrupted` entries.
+    pub(crate) async fn reconcile_managed_snapshot(
+        &self,
+        repository: &str,
+        commit: &str,
+        planned_model_id: &InventoryEntryId,
+        fallback: InventoryModel,
+    ) -> Result<InventoryModel, InventoryError> {
+        let _guard = self.ensure_gate.lock().await;
+        let config = self.config.clone();
+        let local = self.local_models_configuration()?;
+        let cache = self.cache.clone();
+        let live_models = self
+            .models
+            .read()
+            .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?
+            .clone();
+        let repository_owned = repository.to_owned();
+        let commit_owned = commit.to_owned();
+
+        let (reconciled_models, observations, metadata_keys) =
+            magnitude_service_utils::blocking::run(move || {
+                let declared = DeclaredProjectors::new(&local, &config.catalog_models);
+                let repository_root = config.root.join("hub").join(hf_repo_dir(&repository_owned));
+                let snapshot = repository_root.join("snapshots").join(&commit_owned);
+                let mut discovered = Vec::new();
+                scan_managed_snapshot(
+                    &config,
+                    &repository_owned,
+                    &repository_root,
+                    &snapshot,
+                    &commit_owned,
+                    &declared,
+                    &cache,
+                    &mut discovered,
+                )?;
+                let removed = crate::store_fs::committed_entries(
+                    &crate::store_fs::model_store(&config.root)?,
+                )?;
+                if !removed.is_empty() {
+                    discovered.retain(|candidate| !removed_by(&removed, candidate));
+                }
+                enrich_discovered_candidates(&config, &cache, &live_models, discovered)
+            })
+            .await?;
+
+        let mut published = Vec::with_capacity(reconciled_models.len());
+        let mut reconciled_evidence = BTreeMap::new();
+        for model in reconciled_models.values() {
+            let evidence = if is_cacheable_model(model)? {
+                let evidence = CacheEvidence {
+                    content_id: model.content_id.0.clone(),
+                    observation_key: observations
+                        .get(&model.id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            InventoryError::Internal(format!(
+                                "ready model {} has no discovery observation",
+                                model.id.0
+                            ))
+                        })?,
+                    metadata_key: metadata_keys
+                        .get(&model.id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            InventoryError::Internal(format!(
+                                "ready model {} has no metadata evidence",
+                                model.id.0
+                            ))
+                        })?,
+                };
+                reconciled_evidence.insert(model.id.clone(), evidence.clone());
+                Some(evidence)
+            } else {
+                None
+            };
+            published.push((model.clone(), evidence));
+        }
+
+        let (removed, installed) = {
+            let mut snapshot_models = self
+                .models
+                .read()
+                .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?
+                .clone();
+            let mut removed = snapshot_models
+                .iter()
+                .filter(|(id, model)| {
+                    (*id == planned_model_id
+                        || is_terminal_managed_snapshot_entry(model, repository, commit))
+                        && !reconciled_models.contains_key(*id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            if !reconciled_models.contains_key(planned_model_id)
+                && !removed.contains(planned_model_id)
+            {
+                removed.push(planned_model_id.clone());
+            }
+            for id in &removed {
+                snapshot_models.remove(id);
+            }
+            for (id, model) in &reconciled_models {
+                snapshot_models.insert(id.clone(), model.clone());
+            }
+            let unreadable_directories = self
+                .installed_packages
+                .read()
+                .map_err(|_| {
+                    InventoryError::Internal("installed package snapshot lock poisoned".to_owned())
+                })?
+                .unreadable_directories
+                .clone();
+            let package_manager = self.clone();
+            let installed = magnitude_service_utils::blocking::run(move || {
+                package_manager
+                    .build_installed_package_snapshot(&snapshot_models, unreadable_directories)
+            })
+            .await?;
+            (removed, installed)
+        };
+
+        persist_inventory_index(
+            &self.cache,
+            IndexChange::SnapshotReconciled {
+                removed: removed.clone(),
+                published,
+            },
+        )
+        .await;
+
+        {
+            let mut models = self
+                .models
+                .write()
+                .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?;
+            for id in &removed {
+                if id == planned_model_id
+                    || models.get(id).is_some_and(|model| {
+                        is_terminal_managed_snapshot_entry(model, repository, commit)
+                    })
+                {
+                    models.remove(id);
+                }
+            }
+            for (id, model) in &reconciled_models {
+                models.insert(id.clone(), model.clone());
+            }
+        }
+        {
+            let mut cache = self.cache_evidence.write().map_err(|_| {
+                InventoryError::Internal("inventory cache lock poisoned".to_owned())
+            })?;
+            for id in &removed {
+                cache.remove(id);
+            }
+            for id in reconciled_models.keys() {
+                if let Some(evidence) = reconciled_evidence.get(id) {
+                    cache.insert(id.clone(), evidence.clone());
+                } else {
+                    cache.remove(id);
+                }
+            }
+        }
+        *self.installed_packages.write().map_err(|_| {
+            InventoryError::Internal("installed package snapshot lock poisoned".to_owned())
+        })? = installed;
+        self.ensure_generation.fetch_add(1, Ordering::AcqRel);
+        self.packages_revision.fetch_add(1, Ordering::Release);
+        self.notify_installed_packages_changed();
+
+        let ready = reconciled_models
+            .get(planned_model_id)
+            .cloned()
+            .or_else(|| {
+                let expected = fallback.location.components();
+                reconciled_models
+                    .values()
+                    .find(|model| {
+                        let actual = model.location.components();
+                        !expected.is_empty()
+                            && expected.iter().all(|wanted| {
+                                actual.iter().any(|present| {
+                                    present.path == wanted.path
+                                        && present.content == wanted.content
+                                })
+                            })
+                    })
+                    .cloned()
+            })
+            .unwrap_or(fallback);
+        Ok(ready)
+    }
+
     pub(crate) async fn complete_and_publish_model(
         &self,
         model: InventoryModel,
@@ -1436,6 +1643,25 @@ async fn persist_inventory_index(cache: &ModelCache, change: IndexChange) {
                         }
                     }
                     models.insert(model.id.clone(), model);
+                    (models, evidence)
+                }
+                IndexChange::SnapshotReconciled { removed, published } => {
+                    let (mut models, mut evidence) = decode_inventory_index(held);
+                    for id in removed {
+                        models.remove(&id);
+                        evidence.remove(&id);
+                    }
+                    for (model, entry_evidence) in published {
+                        match entry_evidence {
+                            Some(entry_evidence) => {
+                                evidence.insert(model.id.clone(), entry_evidence);
+                            }
+                            None => {
+                                evidence.remove(&model.id);
+                            }
+                        }
+                        models.insert(model.id.clone(), model);
+                    }
                     (models, evidence)
                 }
                 IndexChange::Removed(id) => {
@@ -1667,8 +1893,53 @@ fn scan(
         }
     }
     crate::local_roots::scan_attached_drafters(local, &mut discovered);
-    let (mut cached_models, cached_evidence) =
-        load_inventory_index(&ModelCache::new(&config.cache_root).map_err(io_error)?);
+    let (models, observations, metadata_keys) =
+        enrich_discovered_candidates(config, cache, live_models, discovered)?;
+    Ok(InventoryScan {
+        models,
+        observations,
+        metadata_keys,
+        root_scans,
+        unreadable_directories,
+    })
+}
+
+fn is_terminal_managed_snapshot_entry(
+    model: &InventoryModel,
+    repository: &str,
+    commit: &str,
+) -> bool {
+    matches!(
+        model.availability,
+        ModelAvailability::Available { .. }
+            | ModelAvailability::InvalidArtifact { .. }
+            | ModelAvailability::IncompatibleArtifact { .. }
+    ) && matches!(model.location, ModelLocation::MagnitudeCache { .. })
+        && matches!(
+            &model.source,
+            ModelSource::HuggingFace {
+                repository: entry_repo,
+                commit: entry_commit,
+                ..
+            } if entry_repo.eq_ignore_ascii_case(repository) && entry_commit == commit
+        )
+}
+
+#[allow(clippy::type_complexity)]
+fn enrich_discovered_candidates(
+    config: &InventoryConfig,
+    cache: &ModelCache,
+    live_models: &BTreeMap<InventoryEntryId, InventoryModel>,
+    discovered: Vec<DiscoveryCandidate>,
+) -> Result<
+    (
+        BTreeMap<InventoryEntryId, InventoryModel>,
+        BTreeMap<InventoryEntryId, String>,
+        BTreeMap<InventoryEntryId, String>,
+    ),
+    InventoryError,
+> {
+    let (mut cached_models, cached_evidence) = load_inventory_index(cache);
     // The durable entry controls cache validity. Overlay only transient runtime state for an entry
     // that independently survived durable schema validation.
     for (id, durable) in &mut cached_models {
@@ -1737,27 +2008,119 @@ fn scan(
     }
 
     // Enrichment is bounded across candidates, rather than being serialized by directory.
+    let concurrency = config.scan_threads.get().min(8);
     for candidates in stale.chunks(concurrency) {
         let enriched = std::thread::scope(|scope| {
             candidates
                 .iter()
-                .map(|candidate| seismic_threads::spawn_scoped(scope, "inventory-enrich", move || enrich_candidate(candidate, cache)).expect("invariant violated: the host starts a thread"))
+                .map(|candidate| {
+                    seismic_threads::spawn_scoped(scope, "inventory-enrich", move || {
+                        enrich_candidate(candidate, cache)
+                    })
+                    .expect("invariant violated: the host starts a thread")
+                })
                 .collect::<Vec<_>>()
                 .into_iter()
-                .map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
                 .collect::<Result<Vec<_>, InventoryError>>()
         })?;
         for model in enriched {
             models.insert(model.id.clone(), model);
         }
     }
-    Ok(InventoryScan {
-        models,
-        observations,
-        metadata_keys,
-        root_scans,
-        unreadable_directories,
-    })
+    Ok((models, observations, metadata_keys))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_managed_snapshot(
+    config: &InventoryConfig,
+    repository: &str,
+    repository_root: &Path,
+    snapshot: &Path,
+    commit: &str,
+    declared: &DeclaredProjectors,
+    cache: &ModelCache,
+    output: &mut Vec<DiscoveryCandidate>,
+) -> Result<(), InventoryError> {
+    if !snapshot.is_dir() {
+        return Ok(());
+    }
+    append_discovered_groups(
+        repository,
+        repository_root,
+        snapshot,
+        commit,
+        &declared.for_snapshot(repository, commit, snapshot),
+        cache,
+        &config.architectures,
+        output,
+    )?;
+    for package in config.catalog_models.iter().flat_map(|model| {
+        let target = catalog_target(model);
+        let draft = match &model.configuration.bundle {
+            ServableModelBundle::SpeculativeDecoding {
+                draft_source:
+                    magnitude_service_contracts::models::SpeculativeDraftSource::Separate { draft },
+                ..
+            } => Some(draft.clone()),
+            _ => None,
+        };
+        std::iter::once(target.clone())
+            .chain(draft)
+            .chain(catalog_projector_package(target))
+    }) {
+        let ModelPackageSource::HuggingFace {
+            repository: package_repository,
+            revision,
+        } = &package.source
+        else {
+            continue;
+        };
+        if !package_repository.eq_ignore_ascii_case(repository) {
+            continue;
+        }
+        let components = components_for_catalog_package(&package)?;
+        if !catalog_components_present(snapshot, repository_root, &components) {
+            continue;
+        }
+        let primary = match package_primary_path(snapshot, &components) {
+            Some(path) => path,
+            None => continue,
+        };
+        let content = content_id(&components);
+        let id = inventory_entry_id("magnitude-cache", snapshot, &content);
+        let timestamp = modified_seconds(snapshot).unwrap_or_else(now);
+        output.push(DiscoveryCandidate::Artifact(Box::new(ArtifactCandidate {
+            id,
+            content_id: content,
+            created: timestamp,
+            ready_at: timestamp,
+            source: ModelSource::HuggingFace {
+                repository: package_repository.clone(),
+                requested_revision: revision.clone(),
+                commit: commit.to_owned(),
+                metadata: None,
+            },
+            location: ModelLocation::MagnitudeCache {
+                total_bytes: components
+                    .iter()
+                    .map(|item| item.size_bytes)
+                    .fold(0_u64, u64::saturating_add),
+                components,
+                integrity: Integrity::Verified {
+                    method: "catalog_content_identity".to_owned(),
+                },
+            },
+            primary,
+            deletable: true,
+            unsupported_format: None,
+        })));
+    }
+    Ok(())
 }
 
 fn scan_managed(
@@ -1787,7 +2150,10 @@ fn scan_managed(
             let snapshot_kind = snapshot_entry.file_type().map_err(io_error)?;
             // A snapshot being staged, or set aside, is the store's temporary
             // (`seismic_io::Store::stage`), never a commit.
-            if !snapshot_kind.is_dir() || snapshot_kind.is_symlink() || snapshot_entry.file_name().to_string_lossy().starts_with('.') {
+            if !snapshot_kind.is_dir()
+                || snapshot_kind.is_symlink()
+                || snapshot_entry.file_name().to_string_lossy().starts_with('.')
+            {
                 continue;
             }
             count += 1;
@@ -1798,83 +2164,16 @@ fn scan_managed(
             }
             let snapshot = snapshot_entry.path();
             let commit = snapshot_entry.file_name().to_string_lossy().into_owned();
-            append_discovered_groups(
+            scan_managed_snapshot(
+                config,
                 &repository,
                 &repository_root,
                 &snapshot,
                 &commit,
-                &declared.for_snapshot(&repository, &commit, &snapshot),
+                declared,
                 cache,
-                &config.architectures,
                 output,
             )?;
-            for package in config
-                .catalog_models
-                .iter()
-                .flat_map(|model| {
-                    let target = catalog_target(model);
-                    let draft = match &model.configuration.bundle {
-                        ServableModelBundle::SpeculativeDecoding {
-                            draft_source:
-                                magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
-                                    draft,
-                                },
-                            ..
-                        } => Some(draft.clone()),
-                        _ => None,
-                    };
-                    std::iter::once(target.clone())
-                        .chain(draft)
-                        .chain(catalog_projector_package(target))
-                })
-            {
-                let ModelPackageSource::HuggingFace {
-                    repository: package_repository,
-                    revision,
-                } = &package.source
-                else {
-                    continue;
-                };
-                if !package_repository.eq_ignore_ascii_case(&repository) {
-                    continue;
-                }
-                let components = components_for_catalog_package(&package)?;
-                if !catalog_components_present(&snapshot, &repository_root, &components) {
-                    continue;
-                }
-                let primary = match package_primary_path(&snapshot, &components) {
-                    Some(path) => path,
-                    None => continue,
-                };
-                let content = content_id(&components);
-                let id = inventory_entry_id("magnitude-cache", &snapshot, &content);
-                let timestamp = modified_seconds(&snapshot).unwrap_or_else(now);
-                output.push(DiscoveryCandidate::Artifact(Box::new(ArtifactCandidate {
-                    id,
-                    content_id: content,
-                    created: timestamp,
-                    ready_at: timestamp,
-                    source: ModelSource::HuggingFace {
-                        repository: package_repository.clone(),
-                        requested_revision: revision.clone(),
-                        commit: commit.clone(),
-                        metadata: None,
-                    },
-                    location: ModelLocation::MagnitudeCache {
-                        total_bytes: components
-                            .iter()
-                            .map(|item| item.size_bytes)
-                            .fold(0_u64, u64::saturating_add),
-                        components,
-                        integrity: Integrity::Verified {
-                            method: "catalog_content_identity".to_owned(),
-                        },
-                    },
-                    primary,
-                    deletable: true,
-                    unsupported_format: None,
-                })));
-            }
         }
     }
     if !removed.is_empty() {
@@ -5455,5 +5754,677 @@ mod tests {
         assert!(!inventory_changed);
         assert_eq!(store.sampling_defaults(&model_id), configured);
         assert_eq!(store.sampling_defaults(&relabeled), configured);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn projector_only_download_merges_into_existing_managed_weights_live() {
+        use crate::test_gguf::{Meta, gguf_bytes};
+        use magnitude_service_contracts::ComponentRelationship;
+        use magnitude_service_contracts::models::{
+            AddedModel, HuggingFaceArtifactSelector, HuggingFaceRepositoryId, LocalModelState,
+        };
+
+        let temporary = tempfile::tempdir().unwrap();
+        let store_root = temporary.path().join("store");
+        let cache_root = temporary.path().join("cache");
+        let repository = "LiquidAI/LFM3-VL-2B-GGUF";
+        let commit = "a".repeat(40);
+        let weights_path = "LFM3-VL-2B-Q8_0.gguf";
+        let projector_path = "mmproj-F16.gguf";
+
+        let weights_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("LFM3-VL-2B")),
+            ],
+            &["token_embd.weight", "blk.0.attn_q.weight"],
+        );
+        let projector_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("clip")),
+                ("general.name", Meta::Str("mmproj-f16")),
+            ],
+            &["v.patch_embd.weight"],
+        );
+
+        let mut config = InventoryConfig::with_roots(store_root.clone(), cache_root).unwrap();
+        config.local_models.added.push(AddedModel {
+            repository: HuggingFaceRepositoryId::new(repository.to_owned()).unwrap(),
+            path: HuggingFaceArtifactSelector::new(weights_path.to_owned()).unwrap(),
+            revision: commit.clone(),
+            projector: Some(projector_path.to_owned()),
+        });
+        let manager = Arc::new(ManagedModelStore::open_unbounded(config).await.unwrap());
+        manager.ensure_installed_model_inventory().await.unwrap();
+        let resolver = crate::model_domains::ModelDomainResolver::new(
+            Arc::clone(&manager),
+            RecommendableModelCatalog {
+                models: Vec::new(),
+                diagnostics: Vec::new(),
+            },
+        );
+
+        let repo_root = store_root.join("hub").join(hf_repo_dir(repository));
+        let snapshot = repo_root.join("snapshots").join(&commit);
+
+        // Step 1: weights-only download into managed snapshot.
+        let (weights_sha, weights_size) =
+            write_hf_blob_link(&repo_root, &commit, weights_path, &weights_bytes);
+        let weights_component = ModelComponent {
+            path: PathBuf::from(weights_path),
+            role: ComponentRole::Weights,
+            size_bytes: weights_size,
+            content: ContentIdentity::Sha256 { value: weights_sha },
+            shard_index: None,
+            relationship: None,
+        };
+        let weights_content = content_id(std::slice::from_ref(&weights_component));
+        let weights_id = inventory_entry_id("magnitude-cache", &snapshot, &weights_content);
+        let weights_fallback = build_model(
+            weights_id.clone(),
+            weights_content,
+            1,
+            1,
+            ModelSource::HuggingFace {
+                repository: repository.to_owned(),
+                requested_revision: commit.clone(),
+                commit: commit.clone(),
+                metadata: None,
+            },
+            ModelLocation::MagnitudeCache {
+                total_bytes: weights_size,
+                components: vec![weights_component],
+                integrity: Integrity::Verified {
+                    method: "content_identity".to_owned(),
+                },
+            },
+            &snapshot.join(weights_path),
+            true,
+            &manager.cache,
+        )
+        .unwrap();
+        manager
+            .reconcile_managed_snapshot(repository, &commit, &weights_id, weights_fallback)
+            .await
+            .unwrap();
+
+        let before = resolver.local_models_snapshot().unwrap();
+        assert_eq!(before.models.len(), 1);
+        assert!(before.models[0].projector.is_none());
+        assert_eq!(before.models[0].size_bytes, weights_size);
+
+        // Step 2: projector-only download into the SAME (repo, commit) snapshot — NO restart!
+        let (proj_sha, proj_size) =
+            write_hf_blob_link(&repo_root, &commit, projector_path, &projector_bytes);
+        let proj_component = ModelComponent {
+            path: PathBuf::from(projector_path),
+            role: ComponentRole::Projector,
+            size_bytes: proj_size,
+            content: ContentIdentity::Sha256 { value: proj_sha },
+            shard_index: None,
+            relationship: None,
+        };
+        let proj_content = content_id(std::slice::from_ref(&proj_component));
+        let proj_planned_id = inventory_entry_id("magnitude-cache", &snapshot, &proj_content);
+        // Simulate run_download_inner inserting the Downloading placeholder before publishing.
+        let proj_fallback = build_model(
+            proj_planned_id.clone(),
+            proj_content.clone(),
+            2,
+            2,
+            ModelSource::HuggingFace {
+                repository: repository.to_owned(),
+                requested_revision: commit.clone(),
+                commit: commit.clone(),
+                metadata: None,
+            },
+            ModelLocation::MagnitudeCache {
+                total_bytes: proj_size,
+                components: vec![proj_component],
+                integrity: Integrity::Verified {
+                    method: "content_identity".to_owned(),
+                },
+            },
+            &snapshot.join(projector_path),
+            true,
+            &manager.cache,
+        )
+        .unwrap();
+        manager.models.write().unwrap().insert(
+            proj_planned_id.clone(),
+            InventoryModel {
+                availability: ModelAvailability::Downloading {
+                    operation_id: "op_proj".to_owned(),
+                    stage: magnitude_service_contracts::DownloadStage::Downloading,
+                    completed_bytes: proj_size,
+                    total_bytes: proj_size,
+                    current_component: Some(PathBuf::from(projector_path)),
+                    started_at: 2,
+                    updated_at: 2,
+                },
+                properties: InventoryProperties::Pending,
+                ..proj_fallback.clone()
+            },
+        );
+
+        let ready = manager
+            .reconcile_managed_snapshot(repository, &commit, &proj_planned_id, proj_fallback)
+            .await
+            .unwrap();
+
+        // Returned Ready model is the merged [weights, mmproj] entry with ProjectorFor.
+        assert_ne!(ready.id, proj_planned_id);
+        assert_ne!(ready.id, weights_id);
+        assert_eq!(ready.location.components().len(), 2);
+        assert!(ready.location.components().iter().any(|c| {
+            c.role == ComponentRole::Projector
+                && c.path == Path::new(projector_path)
+                && matches!(
+                    &c.relationship,
+                    Some(ComponentRelationship::ProjectorFor { projector, model })
+                        if projector == Path::new(projector_path) && model == Path::new(weights_path)
+                )
+        }));
+
+        // In-memory self.models has exactly 1 merged entry, no stale weights-only or orphan clip.
+        let in_memory = manager.models.read().unwrap();
+        assert_eq!(in_memory.len(), 1);
+        assert!(in_memory.contains_key(&ready.id));
+        assert!(!in_memory.contains_key(&weights_id));
+        assert!(!in_memory.contains_key(&proj_planned_id));
+        drop(in_memory);
+
+        // Durable inventory.json has exactly 1 merged entry, no orphan clip entry.
+        let (persisted_models, _) = load_inventory_index(&manager.cache);
+        assert_eq!(persisted_models.len(), 1);
+        assert!(persisted_models.contains_key(&ready.id));
+        assert!(!persisted_models.values().any(|model| {
+            matches!(
+                &model.properties,
+                InventoryProperties::Inspected { architecture, .. }
+                    if architecture.as_deref() == Some("clip")
+            )
+        }));
+
+        // list_local immediately sees the attached projector and updated total size without restart.
+        let after = resolver.local_models_snapshot().unwrap();
+        assert_eq!(after.models.len(), 1);
+        assert!(matches!(after.models[0].state, LocalModelState::Ready { .. }));
+        assert!(
+            after.models[0]
+                .projector
+                .as_ref()
+                .is_some_and(|file| file.path.ends_with(projector_path)),
+            "projector must be live-attached: {:?}",
+            after.models[0].projector
+        );
+        assert_eq!(after.models[0].size_bytes, weights_size + proj_size);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn projector_only_download_attaches_to_all_sibling_quants_live() {
+        use crate::test_gguf::{Meta, gguf_bytes};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let store_root = temporary.path().join("store");
+        let cache_root = temporary.path().join("cache");
+        let repository = "LiquidAI/LFM3-VL-2B-GGUF";
+        let commit = "b".repeat(40);
+        let q8_path = "LFM3-VL-2B-Q8_0.gguf";
+        let q4_path = "LFM3-VL-2B-Q4_K_M.gguf";
+        let projector_path = "mmproj-F16.gguf";
+
+        let q8_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("LFM3-VL-2B-Q8")),
+            ],
+            &["token_embd.weight"],
+        );
+        let q4_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("LFM3-VL-2B-Q4")),
+            ],
+            &["token_embd.weight", "blk.0.attn_q.weight"],
+        );
+        let projector_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("clip")),
+                ("general.name", Meta::Str("mmproj-f16")),
+            ],
+            &["v.patch_embd.weight"],
+        );
+
+        let manager = Arc::new(
+            ManagedModelStore::open_unbounded(
+                InventoryConfig::with_roots(store_root.clone(), cache_root).unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        manager.ensure_installed_model_inventory().await.unwrap();
+        let resolver = crate::model_domains::ModelDomainResolver::new(
+            Arc::clone(&manager),
+            RecommendableModelCatalog {
+                models: Vec::new(),
+                diagnostics: Vec::new(),
+            },
+        );
+
+        let repo_root = store_root.join("hub").join(hf_repo_dir(repository));
+        let snapshot = repo_root.join("snapshots").join(&commit);
+        let _ = write_hf_blob_link(&repo_root, &commit, q8_path, &q8_bytes);
+        let _ = write_hf_blob_link(&repo_root, &commit, q4_path, &q4_bytes);
+        manager.rescan_model_inventory().await.unwrap();
+        assert_eq!(manager.models.read().unwrap().len(), 2);
+
+        // Download shared projector into the same snapshot and reconcile live.
+        let (proj_sha, proj_size) =
+            write_hf_blob_link(&repo_root, &commit, projector_path, &projector_bytes);
+        let proj_component = ModelComponent {
+            path: PathBuf::from(projector_path),
+            role: ComponentRole::Projector,
+            size_bytes: proj_size,
+            content: ContentIdentity::Sha256 { value: proj_sha },
+            shard_index: None,
+            relationship: None,
+        };
+        let proj_content = content_id(std::slice::from_ref(&proj_component));
+        let proj_planned_id = inventory_entry_id("magnitude-cache", &snapshot, &proj_content);
+        let proj_fallback = build_model(
+            proj_planned_id.clone(),
+            proj_content,
+            3,
+            3,
+            ModelSource::HuggingFace {
+                repository: repository.to_owned(),
+                requested_revision: commit.clone(),
+                commit: commit.clone(),
+                metadata: None,
+            },
+            ModelLocation::MagnitudeCache {
+                total_bytes: proj_size,
+                components: vec![proj_component],
+                integrity: Integrity::Verified {
+                    method: "content_identity".to_owned(),
+                },
+            },
+            &snapshot.join(projector_path),
+            true,
+            &manager.cache,
+        )
+        .unwrap();
+
+        manager
+            .reconcile_managed_snapshot(repository, &commit, &proj_planned_id, proj_fallback)
+            .await
+            .unwrap();
+
+        let in_memory = manager.models.read().unwrap();
+        assert_eq!(in_memory.len(), 2);
+        assert!(in_memory.values().all(|model| {
+            model
+                .location
+                .components()
+                .iter()
+                .any(|c| c.role == ComponentRole::Projector && c.path == Path::new(projector_path))
+        }));
+        drop(in_memory);
+
+        let (persisted_models, _) = load_inventory_index(&manager.cache);
+        assert_eq!(persisted_models.len(), 2);
+
+        let local = resolver.local_models_snapshot().unwrap();
+        assert_eq!(local.models.len(), 2);
+        assert!(local.models.iter().all(|model| {
+            model
+                .projector
+                .as_ref()
+                .is_some_and(|p| p.path.ends_with(projector_path))
+        }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_managed_snapshot_preserves_external_weights_catalog_projector() {
+        use crate::test_gguf::{Meta, gguf_bytes};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let hf_cache = temporary.path().join("external-hf");
+        let store_root = temporary.path().join("store");
+        let cache_root = temporary.path().join("cache");
+        let repository = "owner/Catalog-VL-GGUF";
+        let commit = "c".repeat(40);
+        let weights_path = "Catalog-VL-Q4_K_M.gguf";
+        let projector_path = "mmproj-F16.gguf";
+
+        let weights_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("Catalog-VL")),
+            ],
+            &["token_embd.weight"],
+        );
+        let projector_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("clip")),
+                ("general.name", Meta::Str("mmproj-f16")),
+            ],
+            &["v.patch_embd.weight"],
+        );
+
+        let ext_repo_root = hf_cache.join(hf_repo_dir(repository));
+        fs::create_dir_all(ext_repo_root.join("refs")).unwrap();
+        fs::write(ext_repo_root.join("refs/main"), &commit).unwrap();
+        let (weights_sha, weights_size) =
+            write_hf_blob_link(&ext_repo_root, &commit, weights_path, &weights_bytes);
+
+        let managed_repo_root = store_root.join("hub").join(hf_repo_dir(repository));
+        let managed_snapshot = managed_repo_root.join("snapshots").join(&commit);
+        let proj_sha = format!("{:x}", Sha256::digest(&projector_bytes));
+        let proj_size = u64::try_from(projector_bytes.len()).unwrap();
+        let publish_managed_projector = || {
+            let blobs = managed_repo_root.join("blobs");
+            fs::create_dir_all(&blobs).unwrap();
+            let blob = blobs.join(blob_key(&ContentIdentity::Sha256 {
+                value: proj_sha.clone(),
+            }));
+            fs::write(&blob, &projector_bytes).unwrap();
+            fs::create_dir_all(&managed_snapshot).unwrap();
+            let link = managed_snapshot.join(projector_path);
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(&blob, &link).unwrap();
+        };
+
+        let weights_file_id = ModelFileId(format!("file_{weights_sha}"));
+        let proj_file_id = ModelFileId(format!("file_{proj_sha}"));
+        let files = vec![
+            ModelFile {
+                id: weights_file_id.clone(),
+                path: PathBuf::from(weights_path),
+                role: ModelFileRole::Weights,
+                size_bytes: weights_size,
+                tensor_storage_bytes: None,
+                sha256: weights_sha,
+            },
+            ModelFile {
+                id: proj_file_id.clone(),
+                path: PathBuf::from(projector_path),
+                role: ModelFileRole::Projector,
+                size_bytes: proj_size,
+                tensor_storage_bytes: None,
+                sha256: proj_sha.clone(),
+            },
+        ];
+        let relationships = vec![ModelFileRelationship::ProjectorFor {
+            projector_file_id: proj_file_id,
+            weights_file_id,
+        }];
+        let target = ModelPackage {
+            id: crate::package_service::canonical_package_id(&files, &relationships),
+            source: ModelPackageSource::HuggingFace {
+                repository: repository.to_owned(),
+                revision: commit.clone(),
+            },
+            files,
+            relationships,
+            properties: ModelPackageProperties {
+                format: "gguf".to_owned(),
+                quantization: "q4_k_m".to_owned(),
+                quantization_name: "Q4_K_M".to_owned(),
+                architecture: "llama".to_owned(),
+                maximum_context_length: Some(8_192),
+                intrinsic_model_id: None,
+                intrinsic_quality_id: None,
+            },
+        };
+        let definition = catalog_model(target.clone());
+
+        let mut config = InventoryConfig::with_roots(store_root, cache_root).unwrap();
+        config.add_hugging_face_caches([hf_cache]);
+        config.catalog_models = vec![definition.clone()];
+
+        // Start with only external weights present (no managed projector yet).
+        let manager = Arc::new(ManagedModelStore::open_unbounded(config).await.unwrap());
+        manager.ensure_installed_model_inventory().await.unwrap();
+        let resolver = crate::model_domains::ModelDomainResolver::new(
+            Arc::clone(&manager),
+            RecommendableModelCatalog {
+                models: vec![definition],
+                diagnostics: Vec::new(),
+            },
+        );
+        assert!(resolver.local_models_snapshot().unwrap().models[0].projector.is_none());
+
+        // Publish catalog projector package into MagnitudeCache and reconcile snapshot live.
+        publish_managed_projector();
+        let projector_package = catalog_projector_package(&target).unwrap();
+        let proj_components = components_for_catalog_package(&projector_package).unwrap();
+        let proj_content = content_id(&proj_components);
+        let proj_planned_id =
+            inventory_entry_id("magnitude-cache", &managed_snapshot, &proj_content);
+        let proj_fallback = build_model(
+            proj_planned_id.clone(),
+            proj_content,
+            4,
+            4,
+            ModelSource::HuggingFace {
+                repository: repository.to_owned(),
+                requested_revision: commit.clone(),
+                commit: commit.clone(),
+                metadata: None,
+            },
+            ModelLocation::MagnitudeCache {
+                total_bytes: proj_size,
+                components: proj_components,
+                integrity: Integrity::Verified {
+                    method: "content_identity".to_owned(),
+                },
+            },
+            &managed_snapshot.join(projector_path),
+            true,
+            &manager.cache,
+        )
+        .unwrap();
+
+        let ready = manager
+            .reconcile_managed_snapshot(repository, &commit, &proj_planned_id, proj_fallback)
+            .await
+            .unwrap();
+        assert_eq!(ready.id, proj_planned_id);
+
+        // Both the external weights and the managed catalog projector survive, composing target.
+        assert_eq!(manager.models.read().unwrap().len(), 2);
+        let (persisted_models, _) = load_inventory_index(&manager.cache);
+        assert_eq!(persisted_models.len(), 2);
+        let catalog_installed = manager.catalog_packages_response().unwrap().packages;
+        assert!(
+            catalog_installed
+                .iter()
+                .any(|installed| installed.package.id == target.id),
+            "composed catalog target must be present live: {catalog_installed:?}"
+        );
+        let (composed_package, resolved) = manager
+            .composed_catalog_target(&target.id)
+            .expect("composed catalog target resolves live");
+        assert_eq!(composed_package.id, target.id);
+        assert!(
+            resolved.components.iter().any(|component| {
+                component.role == ComponentRole::Projector
+                    && component.path.ends_with(projector_path)
+            }),
+            "resolved composed target must include managed projector: {:?}",
+            resolved.components
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_managed_snapshot_preserves_unrelated_concurrent_downloading_entries() {
+        use crate::test_gguf::{Meta, gguf_bytes};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let store_root = temporary.path().join("store");
+        let cache_root = temporary.path().join("cache");
+        let repository = "owner/model-repo";
+        let commit = "d".repeat(40);
+        let weights_path = "model-Q8_0.gguf";
+        let weights_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("Concurrent-Test")),
+            ],
+            &["token_embd.weight"],
+        );
+
+        let manager = ManagedModelStore::open_unbounded(
+            InventoryConfig::with_roots(store_root.clone(), cache_root).unwrap(),
+        )
+        .await
+        .unwrap();
+        manager.ensure_installed_model_inventory().await.unwrap();
+
+        let make_non_terminal = |id: &str, repo: &str, rev: &str, availability: ModelAvailability| {
+            InventoryModel {
+                id: InventoryEntryId(id.to_owned()),
+                content_id: content_id(&[]),
+                created: 1,
+                name: repo.to_owned(),
+                supported_parameters: Vec::new(),
+                availability,
+                source: ModelSource::HuggingFace {
+                    repository: repo.to_owned(),
+                    requested_revision: rev.to_owned(),
+                    commit: rev.to_owned(),
+                    metadata: None,
+                },
+                location: ModelLocation::MagnitudeCache {
+                    components: Vec::new(),
+                    total_bytes: 10,
+                    integrity: Integrity::Unverified {
+                        reason: "download_in_progress".to_owned(),
+                    },
+                },
+                properties: InventoryProperties::Pending,
+                operations: Vec::new(),
+                updated_at: 1,
+            }
+        };
+        let other_repo_dl = InventoryEntryId("mdl_other_repo_dl".to_owned());
+        let same_repo_dl = InventoryEntryId("mdl_same_repo_dl".to_owned());
+        let same_repo_interrupted = InventoryEntryId("mdl_same_repo_interrupted".to_owned());
+        {
+            let mut models = manager.models.write().unwrap();
+            models.insert(
+                other_repo_dl.clone(),
+                make_non_terminal(
+                    &other_repo_dl.0,
+                    "owner/other-repo",
+                    &"e".repeat(40),
+                    ModelAvailability::Downloading {
+                        operation_id: "op_other".to_owned(),
+                        stage: magnitude_service_contracts::DownloadStage::Downloading,
+                        completed_bytes: 1,
+                        total_bytes: 10,
+                        current_component: None,
+                        started_at: 1,
+                        updated_at: 1,
+                    },
+                ),
+            );
+            models.insert(
+                same_repo_dl.clone(),
+                make_non_terminal(
+                    &same_repo_dl.0,
+                    repository,
+                    &commit,
+                    ModelAvailability::Downloading {
+                        operation_id: "op_same".to_owned(),
+                        stage: magnitude_service_contracts::DownloadStage::Downloading,
+                        completed_bytes: 2,
+                        total_bytes: 10,
+                        current_component: None,
+                        started_at: 1,
+                        updated_at: 1,
+                    },
+                ),
+            );
+            models.insert(
+                same_repo_interrupted.clone(),
+                make_non_terminal(
+                    &same_repo_interrupted.0,
+                    repository,
+                    &commit,
+                    ModelAvailability::Interrupted {
+                        completed_bytes: 3,
+                        total_bytes: 10,
+                        resumable: true,
+                        failure: magnitude_service_contracts::DownloadFailure::Interrupted,
+                        updated_at: 1,
+                    },
+                ),
+            );
+        }
+
+        let repo_root = store_root.join("hub").join(hf_repo_dir(repository));
+        let snapshot = repo_root.join("snapshots").join(&commit);
+        let (weights_sha, weights_size) =
+            write_hf_blob_link(&repo_root, &commit, weights_path, &weights_bytes);
+        let weights_component = ModelComponent {
+            path: PathBuf::from(weights_path),
+            role: ComponentRole::Weights,
+            size_bytes: weights_size,
+            content: ContentIdentity::Sha256 { value: weights_sha },
+            shard_index: None,
+            relationship: None,
+        };
+        let weights_content = content_id(std::slice::from_ref(&weights_component));
+        let planned_id = inventory_entry_id("magnitude-cache", &snapshot, &weights_content);
+        let fallback = build_model(
+            planned_id.clone(),
+            weights_content,
+            2,
+            2,
+            ModelSource::HuggingFace {
+                repository: repository.to_owned(),
+                requested_revision: commit.clone(),
+                commit: commit.clone(),
+                metadata: None,
+            },
+            ModelLocation::MagnitudeCache {
+                total_bytes: weights_size,
+                components: vec![weights_component],
+                integrity: Integrity::Verified {
+                    method: "content_identity".to_owned(),
+                },
+            },
+            &snapshot.join(weights_path),
+            true,
+            &manager.cache,
+        )
+        .unwrap();
+
+        let ready = manager
+            .reconcile_managed_snapshot(repository, &commit, &planned_id, fallback)
+            .await
+            .unwrap();
+
+        let models = manager.models.read().unwrap();
+        assert!(models.contains_key(&ready.id));
+        assert!(
+            models.contains_key(&other_repo_dl),
+            "unrelated repo Downloading entry must be preserved"
+        );
+        assert!(
+            models.contains_key(&same_repo_dl),
+            "unrelated same-repo Downloading entry must be preserved"
+        );
+        assert!(
+            models.contains_key(&same_repo_interrupted),
+            "unrelated same-repo Interrupted entry must be preserved"
+        );
     }
 }

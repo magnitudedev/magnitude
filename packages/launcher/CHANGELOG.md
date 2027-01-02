@@ -1,5 +1,45 @@
 # @magnitudedev/cli
 
+## 0.3.60
+
+### Patch Changes
+
+- [`729ee18`](https://github.com/magnitudedev/magnitude/commit/729ee186800b3c83b968664e4b86c092a07d1cda) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Render inline and display LaTeX math equations in chat markdown.
+
+- [`729ee18`](https://github.com/magnitudedev/magnitude/commit/729ee186800b3c83b968664e4b86c092a07d1cda) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add per-model vision disable/enable across config, service, CLI (`magnitude models vision <id> <on|off>` and `magnitude models pull --no-vision`), Explore, Your Models, and Chat, including `fits_without_vision` opt-in recovery on tight-memory vision models.
+
+- [`73bde0c`](https://github.com/magnitudedev/magnitude/commit/73bde0c340637a01f3400455df4a095363b2bded) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Linux discrete Vulkan VRAM headroom, decode DMA single-CB collapse, multi-group `last_resize` coordinate projection, and `dflash.logit_scale` metadata support ([#1006](https://github.com/magnitudedev/magnitude/issues/1006)).
+
+- [`935e0b3`](https://github.com/magnitudedev/magnitude/commit/935e0b3897a416df44b6cce80ab2a3e846f55f13) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Cap Vulkan compute workgroups to 512 threads on all Qualcomm Adreno driver modes (including Wave32) to prevent 1024-thread stalls ([#688](https://github.com/magnitudedev/magnitude/issues/688)).
+
+- [`2e8b49a`](https://github.com/magnitudedev/magnitude/commit/2e8b49a5c253bbe13861151f90b10bbff0d3741e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Bound in-flight Metal command buffers (`MAX_IN_FLIGHT_COMMAND_BUFFERS`), release `HoldQueue` state lock before `MTLCommandBuffer::commit()` so exit quiescence cannot deadlock, and autonomously poll `RetirementFailed` workers in `ModelResidency::run` so instances recover from stuck `"Stopping"` and reap zombies without waiting for incoming requests ([#807](https://github.com/magnitudedev/magnitude/issues/807)).
+
+- [`1df88a5`](https://github.com/magnitudedev/magnitude/commit/1df88a5ce3c8955388cc835c4df772141f03e1ad) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Drop `shaderBufferInt64Atomics` from the Vulkan device admission floor and `vkCreateDevice`, replace the 64-bit buffer atomics in Vulkan streaming control (`streaming_load_u64_acquire` / `streaming_store_u64_release`) with `devicecoherent` 64-bit accesses and device-scope buffer fences, gate `GL_EXT_shader_atomic_int64` on `shared_int64_atomics`, and forbid `OpCapability Int64Atomics` in the Vulkan SPIR-V contract so Windows Intel Iris Xe (Gen12 / Xe-LP) GPUs pass Vulkan admission cleanly ([#891](https://github.com/magnitudedev/magnitude/issues/891)).
+
+- [`9294cdf`](https://github.com/magnitudedev/magnitude/commit/9294cdfbf30f0c451b50c14b6b594f9e478178fb) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Isolate `<main>` and stretched-link model rows and raise `.workspace-page-head` z-index so Hugging Face links and in-page overlays scroll behind the sticky Models header instead of floating above it ([#990](https://github.com/magnitudedev/magnitude/issues/990)).
+
+- [`3f314ab`](https://github.com/magnitudedev/magnitude/commit/3f314ab9acb46e03729748dbd5efb839ef5ecb4d) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Order live slab address-table repoints behind in-flight GPU work, use single 64-bit loads in Vulkan/CUDA `slab_region` ([#991](https://github.com/magnitudedev/magnitude/issues/991)), and defer releasing evicted `BankTier::Host` and `BankTier::Bank` slabs until in-flight steps reach the eviction frontier so concurrent CPU-site reads never hit freed holes.
+
+- [`729ee18`](https://github.com/magnitudedev/magnitude/commit/729ee186800b3c83b968664e4b86c092a07d1cda) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Keep dark-mode chat status text readable when `prefers-reduced-motion` is enabled ([#995](https://github.com/magnitudedev/magnitude/issues/995)).
+
+- [`cec93a7`](https://github.com/magnitudedev/magnitude/commit/cec93a77d621c8618cb12c775ef1c7ea9bd5b208) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix grammar binding failures (50,000-item mask limit) and production `derivre` simplification aborts for tools with unconstrained nested JSON values or overlapping `anyOf` branches (e.g. `{"anyOf": [{}, {"type": "null"}]}` or `anyOf` mixing closed and open objects/arrays) on NemoChonk, Qwen3/Qwen4, and other templates ([#996](https://github.com/magnitudedev/magnitude/issues/996)).
+
+- [#981](https://github.com/magnitudedev/magnitude/pull/981) [`bb953f0`](https://github.com/magnitudedev/magnitude/commit/bb953f0cfee66104eedd3dc26012221848826b1b) Thanks [@dante01yoon](https://github.com/dante01yoon)! - Keep the space or line break at the end of Custom instructions when autosave runs while you are still typing.
+
+- [`729ee18`](https://github.com/magnitudedev/magnitude/commit/729ee186800b3c83b968664e4b86c092a07d1cda) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Account for OpenZFS ARC floors and shrinker limits on Linux, use reclaim-safe sequential faulting when free RAM is low, run a startup reclaim PSI probe before growing host banks, and warn when OpenZFS < 2.3 ignores `O_DIRECT`.
+
+- [`729ee18`](https://github.com/magnitudedev/magnitude/commit/729ee186800b3c83b968664e4b86c092a07d1cda) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Improve speed estimator accuracy across discrete `TierCopy` standing measurement, quantized format fallbacks, `[4, 8, 16]` `DecodeLine` scaling, uncached SSD lookup-table reads, and calibrated Zipf-Mandelbrot / DFlash 2 priors.
+
+- [`729ee18`](https://github.com/magnitudedev/magnitude/commit/729ee186800b3c83b968664e4b86c092a07d1cda) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Bound in-flight Vulkan submissions, shard secondary command pools and avoid throwaway secondary command buffers on unmeasured graphs, reclaim executor output slots on error, and self-heal stale `VkInstance` handles.
+
+- [`e864be6`](https://github.com/magnitudedev/magnitude/commit/e864be65209273dcb19a705fa21b88a8210e7229) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Cap Windows WDDM unified Vulkan heap capacity, live headroom, and block admission by `DXGI Dedicated + min(SharedSystemMemory, host_total / 2)` so Intel Core Ultra iGPUs (Arc 140V, 140T, B390) with 57% Shared GPU Memory Override never cross the WDDM 50% + dedicated `VK_ERROR_DEVICE_LOST` residency cliff while preserving full AMD Strix Halo / VGM BIOS carve-outs.
+
+- [`729ee18`](https://github.com/magnitudedev/magnitude/commit/729ee186800b3c83b968664e4b86c092a07d1cda) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Replace CPU-clock-dependent `HostCompute` spin limits with time-bounded `AdaptiveIdle` windows and bounded Windows `Events` waits to eliminate sub-millisecond decode wait stalls without idle CPU burn, and fix `cachedTokens` and 1-token `ServingUsageRecord` reporting in `@magnitudedev/agent`.
+
+- [`729ee18`](https://github.com/magnitudedev/magnitude/commit/729ee186800b3c83b968664e4b86c092a07d1cda) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows WDDM VRAM accounting (`--vram-max` DXGI `CurrentUsage`, unified live cache reserve, startup fallback admission, and dense WDDM over-ceiling cache reclaim) and preserve >=80% device capacity for weights and expert banks when selecting Auto context on partial-offload MoE models.
+
+- [`729ee18`](https://github.com/magnitudedev/magnitude/commit/729ee186800b3c83b968664e4b86c092a07d1cda) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Deduplicate and accurately size IQ1/IQ2/IQ3 shared-memory decode table reserves in CUDA projection kernels, improving Blackwell SM 12.0 occupancy and throughput.
+
 ## 0.3.59
 
 ### Patch Changes

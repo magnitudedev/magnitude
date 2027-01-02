@@ -146,13 +146,13 @@ pub(crate) struct LaunchGeometry {
     pub(crate) groups: [u64; 3],
     /// The ABI buffer holding the grid the launch dispatches, written by an
     /// earlier launch (`NativeLaunch::grid`).
-    pub(crate) grid: Option<usize>,
+    pub(crate) grid: Option<u16>,
     /// The ABI buffer holding a resident launch's barrier
     /// (`NativeLaunch::resident`), whose give-up word the host reads once
     /// the work completes ([`NativeSubmission::wait`]).
-    pub(crate) barrier: Option<usize>,
-    pub(crate) threads: [u64; 3],
-    pub(crate) shared_bytes: u64,
+    pub(crate) barrier: Option<u16>,
+    pub(crate) threads: [u32; 3],
+    pub(crate) shared_bytes: u32,
 }
 
 impl LaunchGeometry {
@@ -3092,6 +3092,10 @@ impl NativePrepared {
             .unwrap_or(false)
     }
 
+    pub(crate) fn declares_records(&self, buffer: usize) -> bool {
+        self.records.iter().any(|records| records[buffer])
+    }
+
     pub(crate) fn records(&self, launches: &CallLaunches) -> &[bool] {
         let mut active = launches
             .geometry
@@ -3303,12 +3307,26 @@ impl NativePrepared {
                 .resident
                 .as_ref()
                 .map(|resident| abi::scratch_buffer(self.schema(), &self.implementation, &resident.barrier));
+            let narrow = |what: &str, value: u64| {
+                u32::try_from(value).map_err(|_| {
+                    limit(format!(
+                        "launch `{}` requests {value} {what}; a launch holds at most {}",
+                        launch.kernel,
+                        u32::MAX
+                    ))
+                })
+            };
+            let buffer = |buffer: usize| u16::try_from(buffer).expect("an entry's buffers fit u16");
             geometry.push(Some(LaunchGeometry {
                 groups,
-                grid,
-                barrier,
-                threads,
-                shared_bytes,
+                grid: grid.map(buffer),
+                barrier: barrier.map(buffer),
+                threads: [
+                    narrow("threads per group", threads[0])?,
+                    narrow("threads per group", threads[1])?,
+                    narrow("threads per group", threads[2])?,
+                ],
+                shared_bytes: narrow("shared bytes", shared_bytes)?,
             }));
         }
         let rounds = match &self.implementation.repeat {
@@ -4953,7 +4971,7 @@ fn resident_barriers(list: &impl DispatchList, access: &[(Arc<Allocation>, bool)
         bound.clear();
         let dispatch = list.dispatch(index, &mut bound);
         for barrier in dispatch.launches.iter().flatten().filter_map(|launch| launch.barrier) {
-            let (allocation, offset) = bound[dispatch.kernel.argument(barrier)];
+            let (allocation, offset) = bound[dispatch.kernel.argument(usize::from(barrier))];
             let base = allocation
                 .storage()
                 .host_address()
@@ -5042,8 +5060,8 @@ fn launch_labels(list: &impl DispatchList, repetitions: usize) -> Vec<trace::Tra
                     geometry: dispatch.launches[launch].map(|geometry| {
                         trace::TracedLaunchGeometry {
                             workgroups: geometry.groups,
-                            threads_per_workgroup: geometry.threads,
-                            shared_bytes: geometry.shared_bytes,
+                            threads_per_workgroup: geometry.threads.map(u64::from),
+                            shared_bytes: u64::from(geometry.shared_bytes),
                         }
                     }),
                     device: None,
@@ -5180,7 +5198,7 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
                 // view (`NativePrepared::reads_grid`).
                 let grid = launch
                     .grid
-                    .map(|buffer| typed[dispatch.kernel.argument(buffer)]);
+                    .map(|buffer| typed[dispatch.kernel.argument(usize::from(buffer))]);
                 batch
                     .encode(&seismic_metal::DirectLaunch {
                         pipeline: pipelines.pipeline(ordinal),
@@ -5192,8 +5210,8 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
                             .map(|slots| (typed_buffer::<Metal, Executor>(slots), 0)),
                         threadgroups: launch.groups,
                         grid,
-                        threads_per_threadgroup: launch.threads,
-                        threadgroup_bytes: launch.shared_bytes,
+                        threads_per_threadgroup: launch.threads.map(u64::from),
+                        threadgroup_bytes: u64::from(launch.shared_bytes),
                     })
                     .map_err(CallError::Execution)
             };

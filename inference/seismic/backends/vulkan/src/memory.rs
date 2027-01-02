@@ -523,6 +523,12 @@ pub(crate) struct Memory {
     /// Whether this physical device runs under Windows WDDM (`DeviceInfo::luid`
     /// is present on a non-CPU device).
     is_wddm: bool,
+    /// Optional authoritative aggregate ceiling across `device_heaps` for a
+    /// unified (`DeviceMemory::Host`) device, supplied by topology (e.g.
+    /// Windows WDDM `dedicated + min(shared, host_total / 2)` so over-reported
+    /// `VK_EXT_memory_budget` cannot exceed the WDDM residency cliff).
+    /// `0` means uncapped.
+    unified_heap_cap: AtomicU64,
     block_cap: u64,
     max_allocation: u64,
     /// Whether `VK_EXT_memory_priority` is enabled on the logical device.
@@ -804,6 +810,7 @@ impl Memory {
         instance: Arc<Instance>,
         physical: vk::PhysicalDevice,
         budgets_before: &[crate::HeapBudget],
+        unified_heap_cap: Option<u64>,
     ) -> Result<Self, String> {
         let layout = &info.memory;
         let families: Vec<u32> = std::iter::once(info.queue_family)
@@ -895,6 +902,7 @@ impl Memory {
             drm_pool_fallback,
             host_tier_heap,
             is_wddm: info.device_type != crate::DeviceType::Cpu && info.luid.is_some(),
+            unified_heap_cap: AtomicU64::new(unified_heap_cap.unwrap_or(0)),
             block_cap,
             max_allocation: info.limits.max_allocation_bytes,
             memory_priority: info.memory_priority,
@@ -928,10 +936,34 @@ impl Memory {
             least_object,
             block_cap,
             max_allocation = info.limits.max_allocation_bytes,
+            unified_heap_cap = memory.unified_heap_cap(),
             heaps = %memory.format_heaps(&initial_budgets),
             "opened Vulkan memory allocator",
         );
         Ok(memory)
+    }
+
+    /// The authoritative topology-bounded aggregate unified heap cap across
+    /// `device_heaps`, or `None` when uncapped.
+    pub(crate) fn unified_heap_cap(&self) -> Option<u64> {
+        let cap = self.unified_heap_cap.load(Ordering::Relaxed);
+        (cap > 0).then_some(cap)
+    }
+
+    /// Tighten the authoritative unified heap cap when a subsequent open of
+    /// a shared logical device supplies a topology-bounded ceiling.
+    pub(crate) fn tighten_unified_heap_cap(&self, cap: u64) {
+        if cap == 0 {
+            return;
+        }
+        let _ = self.unified_heap_cap.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| {
+                let next = if current == 0 { cap } else { current.min(cap) };
+                (next != current).then_some(next)
+            },
+        );
     }
 
     /// Begin a block's transition: until it drops, no reconciliation reads.
@@ -1058,6 +1090,7 @@ impl Memory {
             self.device_local_bytes(),
             self.least_object,
             snap.drm_pool,
+            self.unified_heap_cap(),
             unshown_beyond,
             additional_driver,
             snap.local_eviction,
@@ -1175,6 +1208,7 @@ impl Memory {
                     .saturating_sub(self.device_local_additional_driver_reserve(snap.settled.driver));
                 apply_local_eviction(room, snap.local_eviction)
             });
+        let mut room = room;
         if self.device_heaps.contains(&candidate.heap) {
             if let Some((agg_room, _, _)) = drm_pool_room(
                 snap.drm_pool,
@@ -1183,7 +1217,15 @@ impl Memory {
                 self.device_local_bytes(),
                 self.least_object,
             ) {
-                return room.min(agg_room);
+                room = room.min(agg_room);
+            }
+            if let Some((cap_room, _)) = unified_heap_cap_room(
+                self.unified_heap_cap(),
+                &self.device_heaps,
+                &snap.budgets,
+                &snap.heap_held,
+            ) {
+                room = room.min(cap_room);
             }
         }
         room
@@ -1322,9 +1364,14 @@ impl Memory {
         }
     }
 
-    /// `VK_EXT_memory_budget` of the heaps device storage is allocated from.
+    /// `VK_EXT_memory_budget` of the heaps device storage is allocated from,
+    /// bounded by any topology-supplied unified heap cap.
     pub(crate) fn memory_budget(&self) -> crate::MemoryBudget {
-        crate::device::memory_budget(&self.instance, self.physical, &self.device_heaps)
+        let mut mb = crate::device::memory_budget(&self.instance, self.physical, &self.device_heaps);
+        if let Some(cap) = self.unified_heap_cap() {
+            mb.heap_budget_bytes = mb.heap_budget_bytes.min(cap);
+        }
+        mb
     }
 
     /// A range of `bytes` of `pool`, on a block of its own where it takes
@@ -1629,6 +1676,7 @@ impl Memory {
                 reserve,
             )
         };
+        let mut room = room;
         if self.device_heaps.contains(&heap) {
             if let Some((agg_room, _, _)) = drm_pool_room(
                 snap.drm_pool,
@@ -1637,7 +1685,15 @@ impl Memory {
                 self.device_local_bytes(),
                 self.least_object,
             ) {
-                return room.min(agg_room);
+                room = room.min(agg_room);
+            }
+            if let Some((cap_room, _)) = unified_heap_cap_room(
+                self.unified_heap_cap(),
+                &self.device_heaps,
+                &snap.budgets,
+                &snap.heap_held,
+            ) {
+                room = room.min(cap_room);
             }
         }
         room
@@ -1937,6 +1993,26 @@ impl Memory {
                                 budget: drm.total_bytes(),
                                 usage: agg_usage,
                                 reserve: agg_reserve,
+                            },
+                        };
+                        self.log_terminal_refusal("granule_block", pool, required, &snap.budgets, &error);
+                        return Err(error);
+                    }
+                }
+            }
+            if let Some(cap) = self.unified_heap_cap() {
+                if let Some((cap_room, cap_usage)) = unified_heap_cap_room(
+                    Some(cap),
+                    &self.device_heaps,
+                    &snap.budgets,
+                    &snap.heap_held,
+                ) {
+                    if required > cap_room {
+                        let error = ExecutionError::DeviceRefused {
+                            required,
+                            reading: RefusalReading::HeapBudget {
+                                budget: cap,
+                                usage: cap_usage,
                             },
                         };
                         self.log_terminal_refusal("granule_block", pool, required, &snap.budgets, &error);
@@ -2742,6 +2818,27 @@ fn drm_pool_room(
     Some((limit.saturating_sub(effective_usage), effective_usage, reserve))
 }
 
+/// Aggregate headroom `(room, effective_usage)` across `device_heaps` when
+/// topology supplies an authoritative unified heap cap (e.g. Windows WDDM
+/// `dedicated + min(shared, host_total / 2)` when `VK_EXT_memory_budget`
+/// over-reports above the WDDM residency cliff).
+fn unified_heap_cap_room(
+    unified_heap_cap: Option<u64>,
+    device_heaps: &[u32],
+    budgets: &[crate::HeapBudget],
+    heap_held: &[u64],
+) -> Option<(u64, u64)> {
+    let cap = unified_heap_cap?;
+    if cap == 0 {
+        return None;
+    }
+    let effective_usage = device_heaps.iter().fold(0u64, |acc, &heap| {
+        let idx = heap as usize;
+        acc.saturating_add(budgets[idx].usage.max(heap_held[idx]))
+    });
+    Some((cap.saturating_sub(effective_usage), effective_usage))
+}
+
 /// Single-owner submission/driver reserve on a `DEVICE_LOCAL` heap:
 /// zero on discrete GPUs (`unified_multi_heap == false`), and bounded via
 /// [`seismic_topology::unified_multi_heap_device_local_reserve`] on multi-heap
@@ -2878,6 +2975,7 @@ fn reconcile_heaps_headroom(
     device_local_bytes: u64,
     least_object: u64,
     drm_pool: Option<DrmPoolSample>,
+    unified_heap_cap: Option<u64>,
     unshown_beyond: u64,
     additional_driver: u64,
     local_eviction: LocalEviction,
@@ -2958,6 +3056,16 @@ fn reconcile_heaps_headroom(
             // full BIOS VRAM never fabricates phantom free RAM from GTT (#865).
             dl_avail = dl_avail.min(drm.vram_free_bytes());
         }
+    }
+    if let Some((cap_room, _)) = unified_heap_cap_room(
+        unified_heap_cap,
+        device_heaps,
+        budgets,
+        heap_held,
+    ) {
+        total_avail = total_avail.min(cap_room);
+        max_heap_avail = max_heap_avail.min(cap_room);
+        dl_avail = dl_avail.min(cap_room);
     }
     let common_deduct = unshown_beyond.saturating_add(additional_driver);
     let left = apply_local_eviction(
@@ -4723,6 +4831,7 @@ mod tests {
             heap1_size,
             least_object,
             None,
+            None,
             0,
             0,
             LocalEviction::default(),
@@ -4753,6 +4862,7 @@ mod tests {
             true,
             heap1_size,
             least_object,
+            None,
             None,
             0,
             0,
@@ -4788,6 +4898,7 @@ mod tests {
             true,
             heap1_size,
             least_object,
+            None,
             None,
             0,
             0,
@@ -4873,6 +4984,7 @@ mod tests {
             heap1_size,
             least_object,
             None,
+            None,
             0,
             0,
             LocalEviction::default(),
@@ -4938,6 +5050,7 @@ mod tests {
             heap1_size,
             least_object,
             None,
+            None,
             0,
             0,
             LocalEviction::default(),
@@ -4976,6 +5089,7 @@ mod tests {
             false,
             heap1_size,
             least_object,
+            None,
             None,
             0,
             peak_driver - live_driver,
@@ -5041,6 +5155,7 @@ mod tests {
             drm_cap,
             least_object,
             Some(drm_sample),
+            None,
             0,
             0,
             LocalEviction::default(),
@@ -5318,6 +5433,7 @@ mod tests {
             heap1_size,
             least_object,
             Some(drm),
+            None,
             0,
             0,
             LocalEviction::default(),
@@ -5398,6 +5514,7 @@ mod tests {
             false,
             heap1_size,
             least_object,
+            None,
             None,
             0,
             0,
@@ -5487,6 +5604,7 @@ mod tests {
             heap1_size,
             least_object,
             Some(drm_idle),
+            None,
             0,
             0,
             LocalEviction::default(),
@@ -5530,5 +5648,159 @@ mod tests {
             grown_room,
             (drm_grown.total_bytes() - 512 * MIB) - drm_grown.used_bytes()
         );
+    }
+
+    /// Windows 11 Intel Arc B390 / Lunar Lake / Arrow Lake unified Vulkan:
+    /// `igvk64.dll` reports `heap[0] = 19,324,372,377` (57% Shared GPU Memory
+    /// Override) and `VK_EXT_memory_budget = 18,447,235,161` (~17.18 GiB), while
+    /// WDDM hard-cliffs with `VK_ERROR_DEVICE_LOST` at `50% RAM + 128 MiB`
+    /// (`16.125 GiB`). Enforcing topology's `unified_heap_cap` (`17,085,421,568`,
+    /// `15.912 GiB`) inside `reconcile_heaps_headroom` and `unified_heap_cap_room`
+    /// keeps both `reconcile_driver_memory()` and `unified_heap_headroom()`
+    /// bounded below the WDDM cliff, respects tighter live `VK_EXT_memory_budget`
+    /// drops from external GPU apps, and preserves full Strix Halo BIOS carve-outs.
+    #[test]
+    fn windows_wddm_unified_heap_cap_bounds_overreported_budget_and_preserves_carveouts() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let b390_heap_size: u64 = 19_324_372_377; // 57% of 33,902,407,680
+        let b390_vk_budget: u64 = 18_447_235_161; // ~17.180 GiB
+        let b390_wddm_cap: u64 = (128 * MIB) + (33_902_407_680 / 2); // 17,085,421,568 (~15.912 GiB)
+        let heaps = vec![crate::MemoryHeap { bytes: b390_heap_size, device_local: true }];
+        let device_heaps = [0u32];
+        let least_object = b390_heap_size.div_ceil(TARGET_MEMORY_OBJECTS);
+        let base_submit =
+            seismic_topology::vulkan_non_device_local_submit_reserve(b390_heap_size, least_object);
+
+        // 1. Under load (15.0 GiB allocated): VK_EXT_memory_budget still claims
+        //    ~2.18 GiB free, but unified_heap_cap bounds all three headroom
+        //    readings to `b390_wddm_cap - usage` (~0.912 GiB).
+        let used_15g = 15 * GIB;
+        let budgets = [crate::HeapBudget { budget: b390_vk_budget, usage: used_15g }];
+        let held = [used_15g];
+        let rec = reconcile_heaps_headroom(
+            &device_heaps,
+            &heaps,
+            &budgets,
+            &held,
+            base_submit,
+            false,
+            true,
+            b390_heap_size,
+            least_object,
+            None,
+            Some(b390_wddm_cap),
+            0,
+            0,
+            LocalEviction::default(),
+        );
+        let expected_left = b390_wddm_cap - used_15g;
+        assert_eq!(rec.left, expected_left);
+        assert_eq!(rec.device_local_left, expected_left);
+        assert_eq!(rec.max_block_left, expected_left);
+        assert_eq!(
+            unified_heap_cap_room(Some(b390_wddm_cap), &device_heaps, &budgets, &held),
+            Some((expected_left, used_15g))
+        );
+
+        // 2. At or above the WDDM cap (15.912 GiB), headroom drops to 0 even
+        //    though VK_EXT_memory_budget still advertises >1.2 GiB free.
+        let at_cap = b390_wddm_cap;
+        let budgets_at_cap = [crate::HeapBudget { budget: b390_vk_budget, usage: at_cap }];
+        let held_at_cap = [at_cap];
+        let rec_at_cap = reconcile_heaps_headroom(
+            &device_heaps,
+            &heaps,
+            &budgets_at_cap,
+            &held_at_cap,
+            base_submit,
+            false,
+            true,
+            b390_heap_size,
+            least_object,
+            None,
+            Some(b390_wddm_cap),
+            0,
+            0,
+            LocalEviction::default(),
+        );
+        assert_eq!(rec_at_cap.left, 0);
+        assert_eq!(rec_at_cap.device_local_left, 0);
+        assert_eq!(rec_at_cap.max_block_left, 0);
+
+        // 3. When external GPU usage squeezes VK_EXT_memory_budget BELOW the
+        //    WDDM cap (e.g. 15.5 GiB budget), the tighter live budget wins.
+        let squeezed_budget = 15 * GIB + 512 * MIB;
+        let budgets_squeezed = [crate::HeapBudget { budget: squeezed_budget, usage: used_15g }];
+        let rec_squeezed = reconcile_heaps_headroom(
+            &device_heaps,
+            &heaps,
+            &budgets_squeezed,
+            &held,
+            base_submit,
+            false,
+            true,
+            b390_heap_size,
+            least_object,
+            None,
+            Some(b390_wddm_cap),
+            0,
+            0,
+            LocalEviction::default(),
+        );
+        assert_eq!(rec_squeezed.left, 512 * MIB);
+        assert_eq!(rec_squeezed.device_local_left, 512 * MIB);
+        assert_eq!(rec_squeezed.max_block_left, 512 * MIB);
+
+        // 4. Strix Halo Windows (96 GiB BIOS carve-out + 16 GiB shared = 112 GiB):
+        //    passing `unified_heap_cap = Some(heap0 + heap1)` preserves full
+        //    multi-heap headroom without losing a byte.
+        let sh_heaps = vec![
+            crate::MemoryHeap { bytes: 36_692_557_824, device_local: false },
+            crate::MemoryHeap { bytes: 73_385_115_648, device_local: true },
+        ];
+        let sh_cap = sh_heaps[0].bytes + sh_heaps[1].bytes;
+        let sh_budgets = [
+            crate::HeapBudget { budget: sh_heaps[0].bytes, usage: 0 },
+            crate::HeapBudget { budget: sh_heaps[1].bytes, usage: 40 * GIB },
+        ];
+        let sh_held = [0u64, 40 * GIB];
+        let sh_least = sh_cap.div_ceil(TARGET_MEMORY_OBJECTS);
+        let sh_submit =
+            seismic_topology::vulkan_non_device_local_submit_reserve(sh_heaps[1].bytes, sh_least);
+        let uncapped = reconcile_heaps_headroom(
+            &[1, 0],
+            &sh_heaps,
+            &sh_budgets,
+            &sh_held,
+            sh_submit,
+            true,
+            true,
+            sh_heaps[1].bytes,
+            sh_least,
+            None,
+            None,
+            0,
+            0,
+            LocalEviction::default(),
+        );
+        let capped = reconcile_heaps_headroom(
+            &[1, 0],
+            &sh_heaps,
+            &sh_budgets,
+            &sh_held,
+            sh_submit,
+            true,
+            true,
+            sh_heaps[1].bytes,
+            sh_least,
+            None,
+            Some(sh_cap),
+            0,
+            0,
+            LocalEviction::default(),
+        );
+        assert_eq!(capped, uncapped, "Strix Halo BIOS carve-out cap must lose zero bytes");
     }
 }

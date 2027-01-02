@@ -1282,6 +1282,13 @@ impl ExpertBank {
         self.lines.clone()
     }
 
+    /// A physical tier or cover transition makes a launch unsuitable for
+    /// pricing steady speculative work.
+    pub(crate) fn launch_epoch(&self) -> (u64, crate::ExpertCover) {
+        let shared = self.watcher.shared();
+        (shared.regime_epoch(), shared.cover())
+    }
+
     /// The slots each layer commits now.
     pub fn slots(&self) -> u64 {
         self.commitment().slots.load(Ordering::Acquire)
@@ -1683,6 +1690,12 @@ impl ExpertBank {
     /// (`super::Parks`).
     pub(crate) fn parks(&self) -> &super::Parks {
         &self.watcher.shared().parks
+    }
+
+    /// Cloned `Arc` handle to [`Self::parks`] for deferred submission-scoped
+    /// registration (`super::QueuedParks`).
+    pub(crate) fn parks_arc(&self) -> Arc<super::Parks> {
+        Arc::clone(&self.watcher.shared().parks)
     }
 
     /// Step `sequence`'s run of streamed layer `layer`'s block was sampled

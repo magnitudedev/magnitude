@@ -196,7 +196,8 @@ describe("ICN managed launch", () => {
           hidden: ["hf:owner/repo/model.gguf"],
           drafters: [],
           contexts: Option.none(),
-          vision: Option.none(), sampling: Option.none(),
+          vision: Option.none(),
+          sampling: Option.none(),
         },
       })).pipe(Effect.provide(BunContext.layer)));
       expect(JSON.parse(await Bun.file(file).text())).toEqual({
@@ -220,7 +221,8 @@ describe("ICN managed launch", () => {
         hidden: [`hf:owner/repo/model-${index}.gguf`],
         drafters: [],
         contexts: Option.none(),
-        vision: Option.none(), sampling: Option.none(),
+        vision: Option.none(),
+        sampling: Option.none(),
       });
       // Before, every writer staged at `${file}.pending`: one renamed another's half-written file
       // or found its own gone.
@@ -561,4 +563,3 @@ describe("ICN managed launch", () => {
   );
 
 });
-

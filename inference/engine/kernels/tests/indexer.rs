@@ -613,6 +613,10 @@ fn pool_entry(case: &Case) -> (seismic::BoundEntry<pool_rows::Entry>, Vec<(&'sta
 }
 
 fn native(device: &Device, case: &Case) -> Outcome {
+    native_with_score_columns(device, case, case.nb).0
+}
+
+fn native_with_score_columns(device: &Device, case: &Case, columns: usize) -> (Outcome, Tensor, Tensor) {
     let charges = seismic::Charges::tally(device);
     let m = case.rows as u64;
     let (h, w) = (case.heads as u64, W as u64);
@@ -683,7 +687,7 @@ fn native(device: &Device, case: &Case) -> Outcome {
         indexer_score::native_entry_with(indexer_score::Elements { A: case.element }),
         &[&ROTARY[..], &[("H", h), ("NQ", nq), ("HW", hw)]].concat(),
     );
-    let n = case.nb as u64;
+    let n = columns as u64;
     let scores = score
         .call(&charges, indexer_score::Args {
             query: &tensor(device, case.element, &[m, h, w], &case.query),
@@ -744,12 +748,13 @@ fn native(device: &Device, case: &Case) -> Outcome {
                 .collect()
         }
     };
-    Outcome {
+    let outcome = Outcome {
         bitmap: words(&reads.r0).into_iter().map(|word| word as u32).collect(),
         segments,
         window: read(&window),
         blocks: read(&blocks),
-    }
+    };
+    (outcome, scores, picks)
 }
 
 // ---- bounds --------------------------------------------------------------------------------------
@@ -935,6 +940,50 @@ fn prefill_rows_select_a_bitmap() {
     // Sixteen rows finishing four units, mixing dense and selecting rows.
     qwen(|seed| Case::qwen(16, 12, 5, 16, false, seed), 5, "prefill mixed");
     qwen(|seed| Case::qwen(16, 36, 4, 16, false, seed), 6, "prefill");
+}
+
+/// Keep the same fragmented history and full bitmap while changing only
+/// the number of score columns. The full row has an extra word to exercise
+/// the unaligned scorer alongside aligned tiles and partially filled warps.
+#[test]
+fn bounded_prefill_preserves_scores_picks_and_bitmap() {
+    for device in devices() {
+        for (form, first, rows, columns, ties) in [
+            (Form::Qwen, 2043, 10, 8192, false), // crosses the dense/selected boundary
+            (Form::Qwen, 32760, 8, 8192, true),  // completes the last slot
+            (Form::Qwen, 32760, 12, 16384, false),
+            (Form::Glm, 2043, 17, 5120, false),
+            (Form::Glm, 18432, 33, 5120, false),
+            (Form::Glm, 40943, 17, 10240, true),
+        ] {
+            let heads = if form == Form::Glm { 32 } else { 4 };
+            let capacity = if form == Form::Qwen { 131072 } else { 16384 };
+            let mut case = Case::of(form, Element::bf16(), heads, rows, first, 512, capacity, false, 713);
+            if ties {
+                case.query.fill(0.0);
+            }
+            let (full, expected, ids) = native_with_score_columns(&device, &case, case.nb);
+            let (bounded, scores, picks) = native_with_score_columns(&device, &case, columns);
+            let scores = words(&scores);
+            let expected = words(&expected);
+            assert_eq!(scores.len(), rows * columns);
+            for (row, complete) in case.complete().into_iter().enumerate() {
+                let live = complete as usize;
+                let actual = &scores[row * columns..(row + 1) * columns];
+                let reference = &expected[row * case.nb..][..live];
+                for (&a, &b) in actual[..live].iter().zip(reference) {
+                    let a = f32::from_bits(a as u32);
+                    let b = f32::from_bits(b as u32);
+                    assert!(a.is_finite() && b.is_finite());
+                    assert!((a - b).abs() <= 1e-5 + 1e-5 * b.abs(), "{form:?} row {row}: {a} vs {b}");
+                }
+                assert!(actual[live..].iter().all(|&x| x == f32::NEG_INFINITY.to_bits() as i32));
+            }
+            assert_eq!(words(&picks), words(&ids));
+            assert_eq!(bounded.bitmap.len(), rows * case.words);
+            assert_eq!(bounded.bitmap, full.bitmap);
+        }
+    }
 }
 
 #[test]

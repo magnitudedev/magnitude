@@ -758,7 +758,84 @@ struct PendingRankRouterCapture {
 struct ShardedClassKey {
     rows: u64,
     segments: u64,
-    scored: bool,
+    scores: SelectionScores,
+}
+
+/// The score tensor is part of the graph shape, including on whole-step replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SelectionScores {
+    Dense,
+    Full,
+    Bounded(u64),
+}
+
+impl SelectionScores {
+    fn unbounded(scored: bool) -> Self {
+        if scored {
+            Self::Full
+        } else {
+            Self::Dense
+        }
+    }
+
+    fn columns(self) -> Option<u64> {
+        match self {
+            Self::Bounded(columns) => Some(columns),
+            Self::Dense | Self::Full => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PrefillScoreBuckets {
+    PowersOfTwo,
+    AlignedWithSpans,
+}
+
+impl PrefillScoreBuckets {
+    fn for_indexer(indexer: &magnitude_family_contracts::Indexer) -> Self {
+        let projected = matches!(
+            indexer.head_weights,
+            magnitude_family_contracts::HeadWeights::Projected(_)
+        );
+        if projected && indexer.heads == 32 && indexer.width == 128 {
+            Self::AlignedWithSpans
+        } else {
+            Self::PowersOfTwo
+        }
+    }
+
+    fn apply(self, class: &mut ShardedClassKey, complete: usize) {
+        // Keep large projected-head batches on one graph through the
+        // small initial visibility buckets. Short tails retain their layout.
+        if matches!(self, Self::AlignedWithSpans) && class.rows > 64 {
+            class.segments = class.segments.max(16);
+        }
+        if class.scores != SelectionScores::Full || complete == 0 {
+            return;
+        }
+        // Grow the score row with the visibility controls where possible.
+        // 320 slots per span gives aligned tiles and some room for fragmented
+        // histories. This is a reuse heuristic only. The actual live count
+        // takes precedence, with a full-size fallback on overflow.
+        let columns = match self {
+            Self::AlignedWithSpans => {
+                let slots = (class.segments.clamp(8, 64) * 320).min(16384);
+                if complete <= slots as usize {
+                    Some(slots)
+                } else {
+                    complete.checked_next_power_of_two().map(|n| n as u64)
+                }
+            }
+            Self::PowersOfTwo => complete
+                .max(8192)
+                .checked_next_power_of_two()
+                .map(|n| n as u64),
+        };
+        if let Some(n) = columns {
+            class.scores = SelectionScores::Bounded(n);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2885,9 +2962,7 @@ struct CachedWholeStep {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WholePrefillCacheKey {
-    batch_rows: u64,
-    segments: u64,
-    scored: bool,
+    class: ShardedClassKey,
     split: bool,
     is_bar: bool,
     wire_precision: CollectiveWirePrecision,
@@ -4173,9 +4248,8 @@ pub struct ShardedRank {
     recurrent_sharded: bool,
     /// True iff any attention block uses source-0 QSA (`Selection::Own` with pooled keys).
     has_selection: bool,
-    /// Keyed by `(rows, segments_bucket, scored)` so contiguous single-sequence decode
-    /// stays at `segments = 1` while multi-sequence fragmented KV histories and
-    /// QSA scoring transitions (`scored = false` vs `true`) remain cleanly separated.
+    /// Separate row, visibility, and score shapes even when a step
+    /// changes only the number of score columns.
     graphs: BTreeMap<ShardedClassKey, Box<ShardedRowClassGraphs>>,
     /// Monotonic epoch bumped on every `ensure_graphs` touch.
     graph_use_epoch: u64,
@@ -5096,12 +5170,47 @@ enum StepAdvanceMode {
     },
 }
 
+impl StepAdvanceMode {
+    /// A feature-capturing forward can use Verify to commit a whole
+    /// prompt. Proposed suffixes must retain the ordinary verify layout.
+    fn committed_prompt(self, work: crate::operation::LaunchWork, rows: usize) -> bool {
+        if rows <= 1 || work != crate::operation::LaunchWork::Prompt {
+            return false;
+        }
+        match self {
+            Self::CommitAll => true,
+            Self::Verify {
+                committed,
+                acceptable: 0,
+                ..
+            } => committed == rows,
+            Self::Verify { .. } => false,
+        }
+    }
+}
+
 enum StepInternalOutput {
     Committed(MeshSequenceState, MeshStepOutput),
     Verify(MeshVerifyAdvance, MeshVerifyOutput),
 }
 
+/// Host-side snapshot around synchronous speculative work. Count starts
+/// monotonically across ranks, and readers separately to catch finishes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshLaunchEpoch {
+    changes: u64,
+    readers: usize,
+}
+
+impl MeshLaunchEpoch {
+    pub fn covering(self) -> bool {
+        self.readers > 0
+    }
+}
+
 pub struct ShardedMeshExecutor {
+    /// Cold work outside Seismic graph recording, including internal retries.
+    preparations: u64,
     device_group: std::mem::ManuallyDrop<DeviceGroup>,
     shard_plan: MeshShardPlan,
     mesh_state: std::mem::ManuallyDrop<MeshStateStore>,
@@ -6059,7 +6168,7 @@ impl ShardedRank {
         keep: Option<ShardedClassKey>,
     ) -> Result<Box<ShardedRowClassGraphs>, String> {
         loop {
-            match self.build_graphs(key.rows, key.segments, key.scored, submission) {
+            match self.build_graphs(key, submission) {
                 Ok(built) => return Ok(built),
                 Err(err) => {
                     // Under tight VRAM, evict idle cached row classes (each owns
@@ -8782,7 +8891,7 @@ impl ShardedRank {
             tracing::warn!(
                 rank = self.rank,
                 batch_rows,
-                segments = cache_key.segments,
+                segments = cache_key.class.segments,
                 split,
                 is_bar,
                 num_chunks,
@@ -8804,7 +8913,7 @@ impl ShardedRank {
                 tracing::warn!(
                     rank = self.rank,
                     batch_rows,
-                    segments = cache_key.segments,
+                    segments = cache_key.class.segments,
                     split,
                     is_bar,
                     num_chunks,
@@ -8848,7 +8957,7 @@ impl ShardedRank {
                 tracing::warn!(
                     rank = self.rank,
                     batch_rows,
-                    segments = cache_key.segments,
+                    segments = cache_key.class.segments,
                     split,
                     is_bar,
                     num_chunks,
@@ -9361,11 +9470,14 @@ impl ShardedRank {
     #[allow(clippy::large_stack_frames)]
     fn build_graphs(
         &self,
-        rows: u64,
-        segments: u64,
-        scored: bool,
+        key: ShardedClassKey,
         submission: SubmissionMode,
     ) -> Result<Box<ShardedRowClassGraphs>, String> {
+        let ShardedClassKey {
+            rows,
+            segments,
+            scores,
+        } = key;
         let attested: &AttestedTarget = self.attested.attested_target();
         let decoder: &Decoder = &self.definition.decoder;
         let hidden = decoder.hidden;
@@ -9780,7 +9892,7 @@ impl ShardedRank {
                             (
                                 Some(SelectionSite {
                                     shape,
-                                    scored,
+                                    scored: scores != SelectionScores::Dense,
                                     window: win_store
                                         .map(|w| -> Result<crate::operators::attention::pooled::PickedPlane, String> {
                                             Ok(crate::operators::attention::pooled::PickedPlane {
@@ -9799,7 +9911,7 @@ impl ShardedRank {
                         }
                         None => (None, None),
                     };
-                    let (attn_topo, attn_nums) = attention_split(&AttentionSite {
+                    let (attn_topo, mut attn_nums) = attention_split(&AttentionSite {
                         rows,
                         segments,
                         history_rows: u64::try_from(history.rows)
@@ -9820,6 +9932,9 @@ impl ShardedRank {
                         controls: ControlSource::Bound,
                     })
                     .map_err(|e: GraphError| format!("block {block_idx} attention split: {e}"))?;
+                    if let SelectionScores::Bounded(columns) = scores {
+                        attn_nums.limit_selection_scores(columns);
+                    }
 
                     let mut m_graph = self.device.native_graph();
                     let mut m_weights = Vec::new();
@@ -12885,17 +13000,18 @@ impl ShardedRank {
 
     /// Lazily build the multi-row verify readout graph (`O = rows`) for
     /// `class_key` on demand (zero cost for plain decode/prefill).
-    fn ensure_verify_readout(&mut self, class_key: ShardedClassKey) -> Result<(), String> {
+    /// Returns whether this call paid for a new readout.
+    fn ensure_verify_readout(&mut self, class_key: ShardedClassKey) -> Result<bool, String> {
         let rows = class_key.rows;
         if rows <= 1 || self.vocab_len == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if self
             .graphs
             .get(&class_key)
             .is_some_and(|g| g.verify_readout.is_some())
         {
-            return Ok(());
+            return Ok(false);
         }
         let (graph_charges, workspace_arena) = {
             let g = self
@@ -12959,7 +13075,7 @@ impl ShardedRank {
             .ok_or("ensure_verify_readout called before ensure_graphs")?;
         g.verify_readout = verify_readout;
         g.verify_out_row_buf = Some(out_row_buf);
-        Ok(())
+        Ok(true)
     }
 
     fn ensure_f32_copy_kernel(&mut self) -> Result<(), String> {
@@ -16781,6 +16897,7 @@ impl ShardedMeshExecutor {
             shard_plan,
             mesh_state: std::mem::ManuallyDrop::new(mesh_state),
             ranks: std::mem::ManuallyDrop::new(ranks),
+            preparations: 0,
             has_any_streamed_bank,
             streamed_grouped_steps: 0,
             streamed_chain_steps: 0,
@@ -17329,6 +17446,7 @@ impl ShardedMeshExecutor {
         let Some(need) = escalated_vram_reclaim_need(err, scope.min_reclaim_bytes, attempt) else {
             return 0;
         };
+        self.preparations += 1;
         let freed_idle = self.reclaim_idle_caches_in_scope(scope.rank, scope.keep_class);
         let (freed_bank, any_bank_at_floor) = if self.has_any_streamed_bank {
             match scope.rank {
@@ -18109,8 +18227,7 @@ impl ShardedMeshExecutor {
         } else {
             None
         };
-        let (segments, scored) =
-            self.required_segments_and_scored(&advance, position, tokens.len(), split);
+        let class = self.required_row_class(&advance, position, tokens.len(), split, true);
         self.last_realized_prefill_schedule = if split { "2xM/2" } else { "1xM" };
         let mut all_row_logits = Vec::with_capacity(tokens.len());
         let (next_seq, _) = self.step_pipelined_prefill(
@@ -18120,8 +18237,7 @@ impl ShardedMeshExecutor {
             tokens,
             None,
             position,
-            segments,
-            scored,
+            class,
             true,
             Some(&mut all_row_logits),
             t0,
@@ -18198,6 +18314,22 @@ impl ShardedMeshExecutor {
             .iter()
             .map(|r| r.device.whole_step_graph_counts())
             .collect()
+    }
+
+    /// Read the timing epoch without a device synchronization or allocation.
+    pub fn launch_epoch(&self) -> MeshLaunchEpoch {
+        let mut changes = self.preparations;
+        let mut readers = 0;
+        for rank in self.ranks.iter() {
+            changes += rank.device.graph_replays().recorded;
+            if let Some(bank) = &rank.bank {
+                let (regime, cover) = bank.launch_epoch();
+                changes += regime + cover.begun;
+                // One rank can finish its cover while another is still reading.
+                readers += usize::from(cover.reading);
+            }
+        }
+        MeshLaunchEpoch { changes, readers }
     }
 
     /// Per-rank `(recorded, updated)` CUDA graph replay counts so far.
@@ -18361,20 +18493,7 @@ impl ShardedMeshExecutor {
         key: (u64, u64),
     ) -> Option<(u64, u64)> {
         let r = self.ranks.get(rank)?;
-        let g = r
-            .graphs
-            .get(&ShardedClassKey {
-                rows: key.0,
-                segments: key.1,
-                scored: false,
-            })
-            .or_else(|| {
-                r.graphs.get(&ShardedClassKey {
-                    rows: key.0,
-                    segments: key.1,
-                    scored: true,
-                })
-            })?;
+        let (_, g) = r.graphs.iter().find(|(k, _)| (k.rows, k.segments) == key)?;
         let mut sum = g.entry.plan.workspace_bytes();
         if let Some(w) = &g.hc_widen {
             sum += w.plan.workspace_bytes();
@@ -18476,6 +18595,7 @@ impl ShardedMeshExecutor {
         if !needs_bind {
             return Ok(());
         }
+        self.preparations += 1;
         let (drafter_res, _, upload) = Self::rank_unbound_optional_component_bytes(&self.ranks[0]);
         let scope = VramReclaimScope {
             rank: Some(0),
@@ -19092,12 +19212,14 @@ impl ShardedMeshExecutor {
         };
         self.last_realized_prefill_schedule = realized_schedule_label;
 
-        // 2. Determine the required visible-span segment count and QSA `scored`
-        //    flag across all ranks, history domains, and rows (including
-        //    microbatch B's preceding visible A rows on the 2-microbatch path).
+        // 2. Choose a graph for the entire advance, including microbatch B's
+        //    preceding visible A rows on the two-microbatch path.
         let split_ce = copy_engine_mode == Some(CopyEnginePrefillMode::TwoMicrobatch);
-        let (segments, scored) =
-            self.required_segments_and_scored(&advance, position, tokens.len(), split_ce);
+        let committed_prompt =
+            !has_conditioning && advance_mode.committed_prompt(launch_work, tokens.len());
+        let class_key =
+            self.required_row_class(&advance, position, tokens.len(), split_ce, committed_prompt);
+        let segments = class_key.segments;
 
         if let Some(mode) = copy_engine_mode {
             return self
@@ -19108,20 +19230,13 @@ impl ShardedMeshExecutor {
                     tokens,
                     coords,
                     position,
-                    segments,
-                    scored,
+                    class_key,
                     collect_full_logits,
                     None,
                     t0,
                 )
                 .map(|(s, o)| StepInternalOutput::Committed(s, o));
         }
-
-        let class_key = ShardedClassKey {
-            rows,
-            segments,
-            scored,
-        };
 
         let row_class_scope = VramReclaimScope {
             rank: None,
@@ -19133,6 +19248,9 @@ impl ShardedMeshExecutor {
                 .ranks
                 .iter()
                 .all(|r| r.graphs.contains_key(&class_key));
+            if !all_ranks_have_class {
+                this.preparations += 1;
+            }
             admit_row_class(
                 &mut *this.ranks,
                 class_key,
@@ -19167,7 +19285,7 @@ impl ShardedMeshExecutor {
             };
             if let Err(e) = self.retry_with_vram_reclaim(verify_scope, |this| {
                 for rank in this.ranks.iter_mut() {
-                    rank.ensure_verify_readout(class_key)?;
+                    this.preparations += u64::from(rank.ensure_verify_readout(class_key)?);
                 }
                 Ok(())
             }) {
@@ -19353,6 +19471,7 @@ impl ShardedMeshExecutor {
                             tokens.len(),
                             segments_usize,
                         )?;
+                        encoded.check_score_columns(class_key.scores.columns())?;
                         domain_payloads.push(encoded);
                     }
                 }
@@ -19805,6 +19924,8 @@ impl ShardedMeshExecutor {
 
                         match seq.compile_whole_step(g.whole_step_hold.as_ref()) {
                             Ok(Ok(compiled)) => {
+                                // Whole-step capture bypasses the device's ordinary graph counter.
+                                self.preparations += 1;
                                 g.compiled_whole_step = Some(CachedWholeStep {
                                     key: keys[r_idx].clone(),
                                     compiled: std::sync::Arc::new(compiled),
@@ -21005,8 +21126,7 @@ impl ShardedMeshExecutor {
         tokens: &[i32],
         coords: Option<&[[i32; 3]]>,
         position: usize,
-        segments: u64,
-        scored: bool,
+        class: ShardedClassKey,
         collect_full_logits: bool,
         mut all_row_logits_out: Option<&mut Vec<Vec<f32>>>,
         t0: Instant,
@@ -21023,12 +21143,12 @@ impl ShardedMeshExecutor {
         let batch_elems = batch_usize * (self.hidden as usize);
         let banks_to_run: &[bool] = if split { &[false, true] } else { &[false] };
         let num_layers = self.ranks[0].definition.decoder.blocks.len();
+        let segments = class.segments;
         let segments_usize = segments as usize;
         let injected_fault = self.fail_next_pipelined_fault.take();
         let bank_key = ShardedClassKey {
             rows: batch_rows,
-            segments,
-            scored,
+            ..class
         };
 
         let pipelined_scope = VramReclaimScope {
@@ -21170,6 +21290,7 @@ impl ShardedMeshExecutor {
                         batch_usize,
                         segments_usize,
                     )?;
+                    enc.check_score_columns(bank_key.scores.columns())?;
                     let off = slab.domain_byte_offsets[d_idx];
                     slab.write_slice(off.dests, &enc.dests);
                     slab.write_slice(off.visible, &enc.visible);
@@ -21358,9 +21479,7 @@ impl ShardedMeshExecutor {
                     })
                     .unwrap_or_default();
                 cache_keys.push(WholePrefillCacheKey {
-                    batch_rows,
-                    segments,
-                    scored,
+                    class: bank_key,
                     split,
                     is_bar,
                     wire_precision,
@@ -23415,16 +23534,22 @@ impl ShardedMeshExecutor {
     /// `attach`/`queue` failure after `outputs.take()`) OR if recycling itself
     /// fails, discards the dirty row-class cache entries across all ranks once
     /// quiescent so no subsequent same-shape retry can ever observe a broken bank.
-    /// Compute the required power-of-two `segments` bucket and whether any
-    /// source-0 QSA attention layer scores (`scored`) for this step across all
-    /// ranks and history domains.
-    fn required_segments_and_scored(
+    /// Determine the visibility and score shapes across all ranks and
+    /// history domains, including the final row of the current advance.
+    fn required_row_class(
         &self,
         advance: &magnitude_state::MeshOwnedAdvance,
         position: usize,
         row_count: usize,
         split: bool,
-    ) -> (u64, bool) {
+        committed_prompt: bool,
+    ) -> ShardedClassKey {
+        let bound_scores = committed_prompt
+            && !split
+            && !self.has_any_streamed_bank
+            && self.ranks[0].has_selection;
+        let mut max_complete = 0;
+        let mut buckets = None;
         let num_domains = self.ranks[0].state_plan.target_state().domains.len();
         let mut max_spans = 1usize;
         for r_idx in 0..self.ranks.len() {
@@ -23434,6 +23559,13 @@ impl ShardedMeshExecutor {
                 let domain = magnitude_state::HistoryDomainId(d_idx);
                 let kind = self.mesh_state.history_domain_kind(domain);
                 let mode = domain_control_mode(&self.mesh_state, domain);
+                if bound_scores && matches!(mode, DomainControlMode::ProducedIndexer { .. }) {
+                    if let magnitude_state::HistoryDomainKind::Block { rate } = kind {
+                        let spans = rank_adv.visible_ranges(domain, 0);
+                        max_complete =
+                            max_complete.max(complete_blocks(&spans, rate, position, row_count));
+                    }
+                }
                 let dest_rows = adv_bindings
                     .destinations
                     .get(d_idx)
@@ -23490,6 +23622,9 @@ impl ShardedMeshExecutor {
                             if let magnitude_family_contracts::IndexerKeys::Pooled(pooled) =
                                 &indexer.keys
                             {
+                                if bound_scores && pooled.rate == 4 && indexer.top == 512 {
+                                    buckets = Some(PrefillScoreBuckets::for_indexer(indexer));
+                                }
                                 let rate = pooled.rate as usize;
                                 let accepted_blocks: usize = self.ranks[0]
                                     .state_plan
@@ -23525,7 +23660,15 @@ impl ShardedMeshExecutor {
             }
             any_scored
         };
-        (segments, scored)
+        let mut class = ShardedClassKey {
+            rows: row_count as u64,
+            segments,
+            scores: SelectionScores::unbounded(scored),
+        };
+        if let Some(buckets) = buckets {
+            buckets.apply(&mut class, max_complete);
+        }
+        class
     }
 
     /// Whether `P == 2` CUDA `HostStaged` streamed prefill can use 4-chunk
@@ -24148,12 +24291,12 @@ impl ShardedMeshExecutor {
         let full_class_key = ShardedClassKey {
             rows: chunk_rows as u64,
             segments,
-            scored,
+            scores: SelectionScores::unbounded(scored),
         };
         let tail_class_key = ShardedClassKey {
             rows: tail_rows as u64,
             segments,
-            scored,
+            scores: SelectionScores::unbounded(scored),
         };
 
         let row_class_scope = VramReclaimScope {
@@ -26839,28 +26982,21 @@ pub fn extract_refused_allocation_bytes(err: &str) -> Option<u64> {
     None
 }
 
-/// Extract the reported available byte headroom from a device allocation
-/// refusal, ledger admission refusal, or state capacity error message
-/// (`"the device has <avail> of"`, `"the ledger admits <avail> of"`, or
-/// `" bytes but <avail> bytes are available"`), or `None` when absent.
+/// Extract the available bytes reported by a driver, ledger, allocation or
+/// state capacity refusal, or `None` when the refusal carries no such count.
 pub fn extract_refused_allocation_available_bytes(err: &str) -> Option<u64> {
-    for marker in ["the device has ", "the ledger admits "] {
-        if let Some((_, after)) = err.split_once(marker) {
-            if let Some((before_of, _)) = after.split_once(" of") {
-                if let Ok(bytes) = before_of.trim().parse::<u64>() {
-                    return Some(bytes);
-                }
-            }
-        }
-    }
-    if let Some((_, after_but)) = err.split_once(" bytes but ") {
-        if let Some((before_avail, _)) = after_but.split_once(" bytes are available") {
-            if let Ok(bytes) = before_avail.trim().parse::<u64>() {
-                return Some(bytes);
-            }
-        }
-    }
-    None
+    [
+        ("the device has ", " of"),
+        ("the ledger admits ", " of"),
+        (" bytes but ", " bytes are available"),
+        (" bytes; ", " bytes available"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, suffix)| {
+        let (_, after) = err.split_once(prefix)?;
+        let (available, _) = after.split_once(suffix)?;
+        available.trim().parse().ok()
+    })
 }
 
 /// Single-owner reclaim target for a sharded device allocation refusal or OOM:
@@ -27019,6 +27155,39 @@ struct EncodedDomainControl {
     fresh: Vec<u8>,
     complete: Option<Vec<u8>>,
     units: Option<Vec<u8>>,
+}
+
+// Block ordinals count the lengths of visible runs, regardless of where
+// they sit in the plane. The last row also sees any block it completes.
+fn complete_blocks(spans: &[(usize, usize)], rate: usize, position: usize, rows: usize) -> usize {
+    let Some(end) = position.checked_add(rows) else {
+        return usize::MAX;
+    };
+    if rows == 0 || rate == 0 {
+        return usize::MAX;
+    }
+    let fresh = crate::domain::advance_blocks(rate, position, end - 1).0;
+    spans
+        .iter()
+        .fold(fresh, |n, &(_, count)| n.saturating_add(count))
+}
+
+impl EncodedDomainControl {
+    fn check_score_columns(&self, columns: Option<u64>) -> Result<(), String> {
+        // Complete counts are monotonic within a Block advance. Check the
+        // encoded maximum before submitting either kind of prefilling graph.
+        if let (Some(limit), Some(counts)) = (columns, &self.complete) {
+            if let Some(&word) = counts.last_chunk::<4>() {
+                let count = u32::from_le_bytes(word);
+                if u64::from(count) > limit {
+                    return Err(format!(
+                        "indexer requires {count} scores but the graph holds {limit}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn domain_control_mode(
@@ -29582,6 +29751,82 @@ mod tests {
                 panic!("later-rank panic must quarantine via Uncertain, not PartialNotSubmitted")
             }
         }
+    }
+
+    #[test]
+    fn only_committed_multirow_prompts_bound_indexer_scores() {
+        use crate::operation::LaunchWork::{Generation, Prompt};
+        let verify = |committed, acceptable| StepAdvanceMode::Verify {
+            committed,
+            acceptable,
+            out_rows: 1,
+            capture_features: true,
+        };
+        for rows in [2, 8, 512] {
+            assert!(StepAdvanceMode::CommitAll.committed_prompt(Prompt, rows));
+            assert!(verify(rows, 0).committed_prompt(Prompt, rows));
+            assert!(!verify(rows - 1, 0).committed_prompt(Prompt, rows));
+            assert!(!verify(rows - 1, 1).committed_prompt(Prompt, rows));
+            assert!(!verify(rows, 0).committed_prompt(Generation, rows));
+            assert!(!StepAdvanceMode::CommitAll.committed_prompt(Generation, rows));
+        }
+        assert!(!verify(1, 0).committed_prompt(Prompt, 1));
+    }
+
+    #[test]
+    fn fragmented_history_counts_the_last_rows_completed_block() {
+        let spans = [(100, 4095), (50000, 4096)];
+        let start = 8191 * 4 + 3;
+        for (rows, total) in [(1, 8192), (4, 8192), (5, 8193)] {
+            assert_eq!(complete_blocks(&spans, 4, start, rows), total);
+            let enc = encode_attention_domain_controls_with_mode(
+                |_| spans.to_vec(),
+                magnitude_state::HistoryDomainKind::Block { rate: 4 },
+                DomainControlMode::ProducedIndexer { slab_rows: 65536 },
+                &[60000, 60001],
+                start,
+                0,
+                rows,
+                4,
+            )
+            .unwrap();
+            enc.check_score_columns(Some(total as u64)).unwrap();
+            assert!(enc.check_score_columns(Some(total as u64 - 1)).is_err());
+            enc.check_score_columns(None).unwrap();
+        }
+    }
+
+    #[test]
+    fn prefill_score_buckets_cover_live_blocks_and_separate_graphs() {
+        use PrefillScoreBuckets::{AlignedWithSpans, PowersOfTwo};
+        let class = |buckets: PrefillScoreBuckets, rows, segments, scored, complete| {
+            let mut key = ShardedClassKey {
+                rows,
+                segments,
+                scores: SelectionScores::unbounded(scored),
+            };
+            buckets.apply(&mut key, complete);
+            key
+        };
+        let ordinary = |complete| class(PowersOfTwo, 4096, 4, true, complete);
+        assert_eq!(ordinary(513), ordinary(8192));
+        assert_eq!(ordinary(8192).scores.columns(), Some(8192));
+        assert_ne!(ordinary(8192), ordinary(8193));
+        assert_eq!(ordinary(8193).scores.columns(), Some(16384));
+        assert_eq!(ordinary(usize::MAX).scores.columns(), None);
+
+        let aligned = |segments, complete| class(AlignedWithSpans, 512, segments, true, complete);
+        assert_eq!(aligned(1, 513), aligned(16, 5120));
+        assert_eq!(aligned(16, 5120).scores.columns(), Some(5120));
+        assert_eq!(aligned(16, 5121).scores.columns(), Some(8192));
+        assert_eq!(aligned(32, 9856).scores.columns(), Some(10240));
+        assert_eq!(aligned(64, 16384).scores.columns(), Some(16384));
+        assert_eq!(aligned(128, 16385).scores.columns(), Some(32768));
+        assert_eq!(aligned(16, 0).scores.columns(), None);
+        assert_eq!(aligned(16, usize::MAX).scores.columns(), None);
+        let tail = class(AlignedWithSpans, 5, 2, false, 128);
+        assert_eq!(tail.segments, 2);
+        assert_eq!(tail.scores.columns(), None);
     }
 
     #[test]
@@ -34698,7 +34943,7 @@ mod tests {
         let decode_class_key = ShardedClassKey {
             rows: 1,
             segments: 1,
-            scored: false,
+            scores: SelectionScores::Dense,
         };
         for (r_idx, r) in mesh.ranks.iter().enumerate() {
             let g = r.graphs.get(&decode_class_key).expect("decode class graphs present");
@@ -34735,7 +34980,7 @@ mod tests {
             let class_key = ShardedClassKey {
                 rows: prefill_rows as u64,
                 segments: 1,
-                scored: false,
+                scores: SelectionScores::Dense,
             };
             for (r_idx, r) in mesh.ranks.iter().enumerate() {
                 let g = r.graphs.get(&class_key).expect("prefill class graphs present");
@@ -36179,17 +36424,17 @@ mod tests {
         let key_a = ShardedClassKey {
             rows: chunk_rows,
             segments: 1,
-            scored: false,
+            scores: SelectionScores::Dense,
         };
         let key_b = ShardedClassKey {
             rows: chunk_rows,
             segments: 2,
-            scored: false,
+            scores: SelectionScores::Dense,
         };
         let key_c = ShardedClassKey {
             rows: chunk_rows,
             segments: 2,
-            scored: true,
+            scores: SelectionScores::Full,
         };
         for rank in mesh.ranks.iter_mut() {
             rank.ensure_graphs(key_a).expect("ensure key_a");
@@ -36595,9 +36840,11 @@ mod tests {
     #[test]
     fn whole_prefill_cache_decision_caches_hit_refusal_and_key_changes() {
         let key_exact = WholePrefillCacheKey {
-            batch_rows: 256,
-            segments: 1,
-            scored: false,
+            class: ShardedClassKey {
+                rows: 256,
+                segments: 1,
+                scores: SelectionScores::Dense,
+            },
             split: true,
             is_bar: false,
             wire_precision: CollectiveWirePrecision::ExactF32,
@@ -36611,6 +36858,14 @@ mod tests {
             wire_precision: CollectiveWirePrecision::LossyBf16,
             ..key_exact.clone()
         };
+        let mut bounded = key_exact.clone();
+        bounded.class.scores = SelectionScores::Bounded(8192);
+        let mut wider = bounded.clone();
+        wider.class.scores = SelectionScores::Bounded(16384);
+        assert_eq!(
+            decide_whole_prefill_cache([(Some(&bounded), None)], &[wider]),
+            WholePrefillCacheDecision::CompileNeeded
+        );
 
         // Cold: needs compilation.
         assert_eq!(
@@ -38480,7 +38735,7 @@ mod tests {
         assert!(
             mesh.ranks
                 .iter()
-                .all(|r| r.graphs.keys().any(|k| k.rows == 6 && !k.scored)),
+                .all(|r| r.graphs.keys().any(|k| k.rows == 6 && k.scores == SelectionScores::Dense)),
             "prefill 6 must use scored=false class key"
         );
 
@@ -38518,13 +38773,13 @@ mod tests {
         assert!(
             mesh.ranks
                 .iter()
-                .all(|r| r.graphs.keys().any(|k| k.rows == 1 && !k.scored)),
+                .all(|r| r.graphs.keys().any(|k| k.rows == 1 && k.scores == SelectionScores::Dense)),
             "decode pos 6..11 must exercise scored=false class key"
         );
         assert!(
             mesh.ranks
                 .iter()
-                .all(|r| r.graphs.keys().any(|k| k.rows == 1 && k.scored)),
+                .all(|r| r.graphs.keys().any(|k| k.rows == 1 && k.scores == SelectionScores::Full)),
             "decode pos >= 12 must exercise scored=true class key"
         );
 
@@ -38566,7 +38821,7 @@ mod tests {
         assert!(
             mesh.ranks
                 .iter()
-                .all(|r| r.graphs.keys().any(|k| k.rows == 12 && k.scored)),
+                .all(|r| r.graphs.keys().any(|k| k.rows == 12 && k.scores == SelectionScores::Full)),
             "prefill 12 must exercise scored=true class key"
         );
         // Verify row-class output arenas stay O(1) in layer depth rather than
@@ -38575,7 +38830,7 @@ mod tests {
             let g12 = rank
                 .graphs
                 .iter()
-                .find(|(k, _)| k.rows == 12 && k.scored)
+                .find(|(k, _)| k.rows == 12 && k.scores == SelectionScores::Full)
                 .expect("rank must cache rows=12 class")
                 .1;
             let naive_per_plan_sum: u64 = g12.entry.plan.output_bytes()
@@ -38701,6 +38956,7 @@ mod tests {
 
         let cap_err = "sharded drafter bind failed: allocation requires 335544320 bytes; 67108864 bytes available";
         assert_eq!(extract_refused_allocation_bytes(cap_err), Some(335_544_320));
+        assert_eq!(extract_refused_allocation_available_bytes(cap_err), Some(67_108_864));
         assert_eq!(
             streamed_reclaim_need_for_error(cap_err),
             Some(335_544_320 + (64 << 20))
@@ -40715,7 +40971,14 @@ mod tests {
         // must fail with `"the ledger admits ..."` so `extract_refused_allocation_bytes`
         // and `streamed_reclaim_need_for_error` classify it for VRAM reclaim.
         let build_err = exec.ranks[0]
-            .build_graphs(8, 1, false, SubmissionMode::Direct)
+            .build_graphs(
+                ShardedClassKey {
+                    rows: 8,
+                    segments: 1,
+                    scores: SelectionScores::Dense,
+                },
+                SubmissionMode::Direct,
+            )
             .err()
             .expect("building new row class with 0 allocatable room under user_cap must refuse");
         assert!(

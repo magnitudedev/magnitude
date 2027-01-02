@@ -208,6 +208,7 @@ fn builder(name: impl Into<String>) -> std::thread::Builder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Panics {
     ends_process: bool,
+    report: bool,
 }
 
 thread_local! {
@@ -219,9 +220,11 @@ thread_local! {
 
 impl Panics {
     /// The process ends at the panic.
-    const ENDS: Self = Self { ends_process: true };
-    /// The panic unwinds to a caller that answers for it.
-    const UNWINDS: Self = Self { ends_process: false };
+    const ENDS: Self = Self { ends_process: true, report: true };
+    /// The panic unwinds to a caller that answers for it, printing the standard panic report.
+    const UNWINDS: Self = Self { ends_process: false, report: true };
+    /// The panic unwinds silently to a [`recoverable`] boundary that answers for it.
+    const RECOVERABLE: Self = Self { ends_process: false, report: false };
 
     /// The calling thread's.
     fn here() -> Self {
@@ -270,7 +273,7 @@ impl Submitter {
 /// thread whose panics end the process is caught; every thread that works
 /// for `work` (a scoped thread, a pool's job) unwinds as it does.
 pub fn recoverable<R>(work: impl FnOnce() -> R) -> Result<R, Panic> {
-    Submitter(Panics::UNWINDS).run(work)
+    Submitter(Panics::RECOVERABLE).run(work)
 }
 
 /// A panic caught where it unwound to the thread that answers for it
@@ -476,8 +479,11 @@ fn install() {
     INSTALLED.call_once(|| {
         let reported = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            reported(info);
-            if PANICS.try_with(Cell::get).is_ok_and(|panics| panics.ends_process) {
+            let panics = PANICS.try_with(Cell::get).unwrap_or(Panics::UNWINDS);
+            if panics.report {
+                reported(info);
+            }
+            if panics.ends_process {
                 let task = match TASK.try_with(Cell::get) {
                     Ok(Some(task)) => format!(" (task {task})"),
                     _ => String::new(),

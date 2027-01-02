@@ -37,7 +37,8 @@ export const folderLabel = (path: string, homeDirectory?: string, platform?: str
 export const displayFolderPath = (path: string, homeDirectory?: string, platform?: string): string => {
   if (isHomeFolder(path, homeDirectory, platform)) return "~"
   if (!homeDirectory) return path
-  const normalizedHome = trimSlashes(homeDirectory).replace(/\\/g, "/")
+  // A filesystem root already ends in the separator added by the prefix check.
+  const normalizedHome = trimSlashes(homeDirectory).replace(/\\/g, "/").replace(/\/$/, "")
   const normalized = trimSlashes(path).replace(/\\/g, "/")
   const matchesHomePrefix = isCaseInsensitivePlatform(platform)
     ? normalized.toLowerCase().startsWith(`${normalizedHome.toLowerCase()}/`)

@@ -959,11 +959,7 @@ impl ExecutorCosts {
         }
         let decode = self.decode_line.map(|line| match chain_element(self.first.route.backend) {
             Some(chain) => DecodeLine {
-                reference_flops: Some(self.matrix_flops(chain).min(self.matrix_flops(Element::bf16()))),
-                reference_rate: Some(
-                    self.weight_rate(Storage::Device, chain)
-                        .min(self.weight_rate(Storage::Device, Element::bf16())),
-                ),
+                reference_flops: Some(self.matrix_flops(chain)),
                 ..line
             },
             None => line,
@@ -5349,18 +5345,20 @@ const DECODE_LINE_ROWS: [u64; 3] = [4, 8, 16];
 /// (`min_{fixed >= 0, row >= 0} Σ (fixed + row·r_i - t_i/one_row_flops)^2`):
 ///
 /// Models the physical regimes:
+/// - Super-linear 4->8 scaling (`t8 > 2 * t4` within the single-tile 4..=8
+///   kernel regime): rejected unconditionally unless confidence intervals
+///   overlap `2 * hi4 >= lo8`, regardless of whether `t16` pulls the 3-point
+///   OLS intercept positive (preventing scalar `gemv8` spills from producing a
+///   bogus decode line).
 /// - Resolved slope (`row > 0` and `fixed >= 0`): exact OLS over `[4, 8, 16]`,
 ///   recovering an exact line when linear and capturing the `gemv -> gemv16`
 ///   step increase at `M = 16` even when `t8 <= t4` inside one 8-row MMA tile.
 /// - Flat / tile-quantized across all three (`row <= 0`): KKT constrained
 ///   solution `row = 0`, `fixed = (t4 + t8 + t16) / (3 * one_row_flops)`.
-/// - Negative OLS intercept (`fixed < 0`):
-///   - If `t8 > 2 * t4` (super-linear within the same 4..=8 kernel regime),
-///     requires confidence intervals with `2 * hi4 >= lo8`; otherwise returns
-///     an explicit error (beyond noise or missing confidence interval).
-///   - Otherwise (within noise, or a valid `gemv -> gemv16` occupancy transition
-///     at `M = 16` where `t8 <= 2 * t4`), returns the KKT zero-intercept fit
-///     `fixed = 0`, `row = Σ(r_i · y_i) / Σ(r_i^2)`.
+/// - Negative OLS intercept (`fixed < 0`): returns the KKT zero-intercept fit
+///   `fixed = 0`, `row = Σ(r_i · y_i) / Σ(r_i^2)` (either `t8 > 2 * t4` within
+///   noise, or a valid `gemv -> gemv16` occupancy transition at `M = 16` where
+///   `t8 <= 2 * t4`).
 fn fit_decode_line(
     t4: &Timing,
     t8: &Timing,
@@ -5387,6 +5385,21 @@ fn fit_decode_line(
             "decode line inputs are not finite positive numbers (t4={t4:?}, t8={t8:?}, t16={t16:?}, flops={one_row_flops})"
         )));
     }
+    if t8.median > 2.0 * t4.median {
+        match (t4.interval, t8.interval) {
+            (Some((_, hi4)), Some((lo8, _))) if 2.0 * hi4 >= lo8 => {}
+            (Some((lo4, hi4)), Some((lo8, hi8))) => {
+                return Err(ExecutorCostsError::new(format!(
+                    "decode line has super-linear 4->8 scaling beyond measurement noise (4-row [{lo4:.6e}, {hi4:.6e}] s, 8-row [{lo8:.6e}, {hi8:.6e}] s)"
+                )));
+            }
+            _ => {
+                return Err(ExecutorCostsError::new(format!(
+                    "decode line has super-linear 4->8 scaling with no confidence interval to bound measurement noise (t4={t4:?}, t8={t8:?}, t16={t16:?})"
+                )));
+            }
+        }
+    }
     let xs = DECODE_LINE_ROWS.map(|r| r as f64);
     let ys = [
         t4.median / one_row_flops,
@@ -5409,21 +5422,6 @@ fn fit_decode_line(
     }
     if fixed >= 0.0 {
         return Ok(DecodeLine::new(fixed, row));
-    }
-    if t8.median > 2.0 * t4.median {
-        match (t4.interval, t8.interval) {
-            (Some((_, hi4)), Some((lo8, _))) if 2.0 * hi4 >= lo8 => {}
-            (Some((lo4, hi4)), Some((lo8, hi8))) => {
-                return Err(ExecutorCostsError::new(format!(
-                    "decode line has negative intercept beyond measurement noise (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP from 4-row [{lo4:.6e}, {hi4:.6e}] s, 8-row [{lo8:.6e}, {hi8:.6e}] s)"
-                )));
-            }
-            _ => {
-                return Err(ExecutorCostsError::new(format!(
-                    "decode line has negative intercept with no confidence interval to bound measurement noise (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP from t4={t4:?}, t8={t8:?}, t16={t16:?})"
-                )));
-            }
-        }
     }
     let sum_xx: f64 = xs.iter().map(|&x| x * x).sum();
     let sum_xy: f64 = xs.iter().zip(&ys).map(|(&x, &y)| x * y).sum();
@@ -6798,6 +6796,17 @@ mod tests {
         assert_eq!(zero_intercept.fixed, 0.0);
         let expected_row = (4.0 * 1.00e-3 + 8.0 * 2.02e-3 + 16.0 * 4.04e-3) / (336.0 * flops);
         assert!((zero_intercept.row - expected_row).abs() < 1e-24, "{zero_intercept:?}");
+
+        // t8 > 2 * t4 within measurement noise (2 * hi4 >= lo8) where t16 pulls
+        // the 3-point OLS intercept positive: succeeds with OLS (fixed > 0, row > 0).
+        let noisy_positive = fit_decode_line(
+            &timing(1.00e-3, Some((0.98e-3, 1.03e-3))),
+            &timing(2.02e-3, Some((1.99e-3, 2.05e-3))),
+            &timing(3.50e-3, Some((3.45e-3, 3.55e-3))),
+            flops,
+        )
+        .unwrap();
+        assert!(noisy_positive.fixed > 0.0 && noisy_positive.row > 0.0, "{noisy_positive:?}");
     }
 
     /// Super-linear negative-intercept beyond measurement noise (`2 * hi4 < lo8`)
@@ -6815,6 +6824,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(negative_intercept.message.contains("beyond measurement noise"), "{negative_intercept}");
+        // t8 > 2 * t4 beyond measurement noise (2 * hi4 < lo8), even when t16
+        // pulls the 3-point OLS intercept positive (e.g. RX 9070 XT RADV scalar
+        // gemv8 spill: 175 us -> 402 us -> 621 us has OLS fixed > 0).
+        let radv_spill = fit_decode_line(
+            &timing(175.0e-6, Some((173.0e-6, 177.0e-6))),
+            &timing(402.0e-6, Some((399.0e-6, 405.0e-6))),
+            &timing(621.0e-6, Some((618.0e-6, 624.0e-6))),
+            flops,
+        )
+        .unwrap_err();
+        assert!(radv_spill.message.contains("beyond measurement noise"), "{radv_spill}");
+        let radv_spill_no_ci = fit_decode_line(
+            &timing(175.0e-6, None),
+            &timing(402.0e-6, None),
+            &timing(621.0e-6, None),
+            flops,
+        )
+        .unwrap_err();
+        assert!(radv_spill_no_ci.message.contains("no confidence interval"), "{radv_spill_no_ci}");
+
         // t8 > 2 * t4 with missing interval states there is no noise bound
         let missing_bound = fit_decode_line(&timing(1.0e-3, None), &timing(2.02e-3, None), &timing(4.04e-3, None), flops).unwrap_err();
         assert!(missing_bound.message.contains("no confidence interval"), "{missing_bound}");
@@ -6827,6 +6856,22 @@ mod tests {
         assert!(fit_decode_line(&timing(1.0e-3, Some((f64::NAN, 1.1e-3))), &timing(2.0e-3, None), &timing(4.0e-3, None), flops).is_err());
         assert!(fit_decode_line(&timing(1.0e-3, Some((1.2e-3, 0.9e-3))), &timing(2.0e-3, None), &timing(4.0e-3, None), flops).is_err());
         assert!(fit_decode_line(&timing(1.0e-3, None), &timing(2.0e-3, None), &timing(4.0e-3, None), 0.0).is_err());
+    }
+
+    /// `ExecutorCosts::rates()` sets `DecodeLine::reference_flops` directly to
+    /// the chain format's `matrix_flops(chain)` rather than clamping to `bf16`
+    /// (on GPUs where quantized `q4k` matrix FLOP/s exceeds `bf16`).
+    #[test]
+    fn rates_decode_line_uses_chain_matrix_flops_as_reference() {
+        let measured = |value| MeasuredCost { value, interval: None, samples: 8 };
+        let mut gpu = crate::assessment::fixtures::costs();
+        let chain = chain_element(gpu.first.route.backend).unwrap();
+        gpu.activation_matrix = Some(MatrixCosts { flops: measured(19.9e12), features: 16384 });
+        gpu.matrices = vec![(chain, MatrixCosts { flops: measured(26.13e12), features: 16384 })];
+        gpu.decode_line = Some(DecodeLine::new(0.25e-12, 0.05e-12));
+        let rates = gpu.rates(&[format_of(chain)], &[]);
+        let decode = rates.decode.expect("decode line preserved");
+        assert_eq!(decode.reference_flops, Some(26.13e12));
     }
 
     /// Unmeasured quantized formats inherit measured quantized throughput
@@ -7339,18 +7384,21 @@ mod tests {
         assert_eq!(r780_routes.device.route.id, 0);
         assert_eq!(r780_routes.device.capacity, seismic::fixtures::RADEON_780M_WINDOWS_HEAPS[0]);
 
-        // Windows Lunar Lake (128 MiB DXGI dedicated + 19.3 GiB unified heap)
-        // must see the full unified heap capacity, not 128 MiB.
+        // Windows Lunar Lake (128 MiB DXGI dedicated + 16 GB WDDM shared cap,
+        // below raw 19.28 GB heap) must see the DXGI-bounded unified capacity,
+        // not 128 MiB and not the over-reported raw Vulkan heap.
         let lnl = seismic::fixtures::recorded::lunar_lake_windows();
         let lnl_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
             seismic::fixtures::LUNAR_LAKE_UUID,
         ));
         let lnl_vk = seismic::fixtures::executor(&lnl, seismic::BackendName::Vulkan, &lnl_gpu);
         let (lnl_routes, _) = Route::all(&lnl, lnl_vk).unwrap();
-        assert_eq!(lnl_routes.device.capacity, seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP);
+        let expected_lnl_cap = seismic::fixtures::LUNAR_LAKE_WINDOWS_DEDICATED
+            + seismic::fixtures::LUNAR_LAKE_WINDOWS_HOST / 2;
+        assert_eq!(lnl_routes.device.capacity, expected_lnl_cap);
         assert_eq!(
             rotation_room(&lnl_routes.device),
-            seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP / ROTATION_SHARE
+            expected_lnl_cap / ROTATION_SHARE
         );
     }
 
