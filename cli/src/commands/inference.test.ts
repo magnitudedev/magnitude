@@ -869,6 +869,14 @@ describe("pull and model mutations", () => {
 })
 
 describe("models list and show", () => {
+  it.each([[996, "99%"], [1000, "100%"]])("reserves 100% for all download bytes received (%i of 1000)", (completedBytes, expected) => {
+    const model = makeAcquiringModel({
+      _tag: "Installing",
+      progress: { stage: "downloading", completedBytes, totalBytes: 1000, bytesPerSecond: Option.none() },
+    })
+    expect(renderModelsList(statusView({ models: [model] }))).toContain(`Downloading ${expected}`)
+  })
+
   it("keeps acquisition and residency in model status", () => {
     const downloading = makeAcquiringModel({
       _tag: "Installing",
