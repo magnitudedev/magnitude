@@ -1,3 +1,4 @@
+import { translateUi, type UiTranslator } from "../i18n/draft"
 import { renderToStaticMarkup } from "react-dom/server"
 import { Cause, Option } from "effect"
 import { describe, expect, it } from "vitest"
@@ -183,5 +184,29 @@ describe("update alert description", () => {
       "Download interrupted.",
     )
     expect(updateAlertDescription(snapshot({ _tag: "Idle" }))).toBe("Check your connection before trying again.")
+  })
+})
+
+describe("Korean version choices and instructions", () => {
+  const ko: UiTranslator = (source, params) => translateUi("ko", source, params)
+  it("translates only presentation and preserves version IDs and shell commands", () => {
+    const choices = buildVersionChoices({
+      remoteVersions: ["0.3.19", "0.3.18"],
+      currentVersion: "0.3.19",
+      previousVersion: Option.some("0.3.18"),
+      pinnedVersion: Option.none<string>(),
+    }, ko)
+    expect(choices).toEqual([
+      {value: "latest", label: "최신 버전"},
+      {value: "0.3.19", label: "0.3.19 (현재)"},
+      {value: "0.3.18", label: "0.3.18 (이전)"},
+    ])
+    const linux = Option.getOrThrow(versionSwitchInstruction(Option.some("LinuxTerminal"), "0.3.19", "0.3.16", ko))
+    expect(linux.command).toBe("magnitude update install 0.3.16")
+    expect(linux.hint).toContain("sudo")
+    expect(linux.label).toBe("설치 명령 복사")
+    const docker = Option.getOrThrow(versionSwitchInstruction(Option.some("Docker"), "0.3.19", "0.3.16", ko))
+    expect(docker.command).toBe("docker pull magnitudedev/magnitude:0.3.16")
+    expect(docker.label).toBe("가져오기 명령 복사")
   })
 })

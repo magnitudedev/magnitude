@@ -30,7 +30,7 @@ describe("Tailwind styling boundary", () => {
   it("keeps one CSS entrypoint", () => {
     const cssFiles = sourceFiles(sourceRoot)
       .filter((path) => extname(path) === ".css")
-      .map((path) => path.slice(sourceRoot.length))
+      .map((path) => path.slice(sourceRoot.length).replace(/\\/g, "/"))
 
     expect(cssFiles).toEqual(["styles/tailwind.css"])
   })
@@ -80,6 +80,18 @@ describe("Tailwind styling boundary", () => {
 
     expect(stylesheet).toContain('@import "tailwindcss" source(none)')
     expect(stylesheet).toContain('@source "../"')
+  })
+
+  it("routes Tailwind font utilities through the same locale-dependent runtime tokens", () => {
+    const stylesheet = readFileSync(join(sourceRoot, "styles/tailwind.css"), "utf8")
+    const theme = stylesheet.match(/@theme inline\s*\{([^}]+)\}/)?.[1]
+    const korean = stylesheet.match(/:root\[lang="ko"\]\s*\{([^}]+)\}/)?.[1]
+    expect(theme).toBeDefined()
+    expect(korean).toBeDefined()
+    for (const role of ["sans", "heading", "mono"]) {
+      expect(theme).toContain(`--font-${role}: var(--magnitude-font-${role});`)
+      expect(korean).toMatch(new RegExp(`--magnitude-font-${role}:[^;]+"Noto Sans KR Variable"`))
+    }
   })
 
   it("gates chat status shimmer gradients behind prefers-reduced-motion: no-preference", () => {

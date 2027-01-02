@@ -1,3 +1,4 @@
+import { knownNativeText, makeNativeLocale, nativeText } from "./native-i18n"
 import { windowChrome, windowsTitleBarOverlay } from "./window-chrome"
 import { raiseWindow } from "./window-raise"
 import { absorbStandaloneInstallation, makeMacCliRegistration } from "@magnitudedev/daemon-management/desktop-native"
@@ -111,9 +112,10 @@ const focusMacStandaloneDialog = (promote: () => void = () => app.setActivationP
   promote()
   app.focus({ steal: true })
 }
+const nativeLocale = makeNativeLocale(() => app.getPreferredSystemLanguages())
 const showFatalErrorBox = (title: string, content: string) => {
   focusMacStandaloneDialog()
-  dialog.showErrorBox(title, content)
+  nativeLocale.showErrorBox((heading, detail) => dialog.showErrorBox(heading, detail), title, content)
 }
 app.on("window-all-closed", () => {})
 const program = Effect.scoped(Effect.gen(function* () {
@@ -125,6 +127,7 @@ const program = Effect.scoped(Effect.gen(function* () {
   }
   const stateDir = yield* applicationStateDirectory({ platform: process.platform, dataDirectory: dataDir, override: Option.fromNullable(stateOverride) })
   yield* Effect.promise(() => app.whenReady())
+  let rebuildApplicationMenu: () => void = () => {}
   const background = launchedInBackground()
   yield* Effect.sync(() => handleAppProtocol(resolveRendererDir(here)))
   const owner = yield* acquireApplicationOwner(stateDir, { _tag: "Desktop", intent: background ? "EnsureRunning" : "ShowWindow" })
@@ -427,7 +430,7 @@ const program = Effect.scoped(Effect.gen(function* () {
     raiseWindow: Effect.sync(() => {
       if (window && !window.isDestroyed()) raiseWindow(window, app, process.platform)
     }),
-    showNativeDialog: withStandaloneDialog(nativeQuitFailureDecision(options => dialog.showMessageBox(options))),
+    showNativeDialog: withStandaloneDialog(nativeQuitFailureDecision(options => dialog.showMessageBox(options), () => nativeLocale.get())),
   })
   let createWindow!: () => BrowserWindow
   const loadRenderer = (target: BrowserWindow | undefined = window) => {
@@ -479,8 +482,8 @@ const program = Effect.scoped(Effect.gen(function* () {
         Effect.flatMap(outcome => outcome === "Restart" ? enqueueQuit("RestartUpdate") : Effect.void),
         Effect.catchAll(() => Effect.void),
       )),
-    }))
-    if (Option.isSome(macTray) && Option.isSome(presentation.status)) macTray.value.present(presentation.status.value)
+    }, nativeLocale.get()))
+    if (Option.isSome(macTray) && Option.isSome(presentation.status)) macTray.value.present({ ...presentation.status.value, phase: knownNativeText(nativeLocale.get(), presentation.status.value.phase) })
   })
   yield* refreshTray
   yield* updates.changes.pipe(Stream.map(value => (value.transfer._tag === "Ready" || value.transfer._tag === "InstallationFailed")), Stream.changes,
@@ -598,6 +601,7 @@ const program = Effect.scoped(Effect.gen(function* () {
     Observe: () => snapshots,
     Actions: () => hostActions.subscribe,
     PresentModel: value => Ref.set(model, value).pipe(Effect.zipRight(refreshTray), Effect.as({})),
+    SetUiLocale: ({ locale }) => preferenceWrites.withPermits(1)(Effect.sync(() => { nativeLocale.set(locale); rebuildApplicationMenu() }).pipe(Effect.zipRight(refreshTray), Effect.as({}))),
     GetAppearance: () => appearance.read.pipe(Effect.tapError(() => Effect.sync(() => { nativeTheme.themeSource = "system" })),
       Effect.mapError(connectionError), Effect.tap(preference =>
       Effect.sync(() => { nativeTheme.themeSource = preference }))),
@@ -729,7 +733,7 @@ const program = Effect.scoped(Effect.gen(function* () {
         replaceMisspelling: word => value.webContents.replaceMisspelling(word),
         addToDictionary: word => value.webContents.session.addWordToSpellCheckerDictionary(word),
         copyText: text => clipboard.writeText(text),
-      })
+      }, nativeLocale.get())
       if (template.length > 0) Menu.buildFromTemplate(template).popup({ window: value })
     })
     // Links open in the browser: web pages (a model source, a page a chat links to, a server on localhost) and
@@ -742,7 +746,7 @@ const program = Effect.scoped(Effect.gen(function* () {
           return Effect.logWarning("Could not open link", String(error.cause)).pipe(
             Effect.annotateLogs({ origin: link?.origin === "null" ? link.protocol : link?.origin }))
         }),
-        Effect.catchAll(() => showNotice({ title: "Could not open the link", description: "Open your browser and try the link again." })),
+        Effect.catchAll(() => showNotice({ title: nativeText(nativeLocale.get(), "Could not open the link"), description: nativeText(nativeLocale.get(), "Open your browser and try the link again.") })),
       ))
       return { action: "deny" }
     })
@@ -779,9 +783,9 @@ const program = Effect.scoped(Effect.gen(function* () {
     ) : undefined
   const cliResult = <A, E>(operation: Effect.Effect<A, E>) => operation.pipe(
     Effect.tapError(Effect.logError),
-    Effect.catchAll(() => showNotice({ title: "Couldn’t install the command-line tool", description: "Magnitude couldn’t register its terminal command. Check that your application is installed in a writable location." })),
+    Effect.catchAll(() => showNotice({ title: nativeText(nativeLocale.get(), "Couldn’t install the command-line tool"), description: nativeText(nativeLocale.get(), "Magnitude couldn’t register its terminal command. Check that your application is installed in a writable location.") })),
   )
-  Menu.setApplicationMenu(Menu.buildFromTemplate(buildApplicationMenu(process.platform, {
+  rebuildApplicationMenu = () => Menu.setApplicationMenu(Menu.buildFromTemplate(buildApplicationMenu(process.platform, {
     open: page => run(show(page)), quit: () => requestQuit("Quit"),
     zoom: {
       in: () => run(persistUiZoom(z => stepUiZoom(z, "in"), true).pipe(Effect.ignore)),
@@ -792,7 +796,8 @@ const program = Effect.scoped(Effect.gen(function* () {
       install: () => run(cliResult(Fiber.join(cliLink).pipe(Effect.flatMap(link => link.install)))),
       remove: () => run(cliResult(Fiber.join(cliLink).pipe(Effect.flatMap(link => link.remove)))),
     } } : {}),
-  })))
+  }, nativeLocale.get())))
+  rebuildApplicationMenu()
   yield* loadRenderer()
   // Initial activation belongs to launch intent. Subsequent Dock activation is an explicit Open.
   const activate = () => run(show())

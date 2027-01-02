@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useState } from "react"
 import { useAtomSet } from "@effect-atom/atom-react"
 import { Option } from "effect"
@@ -19,6 +20,7 @@ export function ChatTitle({
   homeDirectory?: string
   platform?: string
 }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const rename = useAtomSet(client.Session.RenameSession)
   const [editing, setEditing] = useState<{ readonly sessionId: SessionId; readonly from: string; readonly title: string } | null>(null)
@@ -40,7 +42,7 @@ export function ChatTitle({
       {current !== null ? (
         <input
           autoFocus
-          aria-label="Chat name"
+          aria-label={trUi("Chat name")}
           maxLength={SESSION_TITLE_MAX_LENGTH}
           value={current.title}
           onFocus={(event) => event.currentTarget.select()}
@@ -55,11 +57,11 @@ export function ChatTitle({
         />
       ) : (
         <h1
-          title={session ? "Double-click to rename" : undefined}
+          title={session ? trUi("Double-click to rename") : undefined}
           onDoubleClick={() => { if (session) setEditing({ sessionId: session.id, from: session.title, title: session.title }) }}
           className={`${TITLE_CLASS} truncate border border-transparent ${session ? "cursor-default select-none" : ""}`}
         >
-          {session?.title ?? "Chat"}
+          {session?.title ?? trUi("Chat")}
         </h1>
       )}
     </div>

@@ -1,3 +1,4 @@
+import { translateUi, useUiText, type UiTranslator } from "../i18n/draft"
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react"
 import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Effect, Option, Schema } from "effect"
@@ -61,11 +62,11 @@ import type { ServiceObservation } from "../service-view"
 const openingMessage = Atom.keepAlive(Atom.make<{ readonly sessionId: SessionId; readonly entry: UserEntry } | null>(null))
 
 /** Formats the desktop notification shown when an agent turn pauses at the configured tool-call cap. */
-export const toolLimitPauseNotification = (sessionTitle: string, entry: NoticeEntry) => {
-  const summary = noticeText(entry)
+export const toolLimitPauseNotification = (sessionTitle: string, entry: NoticeEntry, trUi: UiTranslator = (source, params) => translateUi("en", source, params)) => {
+  const summary = noticeText(entry, trUi)
   const title = sessionTitle.trim()
   return {
-    title: "Agent paused",
+    title: trUi("Agent paused"),
     body: title.length > 0 ? `${title}: ${summary}` : summary,
   }
 }
@@ -80,6 +81,7 @@ export const newToolLimitNotices = (
   )
 
 export function ChatPage({ observation }: { observation?: ServiceObservation }) {
+  const trUi = useUiText()
   const id = useAtomValue(selectedSession)
   const select = useAtomSet(selectedSession)
   const [, updatePanel] = usePanel()
@@ -90,7 +92,7 @@ export function ChatPage({ observation }: { observation?: ServiceObservation }) 
     if (service?._tag !== "Ready") {
       modelsSettled.current = false
       if (Result.isFailure(observation.service)) {
-        return <ErrorNotice title="Magnitude needs your attention" description="The inference service is unavailable." />
+        return <ErrorNotice title={trUi("Magnitude needs your attention")} description={trUi("The inference service is unavailable.")} />
       }
       const stopping = service?._tag === "Stopping"
       return <ChatSkeleton startingService={!stopping} stoppingService={stopping} existing={id !== null} />
@@ -108,6 +110,8 @@ function ChatView({
   select: (id: SessionId | null) => void
   modelsSettled: { current: boolean }
 }) {
+  const trUi = useUiText()
+  const [welcomeBefore, welcomeAfter] = trUi("What would you like to work on in {folder}?", { folder: "\u0000" }).split("\u0000")
   const client = useAgentClient()
   const session = useSession()
   const registry = useContext(RegistryContext)
@@ -171,8 +175,8 @@ function ChatView({
     if (fresh.length === 0) return
     for (const entry of fresh) seenToolLimits.current.add(entry.turnId)
     const latest = fresh.at(-1)!
-    Effect.runFork(session.notifyDesktop(toolLimitPauseNotification(view.session.title, latest)))
-  }, [session, view])
+    Effect.runFork(session.notifyDesktop(toolLimitPauseNotification(view.session.title, latest, trUi)))
+  }, [session, view, trUi])
 
   const { result: modelResult, local, models, preferred, resolveModelId, localFor, nameOf, contextFor } = useChatModels()
   const savedResult = useAtomValue(client.Session.ListModelDefaults({})).result
@@ -223,7 +227,7 @@ function ChatView({
   const scroller = useRef<HTMLDivElement>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const failed = (result: Result.Result<unknown, unknown>) => {
-    setNotice(errorText(result) ?? "This action could not be completed. Please try again.")
+    setNotice(errorText(result) ?? trUi("This action could not be completed. Please try again."))
   }
   const [submitting, setSubmitting] = useState(false)
   const [composerExpanded, setComposerExpanded] = useState(false)
@@ -293,8 +297,8 @@ function ChatView({
   const visionBlocks = (candidate: SessionDraft) => model !== undefined && !model.architecture.input_modalities.includes("image") && hasPendingImageUpload(candidate.uploads)
   const visionBlocked = visionBlocks(draft)
   const visionBlockedMessage = visionDisabledForModel
-    ? "Vision is turned off for this model. Turn vision on in Models, choose another vision model, or remove the attached image."
-    : "This model cannot view images. Choose a vision model or remove the attached image."
+    ? trUi("Vision is turned off for this model. Turn vision on in Models, choose another vision model, or remove the attached image.")
+    : trUi("This model cannot view images. Choose a vision model or remove the attached image.")
   const ready = request !== null && !submitting && !sendState.waiting && (!id || !!view)
   const canSend = ready && draftSendable(draft, preparing) && !visionBlocked
   const submit = async () => {
@@ -326,7 +330,7 @@ function ChatView({
           clearLastFolder()
           invalidFolder = true
         }
-        throw new Error(errorText(Result.fromExit(exit)) ?? "Could not send message.")
+        throw new Error(errorText(Result.fromExit(exit)) ?? trUi("Could not send message."))
       }
       if (!id) {
         setDraft(latest => ({ ...latest, settings: emptyDraft.settings }))
@@ -346,7 +350,7 @@ function ChatView({
       }
       input.current?.focus()
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Could not send message.")
+      setNotice(error instanceof Error ? error.message : trUi("Could not send message."))
       const typed = registry.get(draftAtom)
       const restored = mergeDrafts(current, typed)
       setDraft(invalidFolder ? { ...restored, cwd: undefined } : restored)
@@ -422,7 +426,7 @@ function ChatView({
     const note = [
       view && Option.isSome(view.model) && view.model.value !== m.id && view.transcript.entries.length > 0 ? `Re-reads ${number(view.context.used)} tokens` : null,
       view !== null && m.context_length > 0 && view.context.used > m.context_length * 0.85 ? "will compact" : null,
-      m.id in saved ? "Custom settings" : null,
+      m.id in saved ? trUi("Custom settings") : null,
     ].filter(Boolean).join(" · ") || null
     return {
       model: m,
@@ -440,7 +444,7 @@ function ChatView({
   const loadingConversation = id !== null && Result.isInitial(watched) && opening?.sessionId !== id
 
   return (
-    <section aria-label="Chat" className="flex min-h-0 flex-1 flex-col">
+    <section data-ui-region="chat" aria-label={trUi("Chat")} className="flex min-h-0 flex-1 flex-col">
       <div className="mb-4 flex shrink-0 items-center justify-between gap-3">
         {loadingConversation ? (
           <SkeletonLine className="h-7 text-[17px]" width="12rem" />
@@ -449,7 +453,7 @@ function ChatView({
         )}
         <Button variant="ghost" className="shrink-0" disabled={sendState.waiting} onClick={() => select(null)}>
           <PlusIcon />
-          New chat
+          {trUi("New chat")}
         </Button>
       </div>
       <div className="relative flex min-h-0 flex-1">
@@ -462,14 +466,14 @@ function ChatView({
             ) : loadingConversation ? (
               <ChatTranscriptSkeleton />
             ) : id && removed ? (
-              <p className="py-10 text-sm text-slate-500">This conversation was deleted.</p>
+              <p className="py-10 text-sm text-slate-500">{trUi("This conversation was deleted.")}</p>
             ) : Result.isFailure(watched) ? (
-              <ErrorNotice title="Couldn’t open this chat" description={errorText(watched) ?? "Please try again."} />
+              <ErrorNotice title={trUi("Couldn’t open this chat")} description={errorText(watched) ?? trUi("Please try again.")} />
             ) : !view || view.transcript.entries.length === 0 ? (
               <div className="flex h-full min-h-40 items-center justify-center">
                 <MagnitudeMark className="chat-mark" />
                 <h2 className="workspace-welcome">
-                  What would you like to work on in{" "}
+                  {welcomeBefore}
                   <SessionFolderPicker
                     cwd={cwd}
                     homeDirectory={homeDirectory}
@@ -477,7 +481,7 @@ function ChatView({
                     recentSessions={recentSessions}
                     onChoose={chooseFolder}
                   />
-                  ?
+                  {welcomeAfter}
                 </h2>
               </div>
             ) : (
@@ -495,21 +499,21 @@ function ChatView({
             {(notice || error) && (
               <div role="alert" className="mb-3 flex items-start justify-between gap-3 text-xs leading-5 text-red-600 dark:text-red-400">
                 <span>{notice ?? error}</span>
-                <button type="button" aria-label="Dismiss notice" onClick={() => setNotice(null)}><XIcon /></button>
+                <button type="button" aria-label={trUi("Dismiss notice")} onClick={() => setNotice(null)}><XIcon /></button>
               </div>
             )}
             {visionBlocked && (
               <p role="alert" className="mb-3 text-xs text-orange-700 dark:text-orange-400">{visionBlockedMessage}</p>
             )}
-            {!settingsValid && <p role="alert" className="mb-3 text-xs text-red-600 dark:text-red-400">Check this model’s values in Settings → Chat before sending.</p>}
-            {overflows && <p className="mb-2 text-xs text-slate-500">The conversation will be compacted to fit this model.</p>}
+            {!settingsValid && <p role="alert" className="mb-3 text-xs text-red-600 dark:text-red-400">{trUi("Check this model’s values in Settings → Chat before sending.")}</p>}
+            {overflows && <p className="mb-2 text-xs text-slate-500">{trUi("The conversation will be compacted to fit this model.")}</p>}
             <Composer
               cwd={cwd}
               draft={draft}
               setDraft={setDraft}
               preparing={preparing}
               onRemovePreparing={(item) => removePreparing(registry, id, item)}
-              onAttach={(files, pasted) => void attachFiles(registry, id, files, pasted, setNotice)}
+              onAttach={(files, pasted) => void attachFiles(registry, id, files, pasted, setNotice, trUi)}
               pending={view?.transcript.pending ?? []}
               running={running}
               canSend={canSend}
@@ -535,7 +539,7 @@ function ChatView({
                   disabled={changing}
                   models={pickerModels}
                   model={model}
-                  name={model ? nameOf(model) : modelId ? "Model unavailable" : "Select model"}
+                  name={model ? nameOf(model) : modelId ? trUi("Model unavailable") : trUi("Select model")}
                   selected={selected}
                   onModel={(m) => patch({ field: "model", model: ServingModelId.make(m.id), reasoningEffort: chatStartingSettings(m, saved).reasoningEffort })}
                   onEffort={(next) => patch({ field: "reasoningEffort", reasoningEffort: next })}

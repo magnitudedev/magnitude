@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type DependencyList } from "react"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Option } from "effect"
@@ -61,17 +62,19 @@ function useLoaded<A>(load: () => Promise<A>, deps: DependencyList): Loaded<A> {
 const Note = ({ children }: { children: string }) => <p className="panel-note">{children}</p>
 
 function FallbackCard({ name, bytes, open }: { name: string; bytes: number; open?: () => void }) {
+  const trUi = useUiText()
   return (
     <div className="chat-viewer-fallback">
       <FileIcon aria-hidden="true" className="chat-viewer-fallback-icon" />
       <p className="truncate text-sm font-semibold" title={name}>{name}</p>
-      <p className="text-xs text-slate-500">{formatSize(bytes)} · No preview available</p>
-      {open && <button type="button" className="chat-tool-open" onClick={open}>Open in default app</button>}
+      <p className="text-xs text-slate-500">{formatSize(bytes)}{" "}{trUi("· No preview available")}</p>
+      {open && <button type="button" className="chat-tool-open" onClick={open}>{trUi("Open in default app")}</button>}
     </div>
   )
 }
 
 function PdfBody({ data }: { data: Uint8Array }) {
+  const trUi = useUiText()
   const pages = useRef<HTMLDivElement>(null)
   const state = useLoaded(async () => {
     const pdfjs = await import("pdfjs-dist")
@@ -103,22 +106,23 @@ function PdfBody({ data }: { data: Uint8Array }) {
       void state.value.task.destroy()
     }
   }, [state])
-  if (state._tag === "failed") return <Note>This PDF could not be opened.</Note>
+  if (state._tag === "failed") return <Note>{trUi("This PDF could not be opened.")}</Note>
   return (
     <>
-      {state._tag === "loading" && <Note>Loading…</Note>}
+      {state._tag === "loading" && <Note>{trUi("Loading…")}</Note>}
       <div ref={pages} className="chat-viewer-pdf" />
     </>
   )
 }
 
 function SheetTable({ rows }: { rows: ReadonlyArray<ReadonlyArray<unknown>> }) {
+  const trUi = useUiText()
   const [header = [], ...body] = rows.slice(0, MAX_ROWS)
   const columns = Math.max(0, ...rows.slice(0, MAX_ROWS).map((row) => row.length))
   const cells = (row: ReadonlyArray<unknown>) => Array.from({ length: columns }, (_, index) => String(row[index] ?? ""))
   return (
     <>
-      {rows.length > MAX_ROWS && <Note>{`Showing the first ${MAX_ROWS.toLocaleString()} rows.`}</Note>}
+      {rows.length > MAX_ROWS && <Note>{trUi("Showing the first {count} rows.", { count: MAX_ROWS.toLocaleString() })}</Note>}
       <div className="chat-viewer-sheet">
         <table>
           <thead>
@@ -136,12 +140,13 @@ function SheetTable({ rows }: { rows: ReadonlyArray<ReadonlyArray<unknown>> }) {
 }
 
 function CsvBody({ text }: { text: string }) {
+  const trUi = useUiText()
   const state = useLoaded(async () => {
     const { default: Papa } = await import("papaparse")
     return Papa.parse<string[]>(text, { skipEmptyLines: true, preview: MAX_ROWS + 1 }).data
   }, [text])
-  if (state._tag === "loading") return <Note>Loading…</Note>
-  if (state._tag === "failed") return <Note>This file could not be read as CSV.</Note>
+  if (state._tag === "loading") return <Note>{trUi("Loading…")}</Note>
+  if (state._tag === "failed") return <Note>{trUi("This file could not be read as CSV.")}</Note>
   return <SheetTable rows={state.value} />
 }
 
@@ -160,12 +165,13 @@ function TextBody({ text, name, view, onOpen, onEdit, editKey, truncated }: {
   editKey?: string
   truncated?: boolean
 }) {
+  const trUi = useUiText()
   const ext = extension(name)
   if (!view.source && !view.edit && MARKDOWN.has(ext)) return <div className="panel-markdown"><ChatMarkdown content={text} notify={() => {}} openFile={onOpen} /></div>
   if (!view.source && !view.edit && ext === "csv") return <CsvBody text={text} />
   return (
     <>
-      {truncated && <Note>{`Showing the first ${formatSize(MAX_TEXT_BYTES)} of this file.`}</Note>}
+      {truncated && <Note>{trUi("Showing the first {size} of this file.", { size: formatSize(MAX_TEXT_BYTES) })}</Note>}
       <CodeView name={name} text={text} edit={view.edit && !truncated} editKey={editKey} onEdit={onEdit} />
     </>
   )
@@ -173,13 +179,14 @@ function TextBody({ text, name, view, onOpen, onEdit, editKey, truncated }: {
 
 /** Picks the preview for a file read as base64, falling back to a card for anything without one. */
 function BinaryBody({ name, base64, mediaType, open, view, onOpen }: { name: string; base64: string; mediaType?: string; open?: () => void; view: TextView; onOpen: (path: string) => void }) {
+  const trUi = useUiText()
   const ext = extension(name)
   const data = useMemo(() => base64.length > MAX_PREVIEW_CHARS ? undefined : decodeBase64(base64), [base64])
   if (!data) return <FallbackCard name={name} bytes={base64Bytes(base64)} open={open} />
   if (IMAGE.has(ext) || mediaType?.startsWith("image/")) return <img className="chat-viewer-image" src={`data:${mediaType ?? MIME[ext] ?? "image/png"};base64,${base64}`} alt={name} />
   if (ext === "pdf" || mediaType === "application/pdf") return <PdfBody data={data} />
   const office = OFFICE[ext]
-  if (office) return <Suspense fallback={<Note>Loading…</Note>}><OfficeViewer key={name} kind={office} data={data} name={name} /></Suspense>
+  if (office) return <Suspense fallback={<Note>{trUi("Loading…")}</Note>}><OfficeViewer key={name} kind={office} data={data} name={name} /></Suspense>
   if (mediaType?.startsWith("text/") || ext === "csv") return <TextBody text={new TextDecoder().decode(data)} name={name} view={view} onOpen={onOpen} />
   return <FallbackCard name={name} bytes={data.length} open={open} />
 }
@@ -191,6 +198,7 @@ export const joinPath = (folder: string, entry: string) => {
 }
 
 function PathBody({ path, view, editText, editKey, onOpen, onEdit }: { path: string; view: TextView; editText?: string; editKey?: string; onOpen: (path: string) => void; onEdit?: (text: string) => void }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const sessionCwd = useAtomValue(activeSessionCwd)
   const openPath = useAtomSet(client.Files.OpenPath)
@@ -198,11 +206,11 @@ function PathBody({ path, view, editText, editKey, onOpen, onEdit }: { path: str
   const binary = IMAGE.has(ext) || BINARY.has(ext)
   const read = useFileRead({ cwd: sessionCwd, path, format: binary ? "base64" : "text", offset: 0, limit: binary ? Option.none() : Option.some(MAX_TEXT_BYTES) })
   const open = () => openPath({ path })
-  if (Result.isInitial(read)) return <Note>Loading…</Note>
+  if (Result.isInitial(read)) return <Note>{trUi("Loading…")}</Note>
   if (Result.isFailure(read)) {
     const tag = Option.getOrUndefined(Option.map(Cause.failureOption(read.cause), (error) => error._tag))
     if (tag === "PathNotFile") return <FolderBody path={path} onOpen={onOpen} />
-    return <Note>{tag === "FileNotFound" ? "This file no longer exists." : "This file could not be opened."}</Note>
+    return <Note>{tag === "FileNotFound" ? trUi("This file no longer exists.") : trUi("This file could not be opened.")}</Note>
   }
   const name = baseName(path)
   if (binary) return <BinaryBody name={name} base64={read.value.content} open={open} view={view} onOpen={onOpen} />
@@ -214,11 +222,12 @@ function PathBody({ path, view, editText, editKey, onOpen, onEdit }: { path: str
 
 /** A folder opened as a file: its files, each opening in place. */
 function FolderBody({ path, onOpen }: { path: string; onOpen: (path: string) => void }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const listing = useAtomValue(client.Files.ListFiles({ cwd: path, limit: 200 })).result
-  if (Result.isInitial(listing)) return <Note>Loading…</Note>
-  if (Result.isFailure(listing)) return <Note>This folder could not be opened.</Note>
-  if (listing.value.length === 0) return <Note>This folder has no files to show.</Note>
+  if (Result.isInitial(listing)) return <Note>{trUi("Loading…")}</Note>
+  if (Result.isFailure(listing)) return <Note>{trUi("This folder could not be opened.")}</Note>
+  if (listing.value.length === 0) return <Note>{trUi("This folder has no files to show.")}</Note>
   return (
     <ul className="chat-viewer-listing">
       {listing.value.map((entry) => (
@@ -233,11 +242,12 @@ function FolderBody({ path, onOpen }: { path: string; onOpen: (path: string) => 
 }
 
 function BlobBody({ sessionId, file, view, onOpen }: { sessionId: SessionId; file: StoredFile; view: TextView; onOpen: (path: string) => void }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const name = storedFileLabel(file)
   const read = useAtomValue(client.Session.ReadBlob({ sessionId, blobId: file.id })).result
-  if (Result.isInitial(read)) return <Note>Loading…</Note>
-  if (Result.isFailure(read)) return <Note>This attachment could not be opened.</Note>
+  if (Result.isInitial(read)) return <Note>{trUi("Loading…")}</Note>
+  if (Result.isFailure(read)) return <Note>{trUi("This attachment could not be opened.")}</Note>
   return <BinaryBody name={name} base64={read.value.data} mediaType={read.value.mediaType} view={{ ...view, edit: false }} onOpen={onOpen} />
 }
 

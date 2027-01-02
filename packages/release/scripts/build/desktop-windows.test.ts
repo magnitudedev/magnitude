@@ -70,7 +70,32 @@ describe("Windows installer link registration", () => {
 })
 
 describe("Windows installer stage", () => {
-  const script = Effect.runSync(renderWindowsInstaller(readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8"), input))
+  const installerTemplate = readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8")
+  // Windows checkouts can use CRLF while the expected installer text uses LF.
+  const normalizeNewlines = (text: string) => text.replace(/\r\n/g, "\n")
+  const renderLocalizedScript = (source: string) => normalizeNewlines(Effect.runSync(renderWindowsInstaller(source, input)))
+  const localizedScript = renderLocalizedScript(installerTemplate)
+  it("keeps localized installer output identical for LF and CRLF template checkouts", () => {
+    const lfTemplate = normalizeNewlines(installerTemplate)
+    expect(renderLocalizedScript(lfTemplate.replace(/\n/g, "\r\n"))).toBe(renderLocalizedScript(lfTemplate))
+  })
+  const english = new Map([...localizedScript.matchAll(/^LangString (\w+) \$\{LANG_ENGLISH\} "([^"]*)"$/gm)].map(match => [match[1]!, match[2]!]))
+  const korean = new Map([...localizedScript.matchAll(/^LangString (\w+) \$\{LANG_KOREAN\} "([^"]*)"$/gm)].map(match => [match[1]!, match[2]!]))
+  // Check the same English branch contents as before localization, not just the catalog declarations.
+  const script = localizedScript.replace(/\$\((\w+)\)/g, (ref, id: string) => english.get(id) ?? ref)
+  it("ships complete English and Korean installer messages with identical runtime variables", () => {
+    expect(localizedScript).toContain('!insertmacro MUI_LANGUAGE "English"\n!insertmacro MUI_LANGUAGE "Korean"')
+    expect([...korean.keys()]).toEqual([...english.keys()])
+    expect(english.size).toBe(35)
+    const variables = (value: string) => [...value.matchAll(/\$(?:ExitCode|INSTDIR|[0-9]|\\[rn])/g)].map(match => match[0]).sort()
+    for (const [id, original] of english) {
+      const localized = korean.get(id)!
+      expect(localized, id).toMatch(/[가-힣]/)
+      expect(localized, id).not.toContain("\uFFFD")
+      expect(variables(localized), id).toEqual(variables(original))
+      expect(localizedScript, id).toContain("$(" + id + ")")
+    }
+  })
   const install = script.slice(script.indexOf('Section "Magnitude"'), script.indexOf("SectionEnd"))
   it("checks native architecture unconditionally before acquiring ownership", () => {
     const onInit = script.slice(script.indexOf("Function .onInit"), script.indexOf("FunctionEnd", script.indexOf("Function .onInit")))

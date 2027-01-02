@@ -1,6 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { act, create, type ReactTestRenderer } from "react-test-renderer"
-import type { ReactElement } from "react"
 import { Option } from "effect"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { Result } from "@effect-atom/atom-react"
@@ -114,21 +113,26 @@ describe("CustomInstructionsRow", () => {
     expect(readErrorHtml).toContain("Couldn’t read custom instructions")
   })
 
-  it("wires CustomInstructionsRow to SetChatInstructions and ServerSettingsFailed messages", () => {
+  it("wires CustomInstructionsRow to SetChatInstructions and ServerSettingsFailed messages", async () => {
     fake.settings.current = Result.success({
       instructions: Option.some("Be brief."),
       hasSystemPromptOverride: true,
     })
     fake.setResult.current = Result.fail(new ServerSettingsFailed({ message: "Disk full" }))
-    const row = CustomInstructionsRow() as ReactElement<{
-      onSave: (instructions: Option.Option<string>) => void
-      errorMessage: string | undefined
-    }>
-    expect(row.props.errorMessage).toBe("Disk full")
-    row.props.onSave(Option.some("Prefer TypeScript."))
-    expect(fake.setSpy).toHaveBeenCalledWith({ instructions: Option.some("Prefer TypeScript.") })
-    row.props.onSave(Option.none())
-    expect(fake.setSpy).toHaveBeenCalledWith({ instructions: Option.none() })
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+    let rendered: ReturnType<typeof create> | undefined
+    try {
+      await act(async () => { rendered = create(<CustomInstructionsRow />) })
+      const row = rendered!.root.findByType(CustomInstructionsRowView)
+      expect(row.props.errorMessage).toBe("Disk full")
+      row.props.onSave(Option.some("Prefer TypeScript."))
+      expect(fake.setSpy).toHaveBeenCalledWith({ instructions: Option.some("Prefer TypeScript.") })
+      row.props.onSave(Option.none())
+      expect(fake.setSpy).toHaveBeenCalledWith({ instructions: Option.none() })
+    } finally {
+      if (rendered) await act(async () => rendered!.unmount())
+      vi.unstubAllGlobals()
+    }
   })
 
   it("keeps a trailing space while typing goes on after an autosave", async () => {

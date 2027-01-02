@@ -326,3 +326,12 @@ describe("quit failure recovery and non-interactive termination", () => {
     })).pipe(Effect.timeout("3 seconds")),
   ))
 })
+
+
+it("keeps the native Korean quit prompt's retry, cancel, and force response semantics", async () => {
+  for (const [response, expected] of [[0, "KeepOpen"], [1, "RetryQuit"], [2, "ForceQuit"]] as const) {
+    const show = vi.fn(async (_options: import("electron").MessageBoxOptions) => ({ response, checkboxChecked: false }))
+    expect(await Effect.runPromise(nativeQuitFailureDecision(show, () => "ko"))).toBe(expected)
+    expect(show.mock.calls[0]?.[0]).toMatchObject({ buttons: ["Magnitude 계속 열어 두기", "종료 다시 시도", "강제 종료"], defaultId: 1, cancelId: 0, type: "warning" })
+  }
+})

@@ -1,3 +1,4 @@
+import { sharedUiText, translateUi, useUiText, type UiTranslator } from "../../i18n/draft"
 import { memo, useEffect, useState } from "react"
 import { Effect, Option } from "effect"
 import { DEFAULT_MAX_TOOL_CALLS_PER_TURN, type LiveState, type NoticeEntry, type SessionId, type StoredFile, type TranscriptEntry, type UserPart } from "@magnitudedev/sdk"
@@ -50,6 +51,7 @@ export const userPartLabel = (part: Exclude<UserPart, { _tag: "text" }>): string
 }
 
 export function SavedFileChip({ file, onOpen, onRemove }: { file: StoredFile; onOpen?: () => void; onRemove?: () => void }) {
+  const trUi = useUiText()
   const Icon = file.mediaType.startsWith("image/") ? ImageIcon : FileIcon
   const label = storedFileLabel(file)
   return (
@@ -58,7 +60,7 @@ export function SavedFileChip({ file, onOpen, onRemove }: { file: StoredFile; on
         <Icon aria-hidden="true" />
         <span className="truncate">{label}</span>
       </button>
-      {onRemove && <button type="button" aria-label={`Remove ${label}`} className="chat-chip-remove" onClick={onRemove}>×</button>}
+      {onRemove && <button type="button" aria-label={trUi("Remove {name}", { name: label })} className="chat-chip-remove" onClick={onRemove}>×</button>}
     </span>
   )
 }
@@ -108,19 +110,21 @@ export const userPartsText = (parts: ReadonlyArray<UserPart>): string =>
 
 /** "Thinking for 12s", counting up from when the thought began. */
 function ThinkingFor({ started }: { started: number }) {
+  const trUi = useUiText()
   const now = useNow()
-  return <>{thoughtLabel(now - started, true)}</>
+  return <>{thoughtLabel(now - started, true, sharedUiText(trUi))}</>
 }
 
 /** A stretch of thinking: counting up while it runs, how long it took after, opening to what the model thought. */
 function ThoughtRow({ thought, active }: { thought: Extract<BlockItem, { _tag: "thought" }>; active: boolean }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(false)
   return (
     <div className="chat-tool">
       <ActivityButton tone={active ? "running" : "done"} expanded={open} onClick={() => setOpen(!open)}>
         {active ? <BrainIcon aria-hidden="true" className="chat-tool-icon" /> : <CheckIcon aria-hidden="true" className="chat-tool-icon" />}
         <span className={active ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>
-          {active ? <ThinkingFor started={thought.started} /> : thoughtLabel(thoughtMs(thought), false)}
+          {active ? <ThinkingFor started={thought.started} /> : thoughtLabel(thoughtMs(thought), false, sharedUiText(trUi))}
         </span>
       </ActivityButton>
       {open && <div className="chat-tool-details chat-thought">{thought.text}</div>}
@@ -129,7 +133,7 @@ function ThoughtRow({ thought, active }: { thought: Extract<BlockItem, { _tag: "
 }
 
 /** Measure the whole interval, including gaps between calls, without counting parallel work twice. */
-function workedFor(items: readonly BlockItem[]) {
+function workedFor(items: readonly BlockItem[], trUi: UiTranslator) {
   let start = Infinity
   let end = -Infinity
   for (const item of items) {
@@ -138,7 +142,7 @@ function workedFor(items: readonly BlockItem[]) {
     if (from !== undefined) start = Math.min(start, from)
     if (to !== undefined) end = Math.max(end, to)
   }
-  return start > end ? "Activity" : "Worked for " + (end - start < 1000 ? "<1s" : duration(end - start))
+  return start > end ? trUi("Activity") : trUi("Worked for {duration}", { duration: end - start < 1000 ? "<1s" : duration(end - start) })
 }
 
 /** Keep one disclosure mounted as the latest step changes. Commands and output live inside it. */
@@ -155,6 +159,7 @@ export function ActivityRow({
   actions: TranscriptActions
   initialOpen?: boolean
 }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(initialOpen)
   const tailFor = (callId: string) => Option.match(live.toolOutput, { onNone: () => undefined, onSome: (output) => output.callId === callId ? output.tail : undefined })
   const single = item.items.length === 1 ? item.items[0] : undefined
@@ -175,14 +180,14 @@ export function ActivityRow({
     )
   }
   const latest = item.items.at(-1)!
-  const latestLine = latest._tag === "call" ? toolLine(latest.call) : undefined
+  const latestLine = latest._tag === "call" ? toolLine(latest.call, sharedUiText(trUi)) : undefined
   const stopped = item.calls.some((call) => Option.isSome(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted"))
   const status = running
     ? latest._tag === "thought" ? <ThinkingFor started={latest.started} />
-      : latestLine?.tone === "error" ? "Working"
-      : latestLine?.kind === "shell" ? "Running command"
+      : latestLine?.tone === "error" ? trUi("Working")
+      : latestLine?.kind === "shell" ? trUi("Running command")
       : [latestLine?.label, latestLine && Option.getOrUndefined(latestLine.target)].filter(Boolean).join(" ")
-    : item.calls.length === 0 ? activitySummary(item) : workedFor(item.items)
+    : item.calls.length === 0 ? activitySummary(item, sharedUiText(trUi)) : workedFor(item.items, trUi)
   return (
     <div className="workspace-activity">
       <div className="workspace-activity-row" data-tone={running ? "running" : stopped ? "stopped" : "done"}>
@@ -209,6 +214,7 @@ export function ActivityRow({
 
 /** Copying a message's text, shown with its time when the message is hovered. */
 function CopyText({ text, label, notify }: { text: string; label: string; notify: (text: string) => void }) {
+  const trUi = useUiText()
   const [copied, setCopied] = useState(false)
   useEffect(() => {
     if (!copied) return
@@ -216,7 +222,7 @@ function CopyText({ text, label, notify }: { text: string; label: string; notify
     return () => clearTimeout(timer)
   }, [copied])
   return (
-    <button type="button" className="chat-message-action" aria-label={copied ? "Copied" : label} disabled={text.length === 0}
+    <button type="button" className="chat-message-action" aria-label={copied ? trUi("Copied") : label} disabled={text.length === 0}
       onClick={() => Effect.runFork(writeClipboardText(text).pipe(Effect.match({ onSuccess: () => setCopied(true), onFailure: () => notify("Couldn't copy to the clipboard.") })))}>
       {copied ? <CheckIcon /> : <CopyIcon />}
     </button>
@@ -225,34 +231,35 @@ function CopyText({ text, label, notify }: { text: string; label: string; notify
 
 /** Timing and copy actions belong only to completed responses. */
 function TurnEnd({ item, ended, notify }: { item: Extract<TimelineItem, { _tag: "turn_end" }>; ended: number; notify: (text: string) => void }) {
+  const trUi = useUiText()
   const { prefillTokensPerSecond, tokensPerSecond } = turnMetrics(item.steps)
   return (
     <div className="chat-turn-end">
-      <span className="chat-turn-time">Worked for {duration(ended - item.started)}</span>
+      <span className="chat-turn-time">{trUi("Worked for {duration}", { duration: duration(ended - item.started) })}</span>
       <span className="chat-message-actions chat-turn-actions">
         <SentAt time={ended} />
-        {prefillTokensPerSecond !== undefined && <span>· Prefill {number(Math.round(prefillTokensPerSecond))} tok/s</span>}
-        {tokensPerSecond !== undefined && <span>· Decode {number(Math.round(tokensPerSecond))} tok/s</span>}
-        {item.text.length > 0 && <CopyText text={item.text} label="Copy response" notify={notify} />}
+        {prefillTokensPerSecond !== undefined && <span>{trUi("· Prefill {speed} tok/s", { speed: number(Math.round(prefillTokensPerSecond)) })}</span>}
+        {tokensPerSecond !== undefined && <span>{trUi("· Decode {speed} tok/s", { speed: number(Math.round(tokensPerSecond)) })}</span>}
+        {item.text.length > 0 && <CopyText text={item.text} label={trUi("Copy response")} notify={notify} />}
       </span>
     </div>
   )
 }
 
-export const noticeText = (entry: NoticeEntry): string => {
+export const noticeText = (entry: NoticeEntry, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): string => {
   switch (entry.kind) {
     case "stopped":
-      return "Stopped"
+      return trUi("Stopped")
     case "closed":
-      return "Stopped when Magnitude closed. Send a message to continue."
+      return trUi("Stopped when Magnitude closed. Send a message to continue.")
     case "tool_limit": {
       const limit = Option.getOrElse(entry.toolCallLimit, () => DEFAULT_MAX_TOOL_CALLS_PER_TURN)
-      return `Paused after ${limit} tool ${limit === 1 ? "call" : "calls"}. Send a message to continue.`
+      return trUi(limit === 1 ? "Paused after {limit} tool call. Send a message to continue." : "Paused after {limit} tool calls. Send a message to continue.", { limit })
     }
     case "failed":
-      return "The model could not finish this turn."
+      return trUi("The model could not finish this turn.")
     case "compaction_failed":
-      return "This conversation no longer fits in the model’s context and could not be summarized. Start a new conversation to continue."
+      return trUi("This conversation no longer fits in the model’s context and could not be summarized. Start a new conversation to continue.")
   }
 }
 
@@ -267,7 +274,8 @@ export const Transcript = memo(function Transcript({
   running: boolean
   actions: TranscriptActions
 }) {
-  const items = timeline(entries, live, running)
+  const trUi = useUiText()
+  const items = timeline(entries, live, running, sharedUiText(trUi))
   // The timeline keeps the last activity open between steps. Once the engine reports
   // a new wait, let that phase take over from the previous tool or thought.
   const waiting = Option.isSome(live.retryAt) || Option.exists(live.phase, p => p.phase._tag !== "generating")
@@ -304,12 +312,12 @@ export const Transcript = memo(function Transcript({
             return <TurnStatus key={item.key} live={live} started={item.started} />
           }
           case "notice":
-            return <p key={item.key} className="chat-notice" data-kind={item.entry.kind}>{noticeText(item.entry)}</p>
+            return <p key={item.key} className="chat-notice" data-kind={item.entry.kind}>{noticeText(item.entry, trUi)}</p>
           case "failure":
             return (
               <div key={item.key} role="alert" className="chat-notice" data-kind="failed">
                 {item.headline}
-                <details className="chat-failure-detail"><summary>Details</summary><pre>{item.detail}</pre></details>
+                <details className="chat-failure-detail"><summary>{trUi("Details")}</summary><pre>{item.detail}</pre></details>
               </div>
             )
           case "compaction":
@@ -317,20 +325,21 @@ export const Transcript = memo(function Transcript({
             return (
               <div key={item.key} className="chat-divider">
                 {Option.exists(item.entry.end, (end) => end.outcome._tag === "completed")
-                  ? "Earlier conversation summarized"
+                  ? trUi("Earlier conversation summarized")
                   : Option.exists(item.entry.end, (end) => end.outcome._tag === "interrupted")
-                  ? "Stopped summarizing"
-                  : "Couldn't summarize the earlier conversation"}
+                  ? trUi("Stopped summarizing")
+                  : trUi("Couldn't summarize the earlier conversation")}
               </div>
             )
           case "model_switched":
-            return <div key={item.key} className="chat-divider">Switched to {actions.modelName(item.entry.model)}</div>
+            return <div key={item.key} className="chat-divider">{trUi("Switched to")}{" "}{actions.modelName(item.entry.model)}</div>
         }
   }
 })
 
 /** A user message: its attachments/mentions and text, with its time and a copy button under it on hover. */
 function UserMessage({ item, actions }: { item: Extract<TimelineItem, { _tag: "user" }>; actions: TranscriptActions }) {
+  const trUi = useUiText()
   const chips = item.entry.parts.filter((part): part is Exclude<UserPart, { _tag: "text" }> => part._tag !== "text")
   const text = userPartsText(item.entry.parts)
   return (
@@ -348,7 +357,7 @@ function UserMessage({ item, actions }: { item: Extract<TimelineItem, { _tag: "u
         </div>
       )}
       <span className="chat-message-actions -mt-1">
-        {text.length > 0 && <CopyText text={text} label="Copy message" notify={actions.notify} />}
+        {text.length > 0 && <CopyText text={text} label={trUi("Copy message")} notify={actions.notify} />}
         <SentAt time={item.entry.time} />
       </span>
     </div>

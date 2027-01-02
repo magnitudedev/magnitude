@@ -1,3 +1,4 @@
+import { useUiText, translateUi, sharedUiText, type UiTranslator } from "../../i18n/draft"
 import { useEffect, useRef, useState } from "react"
 import { ArrowsDownUpIcon, CheckIcon, FunnelSimpleIcon } from "@phosphor-icons/react"
 import {
@@ -30,19 +31,19 @@ export const EXPLORE_SORT_OPTIONS: readonly SortOption<ExploreModelSort>[] = [
 ]
 
 /** Short inline label describing an active non-default sort, or null for default order. */
-export const formatSortSummary = (sort: LocalModelSort): string | null => {
+export const formatSortSummary = (sort: LocalModelSort, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): string | null => {
   switch (sort) {
     case "default": return null
-    case "speed": return "Fastest first"
-    case "size": return "Smallest first"
-    case "name": return "Name (A–Z)"
+    case "speed": return trUi("Fastest first")
+    case "size": return trUi("Smallest first")
+    case "name": return trUi("Name (A–Z)")
   }
 }
 
 /** Human-readable summary of active performance filters for inline captions and empty states. */
-export const describePerformanceFilter = (filter: ModelPerformanceFilter): string => {
+export const describePerformanceFilter = (filter: ModelPerformanceFilter, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): string => {
   const parts: string[] = []
-  if (filter.fitsOnly) parts.push("Fits on this machine")
+  if (filter.fitsOnly) parts.push(trUi("Fits on this machine"))
   if (filter.minSpeed !== null) parts.push(`≥ ${filter.minSpeed} tok/s`)
   return parts.join(" · ")
 }
@@ -88,6 +89,7 @@ export function ModelSortMenu<T extends string>({
   readonly disabled?: boolean
   readonly testId?: string
 }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(false)
   const ref = useMenuDismiss(open, () => setOpen(false))
   useEffect(() => {
@@ -104,10 +106,10 @@ export function ModelSortMenu<T extends string>({
         variant={isCustom ? "secondary" : "ghost"}
         disabled={disabled}
         data-testid={testId}
-        aria-label={`${label}: ${selected.label}`}
+        aria-label={`${label}: ${sharedUiText(trUi)(selected.label)}`}
         aria-haspopup="menu"
         aria-expanded={!disabled && open}
-        title={`${label}: ${selected.label}`}
+        title={`${label}: ${sharedUiText(trUi)(selected.label)}`}
         onClick={() => setOpen(current => !current)}
         className="relative"
       >
@@ -120,7 +122,7 @@ export function ModelSortMenu<T extends string>({
           aria-label={label}
           className="absolute right-0 top-8 z-30 w-48 rounded-lg border border-slate-200 bg-white p-1.5 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200"
         >
-          <p className="px-2 pb-1 pt-1 text-[11px] font-medium text-slate-500">Sort by</p>
+          <p className="px-2 pb-1 pt-1 text-[11px] font-medium text-slate-500">{trUi("Sort by")}</p>
           {options.map(option => {
             const active = option.value === value
             return (
@@ -136,8 +138,8 @@ export function ModelSortMenu<T extends string>({
                 className="flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <span className="min-w-0">
-                  <span className="block truncate">{option.label}</span>
-                  {option.hint && <span className="block text-[11px] text-slate-500">{option.hint}</span>}
+                  <span className="block truncate">{sharedUiText(trUi)(option.label)}</span>
+                  {option.hint && <span className="block text-[11px] text-slate-500">{sharedUiText(trUi)(option.hint)}</span>}
                 </span>
                 {active && <CheckIcon aria-hidden="true" className="size-3.5 shrink-0 text-blue-600 dark:text-blue-400" />}
               </button>
@@ -161,6 +163,7 @@ export function ExploreFilterMenu({
   readonly disabled?: boolean
   readonly testId?: string
 }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(false)
   const ref = useMenuDismiss(open, () => setOpen(false))
   useEffect(() => {
@@ -177,10 +180,10 @@ export function ExploreFilterMenu({
         variant={active ? "secondary" : "ghost"}
         disabled={disabled}
         data-testid={testId}
-        aria-label={activeCount > 0 ? `Filter (${activeCount} on)` : "Filter"}
+        aria-label={activeCount > 0 ? trUi("Filter ({count} on)", { count: activeCount }) : trUi("Filter")}
         aria-haspopup="menu"
         aria-expanded={!disabled && open}
-        title={active ? `Filter: ${describePerformanceFilter(filter)}` : "Filter"}
+        title={active ? trUi("Filter: {summary}", { summary: describePerformanceFilter(filter, trUi) }) : trUi("Filter")}
         onClick={() => setOpen(current => !current)}
         className="relative"
       >
@@ -190,10 +193,10 @@ export function ExploreFilterMenu({
       {!disabled && open && (
         <div
           role="menu"
-          aria-label="Filter results"
+          aria-label={trUi("Filter results")}
           className="absolute right-0 top-8 z-30 w-56 rounded-lg border border-slate-200 bg-white p-1.5 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200"
         >
-          <p className="px-2 pb-1 pt-1 text-[11px] font-medium text-slate-500">Minimum speed</p>
+          <p className="px-2 pb-1 pt-1 text-[11px] font-medium text-slate-500">{trUi("Minimum speed")}</p>
           <button
             type="button"
             role="menuitemradio"
@@ -202,7 +205,7 @@ export function ExploreFilterMenu({
             onClick={() => onChange({ ...filter, minSpeed: null })}
             className="flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            <span>Any speed</span>
+            <span>{trUi("Any speed")}</span>
             {filter.minSpeed === null && <CheckIcon aria-hidden="true" className="size-3.5 shrink-0 text-blue-600 dark:text-blue-400" />}
           </button>
           {SPEED_FILTER_THRESHOLDS.map(threshold => {
@@ -231,7 +234,7 @@ export function ExploreFilterMenu({
               onChange={event => onChange({ ...filter, fitsOnly: event.target.checked })}
               className="accent-blue-600"
             />
-            <span>Fits on this machine</span>
+            <span>{trUi("Fits on this machine")}</span>
           </label>
           {active && (
             <>
@@ -244,7 +247,7 @@ export function ExploreFilterMenu({
                 }}
                 className="w-full cursor-pointer rounded px-2 py-1.5 text-left text-xs font-medium text-blue-600 hover:bg-slate-100 dark:text-blue-400 dark:hover:bg-slate-800"
               >
-                Reset filters
+                {trUi("Reset filters")}
               </button>
             </>
           )}

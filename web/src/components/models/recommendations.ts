@@ -1,3 +1,4 @@
+import { translateUi, type UiTranslator } from "../../i18n/draft"
 import { useMemo } from "react"
 import { Option } from "effect"
 import { Result, useAtomValue } from "@effect-atom/atom-react"
@@ -58,20 +59,20 @@ export interface Recommendation {
  * and the fastest is named, or, where none meets the speed floor, the first is named fastest on this computer, or,
  * where no speed can be measured, the first says it fits with its speed unknown.
  */
-export const recommendedForYourMachine = (offered: readonly OfferedRecommendation[], owned: ReadonlySet<string>): readonly Recommendation[] => {
+export const recommendedForYourMachine = (offered: readonly OfferedRecommendation[], owned: ReadonlySet<string>, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): readonly Recommendation[] => {
   const { choices, speedUnknown } = onboardingChoices(offered)
   const speed = (entry: OfferedRecommendation) => entry.model.quants.find(quant => quant.key === entry.model.recommended)?.speed ?? 0
   const fastest = choices.reduce<OfferedRecommendation | undefined>((best, entry) => best && speed(best) >= speed(entry) ? best : entry, undefined)
   const belowFloor = choices.length > 0 && !speedUnknown && !choices.some(entry => entry.recommendation.meetsTarget)
   return choices.map((entry, index) => {
     const have = entry.model.quants.find(quant => owned.has(quant.key))
-    const ownedNote = have ? (have.bits > 0 ? `You have the ${have.bits}-bit quant` : `You have ${have.name}`) : undefined
+    const ownedNote = have ? (have.bits > 0 ? trUi("You have the {bits}-bit quant", { bits: have.bits }) : trUi("You have {name}", { name: have.name })) : undefined
     return {
       model: entry.model,
       note: ownedNote
-        ?? (speedUnknown ? (index === 0 ? "Fits this computer; its speed can’t be measured here" : undefined)
-          : belowFloor ? (index === 0 ? "Fastest on this computer" : undefined)
-          : index === 0 ? "Smartest that runs well here" : entry === fastest ? "Fastest" : undefined),
+        ?? (speedUnknown ? (index === 0 ? trUi("Fits this computer; its speed can’t be measured here") : undefined)
+          : belowFloor ? (index === 0 ? trUi("Fastest on this computer") : undefined)
+          : index === 0 ? trUi("Smartest that runs well here") : entry === fastest ? trUi("Fastest") : undefined),
     }
   })
 }

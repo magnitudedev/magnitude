@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useEffect, useRef, useState } from "react"
 import { CheckIcon } from "@phosphor-icons/react"
 import { Cause, Option } from "effect"
@@ -26,6 +27,7 @@ export function CustomInstructionsRowView({
   readonly errorMessage: string | undefined
   readonly onSave: (instructions: Option.Option<string>) => void
 }) {
+  const trUi = useUiText()
   const current = Result.isSuccess(settings) ? settings.value : null
   const savedText = current ? Option.getOrElse(current.instructions, () => "") : ""
 
@@ -122,28 +124,28 @@ export function CustomInstructionsRowView({
   }
 
   const alert = hasError
-    ? <ErrorNotice title="Custom instructions weren’t saved" description={errorMessage} />
+    ? <ErrorNotice title={trUi("Custom instructions weren’t saved")} description={errorMessage} />
     : Result.isFailure(settings)
-    ? <ErrorNotice title="Couldn’t read custom instructions" description="Chats will continue without custom instructions." />
+    ? <ErrorNotice title={trUi("Couldn’t read custom instructions")} description={trUi("Chats will continue without custom instructions.")} />
     : undefined
 
   return (
     <SettingsRow
       label={
         <span className="inline-flex flex-wrap items-center gap-x-3">
-          Custom instructions
+          {trUi("Custom instructions")}
           {current && (
             <span
               role="status"
               className="inline-flex items-center gap-1 text-xs font-normal text-slate-500 dark:text-slate-400"
             >
               {status === "Saved" && <CheckIcon aria-hidden="true" className="size-3.5" />}
-              {status}
+              {trUi(status)}
             </span>
           )}
         </span>
       }
-      hint="Added to Magnitude's instructions in every chat. Applies on your next message."
+      hint={trUi("Added to Magnitude's instructions in every chat. Applies on your next message.")}
       alert={alert}
       control={
         current && hasText ? (
@@ -154,7 +156,7 @@ export function CustomInstructionsRowView({
             disabled={saving}
             onClick={handleClear}
           >
-            Clear
+            {trUi("Clear")}
           </Button>
         ) : undefined
       }
@@ -162,8 +164,8 @@ export function CustomInstructionsRowView({
       {current ? (
         <div className="mt-3">
           <textarea
-            aria-label="Custom instructions"
-            placeholder="For example: Always reply concisely, prefer TypeScript, or explain tradeoffs before editing."
+            aria-label={trUi("Custom instructions")}
+            placeholder={trUi("For example: Always reply concisely, prefer TypeScript, or explain tradeoffs before editing.")}
             rows={4}
             maxLength={MAX_CHAT_PROMPT_LENGTH}
             value={shownText}
@@ -173,15 +175,7 @@ export function CustomInstructionsRowView({
           />
           {current.hasSystemPromptOverride && (
             <p className="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
-              A custom base system prompt is active via{" "}
-              <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                chatSystemPrompt
-              </code>{" "}
-              in{" "}
-              <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                config.json
-              </code>
-              . These instructions are appended to it.
+              {trUi("A custom base system prompt is active via {setting} in {file}. These instructions are appended to it.", { setting: "chatSystemPrompt", file: "config.json" })}
             </p>
           )}
         </div>
@@ -193,6 +187,7 @@ export function CustomInstructionsRowView({
 }
 
 export function CustomInstructionsRow() {
+  const trUi = useUiText()
   const client = useAgentClient()
   const settings = useAtomValue(client.Configuration.GetChatInstructions({})).result
   const save = useAtomSet(client.Configuration.SetChatInstructions)
@@ -203,8 +198,8 @@ export function CustomInstructionsRow() {
       onSome: (error) =>
         error instanceof ServerSettingsFailed
           ? error.message
-          : "Your previous custom instructions are still in use.",
-      onNone: () => "Your previous custom instructions are still in use.",
+          : trUi("Your previous custom instructions are still in use."),
+      onNone: () => trUi("Your previous custom instructions are still in use."),
     })
     : undefined
 

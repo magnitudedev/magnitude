@@ -1,3 +1,4 @@
+import { translateUi, type UiTranslator } from "./i18n/draft"
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import { formatStartupRetryDescription } from "./service-view"
@@ -65,4 +66,13 @@ describe("startup retry diagnostics UI", () => {
     expect(html).toContain("Magnitude is having trouble starting")
     expect(html).toContain("Proxy authentication required (HTTP 407)")
   })
+})
+
+it("preserves raw startup diagnostics and localizes timing", () => {
+  const ko: UiTranslator = (source, params) => translateUi("ko", source, params)
+  const message = "TLS error: {path} / ENOENT"
+  expect(formatStartupRetryDescription({ message, retryAtMillis: 12_000 }, 5_100, ko))
+    .toBe(message + " 7초 후 다시 시도합니다.")
+  expect(formatStartupRetryDescription({ message, retryAtMillis: 0 }, 1, ko))
+    .toBe(message + " 지금 다시 시도 중…")
 })

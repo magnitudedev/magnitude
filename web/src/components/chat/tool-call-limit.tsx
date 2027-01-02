@@ -1,3 +1,4 @@
+import { useUiText, translateUi, type UiTranslator } from "../../i18n/draft"
 import { Cause, Option } from "effect"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { useAgentClient } from "@magnitudedev/client-common"
@@ -22,10 +23,10 @@ export interface ToolCallLimitOption {
 
 const TOOL_CALL_PRESETS: ReadonlyArray<number> = [25, 50, 100, 250, 500, 1000]
 
-export const formatToolCallLimitLabel = (limit: number): string =>
+export const formatToolCallLimitLabel = (limit: number, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): string =>
   limit === DEFAULT_MAX_TOOL_CALLS_PER_TURN
-    ? `${number(limit)} (default)`
-    : `${number(limit)} ${limit === 1 ? "call" : "calls"}`
+    ? trUi("{count} (default)", { count: number(limit) })
+    : trUi(limit === 1 ? "{count} call" : "{count} calls", { count: number(limit) })
 
 export const toolCallLimitValue = (limit: MaxToolCallsPerTurn): string =>
   limit === null ? UNLIMITED_TOOL_CALLS_VALUE : String(limit)
@@ -43,13 +44,14 @@ export const parseToolCallLimitValue = (value: string): MaxToolCallsPerTurn | un
  */
 export const buildToolCallLimitOptions = (
   current: MaxToolCallsPerTurn,
+  trUi: UiTranslator = (source, params) => translateUi("en", source, params),
 ): ReadonlyArray<ToolCallLimitOption> => {
   const numericEntries = TOOL_CALL_PRESETS.includes(current ?? -1) || current === null
     ? TOOL_CALL_PRESETS
     : [...TOOL_CALL_PRESETS, current].sort((left, right) => left - right)
   return [
-    ...numericEntries.map((limit) => ({ value: String(limit), label: formatToolCallLimitLabel(limit) })),
-    { value: UNLIMITED_TOOL_CALLS_VALUE, label: "Unlimited" },
+    ...numericEntries.map((limit) => ({ value: String(limit), label: formatToolCallLimitLabel(limit, trUi) })),
+    { value: UNLIMITED_TOOL_CALLS_VALUE, label: trUi("Unlimited") },
   ]
 }
 
@@ -64,13 +66,14 @@ export function ToolCallLimitRowView({
   readonly errorMessage: string | undefined
   readonly onChange: (maxToolCallsPerTurn: MaxToolCallsPerTurn) => void
 }) {
+  const trUi = useUiText()
   const current = Result.isSuccess(settings) ? settings.value : null
-  const options = current ? buildToolCallLimitOptions(current.maxToolCallsPerTurn) : []
+  const options = current ? buildToolCallLimitOptions(current.maxToolCallsPerTurn, trUi) : []
   const selectedValue = current ? toolCallLimitValue(current.maxToolCallsPerTurn) : undefined
   const alert = !saving && errorMessage !== undefined
-    ? <ErrorNotice title="The tool-call limit wasn’t saved" description={errorMessage} />
+    ? <ErrorNotice title={trUi("The tool-call limit wasn’t saved")} description={errorMessage} />
     : Result.isFailure(settings)
-    ? <ErrorNotice title="Couldn’t read the tool-call limit" description="Turns will continue using the default of 100 tool calls." />
+    ? <ErrorNotice title={trUi("Couldn’t read the tool-call limit")} description={trUi("Turns will continue using the default of 100 tool calls.")} />
     : undefined
   const control = current
     ? <Select
@@ -84,7 +87,7 @@ export function ToolCallLimitRowView({
           onChange(parsed)
         }}
       >
-        <SelectTrigger aria-label="Tool calls per turn" className="w-44 text-[13px]"><SelectValue /></SelectTrigger>
+        <SelectTrigger aria-label={trUi("Tool calls per turn")} className="w-44 text-[13px]"><SelectValue /></SelectTrigger>
         <SelectContent>
           {options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}
         </SelectContent>
@@ -93,14 +96,15 @@ export function ToolCallLimitRowView({
     ? <Skeleton aria-hidden="true" className="h-8 w-44" />
     : undefined
   return <SettingsRow
-    label="Tool calls per turn"
-    hint="Pauses a turn after this many tool calls so you can review or continue."
+    label={trUi("Tool calls per turn")}
+    hint={trUi("Pauses a turn after this many tool calls so you can review or continue.")}
     alert={alert}
     control={control}
   />
 }
 
 export function ToolCallLimitRow() {
+  const trUi = useUiText()
   const client = useAgentClient()
   const settings = useAtomValue(client.Configuration.GetMaxToolCallsPerTurn({})).result
   const save = useAtomSet(client.Configuration.SetMaxToolCallsPerTurn)
@@ -108,8 +112,8 @@ export function ToolCallLimitRow() {
   const failed = !saving.waiting && Result.isFailure(saving)
   const errorMessage = failed
     ? Option.match(Cause.failureOption(saving.cause), {
-      onSome: error => error instanceof ServerSettingsFailed ? error.message : "Your previous tool-call limit is still in use.",
-      onNone: () => "Your previous tool-call limit is still in use.",
+      onSome: error => error instanceof ServerSettingsFailed ? error.message : trUi("Your previous tool-call limit is still in use."),
+      onNone: () => trUi("Your previous tool-call limit is still in use."),
     })
     : undefined
   return <ToolCallLimitRowView

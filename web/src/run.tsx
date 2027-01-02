@@ -1,3 +1,4 @@
+import { useUiText, type Locale, getUiLocale, subscribeUiLocale } from "./i18n/draft"
 import "./styles/tailwind.css"
 import { createRoot } from "react-dom/client"
 import { useMemo, type ReactNode } from "react"
@@ -32,6 +33,8 @@ export interface ApplicationEntry<E> {
   readonly canSignIn: boolean
   /** A desktop window reconnects whenever its owner restarts the service; a browser retries on its own schedule. */
   readonly reconnect: "Automatic" | "OnConnect"
+  /** Desktop may mirror presentation language in its native UI; browser has no native host. */
+  readonly onLocaleChange?: (locale: Locale) => void
 }
 
 /** The app before it has reached the service: a non-interactive Chat skeleton for returning users, or onboarding when this window hasn’t finished it. */
@@ -46,27 +49,38 @@ function BootShell({ platform }: { platform: string | undefined }) {
 }
 
 function SessionGate({ platform }: { platform: string | undefined }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const session = useAtomValue(useMemo(() => client.runtime.atom(ApplicationSession), [client]))
   if (Result.isSuccess(session)) return <SessionProvider session={session.value}><App /></SessionProvider>
-  if (Result.isFailure(session)) return <div className="p-6"><ErrorNotice title="Magnitude couldn’t open" description="Reload this window. If it still won’t open, restart Magnitude." /></div>
+  if (Result.isFailure(session)) return <div className="p-6"><ErrorNotice title={trUi("Magnitude couldn’t open")} description={trUi("Reload this window. If it still won’t open, restart Magnitude.")} /></div>
   return <BootShell platform={platform} />
+}
+
+function ApplicationErrorBoundary({ children }: { children: ReactNode }) {
+  const trUi = useUiText()
+  return <ErrorBoundary className="p-6" title={trUi("Magnitude ran into an unexpected error")} description={trUi("Reload this window to continue.")} actionLabel={trUi("Reload")} onReset={() => window.location.reload()}>{children}</ErrorBoundary>
+}
+
+function BootFailure() {
+  const trUi = useUiText()
+  return <div className="p-6"><ErrorNotice title={trUi("Magnitude couldn’t open")} description={trUi("Quit Magnitude and open it again.")} /></div>
 }
 
 /** Renders the app into `#root` for one host; this is the entry's single Effect boundary. */
 export const renderApplication = <E,>(entry: ApplicationEntry<E>) => {
   const root = createRoot(document.getElementById("root")!)
-  const renderWithBoundary = (content: ReactNode) => root.render(
-    <ErrorBoundary
-      className="p-6"
-      title="Magnitude ran into an unexpected error"
-      description="Reload this window to continue."
-      actionLabel="Reload"
-      onReset={() => window.location.reload()}
-    >
-      {content}
-    </ErrorBoundary>,
-  )
+  if (entry.onLocaleChange) {
+    let last: Locale | undefined
+    const sync = () => {
+      const locale = getUiLocale()
+      if (locale !== last) { last = locale; entry.onLocaleChange?.(locale) }
+    }
+    sync()
+    const unsubscribe = subscribeUiLocale(sync)
+    window.addEventListener("pagehide", event => { if (!event.persisted) unsubscribe() })
+  }
+  const renderWithBoundary = (content: ReactNode) => root.render(<ApplicationErrorBoundary>{content}</ApplicationErrorBoundary>)
   const platform = Option.getOrUndefined(Option.map(entry.host.window, window => window.platform))
   if (platform !== undefined) document.documentElement.dataset.desktopPlatform = platform
   const boot = Effect.gen(function* () {
@@ -107,6 +121,6 @@ export const renderApplication = <E,>(entry: ApplicationEntry<E>) => {
   })
   Effect.runPromise(boot).catch(error => {
     console.error(error)
-    root.render(<div className="p-6"><ErrorNotice title="Magnitude couldn’t open" description="Quit Magnitude and open it again." /></div>)
+    root.render(<BootFailure />)
   })
 }

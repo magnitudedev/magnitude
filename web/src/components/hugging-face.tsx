@@ -1,3 +1,4 @@
+import { useUiText, type UiTranslator } from "../i18n/draft"
 import { useState } from "react"
 import { Cause, Effect, Exit, Option } from "effect"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
@@ -20,6 +21,12 @@ import type { CandidateNotice } from "./candidate-errors"
 const failureNotice = (cause: Cause.Cause<unknown>, title: string): NoticeContent => Option.match(Cause.failureOption(cause), {
   onSome: error => ({ title, description: error instanceof HuggingFaceSignInFailed ? error.message : "Couldn’t reach the Magnitude service. Try again." }),
   onNone: () => ({ title, description: "Try again." }),
+})
+
+const localizeSignInNotice = (notice: NoticeContent, trUi: UiTranslator): NoticeContent => ({
+  ...notice,
+  title: notice.title === "Couldn’t start signing in to Hugging Face" || notice.title === "Couldn’t cancel signing in" || notice.title === "Couldn’t sign out of Hugging Face" ? trUi(notice.title) : notice.title,
+  description: notice.description === "Couldn’t reach the Magnitude service. Try again." || notice.description === "Try again." ? trUi(notice.description) : notice.description,
 })
 
 /** A device sign-in this window started: the code to enter, the page to enter it on, and when the code expires. */
@@ -76,18 +83,19 @@ const expiryTime = (expiresAt: number) => new Date(expiresAt).toLocaleTimeString
 
 /** The code to enter on Hugging Face, with Copy and a button that opens the page to enter it on. */
 export function DeviceCodePanel({ code, onCopy, onOpen }: { code: DeviceCode; onCopy: () => Promise<boolean>; onOpen: () => void }) {
+  const trUi = useUiText()
   const [copied, setCopied] = useState<"idle" | "copied" | "failed">("idle")
   return <div className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-900">
-    <p className="m-0 text-xs text-slate-600 dark:text-slate-400">Enter this code on Hugging Face</p>
+    <p className="m-0 text-xs text-slate-600 dark:text-slate-400">{trUi("Enter this code on Hugging Face")}</p>
     <div className="mt-1.5 flex flex-wrap items-center gap-2">
-      <code aria-label="Hugging Face sign-in code" className="mr-1 select-all font-mono text-2xl font-semibold tracking-[0.15em] text-slate-900 dark:text-slate-100">{code.userCode}</code>
+      <code aria-label={trUi("Hugging Face sign-in code")} className="mr-1 select-all font-mono text-2xl font-semibold tracking-[0.15em] text-slate-900 dark:text-slate-100">{code.userCode}</code>
       <Button size="sm" variant="outline" onClick={() => void onCopy().then(ok => setCopied(ok ? "copied" : "failed"))}>
-        {copied === "copied" ? <CheckIcon aria-hidden="true" className="text-green-600" /> : <CopyIcon aria-hidden="true" />}{copied === "copied" ? "Copied" : "Copy"}
+        {copied === "copied" ? <CheckIcon aria-hidden="true" className="text-green-600" /> : <CopyIcon aria-hidden="true" />}{copied === "copied" ? trUi("Copied") : trUi("Copy")}
       </Button>
-      <Button size="sm" onClick={onOpen}>Open huggingface.co<ArrowUpRightIcon aria-hidden="true" /></Button>
+      <Button size="sm" onClick={onOpen}>{trUi("Open huggingface.co")}<ArrowUpRightIcon aria-hidden="true" /></Button>
     </div>
-    <p className="mt-1.5 mb-0 text-xs text-slate-500">The code expires at {expiryTime(code.expiresAt)}.</p>
-    {copied === "failed" && <p role="alert" className="mt-1 mb-0 text-xs text-red-700 dark:text-red-300">Couldn’t copy the code. Select it and copy it yourself.</p>}
+    <p className="mt-1.5 mb-0 text-xs text-slate-500">{trUi("The code expires at")}{" "}{expiryTime(code.expiresAt)}.</p>
+    {copied === "failed" && <p role="alert" className="mt-1 mb-0 text-xs text-red-700 dark:text-red-300">{trUi("Couldn’t copy the code. Select it and copy it yourself.")}</p>}
   </div>
 }
 
@@ -114,15 +122,16 @@ export function HuggingFaceRowView({ account, pending, notice, deviceCode, onSig
   onCopyCode: () => Promise<boolean>
   onOpenVerification: () => void
 }) {
+  const trUi = useUiText()
   if (!Result.isSuccess(account)) return <SettingsRow label={huggingFaceLabel}
     hint={Result.isFailure(account) ? undefined : <SkeletonLine className="h-4 text-xs" width="220px" />}
-    alert={Result.isFailure(account) ? <ErrorNotice title="Couldn’t read your Hugging Face account" description="Check the service in Settings, then try again." /> : undefined} />
+    alert={Result.isFailure(account) ? <ErrorNotice title={trUi("Couldn’t read your Hugging Face account")} description={trUi("Check the service in Settings, then try again.")} /> : undefined} />
   const current = account.value
   const code = visibleDeviceCode(current, deviceCode, Date.now())
-  return <SettingsRow label={huggingFaceLabel} hint={<AccountHint account={current} />} alert={notice && <ErrorNotice {...notice} />}
-    control={current._tag === "SignedOut" ? <Button size="sm" variant="outline" disabled={pending} onClick={onSignIn}>Sign in</Button>
-      : current._tag === "SigningIn" ? <Button size="sm" variant="outline" disabled={pending} onClick={onCancel}>Cancel</Button>
-      : <Button size="sm" variant="outline" disabled={pending} onClick={onSignOut}>Sign out</Button>}>
+  return <SettingsRow label={huggingFaceLabel} hint={<AccountHint account={current} />} alert={notice && <ErrorNotice {...localizeSignInNotice(notice, trUi)} />}
+    control={current._tag === "SignedOut" ? <Button size="sm" variant="outline" disabled={pending} onClick={onSignIn}>{trUi("Sign in")}</Button>
+      : current._tag === "SigningIn" ? <Button size="sm" variant="outline" disabled={pending} onClick={onCancel}>{trUi("Cancel")}</Button>
+      : <Button size="sm" variant="outline" disabled={pending} onClick={onSignOut}>{trUi("Sign out")}</Button>}>
     {Option.isSome(code) && <DeviceCodePanel key={code.value.attemptId} code={code.value} onCopy={onCopyCode} onOpen={onOpenVerification} />}
   </SettingsRow>
 }
@@ -160,33 +169,36 @@ export function HuggingFaceAccessActions({ error, account, starting, onSignIn, o
   onSignIn: () => void
   onRetry: (() => void) | undefined
 }) {
-  const retry = onRetry && <NoticeAction onClick={onRetry}>Try again</NoticeAction>
+  const trUi = useUiText()
+  const retry = onRetry && <NoticeAction onClick={onRetry}>{trUi("Try again")}</NoticeAction>
   if (error.access === "AcceptTerms") return <>
-    <a href={huggingFaceRepositoryUrl(error.repository)} target="_blank" rel="noreferrer" className={linkAction}>Open on Hugging Face<ArrowUpRightIcon aria-hidden="true" className="size-3" /></a>
+    <a href={huggingFaceRepositoryUrl(error.repository)} target="_blank" rel="noreferrer" className={linkAction}>{trUi("Open on Hugging Face")}<ArrowUpRightIcon aria-hidden="true" className="size-3" /></a>
     {retry}
   </>
   const state = Option.map(account, current => current._tag)
   return <>
     {Option.isSome(account) && account.value._tag === "SigningIn" ? <NoticeAction disabled onClick={onSignIn}>{huggingFaceAccountSummary(account.value)}</NoticeAction>
-      : !Option.contains(state, "SignedIn") && <NoticeAction disabled={starting} onClick={onSignIn}>Sign in</NoticeAction>}
+      : !Option.contains(state, "SignedIn") && <NoticeAction disabled={starting} onClick={onSignIn}>{trUi("Sign in")}</NoticeAction>}
     {retry}
   </>
 }
 
 function HuggingFaceAccessNotice({ notice, error, onRetry }: { notice: CandidateNotice; error: HuggingFaceAccessRequired; onRetry: (() => void) | undefined }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const account = useAtomValue(client.HuggingFace.GetHuggingFaceAccount({})).result
   const { signIn, starting, failure, deviceCode, copyCode, openVerification } = useHuggingFaceSignIn()
   const code = error.access === "SignIn" && Result.isSuccess(account) ? visibleDeviceCode(account.value, deviceCode, Date.now()) : Option.none<DeviceCode>()
   return <ErrorNotice {...notice} actions={<HuggingFaceAccessActions error={error} account={Result.isSuccess(account) ? Option.some(account.value) : Option.none()}
     starting={starting} onSignIn={signIn} onRetry={onRetry} />}>
-    {error.access === "SignIn" && failure && <p className="mt-1 text-xs leading-5">{failure.title}. {failure.description}</p>}
+    {error.access === "SignIn" && failure && <p className="mt-1 text-xs leading-5">{localizeSignInNotice(failure, trUi).title}. {localizeSignInNotice(failure, trUi).description}</p>}
     {Option.isSome(code) && <DeviceCodePanel key={code.value.attemptId} code={code.value} onCopy={copyCode} onOpen={openVerification} />}
   </ErrorNotice>
 }
 
 /** A candidate failure with Try again when it may clear, and Hugging Face's sign-in or terms when a gated repository needs them. */
 export function CandidateErrorNotice({ notice, onRetry }: { notice: CandidateNotice; onRetry?: () => void }) {
+  const trUi = useUiText()
   if (notice.access) return <HuggingFaceAccessNotice notice={notice} error={notice.access} onRetry={onRetry} />
-  return <ErrorNotice {...notice} actions={notice.retryable && onRetry ? <NoticeAction onClick={onRetry}>Try again</NoticeAction> : undefined} />
+  return <ErrorNotice {...notice} actions={notice.retryable && onRetry ? <NoticeAction onClick={onRetry}>{trUi("Try again")}</NoticeAction> : undefined} />
 }

@@ -1,3 +1,4 @@
+import { useUiText, sharedUiText } from "../../i18n/draft"
 import { useState, type ReactNode } from "react"
 import { Option } from "effect"
 import { useAtomValue, Result } from "@effect-atom/atom-react"
@@ -79,16 +80,17 @@ function FullOutput({ sessionId, blobId }: { sessionId: SessionId; blobId: BlobI
 }
 
 function OutputPage({ sessionId, blobId, offset, last, more }: { sessionId: SessionId; blobId: BlobId; offset: number; last: boolean; more: () => void }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const page = useAtomValue(client.Session.ReadToolOutput({ sessionId, blobId, offset, limit: OUTPUT_PAGE_LINES })).result
-  if (Result.isInitial(page)) return <p className="chat-tool-note">Loading the full output…</p>
-  if (Result.isFailure(page)) return <p className="chat-tool-note">The full output could not be loaded.</p>
+  if (Result.isInitial(page)) return <p className="chat-tool-note">{trUi("Loading the full output…")}</p>
+  if (Result.isFailure(page)) return <p className="chat-tool-note">{trUi("The full output could not be loaded.")}</p>
   const shown = Math.min(offset + OUTPUT_PAGE_LINES, page.value.totalLines)
   return <>
     <pre className="chat-tool-output chat-tool-output-whole">{printedOutput(page.value.text)}</pre>
     {last && shown < page.value.totalLines && (
       <button type="button" className="chat-tool-open" onClick={more}>
-        Show more ({shown.toLocaleString()} of {page.value.totalLines.toLocaleString()} lines shown)
+        {trUi("Show more ({shown} of {total} lines shown)", { shown: shown.toLocaleString(), total: page.value.totalLines.toLocaleString() })}
       </button>
     )}
   </>
@@ -104,6 +106,7 @@ const storedFileLabel = (file: StoredFile): string =>
  * them back in place, read from the saved blob when the output was too long to keep.
  */
 function CommandTextBlock({ block, sessionId }: { block: Extract<ContentBlock, { _tag: "text" }>; sessionId: SessionId }) {
+  const trUi = useUiText()
   const [full, setFull] = useState(false)
   const savedFile = Option.getOrUndefined(block.saved)
   const savedTruncated = savedFile !== undefined && Option.exists(savedFile.truncated, Boolean)
@@ -120,8 +123,8 @@ function CommandTextBlock({ block, sessionId }: { block: Extract<ContentBlock, {
   const collapsed = lines.length - tail.length
   const showExpand = collapsed > 0 || savedFile !== undefined
   const expandLabel = savedFile !== undefined
-    ? (savedTruncated ? "[Output truncated — show saved partial output]" : "[Output truncated — show full saved output]")
-    : `[… ${collapsed.toLocaleString()} ${collapsed === 1 ? "line" : "lines"} collapsed, show all]`
+    ? (savedTruncated ? trUi("[Output truncated — show saved partial output]") : trUi("[Output truncated — show full saved output]"))
+    : trUi(collapsed === 1 ? "[… {count} line collapsed, show all]" : "[… {count} lines collapsed, show all]", { count: collapsed.toLocaleString() })
   return (
     <pre className="chat-tool-output chat-tool-output-whole">
       {showExpand && (
@@ -130,13 +133,14 @@ function CommandTextBlock({ block, sessionId }: { block: Extract<ContentBlock, {
         </button>
       )}
       {tail.join("\n")}
-      {!showExpand && truncated && "\n[Output truncated]"}
+      {!showExpand && truncated && "\n" + trUi("[Output truncated]")}
     </pre>
   )
 }
 
 /** One non-command text block, with independent access to its own saved blob when spilled. */
 function TextBlockView({ block, sessionId }: { block: Extract<ContentBlock, { _tag: "text" }>; sessionId: SessionId }) {
+  const trUi = useUiText()
   const [full, setFull] = useState(false)
   const savedFile = Option.getOrUndefined(block.saved)
   const truncated = Option.exists(block.truncated, Boolean)
@@ -148,10 +152,10 @@ function TextBlockView({ block, sessionId }: { block: Extract<ContentBlock, { _t
       {block.text.length > 0 && <pre className="chat-tool-output">{block.text}</pre>}
       {savedFile && (
         <button type="button" className="chat-tool-open" onClick={() => setFull(true)}>
-          {Option.exists(savedFile.truncated, Boolean) ? "Show saved partial output" : "Show full output"}
+          {Option.exists(savedFile.truncated, Boolean) ? trUi("Show saved partial output") : trUi("Show full output")}
         </button>
       )}
-      {!savedFile && truncated && <p className="chat-tool-note">Output truncated.</p>}
+      {!savedFile && truncated && <p className="chat-tool-note">{trUi("Output truncated.")}</p>}
     </>
   )
 }
@@ -207,6 +211,7 @@ function ToolDetailsView({
   openBlob: (file: StoredFile) => void
   tail?: string
 }) {
+  const trUi = useUiText()
   return Option.match(call.end, {
     onNone: () => (
       <>
@@ -230,7 +235,7 @@ function ToolDetailsView({
         const isCommand = Option.exists(outcome.details, (d) => d._tag === "command") || call.name === "shell"
         return (
           <>
-            <p className="chat-tool-note">{Option.isSome(call.started) ? "Stopped before it finished." : "Not run."}</p>
+            <p className="chat-tool-note">{Option.isSome(call.started) ? trUi("Stopped before it finished.") : trUi("Not run.")}</p>
             {Option.isSome(outcome.content) && (
               <ContentBlocksView blocks={outcome.content.value} sessionId={sessionId} openBlob={openBlob} command={isCommand} />
             )}
@@ -243,7 +248,7 @@ function ToolDetailsView({
       if (details?._tag === "command") {
         const hasOutput = outcome.content.some((block) =>
           block._tag === "file" || block.text.length > 0 || Option.isSome(block.saved) || Option.exists(block.truncated, Boolean))
-        const note = commandDetailsNote(call, details, hasOutput)
+        const note = commandDetailsNote(call, details, hasOutput, sharedUiText(trUi))
         return (
           <>
             {note && <p className="chat-tool-note">{note}</p>}
@@ -309,8 +314,9 @@ export function ToolLineRow({
   open?: boolean
   onToggle?: () => void
 }) {
+  const trUi = useUiText()
   const [localOpen, setLocalOpen] = useState(false)
-  const line = toolLine(call)
+  const line = toolLine(call, sharedUiText(trUi))
   const running = active || line.tone === "running" || line.tone === "pending"
   const outcome = Option.getOrUndefined(call.end)?.outcome
   const details = outcome?._tag === "completed" ? Option.getOrUndefined(outcome.details) : undefined

@@ -1,25 +1,24 @@
+import { englishPresentation, type PresentationText } from "../utils/presentation-text"
 import { Option } from "effect"
 import type { DrafterNotUsable, ModelAcquisitionFailure, ModelLocationKind, ModelVersionNotRunnable, UnsupportedReason } from "@magnitudedev/sdk"
 import { formatContext, formatMemorySize, formatStorageSize } from "../utils/format-bytes"
 import { huggingFaceAccessMessage } from "../hugging-face/account"
 
-export const modelDownloadFailureMessage = (failure: ModelAcquisitionFailure): string => {
+export const modelDownloadFailureMessage = (failure: ModelAcquisitionFailure, text: PresentationText = englishPresentation): string => {
   switch (failure._tag) {
-    case "Interrupted": return "The download was interrupted. Try again to continue."
+    case "Interrupted": return text("The download was interrupted. Try again to continue.")
     case "InsufficientDiskSpace":
-      return `Not enough disk space. Free at least ${formatStorageSize(
-        Math.max(0, failure.requiredBytes - failure.availableBytes),
-      )} and try again.`
-    case "SourceUnavailable": return "This model is not available from its source."
-    case "HuggingFaceAccessRequired": return huggingFaceAccessMessage(failure.access)
+      return text("Not enough disk space. Free at least {size} and try again.", { size: formatStorageSize(Math.max(0, failure.requiredBytes - failure.availableBytes)) })
+    case "SourceUnavailable": return text("This model is not available from its source.")
+    case "HuggingFaceAccessRequired": return text(huggingFaceAccessMessage(failure.access))
     case "SourceAccessRefused": return failure.message
     case "NetworkUnavailable":
-      return "Couldn’t reach the model source. Check your connection and try again."
+      return text("Couldn’t reach the model source. Check your connection and try again.")
     case "ProxyAuthenticationRequired":
-      return "Proxy authentication required. Check your system proxy credentials or HTTP_PROXY / HTTPS_PROXY settings, then try again."
-    case "CorruptDownload": return "The downloaded file couldn’t be verified. Try the download again."
+      return text("Proxy authentication required. Check your system proxy credentials or HTTP_PROXY / HTTPS_PROXY settings, then try again.")
+    case "CorruptDownload": return text("The downloaded file couldn’t be verified. Try the download again.")
     case "LocalStorageFailure":
-      return "Magnitude couldn’t write the model to disk. Check disk access and try again."
+      return text("Magnitude couldn’t write the model to disk. Check disk access and try again.")
     case "Internal": return failure.message
   }
 }

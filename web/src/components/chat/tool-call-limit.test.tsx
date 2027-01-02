@@ -1,8 +1,9 @@
+import { translateUi, type UiTranslator } from "../../i18n/draft"
 import { renderToStaticMarkup } from "react-dom/server"
-import type { ReactElement } from "react"
+import { act, create } from "react-test-renderer"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { Result } from "@effect-atom/atom-react"
-import { ServerSettingsFailed, type MaxToolCallsPerTurn, type MaxToolCallsPerTurnSettings } from "@magnitudedev/sdk"
+import { ServerSettingsFailed, type MaxToolCallsPerTurnSettings } from "@magnitudedev/sdk"
 import {
   buildToolCallLimitOptions,
   parseToolCallLimitValue,
@@ -104,17 +105,32 @@ describe("ToolCallLimitRow", () => {
     expect(customHtml).toContain("75 calls")
   })
 
-  it("wires ToolCallLimitRow to SetMaxToolCallsPerTurn and ServerSettingsFailed messages", () => {
+  it("wires ToolCallLimitRow to SetMaxToolCallsPerTurn and ServerSettingsFailed messages", async () => {
     fake.settings.current = Result.success({ maxToolCallsPerTurn: 100 })
     fake.setResult.current = Result.fail(new ServerSettingsFailed({ message: "Config is read-only" }))
-    const row = ToolCallLimitRow() as ReactElement<{
-      onChange: (maxToolCallsPerTurn: MaxToolCallsPerTurn) => void
-      errorMessage: string | undefined
-    }>
-    expect(row.props.errorMessage).toBe("Config is read-only")
-    row.props.onChange(250)
-    expect(fake.setSpy).toHaveBeenCalledWith({ maxToolCallsPerTurn: 250 })
-    row.props.onChange(null)
-    expect(fake.setSpy).toHaveBeenCalledWith({ maxToolCallsPerTurn: null })
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+    let rendered: ReturnType<typeof create> | undefined
+    try {
+      await act(async () => { rendered = create(<ToolCallLimitRow />) })
+      const row = rendered!.root.findByType(ToolCallLimitRowView)
+      expect(row.props.errorMessage).toBe("Config is read-only")
+      row.props.onChange(250)
+      expect(fake.setSpy).toHaveBeenCalledWith({ maxToolCallsPerTurn: 250 })
+      row.props.onChange(null)
+      expect(fake.setSpy).toHaveBeenCalledWith({ maxToolCallsPerTurn: null })
+    } finally {
+      if (rendered) await act(async () => rendered!.unmount())
+      vi.unstubAllGlobals()
+    }
   })
+})
+
+it("renders Korean tool-call labels without altering any selectable value", () => {
+  const ko: UiTranslator = (source, params) => translateUi("ko", source, params)
+  const en = buildToolCallLimitOptions(75)
+  const localized = buildToolCallLimitOptions(75, ko)
+  expect(localized.map(x => x.value)).toEqual(en.map(x => x.value))
+  expect(localized.find(x => x.value === "75")?.label).toBe("75회 호출")
+  expect(localized.find(x => x.value === "100")?.label).toBe("100 (기본값)")
+  expect(localized.at(-1)?.label).toBe("제한 없음")
 })

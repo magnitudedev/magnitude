@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { memo, useMemo, useRef, useState } from "react"
 import { Atom, useAtomMount } from "@effect-atom/atom-react"
 import { Effect, Fiber } from "effect"
@@ -15,6 +16,7 @@ export const ChatCodeBlock = memo(function ChatCodeBlock({
   language: string
   notify: (text: string) => void
 }) {
+  const trUi = useUiText()
   const [copiedText, setCopiedText] = useState<string | null>(null)
   const copying = useRef<Fiber.RuntimeFiber<void, never> | null>(null)
   useAtomMount(
@@ -46,7 +48,7 @@ export const ChatCodeBlock = memo(function ChatCodeBlock({
           Effect.sync(() => {
             setCopiedText(null)
             notify(
-              "Couldn’t copy the code. Select it and copy manually, or try again."
+              trUi("Couldn’t copy the code. Select it and copy manually, or try again.")
             )
           })
         )
@@ -65,7 +67,7 @@ export const ChatCodeBlock = memo(function ChatCodeBlock({
           type="button"
           variant="ghost"
           size="xs"
-          aria-label={copied ? "Code copied" : "Copy code"}
+          aria-label={copied ? trUi("Code copied") : trUi("Copy code")}
           onClick={copy}
         >
           {copied ? (
@@ -73,13 +75,13 @@ export const ChatCodeBlock = memo(function ChatCodeBlock({
           ) : (
             <CopyIcon aria-hidden="true" />
           )}
-          {copied ? "Copied" : "Copy"}
+          {copied ? trUi("Copied") : trUi("Copy")}
         </Button>
         <span role="status" className="sr-only">
-          {copied ? "Code copied to clipboard" : ""}
+          {copied ? trUi("Code copied to clipboard") : ""}
         </span>
       </div>
-      <pre tabIndex={0} aria-label={`${codeLanguageLabel(language)} code`}>
+      <pre tabIndex={0} aria-label={trUi("{language} code", { language: codeLanguageLabel(language) })}>
         <code>{highlighted}</code>
       </pre>
     </div>

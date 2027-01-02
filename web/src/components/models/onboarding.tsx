@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useRef, type ReactNode } from "react"
 import { ArrowRightIcon, CheckIcon, CircleNotchIcon, DownloadSimpleIcon, FolderOpenIcon, InfoIcon, StarIcon } from "@phosphor-icons/react"
 import { formatStorageSize } from "@magnitudedev/client-common"
@@ -10,7 +11,7 @@ import { MachineCardSkeleton, OfferedModelsSkeleton } from "./skeletons"
 import type { OfferedModel } from "./expanding-model"
 import { useRecommendedSelection } from "./recommended-for-your-machine"
 import type { Recommendation } from "./recommendations"
-import { HARDWARE_BENCHMARK_TITLE } from "./benchmark"
+import { HARDWARE_BENCHMARK_TITLE, localizeBenchmarkText } from "./benchmark"
 import { downloadContents } from "./data"
 import type { UnrunnableFile } from "./your-models"
 import type { MachineView, QuantView } from "./view"
@@ -44,6 +45,7 @@ export const preparationLabels = [
 ] as const
 
 export function PreparationProgress({ steps }: { steps: readonly PreparationStep[] }) {
+  const trUi = useUiText()
   return <div role="status" aria-live="polite" className={cn(cardClass, "mt-3 px-5 py-4")}>
     <ol className="space-y-2">
       {steps.map(step => <li key={step.label} className="flex items-center gap-2.5 text-[13px]">
@@ -52,13 +54,13 @@ export function PreparationProgress({ steps }: { steps: readonly PreparationStep
             : step.state === "active" ? <CircleNotchIcon className="size-4 text-blue-600 motion-safe:animate-spin dark:text-blue-400" />
             : <span className="size-1.5 rounded-full bg-slate-300 dark:bg-slate-600" />}
         </span>
-        <span className={cn("shrink-0", step.state === "pending" ? "text-slate-500" : step.state === "active" ? "font-medium" : "text-slate-700 dark:text-slate-300")}>{step.label}</span>
-        {step.state === "active" && step.subtitle && <span className="min-w-0 truncate text-xs text-slate-500 dark:text-slate-400">· {step.subtitle}</span>}
+        <span className={cn("shrink-0", step.state === "pending" ? "text-slate-500" : step.state === "active" ? "font-medium" : "text-slate-700 dark:text-slate-300")}>{localizeBenchmarkText(step.label, trUi)}</span>
+        {step.state === "active" && step.subtitle && <span className="min-w-0 truncate text-xs text-slate-500 dark:text-slate-400">· {localizeBenchmarkText(step.subtitle, trUi)}</span>}
         <span className="ml-auto flex shrink-0 items-center gap-2.5">
           {step.state === "active" && step.fraction !== null && <span aria-hidden="true" className="h-1 w-20 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-750">
             <span className="block h-full rounded-full bg-blue-600 transition-[width] duration-300 dark:bg-blue-400" style={{ width: `${Math.max(0.04, step.fraction) * 100}%` }} />
           </span>}
-          {step.detail && <span className={cn("text-xs tabular-nums text-slate-500", step.state === "active" && step.fraction !== null && "w-8 text-right")}>{step.detail}</span>}
+          {step.detail && <span className={cn("text-xs tabular-nums text-slate-500", step.state === "active" && step.fraction !== null && "w-8 text-right")}>{localizeBenchmarkText(step.detail, trUi)}</span>}
         </span>
       </li>)}
     </ol>
@@ -111,6 +113,7 @@ export function OnboardingSurface({
   bodyRef,
   inDialog = false,
 }: OnboardingProps & { readonly bodyRef?: React.RefObject<HTMLDivElement | null>; readonly inDialog?: boolean }) {
+  const trUi = useUiText()
   const measuring = preparation !== null
   const selection = useRecommendedSelection(recommendations, owned)
   const activeEntry = recommendations.find(entry => entry.model.key === selection.selected) ?? recommendations[0]
@@ -135,10 +138,10 @@ export function OnboardingSurface({
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-6 py-4 dark:border-slate-750">
         <div className="min-w-0">
           {inDialog
-            ? <DialogTitle className="font-heading text-lg font-semibold">Start with a model</DialogTitle>
-            : <h1 className="font-heading text-lg font-semibold">Start with a model</h1>}
+            ? <DialogTitle className="font-heading text-lg font-semibold">{trUi("Start with a model")}</DialogTitle>
+            : <h1 className="font-heading text-lg font-semibold">{trUi("Start with a model")}</h1>}
           <p className="mt-0.5 text-xs text-slate-500">
-            You can switch models or add more anytime in Models
+            {trUi("You can switch models or add more anytime in Models")}
           </p>
         </div>
 
@@ -150,7 +153,7 @@ export function OnboardingSurface({
               className="group inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-500 transition-colors hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-blue-400"
             >
               <FolderOpenIcon aria-hidden="true" className="size-3.5 text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" />
-              <span>Existing ({existingCount})</span>
+              <span>{trUi("Existing ({count})", { count: existingCount })}</span>
               <ArrowRightIcon aria-hidden="true" className="size-3 text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" />
             </button>
           )}
@@ -160,7 +163,7 @@ export function OnboardingSurface({
             className="group inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-500 transition-colors hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-blue-400"
           >
             <HuggingFaceLogo className="size-3.5" />
-            <span>Hugging Face</span>
+            <span>{trUi("Hugging Face")}</span>
             <ArrowRightIcon aria-hidden="true" className="size-3 text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" />
           </button>
           <button
@@ -168,7 +171,7 @@ export function OnboardingSurface({
             onClick={onFinish}
             className="cursor-pointer font-medium text-slate-400 transition-colors hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-500 dark:hover:text-slate-200"
           >
-            Skip
+            {trUi("Skip")}
           </button>
         </div>
       </div>
@@ -181,9 +184,9 @@ export function OnboardingSurface({
 
         <section className="mt-5">
           <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-heading text-sm font-semibold text-slate-900 dark:text-slate-100">Recommended for your machine</h2>
+            <h2 className="font-heading text-sm font-semibold text-slate-900 dark:text-slate-100">{trUi("Recommended for your machine")}</h2>
             {!measuring && recommendations.length > 1 && (
-              <div role="tablist" aria-label="Recommended picks" className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-slate-200 bg-white p-0.5 text-xs dark:border-slate-750 dark:bg-slate-850">
+              <div role="tablist" data-ui-region="recommended-picks" aria-label={trUi("Recommended picks")} className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-slate-200 bg-white p-0.5 text-xs dark:border-slate-750 dark:bg-slate-850">
                 {recommendations.map(({ model }, index) => {
                   const isActive = picked?.key === model.key
                   return (
@@ -229,9 +232,9 @@ export function OnboardingSurface({
                     <span className="truncate text-[15px] font-semibold">{picked.name}</span>
                     <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:bg-blue-900/35 dark:text-blue-300">
                       <StarIcon weight="fill" aria-hidden="true" className="size-2.5" />
-                      Pick #{activeRank}
+                      {trUi("Pick #{rank}", { rank: activeRank })}
                     </span>
-                    {owned.has(pickedQuant.key) && <Badge>Downloaded</Badge>}
+                    {owned.has(pickedQuant.key) && <Badge>{trUi("Downloaded")}</Badge>}
                   </div>
                   {quantLine && (
                     <p className="mt-0.5 truncate text-xs text-slate-500">{quantLine}</p>
@@ -239,7 +242,7 @@ export function OnboardingSurface({
                 </div>
                 <div className="shrink-0 text-right tabular-nums">
                   <p className="text-[13px] font-medium">
-                    {pickedQuant.fits && pickedQuant.speed !== null ? formatEstSpeed(pickedQuant.speed) : fitLabel(pickedQuant)}
+                    {pickedQuant.fits && pickedQuant.speed !== null ? formatEstSpeed(pickedQuant.speed, trUi) : fitLabel(pickedQuant, trUi)}
                   </p>
                   <p className="text-xs text-slate-500">{pickedQuant.phrase ?? formatStorageSize(pickedQuant.sizeBytes)}</p>
                 </div>
@@ -264,12 +267,12 @@ export function OnboardingSurface({
           ) : (
             <div className={cn(cardClass, "px-5 py-6 text-center")}>
               <p className="text-[13px] text-slate-600 dark:text-slate-400">
-                No recommended model fits this computer yet.
+                {trUi("No recommended model fits this computer yet.")}
               </p>
               <div className="mt-3">
                 <Button variant="outline" size="sm" onClick={onExploreHuggingFace ?? onFinish}>
                   <HuggingFaceLogo className="size-3.5" />
-                  Explore Hugging Face
+                  {trUi("Explore Hugging Face")}
                   <ArrowRightIcon className="size-3.5" />
                 </Button>
               </div>
@@ -280,7 +283,7 @@ export function OnboardingSurface({
             <div className="mt-3 flex items-center justify-end">
               <label className="flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap text-xs text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-300">
                 <input type="checkbox" checked={usOnly} onChange={event => setUsOnly(event.target.checked)} className="accent-blue-600" />
-                Only models from US developers
+                {trUi("Only models from US developers")}
               </label>
             </div>
           )}
@@ -291,21 +294,21 @@ export function OnboardingSurface({
         <div className="min-w-0 flex-1">{storage}</div>
         <div className="flex shrink-0 items-center gap-3">
           {measuring ? (
-            <Button disabled><DownloadSimpleIcon />Download</Button>
+            <Button disabled><DownloadSimpleIcon />{trUi("Download")}</Button>
           ) : picked && pickedQuant && owned.has(pickedQuant.key) ? (
-            <Button onClick={() => onUse(pickedQuant)}>Start chatting</Button>
+            <Button onClick={() => onUse(pickedQuant)}>{trUi("Start chatting")}</Button>
           ) : picked && pickedQuant ? (
             <>
-              {downloadContents(picked, pickedQuant) && (
-                <span className="text-xs text-slate-500">{downloadContents(picked, pickedQuant)}</span>
+              {downloadContents(picked, pickedQuant, trUi) && (
+                <span className="text-xs text-slate-500">{downloadContents(picked, pickedQuant, trUi)}</span>
               )}
               <Button disabled={!pickedQuant.fits || pickedQuant.missingDiskBytes > 0} onClick={() => onDownload(picked, pickedQuant)}>
                 <DownloadSimpleIcon />
-                Download {formatStorageSize(pickedQuant.downloadBytes)}
+                {trUi("Download")}{" "}{formatStorageSize(pickedQuant.downloadBytes)}
               </Button>
             </>
           ) : (
-            <Button onClick={onFinish}>Continue</Button>
+            <Button onClick={onFinish}>{trUi("Continue")}</Button>
           )}
         </div>
       </div>

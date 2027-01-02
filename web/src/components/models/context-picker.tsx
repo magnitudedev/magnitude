@@ -1,3 +1,4 @@
+import { useUiText, type UiTranslator } from "../../i18n/draft"
 import { useState } from "react"
 import { Option } from "effect"
 import { Result, useAtomValue } from "@effect-atom/atom-react"
@@ -130,13 +131,13 @@ function Radio({ checked, disabled }: { checked: boolean; disabled?: boolean }) 
   )
 }
 
-function placementSummary(rung: ContextRungPreview): string {
+function placementSummary(rung: ContextRungPreview, trUi: UiTranslator): string {
   const residency =
     rung.residency === "Resident"
-      ? "All in memory"
+      ? trUi("All in memory")
       : rung.residentFraction !== undefined
-        ? `Streamed · ${Math.round(rung.residentFraction * 100)}% in memory`
-        : "Streamed"
+        ? trUi("Streamed · {percent}% in memory", { percent: Math.round(rung.residentFraction * 100) })
+        : trUi("Streamed")
   return `${residency} · ${formatStorageSize(rung.memoryBytes)}`
 }
 
@@ -156,6 +157,7 @@ function RungRow({
   autoRung: ContextRungPreview | null
   onSelect: () => void
 }) {
+  const trUi = useUiText()
   const flippedResident =
     rung.fits &&
     rung.residency === "Resident" &&
@@ -189,25 +191,25 @@ function RungRow({
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-1.5">
           <span className="font-medium tabular-nums">{formatContext(rung.tokens)}</span>
-          {rung.isNative && <span className="text-[11px] text-slate-400">Native</span>}
-          {isAutoPick && <Badge>Auto pick</Badge>}
+          {rung.isNative && <span className="text-[11px] text-slate-400">{trUi("Native")}</span>}
+          {isAutoPick && <Badge>{trUi("Auto pick")}</Badge>}
           {flippedResident && (
             <span className="inline-flex items-center rounded bg-green-200/40 px-1.5 py-0.5 text-[11px] font-medium leading-4 text-green-700 dark:bg-green-800/35 dark:text-green-300">
-              Fits in memory
+              {trUi("Fits in memory")}
             </span>
           )}
           {rung.drafterEffect?.kind === "unlocks" && (
             <Badge>
               <LightningIcon weight="fill" className="size-3 text-orange-500" />
-              {rung.drafterEffect.method} drafter fits
+              {rung.drafterEffect.method}{" "}{trUi("drafter fits")}
             </Badge>
           )}
           {rung.drafterEffect?.kind === "withholds" && (
-            <Badge>Without {rung.drafterEffect.method} drafter</Badge>
+            <Badge>{trUi("Without {method} drafter", { method: rung.drafterEffect.method })}</Badge>
           )}
         </span>
         <span className="mt-0.5 block truncate text-xs text-slate-500">
-          {placementSummary(rung)}
+          {placementSummary(rung, trUi)}
         </span>
       </span>
       <span className="shrink-0 text-right tabular-nums">
@@ -225,7 +227,7 @@ function RungRow({
             </span>
             {bigSpeedup && (
               <span className="text-[11px] font-medium text-green-700 dark:text-green-400">
-                {speedupRatio.toFixed(1)}× faster
+                {trUi("{ratio}× faster", { ratio: speedupRatio.toFixed(1) })}
               </span>
             )}
           </span>
@@ -252,6 +254,7 @@ export function ContextPicker({
   onSelect: (choice: ContextChoice) => void
   compact?: boolean
 }) {
+  const trUi = useUiText()
   const autoPreview =
     view.autoRung === null ? null : view.rungs.find((r) => r.tokens === view.autoRung) ?? null
   const fittingRungs = view.rungs.filter((r) => r.fits)
@@ -268,12 +271,12 @@ export function ContextPicker({
     <div>
       {fittingRungs.length === 0 ? (
         <p className="rounded-lg border border-slate-200 px-3 py-2.5 text-xs text-slate-500 dark:border-slate-750 dark:text-slate-400">
-          No context size fits on this computer.
+          {trUi("No context size fits on this computer.")}
         </p>
       ) : (
         <div
           role="radiogroup"
-          aria-label="Context window"
+          aria-label={trUi("Context window")}
           className={cn(
             "divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200 bg-white dark:divide-slate-750 dark:border-slate-750 dark:bg-slate-850",
             compact && "max-h-[340px] overflow-y-auto",
@@ -296,14 +299,14 @@ export function ContextPicker({
               <Radio checked={selection._tag === "Auto"} />
               <span className="min-w-0 flex-1">
                 <span className="flex items-center gap-1.5 font-medium">
-                  <span>Automatic</span>
+                  <span>{trUi("Automatic")}</span>
                   <span className="font-normal tabular-nums text-slate-500">
                     {formatContext(autoPreview.tokens)}
                   </span>
-                  <Badge tone="blue">Recommended</Badge>
+                  <Badge tone="blue">{trUi("Recommended")}</Badge>
                 </span>
                 <span className="mt-0.5 block truncate text-xs text-slate-500">
-                  {placementSummary(autoPreview)}
+                  {placementSummary(autoPreview, trUi)}
                 </span>
               </span>
               <span className="shrink-0 text-right text-xs tabular-nums text-slate-600 dark:text-slate-300">
@@ -327,7 +330,7 @@ export function ContextPicker({
 
       {unfittingRange !== null && (
         <p className="mt-2.5 text-xs leading-5 text-slate-500 dark:text-slate-400">
-          {unfittingRange} need more memory on this computer.
+          {trUi("{range} need more memory on this computer.", { range: unfittingRange })}
         </p>
       )}
     </div>
@@ -349,6 +352,7 @@ export function ContextSection({
   onSelect: (choice: ContextChoice) => void
   defaultOpen?: boolean
 }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(defaultOpen)
   const label =
     selection._tag === "Auto"
@@ -363,12 +367,12 @@ export function ContextSection({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        title="Choose the context window this model is served at."
+        title={trUi("Choose the context window this model is served at.")}
         className="group inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400"
       >
         <ArrowsOutLineHorizontalIcon className="size-3.5 text-slate-400" />
         <span>
-          Context{" "}
+          {trUi("Context")}{" "}
           <span className="font-medium text-slate-800 underline decoration-slate-300 decoration-dotted underline-offset-2 group-hover:text-blue-700 group-hover:decoration-blue-700 dark:text-slate-200 dark:decoration-slate-600 dark:group-hover:text-blue-400">
             {label}
           </span>
@@ -403,6 +407,7 @@ export function LiveContextSection({
   fallbackAutoContext: number | null
   onSelect: (choice: ContextChoice) => void
 }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(false)
   const { view, loading, failed } = useContextRungs(target, memory)
   const autoTokens = view ? view.autoRung : fallbackAutoContext
@@ -421,12 +426,12 @@ export function LiveContextSection({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        title="Choose the context window this model is served at."
+        title={trUi("Choose the context window this model is served at.")}
         className="group inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400"
       >
         <ArrowsOutLineHorizontalIcon className="size-3.5 text-slate-400" />
         <span>
-          Context{" "}
+          {trUi("Context")}{" "}
           <span className="font-medium text-slate-800 underline decoration-slate-300 decoration-dotted underline-offset-2 group-hover:text-blue-700 group-hover:decoration-blue-700 dark:text-slate-200 dark:decoration-slate-600 dark:group-hover:text-blue-400">
             {label}
           </span>
@@ -443,7 +448,7 @@ export function LiveContextSection({
           {loading || view === null ? (
             <p className="flex items-center gap-1.5 py-2 text-xs text-slate-500">
               <CircleNotchIcon className="size-3.5 motion-safe:animate-spin" />
-              Checking context options…
+              {trUi("Checking context options…")}
             </p>
           ) : (
             <ContextPicker view={view} selection={selection} onSelect={onSelect} compact />
@@ -476,6 +481,7 @@ export function ContextDialog({
   onChoose: (choice: ContextChoice) => void
   initialSelection?: ContextChoice
 }) {
+  const trUi = useUiText()
   const [selection, setSelection] = useState<ContextChoice>(initialSelection ?? current)
   const effectiveTokens =
     selection._tag === "Auto" ? view.autoRung : selection.tokens
@@ -514,13 +520,13 @@ export function ContextDialog({
 
   const actionLabel = unchanged
     ? selection._tag === "Auto"
-      ? "Keep Automatic"
-      : `Keep ${formatContext(selection.tokens)} context`
+      ? trUi("Keep Automatic")
+      : trUi("Keep {context} context", { context: formatContext(selection.tokens) })
     : selection._tag === "Auto"
       ? view.autoRung !== null
-        ? `Use Automatic (${formatContext(view.autoRung)})`
-        : "Use Automatic"
-      : `Use ${formatContext(selection.tokens)} context`
+        ? trUi("Use Automatic ({context})", { context: formatContext(view.autoRung) })
+        : trUi("Use Automatic")
+      : trUi("Use {context} context", { context: formatContext(selection.tokens) })
 
   return (
     <Dialog
@@ -534,7 +540,7 @@ export function ContextDialog({
         className="max-h-[88vh] overflow-y-auto sm:max-w-xl"
       >
         <DialogTitle className="pr-8 font-heading text-base font-semibold">
-          Context for {modelName}
+          {trUi("Context for {model}", { model: modelName })}
         </DialogTitle>
 
         <ContextPicker view={view} selection={selection} onSelect={setSelection} compact />
@@ -547,20 +553,18 @@ export function ContextDialog({
 
         {!unchanged && runningState === "generating" && (
           <p className="text-xs text-slate-500">
-            Currently generating a reply. The new context will apply on the next request.
+            {trUi("Currently generating a reply. The new context will apply on the next request.")}
           </p>
         )}
         {!unchanged && runningState === "idle-loaded" && (
           <p className="text-xs text-slate-500">
-            This model is currently loaded. It will unload now and reload at{" "}
-            {effectiveTokens ? formatContext(effectiveTokens) : "the new setting"} on the next
-            request.
+            {trUi("This model is currently loaded. It will unload now and reload at {context} on the next request.", { context: effectiveTokens ? formatContext(effectiveTokens) : trUi("the new setting") })}
           </p>
         )}
 
         <div className="flex justify-end gap-2">
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {trUi("Cancel")}
           </Button>
           <Button
             disabled={!canConfirm}
@@ -594,6 +598,7 @@ export function LiveContextDialog({
   onClose: () => void
   onChoose: (choice: ContextChoice) => void
 }) {
+  const trUi = useUiText()
   const { view, loading, failed } = useContextRungs({ _tag: "Model", modelId: model.modelId }, memory)
   const residency = Option.getOrUndefined(localModelResidency(model))
 
@@ -607,21 +612,21 @@ export function LiveContextDialog({
       >
         <DialogContent initialFocus={false} className="sm:max-w-xl">
           <DialogTitle className="pr-8 font-heading text-base font-semibold">
-            Context for {model.presentation.displayName}
+            {trUi("Context for {model}", { model: model.presentation.displayName })}
           </DialogTitle>
           {failed ? (
             <p className="text-xs text-red-600 dark:text-red-400">
-              Couldn’t load context options for this model. Try again.
+              {trUi("Couldn’t load context options for this model. Try again.")}
             </p>
           ) : (
             <p className="flex items-center gap-2 py-4 text-xs text-slate-500">
               <CircleNotchIcon className="size-4 motion-safe:animate-spin" />
-              Checking context options…
+              {trUi("Checking context options…")}
             </p>
           )}
           <div className="flex justify-end">
             <Button variant="ghost" onClick={onClose}>
-              Close
+              {trUi("Close")}
             </Button>
           </div>
         </DialogContent>

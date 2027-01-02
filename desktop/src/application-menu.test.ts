@@ -16,6 +16,7 @@ describe("application menu", () => {
     expect(actions.open).not.toHaveBeenCalled()
     const close = items.find(item => item.role === "close")
     expect(close).toBeDefined()
+    expect(close?.label).toBe("Close")
     expect(close?.click).toBeUndefined()
     expect(menu[0]?.label).toBe(platform === "darwin" ? "Magnitude" : "File")
   })
@@ -106,6 +107,9 @@ describe("context menu", () => {
     expect(menu.find(item => item.role === "copy")?.enabled).toBe(true)
     expect(menu.find(item => item.role === "paste")?.enabled).toBe(true)
     expect(menu.find(item => item.role === "selectAll")?.enabled).toBe(true)
+    expect(menu.find(item => item.role === "undo")?.label).toBe("Undo")
+    expect(menu.find(item => item.role === "copy")?.label).toBe("Copy")
+    expect(menu.find(item => item.role === "selectAll")?.label).toBe("Select All")
   })
 
   it("includes spelling suggestions and Add to Dictionary for misspelled words", () => {
@@ -149,4 +153,25 @@ describe("context menu", () => {
 
     expect(buildContextMenu({ ...baseParams, linkURL: "file:///etc/passwd" }, actions)).toEqual([])
   })
+})
+
+
+it("localizes the Korean application and context menu without changing routed actions or native roles", () => {
+  const actions = { open: vi.fn(), quit: vi.fn(), zoom: { in: vi.fn(), out: vi.fn(), reset: vi.fn() } }
+  const menu = buildApplicationMenu("win32", actions, "ko")
+  const view = menu.find(item => item.label === "보기")
+  if (!Array.isArray(view?.submenu)) throw new Error("Korean View menu missing")
+  expect(view.submenu.slice(0, 5).map(item => item.label)).toEqual(["모델", "채팅", "연결", "사용량", "설정"])
+  for (const item of view.submenu.slice(0, 5)) Reflect.apply(item.click!, undefined, [])
+  expect(actions.open.mock.calls).toEqual([["models"], ["chat"], ["connections"], ["usage"], ["settings"]])
+  expect(view.submenu.some(item => item.label === "확대" && item.accelerator === "CmdOrCtrl+Plus")).toBe(true)
+  const quit = menu.flatMap(item => Array.isArray(item.submenu) ? item.submenu : []).find(item => item.label === "Magnitude 종료")
+  expect(quit?.accelerator).toBe("CmdOrCtrl+Q")
+  expect(quit?.click).toBe(actions.quit)
+  const input = { isEditable: false, selectionText: "raw", linkURL: "https://example.test", misspelledWord: "", dictionarySuggestions: [], editFlags: { canUndo: false, canRedo: false, canCut: false, canCopy: true, canPaste: false, canSelectAll: false } }
+  const copyText = vi.fn()
+  const context = buildContextMenu(input, { replaceMisspelling: vi.fn(), addToDictionary: vi.fn(), copyText }, "ko")
+  expect(context.find(item => item.role === "copy")?.label).toBe("복사")
+  Reflect.apply(context.find(item => item.label === "링크 복사")!.click!, undefined, [])
+  expect(copyText).toHaveBeenCalledWith("https://example.test")
 })

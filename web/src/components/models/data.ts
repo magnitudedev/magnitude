@@ -1,3 +1,4 @@
+import { sharedUiText, translateUi, type UiTranslator } from "../../i18n/draft"
 import { Option } from "effect"
 import { comparisonTokensPerSecond, localModelResidency, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
 import { describeModelLoadFailure, drafterCandidateSelectable, drafterWithheldNote, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
@@ -134,27 +135,27 @@ export const quantView = (
  * What a quant's download brings beside the model itself, when it brings anything: its drafter, and a vision projector
  * the model's size leaves out; `"Includes 2.06 GB DFlash 2 drafter"`. None when it is the model alone.
  */
-export const downloadContents = (model: Pick<OfferedModel, "drafter">, quant: Pick<QuantView, "sizeBytes" | "downloadBytes" | "drafterBytes" | "projectorBytes">): string | null => {
+export const downloadContents = (model: Pick<OfferedModel, "drafter">, quant: Pick<QuantView, "sizeBytes" | "downloadBytes" | "drafterBytes" | "projectorBytes">, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): string | null => {
   const projector = quant.projectorBytes ?? Math.max(0, quant.downloadBytes - quant.sizeBytes)
   const parts = [
-    ...(quant.drafterBytes > 0 && model.drafter ? [`${formatStorageSize(quant.drafterBytes)} ${model.drafter.method} drafter`] : []),
-    ...(projector > 0 ? [`${formatStorageSize(projector)} vision projector`] : []),
+    ...(quant.drafterBytes > 0 && model.drafter ? [trUi("{size} {method} drafter", { size: formatStorageSize(quant.drafterBytes), method: model.drafter.method })] : []),
+    ...(projector > 0 ? [trUi("{size} vision projector", { size: formatStorageSize(projector) })] : []),
   ]
-  return parts.length === 0 ? null : `Includes ${parts.join(" and ")}`
+  return parts.length === 0 ? null : trUi("Includes {parts}", { parts: parts.length === 2 ? trUi("{first} and {second}", { first: parts[0]!, second: parts[1]! }) : parts[0]! })
 }
 
 /** A transfer in progress for a model: its first download or an update. */
-const transferStage = { queued: "Queued", resolving: "Preparing", checking_space: "Checking space", downloading: "Downloading", verifying: "Verifying", publishing: "Finishing" } as const
+const transferStage = { queued: "Queued…", resolving: "Preparing…", checking_space: "Checking space…", downloading: "Downloading…", verifying: "Verifying…", publishing: "Finishing…" } as const
 
 /**
  * A transfer as its row says it: a percentage only while bytes are downloading against a known total; before that
  * (queued, preparing, or resuming after a restart until the service reports the bytes already here) only its stage,
  * never a 0% that isn't so.
  */
-export const transferLabel = (progress: ModelTransferProgress): { readonly text: string; readonly fraction: number | null } =>
+export const transferLabel = (progress: ModelTransferProgress, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): { readonly text: string; readonly fraction: number | null } =>
   progress.stage === "downloading" && progress.totalBytes > 0
-    ? { text: `Downloading ${Math.round(progress.completedBytes / progress.totalBytes * 100)}%`, fraction: progress.completedBytes / progress.totalBytes }
-    : { text: `${transferStage[progress.stage]}…`, fraction: null }
+    ? { text: trUi("Downloading {percent}%", { percent: Math.round(progress.completedBytes / progress.totalBytes * 100) }), fraction: progress.completedBytes / progress.totalBytes }
+    : { text: trUi(transferStage[progress.stage]), fraction: null }
 
 export const transferOf = (model: LocalModel) => {
   const state = model.acquisitionState
@@ -204,22 +205,22 @@ const isActiveResidency = (residency: ModelResidency | undefined) =>
   residency?._tag === "Requested" || residency?._tag === "Loading" || residency?._tag === "Ready" || residency?._tag === "Stopping"
 
 /** How the model last failed, from a rejected Load click or residency failure, with any diagnostic report kept for Details. */
-const failureOf = (model: LocalModel, commandStatus?: LocalModelCommandStatus): OwnedModel["failure"] => {
+const failureOf = (model: LocalModel, commandStatus: LocalModelCommandStatus | undefined, trUi: UiTranslator): OwnedModel["failure"] => {
   const residency = Option.getOrUndefined(localModelResidency(model))
   if (isActiveResidency(residency)) return null
   const loadFailure = commandStatus?.failures.find(failure => failure.operation === "load")
   if (loadFailure) {
-    const notice = modelCommandNotice(loadFailure)
+    const notice = modelCommandNotice(loadFailure, trUi)
     const severity = notice.severity ?? "error"
     return {
-      label: severity === "info" ? notice.title : "Couldn’t load",
+      label: severity === "info" ? notice.title : trUi("Couldn’t load"),
       summary: notice.description ? `${notice.title}. ${notice.description}` : notice.title,
       detail: Option.match(loadFailure.rejection, { onNone: () => null, onSome: rejection => rejection.message || null }),
       severity,
     }
   }
   return residency?._tag === "Failed"
-    ? { label: modelFailureLabel(residency.failure), summary: describeModelLoadFailure(residency.failure), detail: residency.failure.message || null, severity: "error" }
+    ? { label: modelFailureLabel(residency.failure, sharedUiText(trUi)), summary: describeModelLoadFailure(residency.failure, sharedUiText(trUi)), detail: residency.failure.message || null, severity: "error" }
     : null
 }
 
@@ -246,7 +247,7 @@ export const pinnedDrafterBlocksFit = (model: LocalModel): boolean => {
   return attached.verdict.memoryBytes > 0 && assessment.deficitBytes <= attached.verdict.memoryBytes
 }
 
-const visionOf = (model: LocalModel): OwnedModelVision | null => {
+const visionOf = (model: LocalModel, trUi: UiTranslator): OwnedModelVision | null => {
   const exploreProjectorBytes = Option.getOrNull(Option.flatMap(model.explore, explore => Option.map(explore.projector, projector => projector.sizeBytes)))
   if (model.visionChoice._tag === "Disabled") {
     const onDisk = Option.isSome(model.projectorBytes)
@@ -262,7 +263,7 @@ const visionOf = (model: LocalModel): OwnedModelVision | null => {
   }
   if (Option.isSome(model.missingProjectorBytes)) {
     if (model.acquisitionState._tag === "Updating") {
-      return { state: "downloading", text: transferLabel(model.acquisitionState.progress).text }
+      return { state: "downloading", text: transferLabel(model.acquisitionState.progress, trUi).text }
     }
     return { state: "missing", sizeBytes: model.missingProjectorBytes.value }
   }
@@ -283,6 +284,7 @@ export const ownedModel = (
   memory: ServingMemory,
   commandStatus?: LocalModelCommandStatus,
   section: "visible" | "hidden" = "visible",
+  trUi: UiTranslator = (source, params) => translateUi("en", source, params),
 ): OwnedModel => {
   const developer = Option.getOrNull(developerOf(model))
   const assessment = assessmentOf(model)
@@ -298,9 +300,9 @@ export const ownedModel = (
   const removalFailure = commandStatus?.failures.find(({ operation }) => operation === "remove")
   const visibilityFailure = commandStatus?.failures.find(({ operation }) => operation === visibilityOperation)
   const removalNotice = removalPending ? undefined
-    : acquisition._tag === "RemoveFailed" ? modelRemovalNotice(acquisition.failure)
-    : removalFailure ? modelCommandNotice(removalFailure) : undefined
-  const visibilityNotice = visibilityFailure ? modelCommandNotice(visibilityFailure) : undefined
+    : acquisition._tag === "RemoveFailed" ? modelRemovalNotice(acquisition.failure, trUi)
+    : removalFailure ? modelCommandNotice(removalFailure, trUi) : undefined
+  const visibilityNotice = visibilityFailure ? modelCommandNotice(visibilityFailure, trUi) : undefined
   const managementNotices = [removalNotice, visibilityNotice].filter(notice => notice !== undefined)
   return {
     modelId: model.modelId,
@@ -318,16 +320,16 @@ export const ownedModel = (
     drafterWithheldNote: Option.getOrNull(drafterWithheldNote(model)),
     drafterBlocksFit: pinnedDrafterBlocksFit(model),
     drafterChoosable: true,
-    vision: visionOf(model),
+    vision: visionOf(model, trUi),
     visionPending: commandStatus?.pendingOperations.includes("vision") ?? false,
     visionBlocksFit: visionBlocksFit(model),
     searchText: `${model.presentation.displayName} ${quant.repository ?? ""} ${quant.name}`,
     unsupported: unsupportedOf(assessment),
     assessmentFailure: model.servingState._tag === "Failed" ? (model.servingState.failure.message || "Couldn’t check how this model runs") : null,
-    failure: failureOf(model, commandStatus),
+    failure: failureOf(model, commandStatus, trUi),
     managementPending,
     managementNotices,
-    downloadFailure: model.acquisitionState._tag === "InstallFailed" || model.acquisitionState._tag === "UpdateFailed" ? modelDownloadFailureMessage(model.acquisitionState.failure) : null,
+    downloadFailure: model.acquisitionState._tag === "InstallFailed" || model.acquisitionState._tag === "UpdateFailed" ? modelDownloadFailureMessage(model.acquisitionState.failure, sharedUiText(trUi)) : null,
     activeDevices: activeDevicesLabel(model),
   }
 }

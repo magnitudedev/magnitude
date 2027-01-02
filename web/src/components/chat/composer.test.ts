@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { SessionId } from "@magnitudedev/sdk"
 import { draftSendable, emptyDraft, preparingUploads, sessionDraft } from "@magnitudedev/client-common"
 import { attachFiles, draftToSend, removePreparing } from "./composer"
+import { translateUi, type UiTranslator } from "../../i18n/draft"
 
 /** A file whose read ends when the test says so. */
 const slowFile = (name: string, type = "text/plain") => {
@@ -39,6 +40,25 @@ afterEach(() => {
 })
 
 describe("attaching files to a message", () => {
+  it("keeps Korean attachment errors while the shared registry guards preparing uploads", async () => {
+    const { registry, notices, reading, sendable } = composer()
+    const trUi: UiTranslator = (source, params) => translateUi("ko", source, params)
+    const large = slowFile("huge.png", "image/png")
+    Object.defineProperty(large.file, "size", { value: 9 * 1024 * 1024 })
+    await attachFiles(registry, chat, [large.file], true, (text) => notices.push(text), trUi)
+    expect(notices).toEqual([trUi("{name} is larger than {limit}, the most an image can be, so it was not attached.", { name: trUi("The pasted image"), limit: "8 MB" })])
+    expect(reading()).toEqual([])
+
+    const folder = slowFile("folder")
+    const done = attachFiles(registry, chat, [folder.file], false, (text) => notices.push(text), trUi)
+    expect(reading()).toEqual(["folder"])
+    expect(sendable()).toBe(false)
+    folder.fail()
+    await done
+    expect(notices[1]).toBe(trUi("{name} could not be added. To include a folder, use + and choose it.", { name: "folder" }))
+    expect(reading()).toEqual([])
+  })
+
   it("holds the message until every file is read, keeping what is typed meanwhile", async () => {
     const { registry, attach, write, reading, attached, sendable } = composer()
     write("Summarise")

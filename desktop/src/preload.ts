@@ -36,6 +36,7 @@ const api: DesktopApi = {
   observe: (value, error) => observe(client => client.Observe({}), state => value(Schema.encodeSync(ApplicationSnapshot)(state)), error),
   actions: (value, error) => observe(client => client.Actions({}), action => value(Schema.encodeSync(HostAction)(action)), error),
   presentModel: value => command(client => client.PresentModel(Schema.decodeUnknownSync(ModelTrayPresentation)(value))),
+  setUiLocale: locale => command(client => client.SetUiLocale({ locale })),
   getAppearance: () => runtime.runPromise(Effect.flatMap(HostClient, client => client.GetAppearance({}))),
   setAppearance: preference => command(client => client.SetAppearance({ preference })),
   getUiZoom: () => query(client => client.GetUiZoom({})),

@@ -1,5 +1,16 @@
 import { Option } from "effect"
+import { sharedUiText, type UiTranslator } from "../../i18n/draft"
 import type { MachineMeasurement, MachineMeasurementPhase } from "@magnitudedev/sdk"
+
+export function localizeBenchmarkText(source: string, trUi: UiTranslator): string {
+  const ranking = /^(\d+) of (\d+) models assessed$/.exec(source)
+  if (ranking) return trUi("{measured} of {total} models assessed", { measured: ranking[1]!, total: ranking[2]! })
+  const retry = /^Could not benchmark hardware · retrying at (.+)$/.exec(source)
+  if (retry) return trUi("Could not benchmark hardware · retrying at {time}", { time: retry[1]! })
+  const found = /^(\d+) models? found$/.exec(source)
+  if (found) return trUi(source.endsWith("model found") ? "{count} model found" : "{count} models found", { count: found[1]! })
+  return sharedUiText(trUi)(source)
+}
 
 export const HARDWARE_BENCHMARK_TITLE = "Benchmarking your hardware"
 export const RANKING_MODELS_TITLE = "Ranking models for your machine"

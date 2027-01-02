@@ -1,3 +1,4 @@
+import { useUiText } from "../i18n/draft"
 import { pageLayout } from "./page-layout"
 import { Option } from "effect"
 import { InfoIcon } from "@phosphor-icons/react"
@@ -22,9 +23,10 @@ export function QuantizationAwareInfo({ model, className = "" }: { model: LocalM
 
 /** The five-axis capability profile for any model; a custom model's intelligence is never rated, so that axis stays empty. */
 export function ModelRadar({ model }: { model: LocalModel }) {
+  const trUi = useUiText()
   const axes = localModelRadarAxes(model)
   const fits = model.servingState._tag === "Assessed" && model.servingState.assessment._tag === "Fits" ? model.servingState.assessment : null
-  if (Option.isNone(axes)) return <p className="py-12 text-center text-sm text-slate-500">{model.servingState._tag === "Assessing" ? "Waiting for model assessment" : "No performance profile is available for this configuration."}</p>
+  if (Option.isNone(axes)) return <p className="py-12 text-center text-sm text-slate-500">{model.servingState._tag === "Assessing" ? trUi("Waiting for model assessment") : trUi("No performance profile is available for this configuration.")}</p>
   const point = (index: number, radius: number) => {
     const angle = -Math.PI / 2 + index * Math.PI * 2 / 5
     return [180 + Math.cos(angle) * radius, 138 + Math.sin(angle) * radius]
@@ -32,14 +34,14 @@ export function ModelRadar({ model }: { model: LocalModel }) {
   const polygon = (radius: number) => axes.value.map((_, index) => point(index, radius).join(",")).join(" ")
   const profilePath = axes.value.map((axis, index) => `${index === 0 ? "M" : "L"} ${point(index, Option.getOrElse(axis.value, () => 0) * 80).join(" ")}`).join(" ") + " Z"
   return <div className={pageLayout.modelRadar}>
-    <svg viewBox="0 0 360 270" role="img" aria-label={`${model.presentation.displayName} capability profile`} className="block h-full w-full text-blue-600 dark:text-blue-400">
+    <svg viewBox="0 0 360 270" role="img" aria-label={trUi("{model} capability profile", { model: model.presentation.displayName })} className="block h-full w-full text-blue-600 dark:text-blue-400">
       {[20,40,60,80].map(radius => <polygon key={radius} points={polygon(radius)} fill="none" className="stroke-slate-200 dark:stroke-slate-700" strokeWidth="0.8" />)}
       {axes.value.map((axis,index) => <line key={axis.label} x1="180" y1="138" x2={point(index,80)[0]} y2={point(index,80)[1]} className="stroke-slate-200 dark:stroke-slate-700" strokeWidth="0.8" />)}
       <path d={profilePath} style={{ d: `path("${profilePath}")` }} className="motion-safe:transition-[d] motion-safe:duration-300 motion-safe:ease-out" fill="currentColor" fillOpacity="0.13" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
       {axes.value.map((axis,index) => {
         const [x,y] = [[180,20],[290,83],[258,238],[102,238],[70,83]][index]!
         const label = axis.label.charAt(0)+axis.label.slice(1).toLowerCase()
-        const info = axis.label === "SPEED" ? <>{label} (est.)<SpeedInfo /></>
+        const info = axis.label === "SPEED" ? <>{label}{" "}{trUi("(est.)")}<SpeedInfo /></>
           : axis.label === "FIT" && fits ? <>{label}<MemoryBreakdownInfo assessment={fits} contextChoice={model.contextChoice} /></>
           : null
         // Speed's and fit's labels carry an info icon: an HTML row centered on the axis,

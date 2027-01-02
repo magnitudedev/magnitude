@@ -1,3 +1,4 @@
+import { useUiText, UiText } from "../../i18n/draft"
 import { useContext, useEffect, useMemo, useRef, useState } from "react"
 import { Equal, Option } from "effect"
 import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
@@ -570,14 +571,15 @@ function VisionOffHuggingFaceDownload({ quant, target, selection, contextChoice,
 }
 
 function DownloadButton({ quant, size, disabled, start }: { quant: QuantView; size: number; disabled: boolean; start: () => void }) {
+  const trUi = useUiText()
   const status = useLocalModelDownloadStatus(quant.key, quant.repository, quant.name)
-  if (status._tag === "Starting") return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />Starting…</Button>
-  const notice = status._tag === "InstallFailed" ? { ...modelCommandNotice(status.failure), retryable: true }
-    : status._tag === "AddFailed" ? candidateErrorNotice(status.error) : undefined
+  if (status._tag === "Starting") return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{trUi("Starting…")}</Button>
+  const notice = status._tag === "InstallFailed" ? { ...modelCommandNotice(status.failure, trUi), retryable: true }
+    : status._tag === "AddFailed" ? candidateErrorNotice(status.error, trUi) : undefined
   return <div className="space-y-2">
     {notice && <CandidateErrorNotice notice={notice} />}
     <span className="flex flex-wrap items-center justify-end gap-3">
-      <Button disabled={disabled} onClick={start}><DownloadSimpleIcon />Download {formatStorageSize(size)}</Button>
+      <Button disabled={disabled} onClick={start}><DownloadSimpleIcon />{trUi("Download")}{" "}{formatStorageSize(size)}</Button>
     </span>
   </div>
 }
@@ -626,6 +628,7 @@ export function useDownload(
   visionSelections: Readonly<Record<string, VisionChoice>> = {},
   memory: ServingMemory = "Device",
 ) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const install = useAtomSet(client.Models.SyncLocalModel)
   const add = useAtomSet(client.Models.AddHuggingFaceModel)
@@ -636,11 +639,11 @@ export function useDownload(
   return (model: OfferedModel, quant: QuantView) => {
     const existing = byId.get(quant.key) ?? (quant.onThisComputer ? byId.get(quant.onThisComputer) : undefined)
     const transfer = existing ? transferOf(existing) : undefined
-    if (transfer) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{transferLabel(transfer).text}</Button>
-    if (existing && onThisComputer(existing)) return <Button disabled variant="outline"><CheckIcon />Downloaded</Button>
+    if (transfer) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{transferLabel(transfer, trUi).text}</Button>
+    if (existing && onThisComputer(existing)) return <Button disabled variant="outline"><CheckIcon />{trUi("Downloaded")}</Button>
     const hidden = hiddenById.get(quant.key) ?? (quant.onThisComputer ? hiddenById.get(quant.onThisComputer) : undefined)
-    if (hidden && onThisComputer(hidden)) return <Button variant="outline" onClick={() => unhide(hidden.modelId)}><EyeIcon />Show in Your models</Button>
-    if (quant.onThisComputer) return <Button disabled variant="outline"><CheckIcon />Downloaded</Button>
+    if (hidden && onThisComputer(hidden)) return <Button variant="outline" onClick={() => unhide(hidden.modelId)}><EyeIcon />{trUi("Show in Your models")}</Button>
+    if (quant.onThisComputer) return <Button disabled variant="outline"><CheckIcon />{trUi("Downloaded")}</Button>
     const choice = effectiveContextChoice(quant, contextSelections)
     const visionChoice = visionSelections[quant.key] ?? AUTO_VISION
     const visionDisabled = visionChoice._tag === "Disabled"
@@ -690,9 +693,10 @@ export function useDownload(
 
 /** A catalog model's drafter, which comes with it: named beside its download, with the bytes it adds. */
 function CatalogDrafter({ drafter }: { drafter: NonNullable<OfferedModel["drafter"]> }) {
-  return <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400" title="A drafter is a small model that drafts tokens ahead to speed up replies.">
+  const trUi = useUiText()
+  return <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400" title={trUi("A drafter is a small model that drafts tokens ahead to speed up replies.")}>
     <LightningIcon weight="fill" className="size-3.5 text-orange-500" />
-    <span>Using <span className="font-medium text-slate-800 dark:text-slate-200">{drafter.method} drafter</span></span>
+    <span>{trUi("Using ")}<span className="font-medium text-slate-800 dark:text-slate-200">{trUi("{method} drafter", { method: drafter.method })}</span></span>
     {drafter.sizeBytes > 0 && <span className="text-slate-500">· {formatStorageSize(drafter.sizeBytes)}</span>}
   </span>
 }
@@ -719,7 +723,7 @@ const drafterFor = (
       return <DrafterSection key={`${quant.key}:${visionDisabled ? "nv" : "v"}`} target={target} selection={selections[quant.key] ?? AUTO_DRAFTER} onSelect={selection => select(quant.key, selection)} />
     }
     return model.checking
-      ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Finding a drafter…</span>
+      ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" /><UiText source="Finding a drafter…" /></span>
       : null
   }
 
@@ -801,7 +805,7 @@ const noticeFor = (
     if (!quant.fits && quant.tightFitContext == null && quant.fitsWithoutVision && !visionDisabled) {
       return (
         <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
-          Doesn’t fit with vision. Turn off vision below to run {quant.name} text-only.
+          <UiText source="Doesn’t fit with vision. Turn off vision below to run {quant} text-only." params={{ quant: quant.name }} />
         </p>
       )
     }
@@ -810,7 +814,7 @@ const noticeFor = (
     if (choice._tag !== "Fixed") return null
     return (
       <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
-        {formatContext(choice.tokens)} context selected so {quant.name} fits on this computer.
+        <UiText source="{context} context selected so {quant} fits on this computer." params={{ context: formatContext(choice.tokens), quant: quant.name }} />
       </p>
     )
   }
@@ -1215,6 +1219,7 @@ export function PopularModelsPreloader() {
 
 /** Explore models on the service's data: curated Magnitude Picks + Popular on Hugging Face in idle, and live Hugging Face search. */
 export function Explore(props: ExploreProps) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const account = useAtomValue(client.HuggingFace.GetHuggingFaceAccount({})).result
   const { signIn, starting, failure, deviceCode, copyCode, openVerification } = useHuggingFaceSignIn()
@@ -1343,8 +1348,8 @@ export function Explore(props: ExploreProps) {
   const placements = placementFor(props.memory, contextSelections, selections, visionSelections)
   const notices = noticeFor(contextSelections, visionSelections)
   const idlePicks = useMemo(
-    () => recommendedForYourMachine(props.recommendations.offered, props.owned),
-    [props.recommendations.offered, props.owned],
+    () => recommendedForYourMachine(props.recommendations.offered, props.owned, trUi),
+    [props.recommendations.offered, props.owned, trUi],
   )
   const matchedPicks = useMemo(
     () => trimmed === "" ? [] : matchingRecommendations(trimmed, props.recommendations.offered, props.owned, props.first),

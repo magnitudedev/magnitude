@@ -3,9 +3,10 @@ import { afterAll, describe, expect, it, vi } from "vitest"
 
 const target = new EventTarget()
 vi.stubGlobal("window", target)
-vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible" }))
+vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible", documentElement: { lang: "" } }))
 
-const { AppShell } = await import("./app")
+const { AppShell, NetworkEndpointRow } = await import("./app")
+const { translateUi } = await import("./i18n/draft")
 
 afterAll(() => {
   vi.unstubAllGlobals()
@@ -30,6 +31,33 @@ describe("AppShell", () => {
     for (const size of ["small", "default", "large", "xlarge"] as const) {
       const html = renderToStaticMarkup(<AppShell page="chat" chatFontSize={size} platform="darwin"><div /></AppShell>)
       expect(html).toContain(`data-chat-font-size="${size}"`)
+    }
+  })
+})
+
+describe("network endpoint instructions", () => {
+  const authenticated = "Use this as the OpenAI-compatible base URL on other devices, with the API key above. Anthropic-compatible apps use /inference/anthropic on the same address."
+  const keyless = "Use this as the OpenAI-compatible base URL on other devices. Anthropic-compatible apps use /inference/anthropic on the same address."
+
+  for (const locale of ["en", "ko"] as const) {
+    it(`renders the correct authentication hint and endpoint in ${locale}`, () => {
+      const trUi = (source: Parameters<typeof translateUi>[1], params?: Parameters<typeof translateUi>[2]) => translateUi(locale, source, params)
+      for (const requireApiKey of [true, false]) {
+        const html = renderToStaticMarkup(<NetworkEndpointRow address="192.0.2.31" settings={{ requireApiKey, port: 10100, tls: false }} trUi={trUi} />)
+        expect(html).toContain(trUi(requireApiKey ? authenticated : keyless))
+        expect(html).not.toContain(trUi(requireApiKey ? keyless : authenticated))
+        expect(html).not.toContain(trUi("All interfaces"))
+        expect(html).toContain("/inference/anthropic")
+        expect(html).toContain("http://192.0.2.31:10100/inference/v1")
+      }
+    })
+  }
+
+  it("preserves HTTPS and IPv6 formatting independently of the key requirement", () => {
+    const trUi = (source: Parameters<typeof translateUi>[1], params?: Parameters<typeof translateUi>[2]) => translateUi("en", source, params)
+    for (const requireApiKey of [true, false]) {
+      const html = renderToStaticMarkup(<NetworkEndpointRow address="2001:db8::2" settings={{ requireApiKey, port: 10443, tls: true }} trUi={trUi} />)
+      expect(html).toContain("https://[2001:db8::2]:10443/inference/v1")
     }
   })
 })

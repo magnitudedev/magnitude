@@ -1,15 +1,16 @@
+import { nativeText } from "./native-i18n"
 import type { MessageBoxOptions, MessageBoxReturnValue } from "electron"
 import { Deferred, Effect, Option, Queue, Ref } from "effect"
-import type { QuitFailureDecision } from "@magnitudedev/client-common/application/contracts"
+import type { QuitFailureDecision, UiLocale } from "@magnitudedev/client-common/application/contracts"
 
 /** The native fallback, used only when no responsive window can show the app's own dialog. */
-export const nativeQuitFailureDecision = (showDialog: (options: MessageBoxOptions) => Promise<MessageBoxReturnValue>) =>
+export const nativeQuitFailureDecision = (showDialog: (options: MessageBoxOptions) => Promise<MessageBoxReturnValue>, locale: () => UiLocale = () => "en") =>
   Effect.tryPromise(() => showDialog({
     type: "warning",
-    title: "Magnitude could not finish quitting",
-    message: "Background processes could not be confirmed stopped.",
-    detail: "Retry Quit tries to stop background work again. Force Quit closes Magnitude even though some background processes may still be running.",
-    buttons: ["Keep Magnitude Open", "Retry Quit", "Force Quit"],
+    title: nativeText(locale(), "Magnitude could not finish quitting"),
+    message: nativeText(locale(), "Background processes could not be confirmed stopped."),
+    detail: nativeText(locale(), "Retry Quit tries to stop background work again. Force Quit closes Magnitude even though some background processes may still be running."),
+    buttons: [nativeText(locale(), "Keep Magnitude Open"), nativeText(locale(), "Retry Quit"), nativeText(locale(), "Force Quit")],
     defaultId: 1,
     cancelId: 0,
     noLink: true,

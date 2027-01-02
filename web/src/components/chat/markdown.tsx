@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { memo, useMemo } from "react"
 import Markdown, { type Components, defaultUrlTransform } from "react-markdown"
 import remarkGfm from "remark-gfm"
@@ -52,6 +53,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   notify: (text: string) => void
   openFile: (path: string) => void
 }) {
+  const trUi = useUiText()
   // Stable renderer identities preserve copy feedback while new tokens arrive.
   const components = useMemo<Components>(
     () => ({
@@ -89,7 +91,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
           </a>
         )
       },
-      img: ({ alt }) => <span className="text-slate-500">{alt ? `[Image: ${alt}]` : "[Image]"}</span>,
+      img: ({ alt }) => <span className="text-slate-500">{alt ? trUi("[Image: {alt}]", { alt }) : trUi("[Image]")}</span>,
       span: ({ children, node: _node, ...props }) => {
         const record = props as Record<string, unknown>
         const mode = record["data-math"]
@@ -100,7 +102,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
         return <span {...props}>{children}</span>
       },
     }),
-    [notify, openFile]
+    [notify, openFile, trUi]
   )
   return (
     <div className="chat-prose text-sm leading-6">

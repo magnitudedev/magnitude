@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { useUiText } from "../../i18n/draft"
 import { Option } from "effect"
 import { CaretDownIcon, CircleNotchIcon, EyeIcon, EyeSlashIcon } from "@phosphor-icons/react"
 import { localModelResidency, type LocalModel, type ModelResidency, type VisionChoice } from "@magnitudedev/sdk"
@@ -42,25 +43,26 @@ export function VisionPicker({
   selection: VisionChoice
   onSelect: (choice: VisionChoice) => void
 }) {
+  const trUi = useUiText()
   const disabled = selection._tag === "Disabled"
   const sizeLabel = projectorBytes !== null && projectorBytes > 0 ? formatStorageSize(projectorBytes) : null
   const onDetail = onDisk
-    ? "Accepts images in chat and API requests"
+    ? trUi("Accepts images in chat and API requests")
     : sizeLabel
-      ? `Downloads the ${sizeLabel} projector to accept images in chat and API requests`
-      : "Downloads the vision projector to accept images in chat and API requests"
+      ? trUi("Downloads the {size} projector to accept images in chat and API requests", { size: sizeLabel })
+      : trUi("Downloads the vision projector to accept images in chat and API requests")
   const offDetail = onDisk
     ? sizeLabel
-      ? `Saves ${sizeLabel} of memory · projector stays on disk`
-      : "Runs text-only · projector stays on disk"
+      ? trUi("Saves {size} of memory · projector stays on disk", { size: sizeLabel })
+      : trUi("Runs text-only · projector stays on disk")
     : sizeLabel
-      ? `Skips downloading the projector · saves ${sizeLabel} of memory and disk`
-      : "Skips downloading the projector"
+      ? trUi("Skips downloading the projector · saves {size} of memory and disk", { size: sizeLabel })
+      : trUi("Skips downloading the projector")
 
   return (
     <div
       role="radiogroup"
-      aria-label="Vision"
+      aria-label={trUi("Vision")}
       className="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200 bg-white dark:divide-slate-750 dark:border-slate-750 dark:bg-slate-850"
     >
       <button
@@ -79,8 +81,8 @@ export function VisionPicker({
         <Radio checked={!disabled} />
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5 font-medium">
-            <span>On</span>
-            <span className="font-normal text-slate-500">Include vision projector</span>
+            <span>{trUi("On")}</span>
+            <span className="font-normal text-slate-500">{trUi("Include vision projector")}</span>
           </span>
           <span className="mt-0.5 block text-xs text-slate-500">{onDetail}</span>
         </span>
@@ -105,8 +107,8 @@ export function VisionPicker({
         <Radio checked={disabled} />
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5 font-medium">
-            <span>Off</span>
-            <span className="font-normal text-slate-500">Text only</span>
+            <span>{trUi("Off")}</span>
+            <span className="font-normal text-slate-500">{trUi("Text only")}</span>
           </span>
           <span className="mt-0.5 block text-xs text-slate-500">{offDetail}</span>
         </span>
@@ -127,6 +129,7 @@ export function VisionSection({
   onSelect: (choice: VisionChoice) => void
 }) {
   const [open, setOpen] = useState(false)
+  const trUi = useUiText()
   const disabled = selection._tag === "Disabled"
   return (
     <>
@@ -134,7 +137,7 @@ export function VisionSection({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        title="Choose whether this model includes image input (vision projector)."
+        title={trUi("Choose whether this model includes image input (vision projector).")}
         className="group inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400"
       >
         {disabled ? (
@@ -143,9 +146,9 @@ export function VisionSection({
           <EyeIcon aria-hidden="true" className="size-3.5 text-slate-400" />
         )}
         <span>
-          Vision{" "}
+          {trUi("Vision")}{" "}
           <span className="font-medium text-slate-800 underline decoration-slate-300 decoration-dotted underline-offset-2 group-hover:text-blue-700 group-hover:decoration-blue-700 dark:text-slate-200 dark:decoration-slate-600 dark:group-hover:text-blue-400">
-            {disabled ? "Off" : "On"}
+            {disabled ? trUi("Off") : trUi("On")}
           </span>
         </span>
         {!disabled && <span className="text-slate-500">· {formatStorageSize(projectorBytes)}</span>}
@@ -188,6 +191,7 @@ function VisionPlacementPreview({
   vision: VisionChoice
   memory: ServingMemory
 }) {
+  const trUi = useUiText()
   const { view, loading } = useContextRungs(
     { _tag: "Model", modelId: model.modelId, vision },
     memory,
@@ -204,7 +208,7 @@ function VisionPlacementPreview({
       <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-3 dark:border-slate-750 dark:bg-slate-900/40">
         <p className="flex items-center gap-1.5 text-xs text-slate-500">
           <CircleNotchIcon className="size-3.5 motion-safe:animate-spin" />
-          Checking memory placement…
+          {trUi("Checking memory placement…")}
         </p>
       </div>
     )
@@ -256,6 +260,7 @@ export function LiveVisionDialog({
   onClose: () => void
   onChoose: (choice: VisionChoice) => void
 }) {
+  const trUi = useUiText()
   const [selection, setSelection] = useState<VisionChoice>(model.visionChoice)
   const onDisk = Option.isSome(model.projectorBytes)
   const exploreProjectorBytes = Option.getOrNull(
@@ -270,13 +275,13 @@ export function LiveVisionDialog({
 
   const actionLabel = unchanged
     ? selection._tag === "Disabled"
-      ? "Keep vision off"
-      : "Keep vision on"
+      ? trUi("Keep vision off")
+      : trUi("Keep vision on")
     : selection._tag === "Disabled"
-      ? "Turn off vision"
+      ? trUi("Turn off vision")
       : !onDisk && projectorBytes !== null && projectorBytes > 0
-        ? `Download ${formatStorageSize(projectorBytes)} and turn on`
-        : "Turn on vision"
+        ? trUi("Download {size} and turn on", { size: formatStorageSize(projectorBytes) })
+        : trUi("Turn on vision")
 
   return (
     <Dialog
@@ -287,11 +292,11 @@ export function LiveVisionDialog({
     >
       <DialogContent initialFocus={false} className="max-h-[88vh] overflow-y-auto sm:max-w-xl">
         <DialogTitle className="pr-8 font-heading text-base font-semibold">
-          Vision for {model.presentation.displayName}
-          {bits > 0 && <span className="font-normal text-slate-500"> · {bits}-bit</span>}
+          {trUi("Vision for {name}", { name: model.presentation.displayName })}
+          {bits > 0 && <span className="font-normal text-slate-500"> · {trUi("{bits}-bit", { bits })}</span>}
         </DialogTitle>
         <p className="-mt-2 text-[13px] text-slate-600 dark:text-slate-400">
-          Choose whether to load this model’s vision projector for image input.
+          {trUi("Choose whether to load this model’s vision projector for image input.")}
         </p>
 
         <VisionPicker
@@ -311,14 +316,15 @@ export function LiveVisionDialog({
 
         {!unchanged && runningState === "idle-loaded" && (
           <p className="text-xs text-slate-500">
-            This model is currently loaded. It will unload now and reload{" "}
-            {selection._tag === "Disabled" ? "without vision" : "with vision"} on the next request.
+            {selection._tag === "Disabled"
+              ? trUi("This model is currently loaded. It will unload now and reload without vision on the next request.")
+              : trUi("This model is currently loaded. It will unload now and reload with vision on the next request.")}
           </p>
         )}
 
         <div className="flex justify-end gap-2">
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {trUi("Cancel")}
           </Button>
           <Button
             variant={!unchanged && selection._tag === "Disabled" ? "outline" : "default"}

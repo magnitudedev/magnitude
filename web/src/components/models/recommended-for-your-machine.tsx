@@ -1,6 +1,7 @@
+import { useUiText } from "../../i18n/draft"
 import { useState, type ReactNode } from "react"
 import { CircleNotchIcon, WarningCircleIcon } from "@phosphor-icons/react"
-import type { HardwareBenchmarkView } from "./benchmark"
+import { localizeBenchmarkText, type HardwareBenchmarkView } from "./benchmark"
 import { Section } from "./parts"
 import { ExpandingModel, type OfferedModel } from "./expanding-model"
 import type { Recommendation } from "./recommendations"
@@ -42,6 +43,7 @@ export type RecommendedSelection = ReturnType<typeof useRecommendedSelection>
  * "Recommended for your machine" never wraps.
  */
 function BenchmarkStatus({ benchmark, overlay }: { benchmark: HardwareBenchmarkView; overlay: boolean }) {
+  const trUi = useUiText()
   const width = benchmark.fraction !== null ? `${Math.max(0.04, benchmark.fraction) * 100}%` : null
   const icon = benchmark.failed
     ? <WarningCircleIcon className="size-4 shrink-0 text-orange-600 dark:text-orange-400" />
@@ -52,11 +54,11 @@ function BenchmarkStatus({ benchmark, overlay }: { benchmark: HardwareBenchmarkV
         <div className="flex items-center justify-between gap-3 text-[13px]">
           <span className="flex items-center gap-2 font-medium text-slate-900 dark:text-slate-100">
             {icon}
-            {benchmark.title}
+            {localizeBenchmarkText(benchmark.title, trUi)}
           </span>
           {benchmark.percent !== null && <span className="shrink-0 text-xs tabular-nums text-slate-500">{benchmark.percent}%</span>}
         </div>
-        <p className="mt-1 truncate pl-6 text-xs text-slate-500 dark:text-slate-400">{benchmark.subtitle}</p>
+        <p className="mt-1 truncate pl-6 text-xs text-slate-500 dark:text-slate-400">{localizeBenchmarkText(benchmark.subtitle, trUi)}</p>
         {width !== null && <div aria-hidden="true" className="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-750">
           <div className="h-full rounded-full bg-blue-600 transition-[width] duration-300 dark:bg-blue-400" style={{ width }} />
         </div>}
@@ -67,7 +69,7 @@ function BenchmarkStatus({ benchmark, overlay }: { benchmark: HardwareBenchmarkV
     {benchmark.failed
       ? <WarningCircleIcon className="size-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
       : <CircleNotchIcon className="size-3.5 shrink-0 text-blue-600 motion-safe:animate-spin dark:text-blue-400" />}
-    <span className="tabular-nums">{benchmark.title} · {benchmark.subtitle}{benchmark.percent !== null ? ` · ${benchmark.percent}%` : ""}</span>
+    <span className="tabular-nums">{localizeBenchmarkText(benchmark.title, trUi)} · {localizeBenchmarkText(benchmark.subtitle, trUi)}{benchmark.percent !== null ? ` · ${benchmark.percent}%` : ""}</span>
     {width !== null && <span aria-hidden="true" className="h-1 w-24 shrink-0 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-750">
       <span className="block h-full rounded-full bg-blue-600 transition-[width] duration-300 dark:bg-blue-400" style={{ width }} />
     </span>}
@@ -86,8 +88,9 @@ export function RecommendedForYourMachine({ recommendations, placeholder, benchm
   usOnly: boolean; setUsOnly: (value: boolean) => void; owned: ReadonlySet<string>; selection: RecommendedSelection
   footer?: (model: OfferedModel, quant: QuantView) => ReactNode; className?: string
 }) {
-  return <Section title="Recommended for your machine" {...(className === undefined ? {} : { className })}
-    aside={<label className="flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap text-xs text-slate-600 dark:text-slate-400"><input type="checkbox" checked={usOnly} onChange={event => setUsOnly(event.target.checked)} className="accent-blue-600" />Only models from US developers</label>}>
+  const trUi = useUiText()
+  return <Section title={trUi("Recommended for your machine")} {...(className === undefined ? {} : { className })}
+    aside={<label className="flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap text-xs text-slate-600 dark:text-slate-400"><input type="checkbox" checked={usOnly} onChange={event => setUsOnly(event.target.checked)} className="accent-blue-600" />{trUi("Only models from US developers")}</label>}>
     {placeholder ? <div className="relative">
       <div className={benchmark ? "opacity-45" : undefined}>{placeholder}</div>
       {benchmark && <BenchmarkStatus benchmark={benchmark} overlay />}
@@ -98,7 +101,7 @@ export function RecommendedForYourMachine({ recommendations, placeholder, benchm
           onToggle={() => selection.toggle(model.key)}
           quantChoice={selection.selected === model.key ? selection.quantChoice : null} onQuantChoice={selection.chooseQuant}
           {...(footer ? { footer: (quant: QuantView) => footer(model, quant) } : {})} />)}
-        {recommendations.length === 0 && <p className="text-[13px] text-slate-500">No model runs well on this computer yet.</p>}
+        {recommendations.length === 0 && <p className="text-[13px] text-slate-500">{trUi("No model runs well on this computer yet.")}</p>}
       </div>
     </>}
   </Section>

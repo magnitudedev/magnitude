@@ -1,3 +1,4 @@
+import { useUiText } from "../i18n/draft"
 import { useMemo } from "react"
 import { createPortal } from "react-dom"
 import { Atom, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
@@ -9,10 +10,11 @@ import { ErrorNotice, NoticeAction } from "./error-notice"
 export const hostNoticeLayer = "z-[60]"
 
 export function HostNoticeStack({ notices, onDismiss }: { notices: readonly HostNotice[]; onDismiss: (notice: HostNotice) => void }) {
+  const trUi = useUiText()
   if (notices.length === 0) return null
   return <div data-host-notices="" className={`pointer-events-auto fixed bottom-4 left-4 ${hostNoticeLayer} flex w-96 max-w-[calc(100vw-2rem)] flex-col gap-2`}>
     {notices.map((notice, index) => <div key={index} className="rounded-lg bg-white shadow-md dark:bg-slate-850">
-      <ErrorNotice title={notice.title} description={notice.description} actions={<NoticeAction onClick={() => onDismiss(notice)}>Dismiss</NoticeAction>} />
+      <ErrorNotice title={notice.title} description={notice.description} actions={<NoticeAction onClick={() => onDismiss(notice)}>{trUi("Dismiss")}</NoticeAction>} />
     </div>)}
   </div>
 }

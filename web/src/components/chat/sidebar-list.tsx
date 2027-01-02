@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Popover } from "@base-ui/react/popover"
@@ -67,6 +68,7 @@ function subscribeFocus(notify: () => void) {
 }
 
 function Row({ session, hidden, current, reading, open }: { session: RecentChat; hidden: boolean; current: boolean; reading: boolean; open: () => void }) {
+  const trUi = useUiText()
   const status = useChatStatus(session, reading)
   const client = useAgentClient()
   const rename = useAtomSet(client.Session.RenameSession)
@@ -87,7 +89,7 @@ function Row({ session, hidden, current, reading, open }: { session: RecentChat;
       {editing !== null ? (
         <input
           autoFocus
-          aria-label="Chat name"
+          aria-label={trUi("Chat name")}
           maxLength={SESSION_TITLE_MAX_LENGTH}
           className="chat-list-rename"
           value={editing}
@@ -103,24 +105,24 @@ function Row({ session, hidden, current, reading, open }: { session: RecentChat;
         <button type="button" className="chat-list-title" title={session.title} onClick={open} aria-current={current ? "page" : undefined}>
           <span className="min-w-0 flex-1 truncate">{session.title}</span>
           <span className="chat-list-status">
-            {status === "working" && <CircleNotchIcon role="img" aria-label="In progress" size={15} weight="bold" className="motion-safe:animate-spin" />}
-            {status === "unread" && <span role="img" aria-label="Unread reply" className="size-1.5 rounded-full bg-[var(--signal)]" />}
+            {status === "working" && <CircleNotchIcon role="img" aria-label={trUi("In progress")} size={15} weight="bold" className="motion-safe:animate-spin" />}
+            {status === "unread" && <span role="img" aria-label={trUi("Unread reply")} className="size-1.5 rounded-full bg-[var(--signal)]" />}
           </span>
         </button>
       )}
       {editing === null && (
         <Popover.Root open={menu} onOpenChange={setMenu}>
-          <Popover.Trigger aria-label={`Options for ${session.title}`} className="chat-list-more">
+          <Popover.Trigger aria-label={trUi("Options for {title}", { title: session.title })} className="chat-list-more">
             <DotsThreeIcon weight="bold" />
           </Popover.Trigger>
           <Popover.Portal>
             <Popover.Positioner side="bottom" align="end" sideOffset={4} className="isolate z-50">
               <Popover.Popup role="menu" className="chat-list-menu">
                 <button type="button" role="menuitem" onClick={() => { setMenu(false); setEditing(session.title) }}>
-                  <PencilSimpleIcon /> Rename
+                  <PencilSimpleIcon />{" "}{trUi("Rename")}
                 </button>
                 <button type="button" role="menuitem" className="chat-list-danger" onClick={() => { setMenu(false); setConfirming(true) }}>
-                  <TrashIcon /> Delete
+                  <TrashIcon />{" "}{trUi("Delete")}
                 </button>
               </Popover.Popup>
             </Popover.Positioner>
@@ -130,9 +132,9 @@ function Row({ session, hidden, current, reading, open }: { session: RecentChat;
       <ConfirmDialog
         open={confirming}
         onOpenChange={setConfirming}
-        title="Delete this chat?"
-        description={`“${session.title}” and its messages will be deleted. Files the agent changed stay as they are.`}
-        confirmLabel="Delete"
+        title={trUi("Delete this chat?")}
+        description={trUi("“{title}” and its messages will be deleted. Files the agent changed stay as they are.", { title: session.title })}
+        confirmLabel={trUi("Delete")}
         destructive
         onConfirm={() => {
           remove({ sessionId: session.id })
@@ -158,6 +160,7 @@ export function SidebarChats({ page, navigate, onNavigate, serviceState = "ready
 
 /** The recent chats, grouped by folder and ordered newest-first; the open chat is marked. */
 function ChatList({ page, navigate, onNavigate, covered }: { page: MainPage; covered: boolean; navigate: (page: ApplicationPage) => void; onNavigate?: () => void }) {
+  const trUi = useUiText()
   const [pages, setPages] = useState(1)
   const [search, setSearch] = useState<string | null>(null)
   const list = useRef<HTMLDivElement>(null)
@@ -169,11 +172,11 @@ function ChatList({ page, navigate, onNavigate, covered }: { page: MainPage; cov
     if (query || value?.trim()) list.current?.scrollTo(0, 0)
   }
   const searching = search !== null
-  const label = searching ? "Close search" : "Search recent chats"
+  const label = searching ? trUi("Close search") : trUi("Search recent chats")
   const header = (
     <div className="workspace-caption">
       {searching ? (
-        <input autoFocus type="search" aria-label="Search recent chats" placeholder="Search chats" value={search}
+        <input autoFocus type="search" aria-label={trUi("Search recent chats")} placeholder={trUi("Search chats")} value={search}
           onChange={event => updateSearch(event.target.value)}
           onKeyDown={event => {
             if (composingKey(event.nativeEvent.isComposing, event.keyCode)) return
@@ -185,7 +188,7 @@ function ChatList({ page, navigate, onNavigate, covered }: { page: MainPage; cov
             }
             if (event.key === "Enter" && query) list.current?.querySelector<HTMLButtonElement>(".chat-list-title")?.click()
           }} />
-      ) : <span>Recent chats</span>}
+      ) : <span>{trUi("Recent chats")}</span>}
       <ActionTooltip label={label} side="right" trigger={
         <button ref={toggle} type="button" className="workspace-icon" aria-label={label}
           onClick={() => updateSearch(searching ? null : "")}>
@@ -208,7 +211,7 @@ function ChatList({ page, navigate, onNavigate, covered }: { page: MainPage; cov
         navigate={navigate}
         onNavigate={() => { if (searching) updateSearch(null); onNavigate?.() }}
       />
-      {query && <p role="status" className="chat-search-empty">No matching chats</p>}
+      {query && <p role="status" className="chat-search-empty">{trUi("No matching chats")}</p>}
     </div>
   )
 }
@@ -226,11 +229,12 @@ function ChatListPages({ header, query, active, focused, offset, remainingPages,
   navigate: (page: ApplicationPage) => void
   onNavigate: (() => void) | undefined
 }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const listed = useAtomValue(client.Session.ListSessions({ offset, limit: PAGE })).result
   if (offset === 0) {
     if (Result.isInitial(listed)) return <ChatListSkeleton />
-    if (Result.isFailure(listed)) return <p className="chat-list-empty">Couldn’t load chats.</p>
+    if (Result.isFailure(listed)) return <p className="chat-list-empty">{trUi("Couldn’t load chats.")}</p>
     if (!Result.isSuccess(listed) || listed.value.sessions.length === 0) return null
   }
   const seen = new Set(accumulated.map((item) => item.id))
@@ -283,6 +287,7 @@ function GroupedChatList({ header, sessions, query, active, focused, hasMore, lo
   navigate: (page: ApplicationPage) => void
   onNavigate: (() => void) | undefined
 }) {
+  const trUi = useUiText()
   const homeDirectory = useServerHomeDirectory()
   const platform = useServerPlatform()
   const selected = useAtomValue(selectedSession)
@@ -349,14 +354,14 @@ function GroupedChatList({ header, sessions, query, active, focused, hasMore, lo
                   : <FolderOpenIcon size={13} className="shrink-0" aria-hidden="true" />}
                 <span className="min-w-0 flex-1 truncate">{group.label}</span>
                 {isCollapsed && anyWorking && (
-                  <CircleNotchIcon role="img" aria-label="In progress" size={13} weight="bold" className="shrink-0 text-[var(--quiet)] motion-safe:animate-spin" />
+                  <CircleNotchIcon role="img" aria-label={trUi("In progress")} size={13} weight="bold" className="shrink-0 text-[var(--quiet)] motion-safe:animate-spin" />
                 )}
               </button>
-              <ActionTooltip label={`New chat in ${group.label}`} side="right" trigger={
+              <ActionTooltip label={trUi("New chat in {group}", { group: group.label })} side="right" trigger={
                 <button
                   type="button"
                   className="chat-folder-new"
-                  aria-label={`New chat in ${group.label}`}
+                  aria-label={trUi("New chat in {group}", { group: group.label })}
                   onClick={() => startInFolder(group.cwd)}
                 >
                   <PlusIcon size={13} weight="bold" />

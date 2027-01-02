@@ -1,3 +1,4 @@
+import { useUiText, type UiMessage } from "../i18n/draft"
 import { useMemo } from "react"
 import { Cause, Effect, Option } from "effect"
 import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
@@ -24,7 +25,7 @@ import { ErrorNotice } from "./error-notice"
 import { SettingsRow } from "./settings-row"
 import { Button } from "./ui/button"
 
-export const CHAT_FONT_SIZE_OPTIONS: ReadonlyArray<{ readonly value: ChatFontSize; readonly label: string }> = [
+export const CHAT_FONT_SIZE_OPTIONS: ReadonlyArray<{ readonly value: ChatFontSize; readonly label: UiMessage }> = [
   { value: "small", label: "Small" },
   { value: "default", label: "Default" },
   { value: "large", label: "Large" },
@@ -46,29 +47,30 @@ export function UiZoomRowView({
   readonly readError: string | null
   readonly onSave: (next: UiZoom) => void
 }) {
+  const trUi = useUiText()
   const hint = platform === "darwin"
-    ? "Scales the entire app window (⌘+, ⌘-, ⌘0)."
-    : "Scales the entire app window (Ctrl++, Ctrl+-, Ctrl+0)."
+    ? trUi("Scales the entire app window (⌘+, ⌘-, ⌘0).")
+    : trUi("Scales the entire app window (Ctrl++, Ctrl+-, Ctrl+0).")
   const alert = !saving
     ? saveError !== undefined
-      ? <ErrorNotice title="Your interface zoom wasn’t saved" description={saveError} />
+      ? <ErrorNotice title={trUi("Your interface zoom wasn’t saved")} description={saveError} />
       : readError
-      ? <ErrorNotice title="Couldn’t read your saved interface zoom" description="100% zoom is being used for this window." />
+      ? <ErrorNotice title={trUi("Couldn’t read your saved interface zoom")} description={trUi("100% zoom is being used for this window.")} />
       : undefined
     : undefined
   return <SettingsRow
-    label="Interface zoom"
+    label={trUi("Interface zoom")}
     hint={hint}
     alert={alert}
     control={<>
       {zoom !== DEFAULT_UI_ZOOM && (
-        <Button size="sm" variant="ghost" disabled={saving} onClick={() => onSave(DEFAULT_UI_ZOOM)}>Reset</Button>
+        <Button size="sm" variant="ghost" disabled={saving} onClick={() => onSave(DEFAULT_UI_ZOOM)}>{trUi("Reset")}</Button>
       )}
-      <div className="inline-flex items-center rounded-md border border-slate-300 p-0.5 dark:border-slate-700" role="group" aria-label="Interface zoom">
+      <div className="inline-flex items-center rounded-md border border-slate-300 p-0.5 dark:border-slate-700" role="group" aria-label={trUi("Interface zoom")}>
         <Button
           size="sm"
           variant="ghost"
-          aria-label="Zoom out"
+          aria-label={trUi("Zoom out")}
           disabled={saving || zoom <= MIN_UI_ZOOM}
           onClick={() => onSave(stepUiZoom(zoom, "out"))}
         >
@@ -83,7 +85,7 @@ export function UiZoomRowView({
         <Button
           size="sm"
           variant="ghost"
-          aria-label="Zoom in"
+          aria-label={trUi("Zoom in")}
           disabled={saving || zoom >= MAX_UI_ZOOM}
           onClick={() => onSave(stepUiZoom(zoom, "in"))}
         >
@@ -95,6 +97,7 @@ export function UiZoomRowView({
 }
 
 export function UiZoomRow() {
+  const trUi = useUiText()
   const session = useSession()
   const zoom = useUiZoom()
   const readError = useAtomValue(uiZoomReadError)
@@ -115,8 +118,8 @@ export function UiZoomRow() {
     ? Option.match(Cause.failureOption(saving.cause), {
       onSome: error => typeof error === "object" && error !== null && "message" in error && typeof error.message === "string"
         ? error.message
-        : "Your previous interface zoom is still in use.",
-      onNone: () => "Your previous interface zoom is still in use.",
+        : trUi("Your previous interface zoom is still in use."),
+      onNone: () => trUi("Your previous interface zoom is still in use."),
     })
     : undefined
   return <UiZoomRowView
@@ -140,18 +143,19 @@ export function ChatFontSizeRowView({
   readonly errorMessage: string | undefined
   readonly onChange: (chatFontSize: ChatFontSize) => void
 }) {
+  const trUi = useUiText()
   const active: ChatFontSize = Result.isSuccess(settings) ? settings.value.chatFontSize : DEFAULT_CHAT_FONT_SIZE
   const alert = !saving && errorMessage !== undefined
-    ? <ErrorNotice title="Your text size wasn’t saved" description={errorMessage} />
+    ? <ErrorNotice title={trUi("Your text size wasn’t saved")} description={errorMessage} />
     : Result.isFailure(settings)
-    ? <ErrorNotice title="Couldn’t read your saved text size" description="Default text size is being used." />
+    ? <ErrorNotice title={trUi("Couldn’t read your saved text size")} description={trUi("Default text size is being used.")} />
     : undefined
   return <SettingsRow
-    label="Text size"
-    hint="Text size for chat messages, code blocks, and the prompt composer."
+    label={trUi("Text size")}
+    hint={trUi("Text size for chat messages, code blocks, and the prompt composer.")}
     alert={alert}
     control={
-      <div className="inline-flex rounded-md border border-slate-300 p-0.5 dark:border-slate-700" role="group" aria-label="Text size">
+      <div className="inline-flex rounded-md border border-slate-300 p-0.5 dark:border-slate-700" role="group" aria-label={trUi("Text size")}>
         {CHAT_FONT_SIZE_OPTIONS.map(({ value, label }) => (
           <Button
             key={value}
@@ -161,7 +165,7 @@ export function ChatFontSizeRowView({
             disabled={saving}
             onClick={() => onChange(value)}
           >
-            {label}
+            {trUi(label)}
           </Button>
         ))}
       </div>
@@ -170,6 +174,7 @@ export function ChatFontSizeRowView({
 }
 
 export function ChatFontSizeRow() {
+  const trUi = useUiText()
   const client = useAgentClient()
   const settings = useAtomValue(client.Configuration.GetChatFontSize({})).result
   const save = useAtomSet(client.Configuration.SetChatFontSize)
@@ -177,8 +182,8 @@ export function ChatFontSizeRow() {
   const failed = !saving.waiting && Result.isFailure(saving)
   const errorMessage = failed
     ? Option.match(Cause.failureOption(saving.cause), {
-      onSome: error => error instanceof ServerSettingsFailed ? error.message : "Your previous text size is still in use.",
-      onNone: () => "Your previous text size is still in use.",
+      onSome: error => error instanceof ServerSettingsFailed ? error.message : trUi("Your previous text size is still in use."),
+      onNone: () => trUi("Your previous text size is still in use."),
     })
     : undefined
   return <ChatFontSizeRowView

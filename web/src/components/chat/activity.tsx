@@ -1,3 +1,4 @@
+import { useUiText, type UiMessage } from "../../i18n/draft"
 import { useRef } from "react"
 import { Atom, Result, useAtomValue } from "@effect-atom/atom-react"
 import { Option, Stream } from "effect"
@@ -23,7 +24,7 @@ const phases = {
   prefill: "Processing prompt",
   retrying: "Retrying",
   compacting: "Compacting conversation",
-}
+} as const satisfies Record<string, UiMessage>
 const substatuses = {
   starting: "",
   model_queued: "Awaiting model availability",
@@ -38,7 +39,7 @@ const substatuses = {
   prefill: "",
   retrying: "",
   compacting: "Summarizing earlier messages to make room",
-}
+} as const satisfies Record<string, UiMessage | "">
 type Activity = keyof typeof phases
 
 /** How long the engine may hold a request before the status says it is still waiting and how to cancel. */
@@ -86,6 +87,7 @@ export function TurnStatus({ live, started }: { live: LiveState; started: number
 }
 
 export function TurnActivityStatus({ live, now, started }: { live: LiveState; now: number; started: number }) {
+  const trUi = useUiText()
   const activity = turnActivity(live, now)
   // When the current activity began, so a request the engine holds for long says it is still waiting.
   const since = useRef<{ readonly activity: Activity | undefined; readonly at: number }>({ activity, at: now })
@@ -98,21 +100,22 @@ export function TurnActivityStatus({ live, now, started }: { live: LiveState; no
   let progress: number | undefined
   let progressText: string | undefined
   if (activity === "retrying") {
-    measures.push(`in ${Math.max(1, Math.ceil((Option.getOrElse(live.retryAt, () => now) - now) / 1000))} s`)
+    measures.push(trUi("in {seconds} s", { seconds: Math.max(1, Math.ceil((Option.getOrElse(live.retryAt, () => now) - now) / 1000)) }))
   } else if (activity === "optimizing" && load?.kind === "tuning") {
-    measures.push(count(load.measured_configurations) + " tested")
+    measures.push(trUi("{count} tested", { count: count(load.measured_configurations) }))
   } else if (activity === "loading" && load?.kind === "weights") {
     progress = percent(load.completed_bytes, load.total_bytes)
     if (progress !== undefined) progressText = bytes(load.completed_bytes) + " / " + bytes(load.total_bytes) + " GB"
   } else if ((activity === "prefill" || activity === "compacting") && reported?._tag === "prefill") {
     progress = percent(reported.completedTokens, reported.totalTokens)
-    if (progress !== undefined) progressText = count(reported.completedTokens) + " / " + count(reported.totalTokens) + " tokens"
-    measures.push(count(reported.cachedTokens) + " cached")
+    if (progress !== undefined) progressText = trUi("{done} / {total} tokens", { done: count(reported.completedTokens), total: count(reported.totalTokens) })
+    measures.push(trUi("{count} cached", { count: count(reported.cachedTokens) }))
   }
-  const phase = phases[activity]
+  const phase = trUi(phases[activity])
+  const rawSubstatus = substatuses[activity]
   const substatus = activity === "queued" && now - since.current.at > LONG_WAIT_MS
-    ? "Still waiting for the model. Stop cancels this request."
-    : substatuses[activity]
+    ? trUi("Still waiting for the model. Stop cancels this request.")
+    : rawSubstatus ? trUi(rawSubstatus) : ""
   const elapsed = duration(now - started)
   return <div role="status" aria-label={phase} className="chat-status-line">
     <span className="chat-status-title chat-status-shimmer">{phase}</span>

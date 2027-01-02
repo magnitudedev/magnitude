@@ -1,3 +1,4 @@
+import { sharedUiText, useUiText, type UiTranslator, translateUi } from "../../i18n/draft"
 import { useState, type ReactNode } from "react"
 import { Option } from "effect"
 import { Result, useAtomSet } from "@effect-atom/atom-react"
@@ -49,54 +50,55 @@ export function modelRowAction(
     readonly onDisableDrafter?: () => void
     readonly onDisableVision?: () => void
   },
+  trUi: UiTranslator = (source, params) => translateUi("en", source, params),
 ): ReactNode {
   const state = model.acquisitionState
-  const stop = <Button size="sm" variant="outline" onClick={onStop}><StopIcon />Stop</Button>
-  const load = <Button size="sm" variant="outline" disabled={view.managementPending} onClick={onLoad}><PlayIcon />Load</Button>
+  const stop = <Button size="sm" variant="outline" onClick={onStop}><StopIcon />{trUi("Stop")}</Button>
+  const load = <Button size="sm" variant="outline" disabled={view.managementPending} onClick={onLoad}><PlayIcon />{trUi("Load")}</Button>
   if (state._tag === "Installing" || state._tag === "Updating") {
-    const { text, fraction } = transferLabel(state.progress)
+    const { text, fraction } = transferLabel(state.progress, trUi)
     return <span className="flex items-center gap-2">
       <span className="flex w-28 flex-col items-end gap-1">
         <span className="text-xs tabular-nums text-slate-500">{text}</span>
         <span className="h-1 w-full overflow-hidden rounded-full bg-slate-150 dark:bg-slate-750">{fraction !== null && <span className="block h-full bg-blue-600 dark:bg-blue-400" style={{ width: `${fraction * 100}%` }} />}</span>
       </span>
-      <Button size="sm" variant="ghost" onClick={onCancel}>Cancel</Button>
+      <Button size="sm" variant="ghost" onClick={onCancel}>{trUi("Cancel")}</Button>
     </span>
   }
-  if (state._tag === "Optimizing") return <Status busy>Optimizing…</Status>
+  if (state._tag === "Optimizing") return <Status busy>{trUi("Optimizing…")}</Status>
   const residency = residencyOf(model)
   switch (residency?._tag) {
-    case "Requested": return <span className="flex items-center gap-2"><Status busy>Loading…</Status>{stop}</span>
-    case "Loading": return <span className="flex items-center gap-2"><Status busy>Loading {Math.round(residency.fraction * 100)}%</Status>{stop}</span>
+    case "Requested": return <span className="flex items-center gap-2"><Status busy>{trUi("Loading…")}</Status>{stop}</span>
+    case "Loading": return <span className="flex items-center gap-2"><Status busy>{trUi("Loading {percent}%", { percent: Math.round(residency.fraction * 100) })}</Status>{stop}</span>
     case "Ready": {
       const gpuCount = residency.devices?.length ?? residency.mesh?.gpuCount ?? 1
       return <span className="flex items-center gap-2">
-        <Status tone="running">Running</Status>
-        {gpuCount > 1 && <Badge>{gpuCount} GPUs</Badge>}
+        <Status tone="running">{trUi("Running")}</Status>
+        {gpuCount > 1 && <Badge>{trUi("{count} GPUs", { count: gpuCount })}</Badge>}
         {stop}
       </span>
     }
-    case "Stopping": return <Status busy>Stopping…</Status>
+    case "Stopping": return <Status busy>{trUi("Stopping…")}</Status>
   }
   if (state._tag === "InstallFailed" || state._tag === "UpdateFailed") {
     return <span className="flex items-center gap-2">
-      <Status tone="failed" title={modelDownloadFailureMessage(state.failure)}>Download failed</Status>
-      <Button size="sm" variant="outline" onClick={onRetryInstall}>Retry</Button>
+      <Status tone="failed" title={modelDownloadFailureMessage(state.failure, sharedUiText(trUi))}>{trUi("Download failed")}</Status>
+      <Button size="sm" variant="outline" onClick={onRetryInstall}>{trUi("Retry")}</Button>
     </span>
   }
   if (view.unsupported !== null) {
     return <Status>
-      Not supported
+      {trUi("Not supported")}
       <ActionTooltip
         label={view.unsupported}
         trigger={<button type="button" aria-label={view.unsupported} className="inline-flex rounded-sm text-slate-400 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-500 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3.5" /></button>}
       />
     </Status>
   }
-  if (state._tag === "Unavailable") return <Status tone="failed" title={state.failure.message}>Files unavailable</Status>
+  if (state._tag === "Unavailable") return <Status tone="failed" title={state.failure.message}>{trUi("Files unavailable")}</Status>
   if (view.assessmentFailure !== null) {
     return <Status tone="failed">
-      Assessment failed
+      {trUi("Assessment failed")}
       <ActionTooltip
         label={view.assessmentFailure}
         trigger={<button type="button" aria-label={view.assessmentFailure} className="inline-flex rounded-sm text-red-500 hover:text-red-700 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-red-400 dark:hover:text-red-300"><InfoIcon aria-hidden="true" className="size-3.5" /></button>}
@@ -105,8 +107,8 @@ export function modelRowAction(
   }
   if (state._tag === "NotInstalled" && view.quant.assessmentStatus !== "DoesNotFit") {
     return <span className="flex items-center gap-2">
-      <Status>Not downloaded</Status>
-      <Button size="sm" variant="outline" onClick={onRetryInstall}>Download</Button>
+      <Status>{trUi("Not downloaded")}</Status>
+      <Button size="sm" variant="outline" onClick={onRetryInstall}>{trUi("Download")}</Button>
     </span>
   }
   if (!view.quant.fits) {
@@ -114,32 +116,32 @@ export function modelRowAction(
       if (view.quant.tightFitContext != null) {
         const tokens = view.quant.tightFitContext.tokens
         return <span className="flex items-center gap-2">
-          <Status>Fits at {formatContext(tokens)}</Status>
-          {onQuickContext && <Button size="sm" variant="outline" onClick={() => onQuickContext(tokens)}>Use {formatContext(tokens)}</Button>}
+          <Status>{trUi("Fits at {context}", { context: formatContext(tokens) })}</Status>
+          {onQuickContext && <Button size="sm" variant="outline" onClick={() => onQuickContext(tokens)}>{trUi("Use {context}", { context: formatContext(tokens) })}</Button>}
         </span>
       }
       if (view.drafterBlocksFit === true) {
         return <span className="flex items-center gap-2">
-          <Status tone="warning">Doesn’t fit with drafter</Status>
-          {onDisableDrafter && <Button size="sm" variant="outline" onClick={onDisableDrafter}>Turn off drafter</Button>}
+          <Status tone="warning">{trUi("Doesn’t fit with drafter")}</Status>
+          {onDisableDrafter && <Button size="sm" variant="outline" onClick={onDisableDrafter}>{trUi("Turn off drafter")}</Button>}
         </span>
       }
       if (view.visionBlocksFit === true) {
         return <span className="flex items-center gap-2">
-          <Status tone="warning">Doesn’t fit with vision</Status>
-          {onDisableVision && <Button size="sm" variant="outline" disabled={view.visionPending} onClick={onDisableVision}>Turn off vision</Button>}
+          <Status tone="warning">{trUi("Doesn’t fit with vision")}</Status>
+          {onDisableVision && <Button size="sm" variant="outline" disabled={view.visionPending} onClick={onDisableVision}>{trUi("Turn off vision")}</Button>}
         </span>
       }
     }
-    return <Status busy={view.quant.measuring}>{fitLabel(view.quant)}</Status>
+    return <Status busy={view.quant.measuring}>{fitLabel(view.quant, trUi)}</Status>
   }
-  if (loadPending) return <Status busy>Loading…</Status>
+  if (loadPending) return <Status busy>{trUi("Loading…")}</Status>
   if (residency?._tag === "Failed" || view.failure !== null) {
-    const label = view.failure?.label ?? (residency?._tag === "Failed" ? modelFailureLabel(residency.failure) : "Couldn’t load")
-    return <span className="flex items-center gap-2"><Status tone={view.failure?.severity === "info" ? "muted" : "failed"} title={view.failure?.summary}>{label}</Status>{view.quant.measuring ? <Status busy>{fitLabel(view.quant)}</Status> : load}</span>
+    const label = view.failure?.label ?? (residency?._tag === "Failed" ? modelFailureLabel(residency.failure, sharedUiText(trUi)) : trUi("Couldn’t load"))
+    return <span className="flex items-center gap-2"><Status tone={view.failure?.severity === "info" ? "muted" : "failed"} title={view.failure?.summary}>{label}</Status>{view.quant.measuring ? <Status busy>{fitLabel(view.quant, trUi)}</Status> : load}</span>
   }
   // Standing hardware measurements block engine loads with 409 prices_pending; keep Load out of reach until settled.
-  if (view.quant.measuring) return <Status busy>{fitLabel(view.quant)}</Status>
+  if (view.quant.measuring) return <Status busy>{fitLabel(view.quant, trUi)}</Status>
   return load
 }
 
@@ -178,6 +180,7 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   onOpenFolders?: () => void
   empty?: ReactNode
 }) {
+  const trUi = useUiText()
   const models = useLocalModels()
   const hardware = useLocalInferenceHardware()
   const mutations = useLocalModelMutations()
@@ -190,14 +193,14 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   // The models chat can use, the same list Settings → Chat offers, by local model id: only these get a settings shortcut.
   const chat = useChatModels()
   const chatModels = new Set(chat.models.flatMap(model => { const found = chat.localFor(model.id); return found ? [String(found.modelId)] : [] }))
-  if (Result.isFailure(models)) return <ErrorNotice title="Couldn’t load your models" description="Model information is unavailable. Check the service in Settings." />
+  if (Result.isFailure(models)) return <ErrorNotice title={trUi("Couldn’t load your models")} description={trUi("Model information is unavailable. Check the service in Settings.")} />
   if (!Result.isSuccess(models) || !Result.isSuccess(hardware)) return <ModelsSkeleton />
   const memory = deriveHardwareRoles(hardware.value).servingMemory
   const onComputer = models.value.models.filter(model => Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled")
   const hiddenSource = models.value.hidden
   const byId = new Map<string, LocalModel>([...onComputer, ...hiddenSource].map(model => [model.modelId, model]))
-  const owned = onComputer.map(model => ownedModel(model, memory, commandStatuses.get(model.modelId)))
-  const hidden = hiddenSource.map(model => ownedModel(model, memory, commandStatuses.get(model.modelId), "hidden"))
+  const owned = onComputer.map(model => ownedModel(model, memory, commandStatuses.get(model.modelId), "visible", trUi))
+  const hidden = hiddenSource.map(model => ownedModel(model, memory, commandStatuses.get(model.modelId), "hidden", trUi))
   const action = (view: OwnedModel) => {
     const model = byId.get(view.modelId)
     if (!model) return null
@@ -210,7 +213,7 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
       onQuickContext: tokens => mutations.setContext(model.modelId, { _tag: "Fixed", tokens }),
       onDisableDrafter: () => mutations.setDrafter(model.modelId, { _tag: "None" }),
       onDisableVision: () => mutations.setVision(model.modelId, { _tag: "Disabled" }),
-    })
+    }, trUi)
   }
   const hide = (view: OwnedModel) => {
     const model = byId.get(view.modelId)
@@ -238,18 +241,18 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
         <HuggingFaceLogo className="size-6" />
       </span>
       <div className="space-y-1">
-        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">No models on this computer yet</p>
-        <p className="text-xs text-slate-500">Download a Magnitude Pick, search Hugging Face, or point to an existing GGUF folder</p>
+        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">{trUi("No models on this computer yet")}</p>
+        <p className="text-xs text-slate-500">{trUi("Download a Magnitude Pick, search Hugging Face, or point to an existing GGUF folder")}</p>
       </div>
       <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
         <Button size="sm" onClick={() => onExplore({ query: "", first: null })}>
-          Explore models
+          {trUi("Explore models")}
           <ArrowRightIcon aria-hidden="true" />
         </Button>
         {onOpenFolders && (
           <Button size="sm" variant="outline" onClick={onOpenFolders}>
             <FolderOpenIcon aria-hidden="true" />
-            Model folders
+            {trUi("Model folders")}
           </Button>
         )}
       </div>

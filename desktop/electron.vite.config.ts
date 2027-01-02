@@ -1,6 +1,7 @@
 import { defineConfig } from "electron-vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { koreanFontLicense } from "../web/font-licenses";
 import { resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
@@ -121,7 +122,7 @@ export default defineConfig({
         allow: [resolve(__dirname, "..")],
       },
     },
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), koreanFontLicense()],
     define: {
       "process.platform": JSON.stringify("browser"),
       "process.arch": JSON.stringify("browser"),

@@ -1,8 +1,10 @@
+import { translateUi, sharedUiText, type UiTranslator } from "../i18n/draft"
+import { describeMemoryShortage, modelDownloadFailureMessage } from "@magnitudedev/client-common"
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import { MemoryShortageModelInstanceFailureSchema, LocalModelMutationFailed } from "@magnitudedev/sdk"
 import { Option, Schema } from "effect"
-import { ModelLoadFailureIndicator, ModelLoadNotice, downloadNotice, modelCommandNotice, modelRemovalNotice } from "./model-error"
+import { ModelLoadFailureIndicator, ModelLoadNotice, modelLoadNotice, downloadNotice, modelCommandNotice, modelRemovalNotice } from "./model-error"
 import { ErrorNotice, NoticeAction } from "./error-notice"
 
 const shortage = (value: unknown) => Schema.decodeUnknownSync(MemoryShortageModelInstanceFailureSchema)({
@@ -77,5 +79,27 @@ describe("desktop failure presentation", () => {
     const nonRetryable = modelCommandNotice({ operation: "load", rejection: Option.some(new LocalModelMutationFailed({ code: "load_preview_failed", message: "PRIVATE", retryable: false })) })
     expect(nonRetryable.title).toBe("This model couldn’t load")
     expect(JSON.stringify(nonRetryable)).not.toMatch(/PRIVATE|Try loading/)
+  })
+})
+
+describe("Korean first-party model notices", () => {
+  const korean: UiTranslator = (source, params) => translateUi("ko", source, params)
+  it("preserves rounded quantities and localizes memory shortage without diagnostics", () => {
+    const notice = modelLoadNotice(memory, korean)
+    expect(notice.title).toBe("현재 메모리 부족")
+    expect(notice.description).toContain("32.4 GB")
+    expect(notice.description).toContain("26.9 GB")
+    expect(notice.description).not.toMatch(/PRIVATE|\{required\}|\{available\}/)
+    expect(describeMemoryShortage(memory.shortage, sharedUiText(korean))).toBe(notice.description)
+  })
+  it("preserves raw external diagnostics even if they match known messages", () => {
+    const message = "Download interrupted"
+    expect(downloadNotice({ _tag: "SourceAccessRefused", message }, korean).description).toBe(message)
+    expect(modelDownloadFailureMessage({ _tag: "Internal", message }, sharedUiText(korean))).toBe(message)
+    expect(modelDownloadFailureMessage({ _tag: "InsufficientDiskSpace", requiredBytes: 10_000_000_000, availableBytes: 1_600_000_000 }, sharedUiText(korean))).toContain("8.4 GB")
+  })
+  it("passes the locale through the removal branch", () => {
+    const rejection = new LocalModelMutationFailed({ code: "model_removal_retained_external", message: "PRIVATE", retryable: false })
+    expect(modelCommandNotice({ operation: "remove", rejection: Option.some(rejection) }, korean).title).toBe("다른 앱에서 관리하는 모델")
   })
 })
