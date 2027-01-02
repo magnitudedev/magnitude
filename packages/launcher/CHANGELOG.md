@@ -1,5 +1,51 @@
 # @magnitudedev/cli
 
+## 0.3.61
+
+### Patch Changes
+
+- [#1053](https://github.com/magnitudedev/magnitude/pull/1053) [`812eb3f`](https://github.com/magnitudedev/magnitude/commit/812eb3f527be3e244504627eebbb5896e34d3b86) Thanks [@NenadSteric](https://github.com/NenadSteric)! - Speed up prompt processing on multiple GPUs by sizing sparse attention scores to visible blocks and reusing keys in the CUDA indexer.
+
+- [#1030](https://github.com/magnitudedev/magnitude/pull/1030) [`612613d`](https://github.com/magnitudedev/magnitude/commit/612613d3016e3cc4a635b10e334085a8e6c6d535) Thanks [@salch-cred](https://github.com/salch-cred)! - Shorten chat folder paths with `~` when the home directory is a filesystem or drive root.
+
+- [#993](https://github.com/magnitudedev/magnitude/pull/993) [`8403719`](https://github.com/magnitudedev/magnitude/commit/8403719fa438bc6341bed7e06dba4cb8f800a374) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Size the default CUDA attention kernels of quantized KV caches to the card: key partitions fill whole waves of its units, 512-column heads read keys through the matrix form, and mid-size cards keep warps that decode ahead.
+
+- [`a97b070`](https://github.com/magnitudedev/magnitude/commit/a97b070358ae1be6f57151fb5a1816b9f1268e28) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Route all Vulkan timeline semaphore counter reads and waits through a single validator that immediately marks the logical device lost on `u64::MAX` or out-of-bound silent-TDR counter values, and defer/unwind `StepSubmitter` park registrations on mid-prefill command-buffer capacity refusals so retryable OOMs cannot leave phantom parks wedged.
+
+- [`f904129`](https://github.com/magnitudedev/magnitude/commit/f904129a4d9c54067db26fce4889546be83369d2) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a WSL2 CUDA warm-up `SIGABRT` regression ([#1034](https://github.com/magnitudedev/magnitude/issues/1034)) on elastic streamed-MoE models by separating WDDM VidSch scheduling (`WddmMode::Paravirtual` / `Executor::uses_wddm_scheduler()`) from native Windows DXGI / VidMm memory accounting (`WddmMode::Native` / `Executor::is_wddm()`), disabling `decode_dma` (`DecodeReactor`) on WSL2 `/dev/dxg` while preserving non-WDDM `Fixed` VRAM reserve accounting ([#986](https://github.com/magnitudedev/magnitude/issues/986)).
+
+- [`cb94646`](https://github.com/magnitudedev/magnitude/commit/cb94646fcfb54b5c304a09f87e41eb9cb5077558) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix adaptive speculative drafting on unbanked/resident models getting permanently locked into plain decode after warm-up: enable bounded exponential verify/draft re-probing (`64 -> 128 -> 256 -> 512` rounds) on resident targets, prevent proven-slow wider MoE widths from suppressing unproven narrower widths such as `V(2)`, allow modest (>5%) re-probe speedups to confirm immediately, and expire pre-yield timings when restoring yielded non-fusing drafters ([#793](https://github.com/magnitudedev/magnitude/issues/793)).
+
+- [`bb888c9`](https://github.com/magnitudedev/magnitude/commit/bb888c99093bed9fe9c8f8d2d9a2760a2c101bb9) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Restore elastic KV startup fallback for dense models on discrete GPUs ([#1031](https://github.com/magnitudedev/magnitude/issues/1031), [#1054](https://github.com/magnitudedev/magnitude/issues/1054)) and right-size the live Windows WDDM dense resident VRAM reserve (`384–512 MiB` instead of `1 GiB`) so 6 GB Windows laptops and 16 GB Linux/Windows GPUs admit dense models without unnecessary out-of-VRAM refusals while preserving Shared GPU Memory protection and the full `1 GiB` reserve for streamed MoE banks.
+
+- [#980](https://github.com/magnitudedev/magnitude/pull/980) [`b2cca7a`](https://github.com/magnitudedev/magnitude/commit/b2cca7a15f041eb2b12a03cc2d886988ae3b312b) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Keep Gemma 4 replies to the JSON schema or the required tool call when reasoning is disabled. The grammar admitted another thought after the one the prompt had closed, so some replies came back as free text in `reasoning_content`.
+
+- [#1020](https://github.com/magnitudedev/magnitude/pull/1020) [`c04d721`](https://github.com/magnitudedev/magnitude/commit/c04d721cf44f059bc78430f46e05b9d0bf4eda9f) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Mixture-of-experts models with a drafter that nearly fill GPU memory keep the drafter loaded when a new prompt needs room, instead of answering at plain speed until the server is idle.
+
+- [#1010](https://github.com/magnitudedev/magnitude/pull/1010) [`a76bbc9`](https://github.com/magnitudedev/magnitude/commit/a76bbc98fd9b870b36bbf7edd5cf95722909741b) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Refuse an expert copy posted while the copy issuer stops without draining deferred syncs under the residency lock, which aborted the engine process on shutdown.
+
+- [#927](https://github.com/magnitudedev/magnitude/pull/927) [`9a65504`](https://github.com/magnitudedev/magnitude/commit/9a6550401596b6202abeb26ca20849dff901f3d1) Thanks [@RickyYii](https://github.com/RickyYii)! - Leave Enter and Escape to Chinese, Japanese and Korean input methods while they compose text in chat names, searches and the skill and file menus.
+
+- [#1050](https://github.com/magnitudedev/magnitude/pull/1050) [`e171965`](https://github.com/magnitudedev/magnitude/commit/e1719657adf48c93ca2931306bb728ad2aad7f61) Thanks [@NenadSteric](https://github.com/NenadSteric)! - Speed up long prompt processing with multi-token prediction by keeping queued draft features in chunks until the draft head needs them.
+
+- [#1051](https://github.com/magnitudedev/magnitude/pull/1051) [`e7d1340`](https://github.com/magnitudedev/magnitude/commit/e7d1340c4143165d7e690d63b5e454973faec11a) Thanks [@NenadSteric](https://github.com/NenadSteric)! - Keep MTP priming activations on the device instead of exporting unused rows to host memory.
+
+- [#925](https://github.com/magnitudedev/magnitude/pull/925) [`9e4b7ee`](https://github.com/magnitudedev/magnitude/commit/9e4b7eefe39f850eaf3f6c2de0feb08b480d185c) Thanks [@RickyYii](https://github.com/RickyYii)! - Open the exact file a chat link names when its path has a Windows folder such as `.vscode` or parentheses, as in `Report (1).pdf`.
+
+- [#1047](https://github.com/magnitudedev/magnitude/pull/1047) [`9f3cdd0`](https://github.com/magnitudedev/magnitude/commit/9f3cdd00167de48a07cbdc3d9b950b6324935c36) Thanks [@alvarovillalbaa](https://github.com/alvarovillalbaa)! - Report the available memory instead of zero when a multi-GPU allocation fails with a known byte count.
+
+- [#1052](https://github.com/magnitudedev/magnitude/pull/1052) [`558b8bf`](https://github.com/magnitudedev/magnitude/commit/558b8bf70fdd9670613cadc3aa8886ea5778e19d) Thanks [@NenadSteric](https://github.com/NenadSteric)! - Use measured draft and verification costs to adapt speculative decoding depth on multi-GPU models.
+
+- [#1044](https://github.com/magnitudedev/magnitude/pull/1044) [`6786ff1`](https://github.com/magnitudedev/magnitude/commit/6786ff1e89655f03aeef89a97b3f175275ea2ac8) Thanks [@AdzerKI](https://github.com/AdzerKI)! - The first start after an update takes several GB less RAM while the model catalog is assessed.
+
+- [#1046](https://github.com/magnitudedev/magnitude/pull/1046) [`879b213`](https://github.com/magnitudedev/magnitude/commit/879b2135a7b0183e7c5c55a8e12ac10e5db77e36) Thanks [@AdzerKI](https://github.com/AdzerKI)! - The first start after an update takes about 1.5 GB less RAM while the model catalog is assessed.
+
+- [#1028](https://github.com/magnitudedev/magnitude/pull/1028) [`0a3f2cd`](https://github.com/magnitudedev/magnitude/commit/0a3f2cda7678aab68462089551e7d382388585b5) Thanks [@AdzerKI](https://github.com/AdzerKI)! - A loaded model uses less RAM: the compute graphs kept ready for a request take less memory.
+
+- [#929](https://github.com/magnitudedev/magnitude/pull/929) [`8f2053a`](https://github.com/magnitudedev/magnitude/commit/8f2053ae477c8dee42fe61c32e1b9da554994478) Thanks [@RickyYii](https://github.com/RickyYii)! - Fix tool calls being forced into another tool's argument shape when two tools define the same `$defs` name.
+
+- [#923](https://github.com/magnitudedev/magnitude/pull/923) [`42a2d94`](https://github.com/magnitudedev/magnitude/commit/42a2d940d3c568394e7d3c9b7031351857753d4f) Thanks [@RickyYii](https://github.com/RickyYii)! - Wait for attached files to finish loading before a chat message can be sent, so a message no longer leaves without its file.
+
 ## 0.3.60
 
 ### Patch Changes
