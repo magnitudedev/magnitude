@@ -981,6 +981,93 @@ fn qwen_keeps_distinct_non_ascii_parameters() {
     );
 }
 
+#[test]
+fn qwen_reads_each_tools_references_in_its_own_schema() {
+    let order = json!({
+        "type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],
+        "$defs":{"Item":{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]}}
+    });
+    // The same name, with another shape that refers to itself.
+    let task = json!({
+        "type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],
+        "$defs":{"Item":{
+            "type":"object",
+            "properties":{
+                "title":{"type":"string"},
+                "subtasks":{"type":"array","items":{"$ref":"#/$defs/Item"}}
+            },
+            "required":["title"]
+        }}
+    });
+    check_qwen_calls(
+        vec![tool("create_order", order), tool("create_task", task)],
+        &[
+            (
+                "create_order",
+                "<parameter=item>\n{\"sku\": \"A1\"}\n</parameter>\n",
+                json!({"item":{"sku":"A1"}}),
+            ),
+            (
+                "create_task",
+                "<parameter=item>\n{\"title\": \"a\", \"subtasks\": [{\"title\": \"b\"}]}\n</parameter>\n",
+                json!({"item":{"title":"a","subtasks":[{"title":"b"}]}}),
+            ),
+        ],
+    );
+}
+
+/// Two recursive definitions may agree everywhere but in a definition their cycle
+/// leads to; each tool is still held to its own.
+#[test]
+fn qwen_keeps_recursive_definitions_that_differ_inside_their_cycle() {
+    let tree = |leaf: &str| {
+        json!({
+            "type":"object","properties":{"node":{"$ref":"#/$defs/Node"}},"required":["node"],
+            "$defs":{
+                "Node":{"type":"object","properties":{"link":{"$ref":"#/$defs/Link"}}},
+                "Link":{"type":"object","properties":{
+                    "node":{"$ref":"#/$defs/Node"},"leaf":{"$ref":"#/$defs/Leaf"}
+                }},
+                "Leaf":{"type":leaf}
+            }
+        })
+    };
+    let bundle = qwen4();
+    let tokenizer = byte_tokenizer("<|im_end|>");
+    let mut request = ChatRequest::new(vec![json!({"role":"user","content":"Hello"})], 946684800);
+    request.tools = vec![
+        tool("count", tree("integer")),
+        tool("label", tree("string")),
+        tool("count_again", tree("integer")),
+    ];
+    request.reasoning = ReasoningIntent::Disabled;
+    let prepared =
+        PreparedChat::prepare(&bundle, &tokenizer, &request, &TemplateSelection::default())
+            .unwrap();
+    let plan = prepared.input().constraint.as_ref().unwrap();
+    let mut vocab = vocabulary(&tokenizer);
+    for (name, own, other) in [
+        ("count", "1", "\"a\""),
+        ("label", "\"a\"", "1"),
+        ("count_again", "1", "\"a\""),
+    ] {
+        for (leaf, admitted) in [(own, true), (other, false)] {
+            for node in [
+                format!("{{\"link\": {{\"leaf\": {leaf}}}}}"),
+                format!("{{\"link\": {{\"node\": {{\"link\": {{\"leaf\": {leaf}}}}}}}}}"),
+            ] {
+                let output = format!(
+                    "<tool_call>\n<function={name}>\n<parameter=node>\n{node}\n</parameter>\n</function>\n</tool_call>"
+                );
+                let mut tokens = tokenizer.encode(&output, SpecialTokens::Recognize).unwrap();
+                tokens.push(TokenId(256));
+                let state = vocab.bind(&plan.grammar, &plan.prefix).unwrap();
+                assert_eq!(state.advance(&tokens).is_ok(), admitted, "{output}");
+            }
+        }
+    }
+}
+
 fn parse_output(
     prepared: &PreparedChat,
     tokenizer: &ByteBpeTokenizer,
