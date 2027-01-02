@@ -26982,28 +26982,21 @@ pub fn extract_refused_allocation_bytes(err: &str) -> Option<u64> {
     None
 }
 
-/// Extract the reported available byte headroom from a device allocation
-/// refusal, ledger admission refusal, or state capacity error message
-/// (`"the device has <avail> of"`, `"the ledger admits <avail> of"`, or
-/// `" bytes but <avail> bytes are available"`), or `None` when absent.
+/// Extract the available bytes reported by a driver, ledger, allocation or
+/// state capacity refusal, or `None` when the refusal carries no such count.
 pub fn extract_refused_allocation_available_bytes(err: &str) -> Option<u64> {
-    for marker in ["the device has ", "the ledger admits "] {
-        if let Some((_, after)) = err.split_once(marker) {
-            if let Some((before_of, _)) = after.split_once(" of") {
-                if let Ok(bytes) = before_of.trim().parse::<u64>() {
-                    return Some(bytes);
-                }
-            }
-        }
-    }
-    if let Some((_, after_but)) = err.split_once(" bytes but ") {
-        if let Some((before_avail, _)) = after_but.split_once(" bytes are available") {
-            if let Ok(bytes) = before_avail.trim().parse::<u64>() {
-                return Some(bytes);
-            }
-        }
-    }
-    None
+    [
+        ("the device has ", " of"),
+        ("the ledger admits ", " of"),
+        (" bytes but ", " bytes are available"),
+        (" bytes; ", " bytes available"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, suffix)| {
+        let (_, after) = err.split_once(prefix)?;
+        let (available, _) = after.split_once(suffix)?;
+        available.trim().parse().ok()
+    })
 }
 
 /// Single-owner reclaim target for a sharded device allocation refusal or OOM:
@@ -38963,6 +38956,7 @@ mod tests {
 
         let cap_err = "sharded drafter bind failed: allocation requires 335544320 bytes; 67108864 bytes available";
         assert_eq!(extract_refused_allocation_bytes(cap_err), Some(335_544_320));
+        assert_eq!(extract_refused_allocation_available_bytes(cap_err), Some(67_108_864));
         assert_eq!(
             streamed_reclaim_need_for_error(cap_err),
             Some(335_544_320 + (64 << 20))
