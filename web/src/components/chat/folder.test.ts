@@ -22,6 +22,12 @@ describe("folder path case sensitivity", () => {
     expect(displayFolderPath("/home/Sam/Work", "/home/sam", "linux")).toBe("/home/Sam/Work")
   })
 
+  it("shortens paths under a filesystem root home without crossing drives", () => {
+    expect(displayFolderPath("/work/app", "/", "linux")).toBe("~/work/app")
+    expect(displayFolderPath("C:\\Work", "c:\\", "win32")).toBe("~/Work")
+    expect(displayFolderPath("D:\\Work", "C:\\", "win32")).toBe("D:\\Work")
+  })
+
   it("folds case on macOS and Windows", () => {
     expect(sameFolder("/Users/Sam/Work", "/Users/sam/work", "/Users/sam", "darwin")).toBe(true)
     expect(sameFolder("C:\\Users\\Sam\\Work", "c:\\users\\sam\\work", "C:\\Users\\Sam", "win32")).toBe(true)
