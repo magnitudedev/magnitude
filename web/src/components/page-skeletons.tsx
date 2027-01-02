@@ -27,7 +27,7 @@ export function ConnectionsSkeleton() {
     <div className="workspace-agents">
       {Array.from({length:8}, (_, index) => <article className="workspace-agent" key={index}>
         <Skeleton className="size-8" />
-        <div className="workspace-identity"><SkeletonLine className="w-24" /><SkeletonLine className="h-4 w-20" /></div>
+        <div className="workspace-identity"><SkeletonLine className="h-5 w-24" /><SkeletonLine className="h-[17px] w-20" /></div>
         <Skeleton className="workspace-agent-actions h-8" />
       </article>)}
     </div>
