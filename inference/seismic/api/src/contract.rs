@@ -132,6 +132,7 @@ pub struct TensorParamSpec {
 pub struct ContractNodeShape {
     /// Buffers in ABI order: tensor parameters, tensor results, scratch.
     pub buffers: usize,
+    pub records: usize,
     /// Buffers bound in the kernel argument table (all but host ports).
     pub arguments: usize,
     /// 64-bit argument words.

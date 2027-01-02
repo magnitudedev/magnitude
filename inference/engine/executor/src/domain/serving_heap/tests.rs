@@ -5973,7 +5973,8 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
                 arena_bytes,
                 true,
                 false,
-            ),
+            )
+            .is_some(),
             "precondition: GroupClass claim would evict Prefix without drafter yield"
         );
 
@@ -7755,7 +7756,8 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
                 arena_bytes,
                 true,
                 false,
-            ),
+            )
+            .is_some(),
             "precondition: ledger Value ordering touches Prefix before Bank"
         );
         let op = Operation::Forward {
@@ -7865,6 +7867,87 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         }
 
         drop(prefix_cache);
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_claim_past_the_reserve_shrinks_the_bank_by_all_it_lacks_and_keeps_the_drafter() {
+        use crate::domain::{ProgramFamily as _, ReservationLane};
+        use crate::domain::fixtures::{banked_drafted, loaded, misses_at, price_growth};
+        use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, Value};
+        use crate::operation::{Operation, RequestId, WorkKind};
+
+        let (directory, _, mut head_fixture, _) = loaded::drafted("claimed-room-before-drafter-yield");
+        let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 8, 7);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.bind_component(ReservationLane::Head).unwrap();
+
+        let request = RequestId::admitted();
+        domain
+            .install_input(request, magnitude_family_contracts::PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = domain.unchained(&mut bindings).expect("unchained");
+        domain.open_state(unchained, request, None, 2).unwrap();
+        domain.with_family_mut(|family| family.prefill_arena_bytes = row);
+        let prefix = ledger.cache(CacheKind::Prefix, row, Reclaim::Unbacked).expect("prefix fits");
+        prefix.value(Value::NONE);
+        domain.served.borrow_mut().decode_steps = 100;
+        domain.value_cache(None).unwrap();
+
+        let _claimed = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, 4 * row))
+            .expect("the claim fits");
+        let held = ledger.estimate().held_now();
+        let reserve = 6 * row;
+        let total = held - 2 * row + reserve;
+        ledger.read(
+            ledger.sampled(start + Duration::from_millis(300)),
+            Reading::device(total, total - ledger.estimate().allocated(), NO_LAG).with_cache_reserve(reserve),
+        );
+        let ceiling = ledger.estimate().admission_reserve_ceiling();
+        assert!(ledger.estimate().held_now() > ceiling, "the claims stand past the reserve");
+        assert!(ledger.estimate().physical_resident() + row <= ceiling, "the allocations leave room for the arena");
+        assert!(
+            ledger
+                .claim_would_evict_graph_slots_or_prefix(CommittedKind::GroupClass, row, true, false)
+                .is_some_and(|lacked| lacked > row),
+            "the arena lacks more than its own bytes and the prefix goes first",
+        );
+        let slots = domain.family.expert_bank().unwrap().slots();
+
+        let prefill = Operation::Forward {
+            request,
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            prime: None,
+            chain: None,
+            committed: 64,
+        };
+        domain.open_group(&mut bindings, &[prefill]).unwrap();
+        assert!(domain.group_class.is_some());
+        assert!(!domain.drafter_is_runtime_yielded(), "the bank had the room the claim lacked");
+        assert!(domain.family.expert_bank().unwrap().slots() < slots);
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), row);
+
+        drop(prefix);
         drop(domain);
         drop(head_fixture);
         let _ = std::fs::remove_dir_all(directory);
@@ -8086,7 +8169,8 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
                 arena_2c,
                 true,
                 false,
-            ),
+            )
+            .is_some(),
             "precondition 2C: mandatory 1-place prefill would evict Prefix without parking drafter"
         );
         domain.open_group(&mut bindings, &[make_prefill(384)]).unwrap();
@@ -8694,15 +8778,18 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
         std::num::NonZeroU64::new(prefix_bytes).unwrap(),
     ));
     *prefix_holder.borrow_mut() = Some(prefix_cache);
-    let filler_bytes = ledger.estimate().bank_free();
+    let filler_bytes = ledger
+        .estimate()
+        .wddm_resident_budget()
+        .saturating_sub(ledger.estimate().held_now());
     let filler = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
-        .expect("filler fits bank_budget");
+        .expect("filler fits wddm_resident_budget");
     ledger
         .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
         .expect("filler allocates");
     read_wddm(start + Duration::from_millis(300), TOTAL);
-    assert_eq!(ledger.estimate().bank_reserve_excess(), 0);
+    assert_eq!(ledger.estimate().wddm_resident_reserve_excess(), 0);
     assert!(domain.idle_class.held_places().is_some());
 
     // 1. Negative control: non-WDDM (`Fixed` 512 MiB elastic reserve) dense
@@ -8733,14 +8820,14 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
     );
     assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
 
-    // 2a. WDDM DWM squeeze (`drafter_bytes / 2` over ceiling): yields the
-    //     optional drafter FIRST while keeping warm `IdleClass` and `Prefix`.
-    let wddm_reserve = crate::memory::supply::wddm_local_cache_reserve(TOTAL);
+    // 2a. WDDM DWM squeeze (`drafter_bytes / 2` over dense WDDM resident ceiling):
+    //     yields the optional drafter FIRST while keeping warm `IdleClass` and `Prefix`.
+    let wddm_reserve = crate::memory::supply::wddm_local_resident_reserve(TOTAL);
     let mild_squeeze = held_now
         .saturating_sub((drafter_bytes / 2).max(1))
         .saturating_add(wddm_reserve);
     read_wddm(start + Duration::from_millis(400), mild_squeeze);
-    assert!(ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling());
+    assert!(ledger.estimate().held_now() > ledger.estimate().wddm_resident_budget());
     assert_eq!(
         domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
         Followed::Holds
@@ -8775,7 +8862,7 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
         .saturating_add(wddm_reserve);
     let after_yield = Instant::now().max(start) + Duration::from_secs(2);
     read_wddm(after_yield, deep_squeeze);
-    assert!(ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling());
+    assert!(ledger.estimate().held_now() > ledger.estimate().wddm_resident_budget());
     assert_eq!(
         domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
         Followed::Holds
@@ -8787,7 +8874,7 @@ fn wddm_dense_resident_follow_cache_targets_reclaims_caches_and_yields_drafter()
     );
     assert!(
         !domain.drafter_fits_without_pressure(),
-        "dense WDDM drafter restore probe must respect WDDM bank_hold_ceiling (zero oscillation)"
+        "dense WDDM drafter restore probe must respect WDDM resident ceiling (zero oscillation)"
     );
 
     drop(filler);

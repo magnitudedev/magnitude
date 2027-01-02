@@ -113,6 +113,26 @@ pub(crate) fn wddm_local_cache_reserve(process_budget: u64) -> u64 {
     (1024 * MIB).min(process_budget / 4)
 }
 
+/// Bounded VidMm residency/context/driver margin kept below live `DXGI.Budget`
+/// for dense (non-banked) resident admission and dense WDDM over-ceiling relief
+/// on Windows WDDM discrete devices (`DiscreteCacheReservePolicy::WddmLocal`).
+///
+/// Unlike an elastic MoE bank ([`wddm_local_cache_reserve`], which aggressively
+/// fills VRAM with speculative expert slots up to its ceiling while streaming
+/// experts and growing `StateStore` concurrently), a dense resident model only
+/// needs headroom for untracked CUDA/Vulkan primary-context, module-code,
+/// page-table, and transient DWM spikes (~250–500 MiB). Scaling proportionally
+/// as `(process_budget / 16).clamp(384 MiB, 512 MiB).min(process_budget / 4)`
+/// is continuous, strictly monotone, always `<= wddm_local_cache_reserve`,
+/// preserves ~5.08 GB usable live VRAM on a 6 GiB WDDM laptop (~5.48 GB DXGI
+/// budget) instead of slashing 20% down to 4.4 GB (#1054), and holds 512 MiB
+/// below `DXGI.Budget` on 12–32 GiB desktop GPUs to prevent Shared GPU Memory
+/// spills.
+pub(crate) fn wddm_local_resident_reserve(process_budget: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    (process_budget / 16).clamp(384 * MIB, 512 * MIB).min(process_budget / 4)
+}
+
 /// Single-owner elastic VRAM cache reserve policy for discrete device stores
 /// (`DeviceGrant::Own`, `Reading`, `Estimate::bank_budget`, and
 /// `MemoryBudget::for_elastic_bank`).
@@ -186,6 +206,20 @@ impl DiscreteCacheReservePolicy {
         match self {
             Self::Fixed => process_budget.saturating_sub(fixed_reserve),
             Self::WddmLocal => process_budget.saturating_sub(wddm_local_cache_reserve(process_budget)),
+        }
+    }
+
+    /// Largest safe live resident VRAM occupancy under this policy given this
+    /// process's `process_budget`:
+    /// - `WddmLocal`: reserves [`wddm_local_resident_reserve`] (`384–512 MiB`)
+    ///   below live `DXGI.Budget` for untracked driver/context/VidMm headroom.
+    /// - `Fixed`: uses full `process_budget`.
+    pub fn safe_resident_occupancy(self, process_budget: u64) -> u64 {
+        match self {
+            Self::Fixed => process_budget,
+            Self::WddmLocal => {
+                process_budget.saturating_sub(wddm_local_resident_reserve(process_budget))
+            }
         }
     }
 }
@@ -1111,23 +1145,25 @@ impl StoreReservePolicy {
                 let phys_safe = policy.safe_occupancy(input.budget, fixed_reserve);
                 // On live Windows WDDM readings (`FitMode::Live` / live ledger
                 // `Estimate`), DXGI `Budget` is a soft VidMm target with zero
-                // hard enforcement — allocating up to `DXGI.Budget` triggers
-                // silent Shared GPU Memory paging. Enforce `phys_safe`
-                // (`DXGI.Budget - wddm_local_cache_reserve`) on BOTH
-                // `resident_budget` and `elastic_bank_budget` on live readings,
-                // while keeping `FitMode::Stable` static `resident_budget`
-                // equal to physical usable VRAM (#986).
+                // hard enforcement — allocating right up to `DXGI.Budget`
+                // triggers silent Shared GPU Memory paging. Reserve
+                // `wddm_local_resident_reserve` (384–512 MiB) on live
+                // `resident_budget` for dense/mandatory admission while keeping
+                // the full 1 GiB `wddm_local_cache_reserve` (`phys_safe`) on
+                // `elastic_bank_budget` for streamed MoE banks, and keeping
+                // `FitMode::Stable` static `resident_budget` equal to physical
+                // usable VRAM (#986, #1054).
                 //
                 // When an explicit `--vram-max` (`user_cap`, already adjusted
                 // to `effective_user_cap = raw_cap - own_untracked`) is set on
                 // `WddmLocal`, bound `resident_budget` directly by `cap`
-                // (`phys_safe.min(cap)`) and keep only `unit` slack below `cap`
-                // for `elastic_bank_budget` (via `discrete_user_cap_safe`)
+                // (`resident_safe.min(cap)`) and keep only `unit` slack below
+                // `cap` for `elastic_bank_budget` (via `discrete_user_cap_safe`)
                 // instead of subtracting a second full 1 GiB reserve from `cap`.
                 let resident_budget = if policy == DiscreteCacheReservePolicy::WddmLocal
                     && input.mode == FitMode::Live
                 {
-                    clamp_cap(phys_safe)
+                    clamp_cap(policy.safe_resident_occupancy(input.budget))
                 } else {
                     resident_budget
                 };
@@ -1551,9 +1587,10 @@ mod tests {
             max_allocation_bytes: total,
         }
         .compute(input);
-        let expected_wddm_safe = budget - wddm_local_cache_reserve(budget);
-        assert_eq!(wddm.resident_budget, expected_wddm_safe);
-        assert_eq!(wddm.elastic_bank_budget, expected_wddm_safe);
+        let expected_wddm_resident = budget - wddm_local_resident_reserve(budget);
+        let expected_wddm_bank = budget - wddm_local_cache_reserve(budget);
+        assert_eq!(wddm.resident_budget, expected_wddm_resident);
+        assert_eq!(wddm.elastic_bank_budget, expected_wddm_bank);
     }
 
     #[test]
@@ -1639,18 +1676,23 @@ mod tests {
             let live_h = policy.compute(base_input(physical_vram, physical_vram, physical_vram));
             assert_eq!(
                 live_h.resident_budget,
-                physical_vram - wddm_local_cache_reserve(physical_vram),
-                "WddmLocal live resident_budget must enforce wddm_local_cache_reserve"
+                physical_vram - wddm_local_resident_reserve(physical_vram),
+                "WddmLocal live resident_budget must enforce wddm_local_resident_reserve"
             );
-            assert_eq!(live_h.elastic_bank_budget, live_h.resident_budget);
+            assert_eq!(
+                live_h.elastic_bank_budget,
+                physical_vram - wddm_local_cache_reserve(physical_vram),
+                "WddmLocal live elastic_bank_budget must keep wddm_local_cache_reserve"
+            );
         }
     }
 
     #[test]
-    fn wddm_local_live_unifies_resident_and_elastic_without_double_taxing_user_cap() {
+    fn wddm_local_live_separates_resident_and_elastic_reserves_without_double_taxing_user_cap() {
         let total = 16 * GIB;
         let dxgi_budget = 14 * GIB + 512 * MIB;
-        let phys_safe = dxgi_budget - wddm_local_cache_reserve(dxgi_budget); // 13.5 GiB
+        let phys_resident_safe = dxgi_budget - wddm_local_resident_reserve(dxgi_budget); // 14.0 GiB
+        let phys_bank_safe = dxgi_budget - wddm_local_cache_reserve(dxgi_budget); // 13.5 GiB
         let unit = 64 * MIB;
         let policy = StoreReservePolicy {
             kind: StoreReserveKind::Discrete {
@@ -1660,15 +1702,16 @@ mod tests {
             max_allocation_bytes: total,
         };
 
-        // 1. Live without user_cap: both resident and elastic share `phys_safe`.
+        // 1. Live without user_cap: resident uses `wddm_local_resident_reserve`
+        //    (512 MiB) while elastic bank retains `wddm_local_cache_reserve` (1 GiB).
         let mut live_input = base_input(total, dxgi_budget, dxgi_budget);
         live_input.unit = unit;
         let uncapped = policy.compute(live_input);
-        assert_eq!(uncapped.resident_budget, phys_safe);
-        assert_eq!(uncapped.elastic_bank_budget, phys_safe);
-        assert_eq!(uncapped.elastic_bank_hold_ceiling, phys_safe);
+        assert_eq!(uncapped.resident_budget, phys_resident_safe);
+        assert_eq!(uncapped.elastic_bank_budget, phys_bank_safe);
+        assert_eq!(uncapped.elastic_bank_hold_ceiling, phys_bank_safe);
 
-        // 2. Live with tight `user_cap` (10 GiB < phys_safe = 13.5 GiB):
+        // 2. Live with tight `user_cap` (10 GiB < phys_bank_safe = 13.5 GiB):
         //    `resident_budget` is bounded directly by `cap`, and `elastic_bank_budget`
         //    subtracts only `unit` (64 MiB), NEVER a second full 1 GiB reserve.
         let tight_cap = 10 * GIB;
@@ -1678,12 +1721,12 @@ mod tests {
         assert_eq!(tight.elastic_bank_budget, tight_cap - unit);
         assert_eq!(tight.elastic_bank_hold_ceiling, tight_cap - unit);
 
-        // 3. Live with loose `user_cap` (14 GiB > phys_safe = 13.5 GiB):
-        //    `phys_safe` still governs both resident and elastic budgets.
-        live_input.user_cap = Some(14 * GIB);
+        // 3. Live with loose `user_cap` (14.25 GiB > phys_resident_safe = 14.0 GiB):
+        //    physical WDDM safe ceilings still govern both resident and elastic budgets.
+        live_input.user_cap = Some(14 * GIB + 256 * MIB);
         let loose = policy.compute(live_input);
-        assert_eq!(loose.resident_budget, phys_safe);
-        assert_eq!(loose.elastic_bank_budget, phys_safe);
+        assert_eq!(loose.resident_budget, phys_resident_safe);
+        assert_eq!(loose.elastic_bank_budget, phys_bank_safe);
 
         // 4. `live_incremental_headroom` matches `compute` under tight `user_cap`
         //    without deducting a second full 1 GiB reserve from `user_cap`.
@@ -1705,6 +1748,33 @@ mod tests {
             discrete_live: Some((dxgi_budget, dxgi_budget - 8 * GIB)),
         });
         assert_eq!(live_room, (tight_cap - unit) - 8 * GIB);
+
+        // 5. Issue #1054 regression: 6 GiB RTX 3060 laptop (~5.1 GiB = 5.48 GB
+        //    idle DXGI.Budget) reserves 384 MiB (not 1024 MiB) for dense
+        //    resident admission, preserving ~5.08 GB usable live VRAM instead
+        //    of capping the GPU at 4.4 GB.
+        let rtx3060_total = 6 * GIB;
+        let rtx3060_dxgi = 5_480_000_000u64;
+        let rtx3060_policy = StoreReservePolicy {
+            kind: StoreReserveKind::Discrete {
+                policy: DiscreteCacheReservePolicy::WddmLocal,
+                fixed_reserve: 0,
+            },
+            max_allocation_bytes: rtx3060_total,
+        };
+        let rtx3060_live = rtx3060_policy.compute(base_input(rtx3060_total, rtx3060_dxgi, rtx3060_dxgi));
+        assert_eq!(wddm_local_resident_reserve(rtx3060_dxgi), 384 * MIB);
+        assert_eq!(rtx3060_live.resident_budget, rtx3060_dxgi - 384 * MIB);
+        assert!(
+            rtx3060_live.resident_budget > 5_000_000_000,
+            "6 GiB WDDM laptop live resident_budget ({}) must exceed 5.0 GB, not collapse to 4.4 GB (#1054)",
+            rtx3060_live.resident_budget
+        );
+        assert_eq!(
+            rtx3060_live.elastic_bank_budget,
+            rtx3060_dxgi - wddm_local_cache_reserve(rtx3060_dxgi),
+            "elastic bank still keeps full wddm_local_cache_reserve"
+        );
     }
 
     /// Setting a discrete `--vram-max` user cap below physical VRAM (e.g.

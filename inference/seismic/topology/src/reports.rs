@@ -528,7 +528,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: false,
             prefers_direct_prefill: false,
             has_side_queue: false,
-            wddm: false,
+            wddm: crate::WddmMode::None,
             properties: reports.cpu.properties,
         });
         if let Ok(placements) = placements {
@@ -584,7 +584,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: metal.tensor_operations,
             prefers_direct_prefill: false,
             has_side_queue: false,
-            wddm: false,
+            wddm: crate::WddmMode::None,
             properties: metal.properties,
         });
         let Ok(placements) = placements else {
@@ -662,9 +662,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: false,
             prefers_direct_prefill: cuda.prefers_direct_prefill,
             has_side_queue: true,
-            wddm: cuda
-                .luid
-                .is_some_and(|luid| reports.adapters.iter().any(|adapter| adapter.luid == luid)),
+            wddm: wddm_mode(cuda.luid, &reports.adapters),
             properties: cuda.properties,
         });
         let Ok((usable, contracts)) = placement else {
@@ -762,11 +760,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     plan_placements(&vulkan.kinds, matches!(decided, Decided::Host))?;
                 Ok((decided, contracts))
             });
-        let wddm = vulkan.kind != ExecutorKind::Cpu
-            && vulkan
-                .memory
-                .luid
-                .is_some_and(|luid| reports.adapters.iter().any(|adapter| adapter.luid == luid));
+        let wddm = if vulkan.kind == ExecutorKind::Cpu {
+            crate::WddmMode::None
+        } else {
+            wddm_mode(vulkan.memory.luid, &reports.adapters)
+        };
         let mut executor = builder.executor(ExecutorReport {
             physical,
             selector: ExecutorSelector::Vulkan { uuid: vulkan.uuid },
@@ -783,7 +781,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     least,
                     granularity: 1,
                     max_allocation: vulkan.max_allocation,
-                    target_pool_objects: if wddm {
+                    target_pool_objects: if wddm.is_native() {
                         crate::WDDM_TARGET_POOL_OBJECTS
                     } else {
                         0
@@ -1119,6 +1117,19 @@ fn host_class_paths(
         None => grant(executor, host_ram, total),
     }
     paths
+}
+
+/// Classify an executor's WDDM governance from its backend-reported adapter
+/// LUID and the host's enumerated Windows DXGI adapters:
+/// - `Native`: LUID matches a Windows DXGI adapter (native Windows WDDM).
+/// - `Paravirtual`: LUID reported without a matched DXGI adapter (WSL2 `/dev/dxg`).
+/// - `None`: no WDDM LUID (native Linux, macOS, Windows TCC).
+fn wddm_mode(luid: Option<[u8; 8]>, adapters: &[AdapterReport]) -> crate::WddmMode {
+    match luid {
+        Some(luid) if adapters.iter().any(|adapter| adapter.luid == luid) => crate::WddmMode::Native,
+        Some(_) => crate::WddmMode::Paravirtual,
+        None => crate::WddmMode::None,
+    }
 }
 
 /// The dedicated memory the OS reports for the adapter of `luid`, when it

@@ -16,6 +16,7 @@
 
 use crate::{DefinitionError, WeightDescriptor, checked_product, expect_shape};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Root-mean-square normalization with a stored per-channel multiplier.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1975,12 +1976,54 @@ pub struct NGramHash {
     pub sizes: Vec<u64>,
     pub offsets: Vec<u64>,
     /// `[vocabulary]`: the hashed id of each raw token.
-    pub token_map: Option<Vec<u32>>,
+    pub token_map: Option<TokenMap>,
     /// The hashed id a missing or cut predecessor reads.
     pub fill: u64,
     /// The raw token that cuts the lookback of the positions after it.
     pub boundary: Option<u64>,
     pub media: NGramMedia,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Vec<u32>", into = "Vec<u32>")]
+pub struct TokenMap(Arc<[u8]>);
+
+impl TokenMap {
+    pub fn vocabulary(&self) -> u64 {
+        (self.0.len() / size_of::<u32>()) as u64
+    }
+
+    pub fn hashed(&self, token: u64) -> Option<u32> {
+        let (words, _) = self.0.as_chunks();
+        words.get(usize::try_from(token).ok()?).copied().map(u32::from_le_bytes)
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        let (words, _) = self.0.as_chunks();
+        words.iter().copied().map(u32::from_le_bytes)
+    }
+
+    pub fn le_bytes(&self) -> &Arc<[u8]> {
+        &self.0
+    }
+}
+
+impl FromIterator<u32> for TokenMap {
+    fn from_iter<I: IntoIterator<Item = u32>>(ids: I) -> Self {
+        Self(ids.into_iter().flat_map(u32::to_le_bytes).collect())
+    }
+}
+
+impl From<Vec<u32>> for TokenMap {
+    fn from(ids: Vec<u32>) -> Self {
+        ids.into_iter().collect()
+    }
+}
+
+impl From<TokenMap> for Vec<u32> {
+    fn from(map: TokenMap) -> Self {
+        map.ids().collect()
+    }
 }
 
 /// How a media row (a vision row in place of its token) hashes.
@@ -2001,7 +2044,7 @@ impl NGramHash {
     /// The ids tokens hash as: the map's, or a decoder `vocabulary`'s.
     pub fn hashed_vocabulary(&self, vocabulary: u64) -> u64 {
         match &self.token_map {
-            Some(map) => map.iter().max().map_or(0, |id| u64::from(*id) + 1),
+            Some(map) => map.ids().max().map_or(0, |id| u64::from(id) + 1),
             None => vocabulary,
         }
     }
@@ -2027,7 +2070,7 @@ impl NGramHash {
         let preceding = &preceding[preceding.len().saturating_sub(context)..];
         let history = preceding.iter().chain(tokens).copied().collect::<Vec<_>>();
         let hashed = |token: u64| match &self.token_map {
-            Some(map) => u64::from(map[token as usize]),
+            Some(map) => u64::from(map.hashed(token).expect("a token map covers the vocabulary")),
             None => token,
         };
         let is_cut = |entry: Option<u64>| match entry {
@@ -3476,7 +3519,7 @@ fn validate_ngram(input: &NGramInput, context: &Context) -> Result<(), Definitio
     let mapped = hash
         .token_map
         .as_ref()
-        .is_none_or(|map| map.len() as u64 == context.vocabulary);
+        .is_none_or(|map| map.vocabulary() == context.vocabulary);
     let hashed = hash.hashed_vocabulary(context.vocabulary);
     // Every product `id · multiplier` of a hashed id is exact in u64.
     let exact = hash

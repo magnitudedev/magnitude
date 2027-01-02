@@ -194,17 +194,19 @@ impl BankRun {
         Ok(())
     }
 
-    /// Register the parks and publications of `graph`'s run as block
-    /// `index` of this step that took a value when it was queued
-    /// (`outputs`, its outputs), each at block `index`'s streamed layer
-    /// (`block_scope`).
+    /// Queue the parks and publications of `graph`'s run as block `index` of
+    /// this step that took a value when it was queued (`outputs`, its outputs),
+    /// each at block `index`'s streamed layer (`block_scope`), into `queued`
+    /// so they activate only when the sequence submits and unwind automatically
+    /// if submission is refused.
     pub(crate) fn register_parks<P>(
         &self,
         graph: &PreparedTargetBlockGraph<P>,
         index: usize,
         outputs: &seismic::NativeGraphOutputs,
+        queued: &mut crate::experts::QueuedParks,
     ) -> Result<(), String> {
-        self.register_parks_for(graph, index, None, outputs)
+        self.register_parks_for(graph, index, None, outputs, queued)
     }
 
     pub(crate) fn register_fill_parks<P>(
@@ -213,8 +215,9 @@ impl BankRun {
         index: usize,
         window: u64,
         outputs: &seismic::NativeGraphOutputs,
+        queued: &mut crate::experts::QueuedParks,
     ) -> Result<(), String> {
-        self.register_parks_for(graph, index, Some(window), outputs)
+        self.register_parks_for(graph, index, Some(window), outputs, queued)
     }
 
     fn register_parks_for<P>(
@@ -223,6 +226,7 @@ impl BankRun {
         index: usize,
         window: Option<u64>,
         outputs: &seismic::NativeGraphOutputs,
+        queued: &mut crate::experts::QueuedParks,
     ) -> Result<(), String> {
         let layer = |scope: WeightScope| self.bank.streamed_layer(block_scope(scope, index)?);
         for &(node, port) in &graph.parks {
@@ -238,9 +242,11 @@ impl BankRun {
                         (_, kind) => kind,
                     };
                     let site = crate::experts::ParkSite { layer: layer(scope)?, kind };
-                    self.bank.parks().register(value, self.sequence, site);
+                    queued.register(self.bank.parks_arc(), value, self.sequence, site);
                 }
-                GraphTimeline::Publish(scope) => self.bank.parks().publish(value, layer(scope)?, self.sequence),
+                GraphTimeline::Publish(scope) => {
+                    queued.publish(self.bank.parks_arc(), value, layer(scope)?, self.sequence);
+                }
             }
         }
         Ok(())

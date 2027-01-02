@@ -473,7 +473,8 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
                 p.literal("```json") <<
                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) <<
                 p.literal("```"));
-            return start + p.gbnf(p.optional(thought), "thought?") + p.space() + response_format;
+            auto reasoning = reasoning_closed_in_prefix ? p.eps() : p.gbnf(p.optional(thought), "thought?");
+            return start + reasoning + p.space() + response_format;
         }
 
         if (has_tool_calls) {
@@ -534,7 +535,6 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
                     /* min = */ 1,
                     /* max = */ inputs.parallel_tool_calls ? -1 : 1
                 ));
-                auto thought_body = p.rule("thought-text", p.until_one_of({"<channel|>", "<|tool_call>"}));
                 auto after_closed = p.space() + tool_call;
                 std::string after_closed_gbnf = "space tool-call";
                 if (!require_tools) {
@@ -545,6 +545,10 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
                     after_closed      = p.space() + (tool_call | response_format);
                     after_closed_gbnf = "space (tool-call | response-format)";
                 }
+                if (reasoning_closed_in_prefix) {
+                    return start + after_closed;
+                }
+                auto thought_body = p.rule("thought-text", p.until_one_of({"<channel|>", "<|tool_call>"}));
                 auto thought_turn = extract_reasoning
                     ? (p.literal("<|channel>thought") + p.space() + p.reasoning(thought_body) +
                        ((p.literal("<channel|>") + after_closed) | (p.peek(p.literal("<|tool_call>")) + tool_call)))

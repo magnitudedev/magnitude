@@ -198,7 +198,7 @@ fn fp8_experts_under_tile_grids_stream_records_of_their_stored_parts() {
                         allocations: seismic::NativeAllocations::EXACT,
                         host,
                         has_side_queue: backend.fills_beside_compute(),
-                        wddm: false,
+                        wddm_scheduler: false,
                         site_workers: 1,
                         mapped_bank: matches!(host, super::bank::HostTier::Unified(_)),
                         graph_cost: seismic::GraphCost::None,

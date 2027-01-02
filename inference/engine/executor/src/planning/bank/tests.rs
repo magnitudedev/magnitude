@@ -22,7 +22,7 @@ pub(crate) fn cuda(host: HostTier) -> BankSubstrate {
         allocations: seismic::NativeAllocations::EXACT,
         host,
         has_side_queue: true,
-        wddm: false,
+        wddm_scheduler: false,
         site_workers: 1,
         mapped_bank: matches!(host, HostTier::Unified(_)),
         graph_cost: seismic::GraphCost::None,
@@ -49,7 +49,7 @@ fn a_fixture_of_more_experts_admits_a_partial_bank() {
             allocations: seismic::NativeAllocations::EXACT,
             host,
             has_side_queue: backend.fills_beside_compute(),
-            wddm: false,
+            wddm_scheduler: false,
             site_workers: 1,
             mapped_bank: matches!(host, HostTier::Unified(_)),
             graph_cost: seismic::GraphCost::None,
@@ -303,7 +303,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
     ExpertBankPlan {
         structured,
         has_side_queue: true,
-        wddm: false,
+        wddm_scheduler: false,
         mapped_bank: false,
         allocations,
         blocks,
@@ -1380,7 +1380,7 @@ fn a_discrete_vulkan_conveyor_lies_in_its_host_tier() {
                 allocations: seismic::NativeAllocations::EXACT,
                 host,
                 has_side_queue: executor.has_side_queue(),
-                wddm: executor.is_wddm(),
+                wddm_scheduler: executor.uses_wddm_scheduler(),
                 site_workers: 1,
                 mapped_bank: matches!(host, HostTier::Unified(_)),
                 graph_cost: seismic::GraphCost::None,
@@ -1425,7 +1425,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
                 allocations: seismic::NativeAllocations::EXACT,
                 host: HostTier::Linked,
                 has_side_queue: true,
-                wddm: false,
+                wddm_scheduler: false,
                 site_workers: 1,
                 mapped_bank: false,
                 graph_cost: seismic::GraphCost::None,
@@ -1450,7 +1450,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
                 allocations: seismic::NativeAllocations::EXACT,
                 host: HostTier::Linked,
                 has_side_queue: false,
-                wddm: false,
+                wddm_scheduler: false,
                 site_workers: 1,
                 mapped_bank: false,
                 graph_cost: seismic::GraphCost::None,
@@ -1477,7 +1477,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
                 allocations: seismic::NativeAllocations::EXACT,
                 host: HostTier::Unified(Parking::AtBoundaries),
                 has_side_queue: true,
-                wddm: false,
+                wddm_scheduler: false,
                 site_workers: 1,
                 mapped_bank: true,
                 graph_cost: seismic::GraphCost::None,
@@ -3399,7 +3399,7 @@ fn banked_separate_drafter_fronts_target_without_chaining() {
         allocations: seismic::NativeAllocations::EXACT,
         host: HostTier::Linked,
         has_side_queue: false,
-        wddm: false,
+        wddm_scheduler: false,
         site_workers: 1,
         mapped_bank: false,
         graph_cost: seismic::GraphCost::None,
@@ -3777,7 +3777,7 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
         allocations: seismic::NativeAllocations::EXACT,
         host: HostTier::Linked,
         has_side_queue: true,
-        wddm: false,
+        wddm_scheduler: false,
         site_workers: 1,
         mapped_bank: false,
         graph_cost: seismic::GraphCost::None,
@@ -3830,10 +3830,11 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
     }
 }
 
-/// On Windows WDDM (`wddm == true`), a non-resident `Placer::Tier` bank on
-/// both CUDA and Vulkan disables unified `decode_dma` while keeping prefill
-/// `tier_copy_dma()` enabled; Linux and Windows TCC (`wddm == false`) keep
-/// both enabled.
+/// Under Windows WDDM VidSch (`wddm_scheduler == true`, both native Windows
+/// WDDM and WSL2 `/dev/dxg`), a non-resident `Placer::Tier` bank on CUDA and
+/// Vulkan disables unified `decode_dma` while keeping prefill
+/// `tier_copy_dma()` enabled; native Linux and Windows TCC
+/// (`wddm_scheduler == false`) keep both enabled.
 #[test]
 fn wddm_disables_cuda_and_vulkan_decode_dma_while_keeping_tier_copy_dma() {
     use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
@@ -3856,7 +3857,7 @@ fn wddm_disables_cuda_and_vulkan_decode_dma_while_keeping_tier_copy_dma() {
             allocations: seismic::NativeAllocations::EXACT,
             host: HostTier::Linked,
             has_side_queue: true,
-            wddm: true,
+            wddm_scheduler: true,
             site_workers: 1,
             mapped_bank: false,
             graph_cost: seismic::GraphCost::None,
@@ -3868,30 +3869,159 @@ fn wddm_disables_cuda_and_vulkan_decode_dma_while_keeping_tier_copy_dma() {
         let wddm_bank = wddm_load.expert_bank().unwrap();
         assert_eq!(wddm_bank.placer(), Placer::Tier);
         assert!(!wddm_bank.resident);
-        assert!(wddm_bank.substrate().wddm);
+        assert!(wddm_bank.substrate().wddm_scheduler);
         assert!(
             !wddm_bank.decode_dma(backend),
-            "Windows WDDM must disable unified decode_dma on streamed {backend:?} banks"
+            "Windows WDDM VidSch must disable unified decode_dma on streamed {backend:?} banks"
         );
         assert!(
             wddm_bank.tier_copy_dma(),
-            "Windows WDDM must keep prefill tier_copy_dma enabled on {backend:?}"
+            "Windows WDDM VidSch must keep prefill tier_copy_dma enabled on {backend:?}"
         );
 
-        let non_wddm_substrate = BankSubstrate { wddm: false, ..wddm_substrate };
+        let non_wddm_substrate = BankSubstrate { wddm_scheduler: false, ..wddm_substrate };
         let non_wddm_load = resident
             .with_expert_bank_at_floor(&definition, non_wddm_substrate)
             .unwrap();
         let non_wddm_bank = non_wddm_load.expert_bank().unwrap();
         assert_eq!(non_wddm_bank.placer(), Placer::Tier);
         assert!(!non_wddm_bank.resident);
-        assert!(!non_wddm_bank.substrate().wddm);
+        assert!(!non_wddm_bank.substrate().wddm_scheduler);
         assert!(
             non_wddm_bank.decode_dma(backend),
-            "Linux and Windows TCC (wddm == false) must keep unified decode_dma enabled on {backend:?}"
+            "Native Linux and Windows TCC (wddm_scheduler == false) must keep unified decode_dma enabled on {backend:?}"
         );
         assert!(non_wddm_bank.tier_copy_dma());
     }
+}
+
+/// Regression for GitHub Issue #1034 (while preserving #986):
+/// On WSL2 CUDA (`/dev/dxg`: `cuda.luid = Some(...)`, `reports.adapters = []`),
+/// the executor must:
+/// 1. Keep non-WDDM `DiscreteCacheReservePolicy::Fixed` (`!is_wddm()`,
+///    preserving #986 so no 1 GiB DXGI `WddmLocal` reserve is deducted), AND
+/// 2. Report `uses_wddm_scheduler() == true` (`WddmMode::Paravirtual`) so
+///    `bank_substrate` disables `decode_dma` (`DecodeReactor`) while keeping
+///    prefill `tier_copy_dma()`, preventing WDDM VidSch `copy_stream`
+///    starvation and warm-up watchdog `SIGABRT`.
+#[test]
+fn issue_1034_wsl2_cuda_keeps_fixed_reserve_and_disables_decode_dma() {
+    use crate::memory::headroom::DiscreteCacheReservePolicy;
+    use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+
+    const GIB: u64 = 1 << 30;
+    let uuid = seismic::fixtures::rtx3090_uuid();
+    let luid = [0x50, 0x70, 0x74, 0x69, 0, 0, 0, 0];
+
+    let build_cuda_topology = |device_luid: Option<[u8; 8]>, with_dxgi_adapter: bool| {
+        let mut reports = if with_dxgi_adapter {
+            seismic::fixtures::windows_host(64 * GIB, seismic::fixtures::STRIX_HALO_WINDOWS_OS)
+        } else {
+            seismic::fixtures::linux_host(64 * GIB)
+        };
+        let mut cuda = seismic::fixtures::rtx3090_cuda(uuid);
+        cuda.luid = device_luid;
+        cuda.total = 16 * GIB;
+        cuda.max_allocation = 16 * GIB;
+        cuda.memory = seismic::fixtures::CudaMemory::Own { usable: Ok(16 * GIB) };
+        reports.cuda.push(cuda);
+        if let (true, Some(adapter_luid)) = (with_dxgi_adapter, device_luid) {
+            reports.adapters.push(seismic::fixtures::AdapterReport {
+                luid: adapter_luid,
+                dedicated: 16 * GIB,
+                shared: 32 * GIB,
+            });
+        }
+        seismic::fixtures::topology(&reports)
+    };
+
+    let definition = qwen4exp_fixture_definition_of(2, 32);
+    let manifest = streamed_experts_manifest(&definition);
+    let resident = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        crate::ComponentSelection { head: false, vision: false },
+        crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Cuda),
+        crate::PlannedMethod::Plain,
+        LIMITS,
+    )
+    .unwrap();
+
+    let plan_bank_for = |topology: &seismic::DeviceTopology| -> (seismic::Executor, ModelLoadPlan) {
+        let executor = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic::BackendName::Cuda)
+            .expect("CUDA executor");
+        let host = crate::platform::host_tier(topology, executor);
+        let substrate = crate::planning::bank_substrate(
+            executor.backend(),
+            executor.limits().allocations(),
+            host,
+            executor.has_side_queue(),
+            executor.uses_wddm_scheduler(),
+            &definition,
+        )
+        .expect("discrete CUDA streams experts");
+        let load = resident
+            .clone()
+            .with_expert_bank_at_floor(&definition, substrate)
+            .expect("bank plan at floor");
+        (executor.clone(), load)
+    };
+
+    // 1. WSL2 CUDA (`/dev/dxg`: LUID present, no DXGI adapters):
+    //    Fixed reserve (#986) + WDDM VidSch disables decode_dma (#1034).
+    let wsl2_topo = build_cuda_topology(Some(luid), false);
+    let (wsl2_exec, wsl2_load) = plan_bank_for(&wsl2_topo);
+    let wsl2_bank = wsl2_load.expert_bank().unwrap();
+    assert_eq!(wsl2_exec.wddm_mode(), seismic::WddmMode::Paravirtual);
+    assert!(!wsl2_exec.is_wddm(), "WSL2 CUDA must keep !is_wddm() (#986)");
+    assert!(wsl2_exec.uses_wddm_scheduler(), "WSL2 CUDA must report uses_wddm_scheduler() (#1034)");
+    assert_eq!(
+        DiscreteCacheReservePolicy::for_discrete_executor(&wsl2_exec),
+        DiscreteCacheReservePolicy::Fixed,
+        "WSL2 CUDA must keep Fixed reserve policy (no 1 GiB DXGI WddmLocal reserve, #986)"
+    );
+    assert!(wsl2_bank.substrate().wddm_scheduler);
+    assert!(
+        !wsl2_bank.decode_dma(seismic::BackendName::Cuda),
+        "WSL2 CUDA must disable decode_dma under WDDM VidSch (#1034)"
+    );
+    assert!(
+        wsl2_bank.tier_copy_dma(),
+        "WSL2 CUDA must keep prefill tier_copy_dma enabled"
+    );
+
+    // 2. Native Linux CUDA (no LUID, no DXGI adapters):
+    //    Fixed reserve + decode_dma enabled.
+    let linux_topo = build_cuda_topology(None, false);
+    let (linux_exec, linux_load) = plan_bank_for(&linux_topo);
+    let linux_bank = linux_load.expert_bank().unwrap();
+    assert_eq!(linux_exec.wddm_mode(), seismic::WddmMode::None);
+    assert!(!linux_exec.is_wddm());
+    assert!(!linux_exec.uses_wddm_scheduler());
+    assert_eq!(
+        DiscreteCacheReservePolicy::for_discrete_executor(&linux_exec),
+        DiscreteCacheReservePolicy::Fixed,
+    );
+    assert!(linux_bank.decode_dma(seismic::BackendName::Cuda));
+    assert!(linux_bank.tier_copy_dma());
+
+    // 3. Native Windows WDDM CUDA (matched DXGI adapter):
+    //    WddmLocal reserve + decode_dma disabled.
+    let win_topo = build_cuda_topology(Some(luid), true);
+    let (win_exec, win_load) = plan_bank_for(&win_topo);
+    let win_bank = win_load.expert_bank().unwrap();
+    assert_eq!(win_exec.wddm_mode(), seismic::WddmMode::Native);
+    assert!(win_exec.is_wddm());
+    assert!(win_exec.uses_wddm_scheduler());
+    assert_eq!(
+        DiscreteCacheReservePolicy::for_discrete_executor(&win_exec),
+        DiscreteCacheReservePolicy::WddmLocal,
+    );
+    assert!(!win_bank.decode_dma(seismic::BackendName::Cuda));
+    assert!(win_bank.tier_copy_dma());
 }
 
 /// Repricing a whole two-group mixed-quant bank from tied default residency
@@ -3926,7 +4056,7 @@ fn with_bank_residency_untied_schedule_preserves_whole_and_rejects_partial() {
         allocations: seismic::NativeAllocations::EXACT,
         host: HostTier::Linked,
         has_side_queue: true,
-        wddm: false,
+        wddm_scheduler: false,
         site_workers: 1,
         mapped_bank: false,
         graph_cost: seismic::GraphCost::None,
@@ -4024,7 +4154,7 @@ fn floor_with_paths_uses_per_group_tier_reserve_on_multi_group_unified_bank() {
         allocations: seismic::NativeAllocations::EXACT,
         host: HostTier::Unified(Parking::InKernels),
         has_side_queue: false,
-        wddm: false,
+        wddm_scheduler: false,
         site_workers: 1,
         mapped_bank: true,
         graph_cost: seismic::GraphCost::None,
@@ -4212,7 +4342,7 @@ fn launches_routed_round_matches_runtime_dispatch_single_owner() {
                 allocations: seismic::NativeAllocations::EXACT,
                 host: HostTier::Linked,
                 has_side_queue: true,
-                wddm: true,
+                wddm_scheduler: true,
                 site_workers: 1,
                 mapped_bank: false,
                 graph_cost: seismic::GraphCost::None,
@@ -4233,7 +4363,7 @@ fn launches_routed_round_matches_runtime_dispatch_single_owner() {
                 allocations: seismic::NativeAllocations::EXACT,
                 host: HostTier::Linked,
                 has_side_queue: true,
-                wddm: false,
+                wddm_scheduler: false,
                 site_workers: 1,
                 mapped_bank: false,
                 graph_cost: seismic::GraphCost::None,
@@ -4259,7 +4389,7 @@ fn launches_routed_round_matches_runtime_dispatch_single_owner() {
                 allocations: seismic::NativeAllocations::EXACT,
                 host: HostTier::Linked,
                 has_side_queue: true,
-                wddm: false,
+                wddm_scheduler: false,
                 site_workers: 1,
                 mapped_bank: false,
                 graph_cost: seismic::GraphCost::None,
@@ -4279,7 +4409,7 @@ fn launches_routed_round_matches_runtime_dispatch_single_owner() {
                 allocations: seismic::NativeAllocations::EXACT,
                 host: HostTier::Linked,
                 has_side_queue: false,
-                wddm: true,
+                wddm_scheduler: true,
                 site_workers: 1,
                 mapped_bank: false,
                 graph_cost: seismic::GraphCost::None,

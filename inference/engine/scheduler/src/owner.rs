@@ -2123,7 +2123,8 @@ fn snapshot(generation: &Generation, status: Status) -> RequestSnapshot {
 
 type Fatal = (Option<BTreeMap<RequestId, Member>>, RequestError);
 
-fn head_timed_launch(phase: HeadPhase, proposals_empty: bool) -> Option<TimedLaunch> {
+/// Classify a drafter launch consistently for both the queued and synchronous owners.
+pub fn head_timed_launch(phase: HeadPhase, proposals_empty: bool) -> Option<TimedLaunch> {
     match phase {
         HeadPhase::Priming { .. } => None,
         HeadPhase::Generation if proposals_empty => Some(TimedLaunch::Entry),

@@ -2410,6 +2410,40 @@ def status(arguments) -> int:
     return 0
 
 
+def _windows_vulkan_icds() -> list:
+    """Vulkan ICD JSON paths registered on Windows: WDDM DCH display-adapter entries and
+    legacy Khronos explicit driver entries."""
+    import winreg
+    paths = []
+    display_class = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, display_class) as root:
+            for index in range(winreg.QueryInfoKey(root)[0]):
+                try:
+                    with winreg.OpenKey(root, winreg.EnumKey(root, index)) as subkey:
+                        value, _ = winreg.QueryValueEx(subkey, "VulkanDriverName")
+                        if isinstance(value, str):
+                            paths.append(value)
+                        elif isinstance(value, (list, tuple)):
+                            paths.extend(v for v in value if isinstance(v, str))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Khronos\Vulkan\Drivers") as key:
+            for index in range(winreg.QueryInfoKey(key)[1]):
+                try:
+                    name, value, _ = winreg.EnumValue(key, index)
+                    if isinstance(name, str) and value == 0:
+                        paths.append(name)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return paths
+
+
 def capabilities(root: str, env: dict) -> dict:
     """What the host can run now (`backends`; its step environment `env`, `~` expanded, may name
     a Vulkan driver of its own) and whether `mrig setup` verified it (`ready`)."""
@@ -2419,7 +2453,10 @@ def capabilities(root: str, env: dict) -> dict:
     if shutil.which("nvidia-smi") or os.path.exists("/dev/nvidiactl"):
         backends.append("cuda")
     icds = [p for p in env.get("VK_ICD_FILENAMES", "").split(os.pathsep) if p]
-    icds += glob.glob("/usr/share/vulkan/icd.d/*.json") + glob.glob("/etc/vulkan/icd.d/*.json")
+    if sys.platform == "win32":
+        icds += _windows_vulkan_icds()
+    else:
+        icds += glob.glob("/usr/share/vulkan/icd.d/*.json") + glob.glob("/etc/vulkan/icd.d/*.json")
     if any(os.path.exists(p) for p in icds):
         backends.append("vulkan")
     return {"backends": backends, "ready": os.path.exists(os.path.join(root, "rig", "ready.json"))}

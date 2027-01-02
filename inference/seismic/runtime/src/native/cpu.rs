@@ -412,7 +412,7 @@ fn steps<'a>(
                     &route.params,
                     *scalars,
                     launch.groups,
-                    launch.threads,
+                    launch.threads.map(u64::from),
                 )
             };
             steps.push(Step {
@@ -420,9 +420,9 @@ fn steps<'a>(
                 invocation,
                 items,
                 grid: launch.grid.map(|buffer| {
-                    tables.pointers[range.start + dispatch.kernel.argument(buffer)].cast_const().cast()
+                    tables.pointers[range.start + dispatch.kernel.argument(usize::from(buffer))].cast_const().cast()
                 }),
-                shared_bytes: launch.shared_bytes,
+                shared_bytes: u64::from(launch.shared_bytes),
                 workers: smt_step_workers(
                     participants,
                     smt_participants,

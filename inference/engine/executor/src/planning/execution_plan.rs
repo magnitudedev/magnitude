@@ -1534,7 +1534,7 @@ impl ExecutionPlanDraft {
             self.device.executor.limits().allocations(),
             self.device.host_tier(),
             self.device.executor.has_side_queue(),
-            self.device.executor.is_wddm(),
+            self.device.executor.uses_wddm_scheduler(),
             definition,
         ) {
             Ok(substrate) => substrate
@@ -3334,7 +3334,7 @@ impl ExecutionPlanDraft {
             allocations: seismic::NativeAllocations::EXACT,
             host,
             has_side_queue: backend.fills_beside_compute(),
-            wddm: false,
+            wddm_scheduler: false,
             site_workers: 1,
             mapped_bank: matches!(host, super::bank::HostTier::Unified(_)),
             graph_cost: seismic::GraphCost::None,
@@ -5188,7 +5188,7 @@ pub fn device_supports_streamed_experts(
         selected.info.limits().allocations(),
         host,
         selected.info.has_side_queue(),
-        selected.info.is_wddm(),
+        selected.info.uses_wddm_scheduler(),
         definition,
     )
     .is_ok()
@@ -5204,7 +5204,7 @@ pub(crate) fn bank_substrate(
     allocations: seismic::NativeAllocations,
     host: Option<HostTier>,
     has_side_queue: bool,
-    wddm: bool,
+    wddm_scheduler: bool,
     definition: &ModelDefinition,
 ) -> Result<super::BankSubstrate, PlanError> {
     streams_experts(backend, definition)?;
@@ -5219,7 +5219,7 @@ pub(crate) fn bank_substrate(
         allocations,
         host,
         has_side_queue,
-        wddm,
+        wddm_scheduler,
         site_workers: 1,
         mapped_bank: matches!(host, HostTier::Unified(_)),
         graph_cost: seismic::GraphCost::None,
@@ -11863,14 +11863,24 @@ mod tests {
         }
     }
 
-    /// Dense (non-banked) resident admission must enforce `budget.allows_startup_fallback()`:
-    /// - On discrete GPUs (`allows_startup_fallback() == false`), when live VRAM
-    ///   headroom sits strictly between startup demand and full-context resident
-    ///   demand, `placed()` MUST fail with `PlanError::Resource` so live preview
-    ///   steps down Auto context or sheds an Auto drafter instead of silently
-    ///   spilling into WDDM Shared GPU Memory.
-    /// - On macOS Metal (`allows_startup_fallback() == true`), OS-reclaimable
-    ///   unified RAM still admits the plan via startup fallback.
+    /// Regressions for #1031, #1054, and #612 — dense (non-banked) resident
+    /// startup fallback via `budget.allows_startup_fallback()`:
+    /// - On non-WDDM discrete GPUs (Linux Vulkan/RADV `#1031`, Linux CUDA):
+    ///   `allows_startup_fallback() == true`; when full-context fits structural
+    ///   VRAM capacity and startup fits live VRAM (with desktop `others`
+    ///   reducing live headroom slightly below capacity), `placed()` admits via
+    ///   `fit_startup` (`Placed::Whole`) while still refusing when live VRAM
+    ///   falls below startup demand.
+    /// - On Windows WDDM discrete GPUs (`#1054`, e.g. 6 GiB RTX 3060 laptop):
+    ///   `allows_startup_fallback() == true`; live `device.available` already
+    ///   reserves `wddm_local_resident_reserve` (384–512 MiB) below
+    ///   `DXGI.Budget`, so `fit_startup` admits dense models whose startup fits
+    ///   safe live VRAM (zero load-time Shared GPU Memory spill) while refusing
+    ///   loads whose startup exceeds safe live VRAM.
+    /// - On Unwired Unified APUs (`#612`, e.g. Linux `strix_halo_linux`):
+    ///   `allows_startup_fallback() == false`; startup fallback stays refused.
+    /// - On macOS Metal (`WiredUnified`): `allows_startup_fallback() == true`;
+    ///   startup fallback continues to succeed.
     #[test]
     fn dense_resident_startup_fallback_respects_allows_startup_fallback() {
         use crate::planning::fixtures::{fixture_definition_of, fixture_manifest};
@@ -11895,51 +11905,213 @@ mod tests {
             conversations: std::num::NonZeroUsize::MIN,
         };
 
-        // 1. Discrete CUDA GPU (`allows_startup_fallback() == false`): must fail cleanly.
-        let (_, _, cuda_device) = recorded(
-            seismic::fixtures::recorded::rtx3090(),
-            BackendName::Cuda,
-            64 << 30,
-            RTX3090_CUDA_GRAPHS,
-        );
-        let cuda_prepared = ExecutionPlanner::prepare(
-            &cuda_device,
-            &manifest,
-            &definition,
-            ComponentSelection { head: false, vision: false },
-            ExecutionPath::Native,
-            PlannedMethod::Plain,
-            KvCodec::Dense,
-            limits,
-        )
-        .unwrap();
-        let cuda_resident = cuda_prepared.held_whole_at(&definition, 1).unwrap();
-        let cuda_charge = cuda_resident.memory_charge(&definition).unwrap();
-        let cuda_resident_dev = cuda_charge
-            .resident_store_demands(cuda_prepared.device().topology(), cuda_prepared.device().executor(), true)
-            .unwrap()
-            .allocation_bytes();
-        let cuda_startup_dev = cuda_charge
-            .startup_store_demands(cuda_prepared.device().topology(), cuda_prepared.device().executor())
-            .unwrap()
-            .allocation_bytes();
-        assert!(cuda_resident_dev > cuda_startup_dev);
+        // 1. Non-WDDM Linux discrete Vulkan (#1031: RX 9060 XT 16 GB RADV shape)
+        //    and Linux discrete CUDA: `allows_startup_fallback() == true`.
+        for (label, backend, graph_cost) in [
+            ("linux_discrete_vulkan", BackendName::Vulkan, seismic::GraphCost::None),
+            ("linux_discrete_cuda", BackendName::Cuda, RTX3090_CUDA_GRAPHS),
+        ] {
+            let (_, _, dev) = recorded(
+                seismic::fixtures::recorded::rtx3090(),
+                backend,
+                64 << 30,
+                graph_cost,
+            );
+            let prepared = ExecutionPlanner::prepare(
+                &dev,
+                &manifest,
+                &definition,
+                ComponentSelection { head: false, vision: false },
+                ExecutionPath::Native,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+            )
+            .unwrap();
+            let resident = prepared.held_whole_at(&definition, 1).unwrap();
+            let charge = resident.memory_charge(&definition).unwrap();
+            let resident_dev = charge
+                .resident_store_demands(prepared.device().topology(), prepared.device().executor(), true)
+                .unwrap()
+                .allocation_bytes();
+            let startup_dev = charge
+                .startup_store_demands(prepared.device().topology(), prepared.device().executor())
+                .unwrap()
+                .allocation_bytes();
+            assert!(resident_dev > startup_dev);
 
-        let mut cuda_live = super::MemoryBudget::of_stable(cuda_prepared.device()).unwrap();
-        assert!(!cuda_live.allows_startup_fallback());
-        cuda_live.device.capacity = cuda_resident_dev + (512 << 20);
-        cuda_live.device.available = cuda_startup_dev + (cuda_resident_dev - cuda_startup_dev) / 2;
-        assert!(cuda_live.live_below_capacity());
-        let cuda_err = cuda_prepared
-            .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &cuda_live)
-            .err()
-            .expect("discrete GPU dense resident must refuse startup fallback above live VRAM");
-        assert!(
-            matches!(cuda_err, PlanError::Resource(_)),
-            "expected PlanError::Resource on discrete live shortage, got {cuda_err:?}"
-        );
+            // Live headroom strictly between startup and full-context (fits capacity):
+            // must admit via startup fallback (#1031).
+            let mut live = super::MemoryBudget::of_stable(prepared.device()).unwrap();
+            assert!(
+                live.allows_startup_fallback(),
+                "{label} discrete GPU must allow dense startup fallback (#1031)"
+            );
+            live.device.capacity = resident_dev + (512 << 20);
+            live.device.available = startup_dev + (resident_dev - startup_dev) / 2;
+            assert!(live.live_below_capacity());
+            let placed = prepared
+                .clone()
+                .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &live)
+                .unwrap_or_else(|e| panic!("{label} dense resident must admit via startup fallback (#1031): {e:?}"));
+            assert!(matches!(placed, Placed::Whole(_)));
 
-        // 2. macOS Metal (`allows_startup_fallback() == true`): startup fallback still succeeds.
+            // Live headroom strictly below startup demand: must still fail cleanly.
+            live.device.available = startup_dev.saturating_sub(1 << 20);
+            let err = prepared
+                .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &live)
+                .err()
+                .expect("discrete GPU must refuse dense resident when startup exceeds live VRAM");
+            assert!(matches!(err, PlanError::Resource(_)), "{label}: expected PlanError::Resource, got {err:?}");
+        }
+
+        // 2. Windows WDDM discrete CUDA (#1054: 6 GiB RTX 3060 laptop shape):
+        //    `live_status` applies `wddm_local_resident_reserve` (384 MiB), keeps
+        //    `allows_startup_fallback() == true`, admits when startup fits safe
+        //    live VRAM, and refuses when startup exceeds safe live VRAM.
+        {
+            const MIB: u64 = 1 << 20;
+            const GIB: u64 = 1 << 30;
+            let luid = [0x30, 0x60, 0x60, 0x30, 0, 0, 0, 0];
+            let mut reports = seismic::fixtures::rtx3090();
+            reports.vulkan.clear();
+            reports.cuda[0].luid = Some(luid);
+            reports.cuda[0].total = 6 * GIB;
+            reports.cuda[0].max_allocation = 6 * GIB;
+            reports.cuda[0].memory = seismic::fixtures::CudaMemory::Own { usable: Ok(6 * GIB) };
+            let mut adapter = seismic::fixtures::lunar_lake_windows().adapters.remove(0);
+            adapter.luid = luid;
+            adapter.dedicated = 6 * GIB;
+            reports.adapters.push(adapter);
+            let wddm_topo = seismic::fixtures::topology(&reports);
+            let wddm_exec = wddm_topo
+                .executors()
+                .iter()
+                .find(|e| e.backend() == BackendName::Cuda)
+                .expect("WDDM CUDA executor");
+            assert!(wddm_exec.is_wddm());
+            let dev_path = wddm_exec.paths(seismic::Contract::DeviceOnly)[0];
+            let host = crate::memory::ledger::tests::host_sample(32 * GIB, 16 * GIB);
+            let wddm_status_with = |dxgi_budget: u64| seismic::Status {
+                sample: seismic::Sample {
+                    taken: std::time::SystemTime::UNIX_EPOCH,
+                    host,
+                    volumes: Vec::new(),
+                    executors: vec![wddm_exec.id()],
+                    grants: Vec::new(),
+                    memory_limits: seismic::MemoryLimits::default(),
+                },
+                runtime: seismic::RuntimeStatus {
+                    grants: vec![(
+                        dev_path,
+                        Ok(seismic::Reported::new(
+                            dxgi_budget,
+                            seismic::ReportedBy::DxgiLocalBudget,
+                        )),
+                    )],
+                },
+            };
+            let (_, _, wddm_device) = recorded(
+                wddm_topo.clone(),
+                BackendName::Cuda,
+                32 * GIB,
+                RTX3090_CUDA_GRAPHS,
+            );
+            let wddm_prepared = ExecutionPlanner::prepare(
+                &wddm_device,
+                &manifest,
+                &definition,
+                ComponentSelection { head: false, vision: false },
+                ExecutionPath::Native,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+            )
+            .unwrap();
+            let wddm_resident = wddm_prepared.held_whole_at(&definition, 1).unwrap();
+            let wddm_charge = wddm_resident.memory_charge(&definition).unwrap();
+            let wddm_resident_dev = wddm_charge
+                .resident_store_demands(wddm_prepared.device().topology(), wddm_prepared.device().executor(), true)
+                .unwrap()
+                .allocation_bytes();
+            let wddm_startup_dev = wddm_charge
+                .startup_store_demands(wddm_prepared.device().topology(), wddm_prepared.device().executor())
+                .unwrap()
+                .allocation_bytes();
+            assert!(wddm_resident_dev > wddm_startup_dev);
+
+            // Real `live_status` on 6 GiB WDDM with 5.48 GB DXGI.Budget keeps
+            // 384 MiB reserve (~5.08 GB usable) and `allows_startup_fallback == true`.
+            let wddm_live_real =
+                super::MemoryBudget::live_status(&wddm_topo, wddm_exec, &wddm_status_with(5_480_000_000)).unwrap();
+            assert!(wddm_live_real.allows_startup_fallback());
+            assert_eq!(wddm_live_real.device.available, 5_480_000_000 - 384 * MIB);
+
+            // Startup fits safe live VRAM while full-context sits between safe live
+            // VRAM and physical capacity: must admit cleanly via startup fallback (#1054).
+            let mut wddm_live = wddm_live_real;
+            wddm_live.device.capacity = wddm_resident_dev + 512 * MIB;
+            wddm_live.device.available = wddm_startup_dev + (wddm_resident_dev - wddm_startup_dev) / 2;
+            let wddm_placed = wddm_prepared
+                .clone()
+                .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &wddm_live)
+                .expect("WDDM discrete GPU dense resident must admit when startup fits safe live VRAM (#1054)");
+            assert!(matches!(wddm_placed, Placed::Whole(_)));
+
+            // Startup exceeds safe live VRAM (would spill into WDDM Shared GPU Memory):
+            // must fail cleanly with PlanError::Resource.
+            wddm_live.device.available = wddm_startup_dev.saturating_sub(MIB);
+            let wddm_err = wddm_prepared
+                .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &wddm_live)
+                .err()
+                .expect("WDDM discrete GPU must refuse dense resident when startup exceeds safe live VRAM");
+            assert!(matches!(wddm_err, PlanError::Resource(_)));
+        }
+
+        // 3. Unwired Unified APU (`#612`: `allows_startup_fallback() == false`):
+        //    must still refuse startup fallback above live headroom.
+        {
+            let (_, _, apu_device) = recorded(
+                seismic::fixtures::recorded::strix_halo_linux(),
+                BackendName::Vulkan,
+                0,
+                seismic::GraphCost::None,
+            );
+            let apu_prepared = ExecutionPlanner::prepare(
+                &apu_device,
+                &manifest,
+                &definition,
+                ComponentSelection { head: false, vision: false },
+                ExecutionPath::Native,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+            )
+            .unwrap();
+            let apu_resident = apu_prepared.held_whole_at(&definition, 1).unwrap();
+            let apu_charge = apu_resident.memory_charge(&definition).unwrap();
+            let apu_resident_dev = apu_charge
+                .resident_store_demands(apu_prepared.device().topology(), apu_prepared.device().executor(), true)
+                .unwrap()
+                .allocation_bytes();
+            let apu_startup_dev = apu_charge
+                .startup_store_demands(apu_prepared.device().topology(), apu_prepared.device().executor())
+                .unwrap()
+                .allocation_bytes();
+            assert!(apu_resident_dev > apu_startup_dev);
+            let mut apu_live = super::MemoryBudget::of_stable(apu_prepared.device()).unwrap();
+            assert!(!apu_live.allows_startup_fallback());
+            apu_live.device.capacity = apu_resident_dev + (512 << 20);
+            apu_live.device.available = apu_startup_dev + (apu_resident_dev - apu_startup_dev) / 2;
+            assert!(apu_live.live_below_capacity());
+            let apu_err = apu_prepared
+                .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &apu_live)
+                .err()
+                .expect("UnwiredUnified APU dense resident must refuse startup fallback (#612)");
+            assert!(matches!(apu_err, PlanError::Resource(_)));
+        }
+
+        // 4. macOS Metal (`allows_startup_fallback() == true`): startup fallback still succeeds.
         let (_, _, metal_device) = recorded(
             seismic::fixtures::recorded::m4_pro(),
             BackendName::Metal,
