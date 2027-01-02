@@ -35,7 +35,7 @@ function DomainMemoryBar({ layout, sharePercent }: { readonly layout: MemoryDoma
     <div className="settings-memory-header">
       <span className="settings-memory-domain-label">
         {domain.label}
-        {sharePercent !== undefined && <span className="ml-1.5 font-normal text-slate-400 dark:text-slate-500">· {sharePercent}% share</span>}
+        {sharePercent !== undefined && <span className="ml-1.5 font-normal text-slate-500 dark:text-slate-400">· {sharePercent}% share</span>}
       </span>
       <span className="settings-memory-total">
         {modelBytes !== null

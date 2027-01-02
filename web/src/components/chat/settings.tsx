@@ -29,7 +29,7 @@ export function CustomLabel() {
 }
 
 function ScopeNote({ text }: { text: string }) {
-  return <span className="text-[11px] font-normal text-slate-400 dark:text-slate-500">{text}</span>
+  return <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">{text}</span>
 }
 
 function Setting({

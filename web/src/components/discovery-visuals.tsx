@@ -10,14 +10,14 @@ import type { LocalModel } from "@magnitudedev/sdk"
 
 /** An estimated speed's small slate info icon, explaining what the estimate leaves out. */
 export function SpeedInfo() {
-  return <ActionTooltip label={localModelSpeedTooltip} trigger={<button type="button" aria-label={localModelSpeedTooltip} className="inline-flex rounded-sm text-slate-400 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-500 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3" /></button>} />
+  return <ActionTooltip label={localModelSpeedTooltip} trigger={<button type="button" aria-label={localModelSpeedTooltip} className="inline-flex rounded-sm text-[var(--quiet)] hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3" /></button>} />
 }
 
 /** A quantization-aware model's small slate info icon, explaining what QAT means. A non-interactive trigger, so it
  * can sit inside a row that is itself a button. */
 export function QuantizationAwareInfo({ model, className = "" }: { model: LocalModel; className?: string }) {
   if (!localModelQuantizationAware(model)) return null
-  return <ActionTooltip label={quantizationAwareTooltip} trigger={<span role="img" aria-label={quantizationAwareTooltip} className={`inline-flex shrink-0 text-slate-400 hover:text-slate-600 dark:text-slate-500 dark:hover:text-slate-300 ${className}`}><InfoIcon aria-hidden="true" className="size-3" /></span>} />
+  return <ActionTooltip label={quantizationAwareTooltip} trigger={<span role="img" aria-label={quantizationAwareTooltip} className={`inline-flex shrink-0 text-[var(--quiet)] hover:text-slate-600 dark:text-slate-400 dark:hover:text-slate-300 ${className}`}><InfoIcon aria-hidden="true" className="size-3" /></span>} />
 }
 
 /** The five-axis capability profile for any model; a custom model's intelligence is never rated, so that axis stays empty. */
