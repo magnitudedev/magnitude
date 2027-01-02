@@ -5,16 +5,19 @@ const COLLAPSED_FOLDERS_KEY = "magnitude.chat.collapsedFolders"
 
 const isCaseInsensitivePlatform = (platform?: string) => platform === "darwin" || platform === "win32"
 
-const trimSlashes = (path: string) => {
-  if (/^[A-Za-z]:[\\/]?$/.test(path)) return `${path.slice(0, 2)}\\`
-  const stripped = path.replace(/[\\/]+$/, "")
-  return stripped.length > 0 ? stripped : "/"
+// A backslash is a valid filename character on POSIX. Keep accepting both separators when the platform is unknown.
+const normalizedFolder = (path: string, platform?: string) => {
+  const windows = platform === "win32" || platform === undefined
+  const normalized = windows ? path.replace(/\\/g, "/") : path
+  const stripped = normalized.replace(/\/+$/, "")
+  if (windows && /^[A-Za-z]:$/.test(stripped)) return `${stripped}/`
+  return stripped || "/"
 }
 
 /** Stable key for comparing two folder paths: case-folded only on macOS/Windows, case-sensitive on Linux. */
 export const folderKey = (path: string, homeDirectory?: string, platform?: string): string => {
   const resolved = path === "~" && homeDirectory ? homeDirectory : path
-  const normalized = trimSlashes(resolved).replace(/\\/g, "/")
+  const normalized = normalizedFolder(resolved, platform)
   return isCaseInsensitivePlatform(platform) ? normalized.toLowerCase() : normalized
 }
 
@@ -27,9 +30,10 @@ export const sameFolder = (left: string, right: string, homeDirectory?: string, 
 /** Friendly short name for a folder: `Home` for `~`, otherwise its leaf folder name. */
 export const folderLabel = (path: string, homeDirectory?: string, platform?: string): string => {
   if (isHomeFolder(path, homeDirectory, platform)) return "Home"
-  const trimmed = trimSlashes(path)
-  if (trimmed === "/" || /^[A-Za-z]:\\$/.test(trimmed)) return trimmed
-  const slash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"))
+  const trimmed = normalizedFolder(path, platform)
+  if (trimmed === "/") return trimmed
+  if (/^[A-Za-z]:\/$/.test(trimmed)) return `${trimmed.slice(0, 2)}\\`
+  const slash = trimmed.lastIndexOf("/")
   return slash >= 0 ? trimmed.slice(slash + 1) : trimmed
 }
 
@@ -38,8 +42,8 @@ export const displayFolderPath = (path: string, homeDirectory?: string, platform
   if (isHomeFolder(path, homeDirectory, platform)) return "~"
   if (!homeDirectory) return path
   // A filesystem root already ends in the separator added by the prefix check.
-  const normalizedHome = trimSlashes(homeDirectory).replace(/\\/g, "/").replace(/\/$/, "")
-  const normalized = trimSlashes(path).replace(/\\/g, "/")
+  const normalizedHome = normalizedFolder(homeDirectory, platform).replace(/\/$/, "")
+  const normalized = normalizedFolder(path, platform)
   const matchesHomePrefix = isCaseInsensitivePlatform(platform)
     ? normalized.toLowerCase().startsWith(`${normalizedHome.toLowerCase()}/`)
     : normalized.startsWith(`${normalizedHome}/`)
