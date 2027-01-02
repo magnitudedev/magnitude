@@ -516,8 +516,7 @@ export function Composer({
                 if (hit !== undefined) {
                   event.preventDefault()
                   const text = draft.text.slice(0, hit.from) + draft.text.slice(hit.to)
-                  const others = draft.mentions.filter((occurrence) => occurrence.occurrenceId !== hit.occurrence.occurrenceId)
-                  commitDraft({ text, mentions: shiftMentions(draft.text, text, others) }, hit.from)
+                  commitDraft({ text, mentions: shiftMentions(draft.text, text, draft.mentions, hit.from) }, hit.from)
                   return
                 }
               }

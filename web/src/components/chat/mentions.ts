@@ -15,10 +15,13 @@ export const mentionToken = (attachment: RawMentionOccurrence["attachment"]) =>
  * The mentions after the text changed from `before` to `after`: those before the edit stay, those after it move
  * by its length, and one the edit touched is dropped, since its text is no longer what was picked.
  */
-export const shiftMentions = (before: string, after: string, mentions: ReadonlyArray<RawMentionOccurrence>): ReadonlyArray<RawMentionOccurrence> => {
+export const shiftMentions = (before: string, after: string, mentions: ReadonlyArray<RawMentionOccurrence>, editStart?: number): ReadonlyArray<RawMentionOccurrence> => {
   if (before === after) return mentions
-  let prefix = 0
-  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix++
+  // Repeated tokens make a text diff ambiguous. Prefer the known edit position.
+  let prefix = editStart ?? 0
+  if (editStart === undefined) {
+    while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix++
+  }
   let suffix = 0
   while (suffix < before.length - prefix && suffix < after.length - prefix && before[before.length - 1 - suffix] === after[after.length - 1 - suffix]) suffix++
   const editEnd = before.length - suffix
