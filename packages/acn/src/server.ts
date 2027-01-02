@@ -65,7 +65,7 @@ import {
   RemoteAcnRpcGroup,
   type AcnStoppingReason,
 } from "@magnitudedev/acn-protocol"
-import { IcnHardware, IcnInstances, IcnProcess, ReleaseIcnInstallationError } from "@magnitudedev/icn"
+import { bonsaiFetch, IcnHardware, IcnInstances, IcnProcess, ReleaseIcnInstallationError } from "@magnitudedev/icn"
 import { AcnBoundaryLive } from "./boundary/acn"
 import { defaultDataDir } from "./data-dir"
 import { ServingUsage, ServingUsageLive } from "./serving-usage"
@@ -443,7 +443,7 @@ const makeAcnBaseInfrastructure = (
 export const proxyInferenceWebRequest = async (
   source: Request,
   icn: InferenceProxyTarget,
-  fetchTarget: InferenceFetch = fetch,
+  fetchTarget: InferenceFetch = bonsaiFetch,
   signal: AbortSignal = source.signal,
 ): Promise<Response> => {
   return proxyOpenAiInferenceRequest(source, icn, fetchTarget, signal)
@@ -1127,7 +1127,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
           },
           inference: {
             icn,
-            fetchTarget: makeUsageFetch(icn.origin, usage),
+            fetchTarget: makeUsageFetch(icn.origin, usage, bonsaiFetch),
             usage,
             activity,
           },
@@ -1210,3 +1210,4 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       })
     }
   }))
+

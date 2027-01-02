@@ -1,4 +1,5 @@
 import { zstdDecompress } from "node:zlib"
+import { bonsaiFetch } from "@magnitudedev/icn"
 import { MAGNITUDE_CLAUDE_CODE_PLACEHOLDER_CREDENTIAL } from "@magnitudedev/acn-protocol"
 import * as IcnSchemas from "@magnitudedev/icn-protocol/schemas"
 import { Context, Data, Effect, Schema } from "effect"
@@ -162,7 +163,7 @@ const localAuthorization = (
 export const proxyOpenAiInferenceRequest = async (
   source: Request,
   icn: InferenceProxyTarget,
-  fetchTarget: InferenceFetch = fetch,
+  fetchTarget: InferenceFetch = bonsaiFetch,
   signal: AbortSignal = source.signal,
 ): Promise<Response> => {
   const incoming = new URL(source.url)
@@ -998,3 +999,4 @@ export const makeHermesGateway = (
     catch: (cause) => new InferenceGatewayFailed({ cause }),
   }),
 })
+
