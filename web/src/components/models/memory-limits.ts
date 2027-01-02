@@ -61,7 +61,8 @@ export function computeSliderBounds(
     ? (totalGb > 4 ? 1 : 0)
     : Math.max(1, Math.min(4, Math.round(totalGb * 0.06)))
   const rawMax = Math.max(minGb, totalGb - topMargin)
-  const maxGb = Math.max(minGb, Math.min(totalGb, roundToStep(rawMax, stepGb)))
+  // Rounding up to the next slider step would consume the reserved headroom.
+  const maxGb = minGb + Math.floor((rawMax - minGb) / stepGb) * stepGb
 
   const defaultAutoGb = kind === "PhysicalDevice"
     ? Math.max(minGb, totalGb - Math.min(2, Math.max(1, Math.round(totalGb * 0.08))))

@@ -192,6 +192,11 @@ describe("MachineCard memory limits progressive disclosure", () => {
     expect(sliders).toHaveLength(1)
   })
 
+  it("keeps GPU headroom when the slider advances in 2 GiB steps", () => {
+    const bounds = computeSliderBounds(128 * GiB, "PhysicalDevice")
+    expect(bounds.maxGb).toBe(126)
+  })
+
   it("computes sane slider bounds and preserves per-GPU overrides when building payload", () => {
     const bounds = computeSliderBounds(64 * GiB, "UnifiedMemory", 48 * GiB)
     expect(bounds.totalGb).toBe(64)
