@@ -84,6 +84,8 @@ it("shows the CPU cores and the logical CPUs, each under its own label", () => {
 })
 it("matches decorated CPU names without collapsing different SKUs", () => {
   expect(normalizeProcessorName("13th Gen Intel(R) Core(TM) i7-13700H @ 2.40GHz")).toBe("intel core i7-13700h")
+  expect(hardwareDetails(hardware("Intel(R) Core(TM) i5-1035G1 CPU @ 1.00GHz", 16, 8, [], 4)).groups[0]?.truncateName).toBe(false)
+  expect(hardwareDetails(hardware("Intel(R) Core(TM) i5-1035G1X CPU @ 1.00GHz", 16, 8, [], 4)).groups[0]?.truncateName).toBe(true)
   expect(normalizeProcessorName("AMD Ryzen 7 7840U w/ Radeon 780M Graphics")).toBe("amd ryzen 7 7840u")
   expect(hardwareDetails(hardware("13th Gen Intel(R) Core(TM) i7-13700H", 32, 20, [], 14)).groups[0]?.truncateName).toBe(false)
   expect(hardwareDetails(hardware("Intel Core i7-13700HK", 32, 20, [], 14)).groups[0]?.truncateName).toBe(true)

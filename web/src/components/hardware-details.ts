@@ -24,7 +24,7 @@ export const normalizeProcessorName = (name: string) => normalizeHardwareName(na
   .replace(/\s+@\s+\d+(?:\.\d+)?\s*ghz$/, "")
   .replace(/\s+(?:with|w\/) radeon .*$/, "")
   .replace(/\s+\d+-core processor$/, "")
-  .replace(/\s+processor$/, "")
+  .replace(/\s+(?:processor|cpu)$/, "")
   .replace(/\s+/g, " ").trim()
 const findHardwareFacts = (target: typeof CatalogEntry.Type.target, name: string) => {
   const normalize = target === "Accelerator" ? normalizeGpuName : target === "Processor" ? normalizeProcessorName : normalizeHardwareName
