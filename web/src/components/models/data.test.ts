@@ -64,6 +64,9 @@ describe("a transfer's label", () => {
 
   it("gives the real percentage once downloading, the bytes already here included", () => {
     expect(transferLabel(progress("downloading", 1_353_300_000, 3_470_000_000))).toEqual({ text: "Downloading 39%", fraction: 0.39 })
+    expect(transferLabel(progress("downloading", 996, 1_000))).toEqual({ text: "Downloading 99%", fraction: 0.996 })
+    expect(transferLabel(progress("downloading", 1_000, 1_000))).toEqual({ text: "Downloading 100%", fraction: 1 })
+
   })
 })
 
