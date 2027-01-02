@@ -334,14 +334,29 @@ impl PreparationScheduler {
 ///   exceed `background_concurrency`, with installed `LocalModels` strictly ahead of uninstalled
 ///   `CatalogFrontier` / `BackgroundCatalog` work.
 /// - `Interactive` strictly dequeues ahead of lower tiers and may use up to `total_cap`
-///   (`(background_concurrency + 1).min(quota)`), giving live user requests a reserved fast lane
-///   even when `background_concurrency == 1`.
+///   (half the machine quota), giving live user requests parallel assessment closures even when
+///   `background_concurrency == 1`; the other half of the quota is available as burst pool workers.
 /// - `IdleDrip` is strictly capped at concurrency 1 and only admitted when no higher-tier waiter
 ///   is queued.
 pub(crate) struct AssessmentScheduler {
     background_concurrency: usize,
     total_cap: usize,
     state: std::sync::Mutex<SchedulerState>,
+}
+
+/// The interactive split of the machine quota: at most `assessments` concurrent
+/// assessment closures and `pool_workers` shared `seismic-pool` workers.
+fn interactive_thread_split() -> (usize, usize) {
+    let budget = crate::machine_budget::MachineBudget::host();
+    let quota = budget
+        .share(crate::machine_budget::Duty::Serving)
+        .get()
+        .get();
+    let background_concurrency = budget.service_split().assessment_concurrency.get();
+    // Let live search use up to eight workers on desktop CPUs, never more than the
+    // machine quota. More workers oversubscribe P/E cores and slow each check down.
+    let workers = background_concurrency.max(2).min(8).min(quota).max(1);
+    (workers, workers)
 }
 
 /// RAII permit owned by an admitted task (or in flight inside a wakeup oneshot channel). Dropping it
@@ -385,13 +400,14 @@ impl AssessmentScheduler {
     }
 
     pub(crate) fn for_host() -> Arc<Self> {
-        let budget = crate::machine_budget::MachineBudget::host();
-        let quota = budget
-            .share(crate::machine_budget::Duty::Serving)
-            .get()
+        let background_concurrency = crate::machine_budget::MachineBudget::host()
+            .service_split()
+            .assessment_concurrency
             .get();
-        let background_concurrency = budget.service_split().assessment_concurrency.get();
-        let total_cap = (background_concurrency + 1).min(quota).max(1);
+        // Interactive work gets half the quota as concurrent closures; the other half is
+        // available as burst pool workers (see `interactive_thread_split`). Background work
+        // keeps its own smaller cap in `can_admit` and pool workers stay at the baseline share.
+        let (total_cap, _) = interactive_thread_split();
         Self::new(background_concurrency, total_cap)
     }
 
@@ -1446,6 +1462,35 @@ pub(crate) fn model_assessment_with_tight_fit(
     requested: ModelAssessmentProfile,
     environment: &AssessmentEnvironment,
 ) -> Result<CachedModelAssessment, InventoryError> {
+    model_assessment_mapped(
+        assessed,
+        tight_fit_context,
+        bundle_key,
+        requested,
+        environment,
+        false,
+    )
+}
+
+/// Map a cheap search recommendation assessment: fewer performance depths than a full
+/// assessment, and no exact-depth validation, so search checks stay quick.
+pub(crate) fn model_assessment_search(
+    assessed: EngineAssessment,
+    bundle_key: &ServableModelBundleKey,
+    requested: ModelAssessmentProfile,
+    environment: &AssessmentEnvironment,
+) -> Result<CachedModelAssessment, InventoryError> {
+    model_assessment_mapped(assessed, None, bundle_key, requested, environment, true)
+}
+
+fn model_assessment_mapped(
+    assessed: EngineAssessment,
+    tight_fit_context: Option<TightFitContext>,
+    bundle_key: &ServableModelBundleKey,
+    requested: ModelAssessmentProfile,
+    environment: &AssessmentEnvironment,
+    lenient_depths: bool,
+) -> Result<CachedModelAssessment, InventoryError> {
     let (facts, execution) = match assessed {
         EngineAssessment::Unsupported {
             unsupported,
@@ -1497,7 +1542,11 @@ pub(crate) fn model_assessment_with_tight_fit(
                 overhead_bytes: breakdown.overhead_bytes,
             },
             placement: map_model_placement(&placement, facts.mesh.as_ref()),
-            residency: model_residency(residency, &performance_depths(fit_context_tokens))?,
+            residency: if lenient_depths {
+                model_residency(residency, None)?
+            } else {
+                model_residency(residency, Some(&performance_depths(fit_context_tokens)))?
+            },
             projector,
             drafter,
         },
@@ -1756,7 +1805,7 @@ pub(crate) fn map_model_residency(
     residency: EngineResidency,
     depths: &[u32],
 ) -> Result<ModelResidency, InventoryError> {
-    model_residency(residency, depths)
+    model_residency(residency, Some(depths))
 }
 
 pub(crate) fn map_model_placement(
@@ -1785,7 +1834,7 @@ pub(crate) fn map_model_placement(
 
 fn model_residency(
     residency: EngineResidency,
-    depths: &[u32],
+    depths: Option<&[u32]>,
 ) -> Result<ModelResidency, InventoryError> {
     Ok(match residency {
         EngineResidency::Resident { performance } => ModelResidency::Resident {
@@ -1823,7 +1872,7 @@ fn streamed_bank(shares: magnitude_executor::assessment::ExpertShares) -> Stream
 /// or unavailable with why.
 fn model_performance(
     performance: Performance,
-    depths: &[u32],
+    depths: Option<&[u32]>,
 ) -> Result<ModelPerformance, InventoryError> {
     Ok(match performance {
         Performance::Pending => ModelPerformance::Pending,
@@ -1839,11 +1888,12 @@ fn model_performance(
                 .iter()
                 .map(performance_evidence)
                 .collect::<Vec<_>>();
-            if samples
-                .iter()
-                .map(|sample| sample.context_tokens)
-                .ne(depths.iter().copied())
-            {
+            if depths.is_some_and(|depths| {
+                samples
+                    .iter()
+                    .map(|sample| sample.context_tokens)
+                    .ne(depths.iter().copied())
+            }) {
                 return Err(InventoryError::ModelOperation {
                     code: "assessment_incomplete".to_owned(),
                     message: "the engine did not estimate every requested depth".to_owned(),
@@ -2239,7 +2289,7 @@ mod tests {
                     performance: Performance::Pending,
                     floor_performance: Performance::Pending,
                 },
-                &[25_000],
+                Some(&[25_000]),
             )
             .unwrap(),
             ModelResidency::Streamed {
@@ -2260,7 +2310,7 @@ mod tests {
                 EngineResidency::Resident {
                     performance: Performance::Pending,
                 },
-                &[25_000],
+                Some(&[25_000]),
             )
             .unwrap(),
             ModelResidency::Resident {
@@ -2677,6 +2727,8 @@ where
     F: FnOnce() -> T + Send + 'static,
 {
     let permit = scheduler.acquire(priority).await;
+    let burst_workers = (priority == AssessmentPriority::Interactive)
+        .then(|| interactive_thread_split().1);
     // Move the permit into the blocking closure so cancelling the caller future (e.g. a
     // search recommendation timeout) cannot release the permit before the blocking thread
     // finishes. Throttled heap trimming runs at most once every 3s (never per-prep storm),
@@ -2684,6 +2736,7 @@ where
     magnitude_service_utils::blocking::run(move || {
         let output = {
             let _permit = permit;
+            let _burst = burst_workers.map(seismic::threads::pool::acquire_burst);
             work()
         };
         crate::allocator::release_throttled();
@@ -2712,12 +2765,15 @@ where
         return None;
     }
     let cancelled = Arc::clone(cancelled);
+    let burst_workers = (priority == AssessmentPriority::Interactive)
+        .then(|| interactive_thread_split().1);
     magnitude_service_utils::blocking::run(move || {
         let output = {
             let _permit = permit;
             if cancelled.load(Ordering::Relaxed) {
                 return None;
             }
+            let _burst = burst_workers.map(seismic::threads::pool::acquire_burst);
             Some(work())
         };
         crate::allocator::release_throttled();
