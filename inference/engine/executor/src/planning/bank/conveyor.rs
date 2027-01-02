@@ -340,7 +340,7 @@ impl ExpertBankPlan {
             allocations: self.allocations,
             host: self.structured.host,
             has_side_queue: self.has_side_queue,
-            wddm: self.wddm,
+            wddm_scheduler: self.wddm_scheduler,
             site_workers: self.site_workers,
             mapped_bank: self.mapped_bank,
             graph_cost: self.structured.graph_cost,

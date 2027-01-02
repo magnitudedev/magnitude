@@ -2543,6 +2543,7 @@ impl BoundBlockAttnRes {
             bank_run: None,
         };
         let mut seq = device.native_sequence(seismic::NativeQueue::Compute);
+        let mut queued_parks = crate::experts::QueuedParks::default();
         let (exits, _retained, _cold_prep) = queue_sealed_chain(
             self,
             decoder,
@@ -2552,17 +2553,17 @@ impl BoundBlockAttnRes {
             |action| match action {
                 super::block_attn_res_graph::BarComputeAction::Queue { ready, register } => {
                     let outputs = ready.queue(&mut seq).map_err(|e| e.to_string())?;
-                    register(&outputs)?;
+                    register(&outputs, &mut queued_parks)?;
                     Ok(())
                 }
                 _ => Ok(()),
             },
         )
         .map_err(|e| e.to_string())?;
-        seq.submit()
-            .map_err(|e| e.to_string())?
-            .wait()
-            .map_err(|e| e.to_string())?;
+        let active_parks = queued_parks.activate();
+        let completion = seq.submit().map_err(|e| e.to_string())?;
+        active_parks.commit();
+        completion.wait().map_err(|e| e.to_string())?;
         let mut taps = Vec::new();
         if let Some(tb) = tap_buf {
             let flat = read_f32(&tb)?;

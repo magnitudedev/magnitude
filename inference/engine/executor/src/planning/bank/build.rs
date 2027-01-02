@@ -70,7 +70,7 @@ impl ModelLoadPlan {
         flights: FlightDepth,
         substrate: BankSubstrate,
     ) -> Result<Self, PlanError> {
-        let BankSubstrate { backend, allocations, host, has_side_queue, wddm, site_workers, mapped_bank, graph_cost } = substrate;
+        let BankSubstrate { backend, allocations, host, has_side_queue, wddm_scheduler, site_workers, mapped_bank, graph_cost } = substrate;
         let mapped_bank = matches!(host, super::HostTier::Unified(_)) && mapped_bank;
         if self.bank.is_some() {
             return Err(PlanError::Topology("the load plan already streams its experts"));
@@ -264,7 +264,7 @@ impl ModelLoadPlan {
         let bank = ExpertBankPlan {
             structured,
             has_side_queue,
-            wddm,
+            wddm_scheduler,
             allocations,
             blocks,
             slots,

@@ -449,6 +449,37 @@ impl Parks {
         self.test_kept.store(if kept { 2 } else { 1 }, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(device: &seismic::Device) -> Arc<Self> {
+        let charges = seismic::Charges::tally(device);
+        let make_slots = |table: magnitude_kernels::SlotTable| {
+            ExchangeTable::new(
+                seismic::Tensor::shared(&charges, seismic::Element::i32(), &[table.words()])
+                    .expect("exchange tensor"),
+                table,
+                &crate::experts::exchange::Pulse::new(),
+            )
+            .expect("exchange table")
+        };
+        let layer = ParkLayer {
+            file: make_slots(magnitude_kernels::SlotTable::file(4, 4)),
+            scratch: make_slots(magnitude_kernels::SlotTable::scratch(4, 2)),
+            site: Some(make_slots(magnitude_kernels::SlotTable::site(2, 4))),
+        };
+        let parks = Arc::new(Self::new(
+            seismic::Timeline::new(device).expect("park timeline"),
+            vec![layer],
+            Arc::default(),
+        ));
+        parks.set_kept_for_test(true);
+        parks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_values_for_test(&self) -> Vec<u64> {
+        self.state().pending.iter().map(|park| park.value).collect()
+    }
+
     /// The highest step whose `Front` submission has completed on the device
     /// for `layer` under `tier_copy_dma` prefill (`0` if none yet).
     pub(crate) fn prefill_front_visible(&self, layer: usize) -> Step {
@@ -573,6 +604,31 @@ impl Parks {
     pub(super) fn retire(&self, sequence: Step) {
         self.state().pending.retain(|park| park.sequence != sequence);
         self.changed.notify_all();
+    }
+
+    /// Remove specific unsubmitted or uncommitted park values from `pending`,
+    /// waking the keeper so it never waits on a park whose submission was
+    /// refused before running (or failed partway after its committed prefix
+    /// drained).
+    pub(crate) fn retire_values(&self, values: &[u64]) {
+        if values.is_empty() {
+            return;
+        }
+        let mut state = self.state();
+        let before = state.pending.len();
+        state.pending.retain(|park| !values.contains(&park.value));
+        if state.pending.len() != before {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Undo a site-request publication if its slot still holds `(step, value)`
+    /// (when the sequence carrying that publication was never submitted).
+    pub(crate) fn unpublish(&self, value: u64, layer: usize, step: Step) {
+        let [registered, at] = self.publication(layer, step);
+        if at.load(Ordering::Acquire) == value {
+            let _ = registered.compare_exchange(step, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
     }
 
     /// Whether the device's words are in place for the host to read: no
@@ -858,6 +914,134 @@ impl crate::experts::site::SiteGate for Parks {
     /// opens at its answer.
     fn answered(&self) {
         self.settle();
+    }
+}
+
+/// One deferred park or publication registration captured when a run is
+/// queued into a `NativeGraphSequence` prior to submission.
+enum QueuedPark {
+    Register {
+        parks: Arc<Parks>,
+        value: u64,
+        sequence: Step,
+        site: ParkSite,
+    },
+    Publish {
+        parks: Arc<Parks>,
+        value: u64,
+        layer: usize,
+        step: Step,
+    },
+}
+
+/// Deferred park registrations and site-request publications collected while
+/// queuing runs into a `NativeGraphSequence` before submission.
+///
+/// Holding registrations here until `flush()` guarantees that if queuing fails
+/// before submission, zero unsubmitted parks ever enter [`Parks`]. Calling
+/// [`Self::activate`] immediately before `sequence.submit()` inserts every
+/// entry so the keeper sees them before the device can reach them, returning
+/// an [`ActiveParks`] guard that unwinds still-pending entries on drop unless
+/// [`ActiveParks::commit`] is called after a clean submission.
+#[derive(Default)]
+pub(crate) struct QueuedParks {
+    entries: Vec<QueuedPark>,
+}
+
+impl QueuedParks {
+    pub(crate) fn register(&mut self, parks: Arc<Parks>, value: u64, sequence: Step, site: ParkSite) {
+        self.entries.push(QueuedPark::Register {
+            parks,
+            value,
+            sequence,
+            site,
+        });
+    }
+
+    pub(crate) fn publish(&mut self, parks: Arc<Parks>, value: u64, layer: usize, step: Step) {
+        self.entries.push(QueuedPark::Publish {
+            parks,
+            value,
+            layer,
+            step,
+        });
+    }
+
+    /// Insert every queued park and publication into its [`Parks`] immediately
+    /// before submitting the sequence.
+    pub(crate) fn activate(self) -> ActiveParks {
+        for entry in &self.entries {
+            match entry {
+                QueuedPark::Register {
+                    parks,
+                    value,
+                    sequence,
+                    site,
+                } => parks.register(*value, *sequence, *site),
+                QueuedPark::Publish {
+                    parks,
+                    value,
+                    layer,
+                    step,
+                } => parks.publish(*value, *layer, *step),
+            }
+        }
+        ActiveParks {
+            entries: self.entries,
+            committed: false,
+        }
+    }
+}
+
+/// RAII guard for parks activated immediately before `NativeGraphSequence::submit()`.
+///
+/// Call [`Self::commit`] once submission succeeds without an issue failure;
+/// dropping without committing immediately retires every still-pending park
+/// and unpublishes any still-matching publication of this batch so an
+/// unsubmitted or partially-submitted sequence never leaves phantom parks
+/// wedged in [`Parks`].
+pub(crate) struct ActiveParks {
+    entries: Vec<QueuedPark>,
+    committed: bool,
+}
+
+impl ActiveParks {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ActiveParks {
+    fn drop(&mut self) {
+        if self.committed || self.entries.is_empty() {
+            return;
+        }
+        let mut by_parks: Vec<(Arc<Parks>, Vec<u64>)> = Vec::new();
+        for entry in &self.entries {
+            match entry {
+                QueuedPark::Register { parks, value, .. } => {
+                    if let Some((_, values)) = by_parks
+                        .iter_mut()
+                        .find(|(existing, _)| Arc::ptr_eq(existing, parks))
+                    {
+                        values.push(*value);
+                    } else {
+                        by_parks.push((Arc::clone(parks), vec![*value]));
+                    }
+                }
+                QueuedPark::Publish {
+                    parks,
+                    value,
+                    layer,
+                    step,
+                } => {
+                    parks.unpublish(*value, *layer, *step);
+                }
+            }
+        }
+        for (parks, values) in by_parks {
+            parks.retire_values(&values);
+        }
     }
 }
 
@@ -1466,5 +1650,162 @@ mod tests {
         parks.timeline.reach(2).unwrap();
         assert!(!parks.settle());
         assert_eq!(parks.decode_front_visible(1), 7);
+    }
+
+    #[test]
+    fn queued_parks_defer_registration_and_unwind_on_uncommitted_drop() {
+        let device =
+            crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu)
+                .unwrap();
+        let parks = Arc::new(parks(&device));
+        parks.set_kept_for_test(true);
+
+        // Earlier committed park on the same step (value 1) must survive unwinding of
+        // a later uncommitted batch.
+        parks.register(1, 2, ParkSite { layer: 0, kind: ParkKind::Round(0) });
+
+        // 1. Unsubmitted QueuedParks never enters Parks::pending or publications.
+        {
+            let mut queued = QueuedParks::default();
+            queued.register(
+                Arc::clone(&parks),
+                3,
+                2,
+                ParkSite { layer: 0, kind: ParkKind::Round(1) },
+            );
+            queued.publish(Arc::clone(&parks), 5, 0, 2);
+            assert_eq!(parks.state().pending.len(), 1);
+            assert!(!parks.published(0, 2));
+        }
+        assert_eq!(
+            parks.state().pending.len(),
+            1,
+            "dropping unactivated QueuedParks leaves Parks untouched"
+        );
+
+        // 2. Activated batch dropped without commit() (e.g. vkBeginCommandBuffer OOM)
+        //    immediately unwinds its parks and site publications without disturbing value 1.
+        {
+            let mut queued = QueuedParks::default();
+            queued.register(
+                Arc::clone(&parks),
+                7,
+                2,
+                ParkSite { layer: 0, kind: ParkKind::Round(1) },
+            );
+            queued.register(
+                Arc::clone(&parks),
+                9,
+                2,
+                ParkSite { layer: 0, kind: ParkKind::Round(2) },
+            );
+            queued.publish(Arc::clone(&parks), 11, 0, 2);
+            let _active = queued.activate();
+            assert_eq!(parks.state().pending.len(), 3);
+            let [registered, at] = parks.publication(0, 2);
+            assert_eq!(registered.load(Ordering::Acquire), 2);
+            assert_eq!(at.load(Ordering::Acquire), 11);
+        }
+        assert_eq!(
+            parks.state().pending.iter().map(|p| p.value).collect::<Vec<_>>(),
+            vec![1],
+            "uncommitted ActiveParks drop must immediately retire only that batch's parks"
+        );
+        assert_eq!(
+            parks.publication(0, 2)[0].load(Ordering::Acquire),
+            0,
+            "uncommitted ActiveParks drop must undo matching site publication"
+        );
+
+        // 3. Partial-issue unwind: prefix park (value 13) arrives and is answered during
+        //    drain while ActiveParks is still alive; dropping ActiveParks removes only
+        //    the uncommitted tail (values 15, 17).
+        parks.retire(2);
+        assert!(parks.state().pending.is_empty());
+        {
+            let mut queued = QueuedParks::default();
+            queued.register(
+                Arc::clone(&parks),
+                13,
+                3,
+                ParkSite { layer: 0, kind: ParkKind::Round(0) },
+            );
+            queued.register(
+                Arc::clone(&parks),
+                15,
+                3,
+                ParkSite { layer: 0, kind: ParkKind::Round(1) },
+            );
+            queued.register(
+                Arc::clone(&parks),
+                17,
+                3,
+                ParkSite { layer: 0, kind: ParkKind::Round(2) },
+            );
+            let _active = queued.activate();
+            // Committed prefix signals 13 and host answers round 0.
+            parks.timeline.reach(13).unwrap();
+            parks.layers[0].scratch.answer(3, constants::ROUND_LANE(0), false);
+            assert!(parks.settle(), "committed prefix park must settle before unwind");
+            assert_eq!(
+                parks.state().pending.iter().map(|p| p.value).collect::<Vec<_>>(),
+                vec![15, 17]
+            );
+        }
+        assert!(
+            parks.state().pending.is_empty(),
+            "dropping ActiveParks after partial-issue drain must retire uncommitted tail parks"
+        );
+        assert!(parks.settled());
+
+        // 4. Committed ActiveParks leaves registrations live in Parks.
+        let mut queued = QueuedParks::default();
+        queued.register(
+            Arc::clone(&parks),
+            19,
+            4,
+            ParkSite { layer: 0, kind: ParkKind::Land },
+        );
+        queued.activate().commit();
+        assert_eq!(
+            parks.state().pending.iter().map(|p| p.value).collect::<Vec<_>>(),
+            vec![19]
+        );
+    }
+
+    #[test]
+    fn parks_device_loss_records_loss_without_forging_round_request() {
+        let device =
+            crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu)
+                .unwrap();
+        let parks = parks(&device);
+        parks.set_kept_for_test(true);
+        parks.register(345, 2, ParkSite { layer: 0, kind: ParkKind::Round(0) });
+
+        let seen_before = parks.events.seen();
+        let reached = {
+            let state = parks.state();
+            parks.device_says(
+                &state,
+                Err(seismic::ExecutionError::DeviceLost(
+                    "vkGetSemaphoreCounterValue: timeline semaphore counter returned u64::MAX (18446744073709551615) (possible silent driver TDR / device reset)".into(),
+                )),
+            )
+        };
+        assert!(!reached, "DeviceLost must never report a park as reached");
+        assert!(
+            parks.lost().is_some_and(|reason| reason.contains("u64::MAX")),
+            "Parks::lost must record the DeviceLost reason: {:?}",
+            parks.lost()
+        );
+        assert_ne!(
+            parks.events.seen(),
+            seen_before,
+            "recording DeviceLost must wake Requests::serve"
+        );
+        assert!(
+            !parks.layers[0].scratch.requested(2, constants::ROUND_LANE(0)),
+            "DeviceLost must not forge a scratch round arrival request"
+        );
     }
 }

@@ -187,6 +187,91 @@ extern "C" __global__ void indexer_score(SEISMIC_KERNEL_PARAMS) {
             }
         }
 
+        // A 32-head prefill row reuses both query and key data.
+        // The two 128-float buffers per warp hold the key strips.
+        // Preserve the FMA order down K, per-head weights and sum.
+        // On unaligned N or decode retain the paired implementation.
+        if constexpr (PAIRED_KEYS && H == 32 && W == 128 && SEISMIC_DIM_HW == 32) {
+            if (SEISMIC_DIM_M > 1 && n % 256 == 0) {
+                // A lane reuses each query fragment across 4 keys, and
+                // each key across 4 heads. Reduce heads H/2 apart first
+                // locally, then use the same descending XOR distances
+                // within each remaining group of lanes.
+                constexpr int NH = 4, NK = 4;
+                constexpr int NL = 32 / NH;
+                constexpr int TK = NH * NK;
+                constexpr int STRIP = 2 * W4;
+                constexpr int PACK = STRIP / TK;
+                const int rb = (lane / NL) * NK;
+                const int col = lane % NL;
+                float4 *const strips = reinterpret_cast<float4 *>(k_buf) + warp * STRIP;
+                float weight[NH];
+#pragma unroll
+                for (int h = 0; h < NH; ++h) {
+                    weight[h] = __shfl_sync(0xffffffffu, w[0], col + h * NL);
+                }
+                for (int j = 0; j < warp_keys; j += TK) {
+                    const int ka = j + lane / PACK;
+                    const int kb = ka + TK / 2;
+                    const int ia = __shfl_sync(0xffffffffu, at, ka < warp_keys ? ka : j);
+                    const int ib = __shfl_sync(0xffffffffu, at, kb < warp_keys ? kb : j);
+                    const auto *a = reinterpret_cast<const float4 *>(
+                        slab::row(keys, static_cast<u64>(ia), SEISMIC_PARAM_SLAB_ROWS, W * sizeof(float)));
+                    const auto *b = reinterpret_cast<const float4 *>(
+                        slab::row(keys, static_cast<u64>(ib), SEISMIC_PARAM_SLAB_ROWS, W * sizeof(float)));
+                    float dot[NH][NK] = {};
+#pragma unroll 1
+                    for (int begin = 0; begin < W4; begin += PACK) {
+                        strips[lane] = a[begin + (lane % PACK)];
+                        strips[lane + 32] = b[begin + (lane % PACK)];
+                        __syncwarp();
+#pragma unroll
+                        for (int c = 0; c < PACK; ++c) {
+                            float4 qv[NH];
+#pragma unroll
+                            for (int h = 0; h < NH; ++h)
+                                qv[h] = reinterpret_cast<const float4 *>(
+                                    prepared + (col + h * NL) * Q_STRIDE)[begin + c];
+#pragma unroll
+                            for (int k = 0; k < NK; ++k) {
+                                const float4 v = strips[(rb + k) * PACK + c];
+#pragma unroll
+                                for (int h = 0; h < NH; ++h) {
+                                    dot[h][k] = __fmaf_rn(qv[h].x, v.x, dot[h][k]);
+                                    dot[h][k] = __fmaf_rn(qv[h].y, v.y, dot[h][k]);
+                                    dot[h][k] = __fmaf_rn(qv[h].z, v.z, dot[h][k]);
+                                    dot[h][k] = __fmaf_rn(qv[h].w, v.w, dot[h][k]);
+                                }
+                            }
+                        }
+                        __syncwarp();
+                    }
+                    float result = neg_inf;
+#pragma unroll
+                    for (int k = 0; k < NK; ++k) {
+                        float v[NH] = {};
+#pragma unroll
+                        for (int h = 0; h < NH; ++h)
+                            v[h] += fmaxf(dot[h][k], 0.0f) * weight[h];
+#pragma unroll
+                        for (int mask = NH / 2; mask > 0; mask >>= 1)
+#pragma unroll
+                            for (int h = 0; h < mask; ++h)
+                                v[h] = seismic_add_rn(v[h], v[h + mask]);
+                        float sum = v[0];
+#pragma unroll
+                        for (int mask = NL / 2; mask > 0; mask >>= 1)
+                            sum = seismic_add_rn(sum, seismic_shfl_xor_f32(sum, mask));
+                        if (col == k) result = scale * sum;
+                    }
+                    if (col < NK && j + rb + col < warp_keys)
+                        out.put((warp_base + j + rb + col) * out_stride, result);
+                }
+                if (lane >= warp_keys && ordinal < n) out.put(ordinal * out_stride, neg_inf);
+                return;
+            }
+        }
+
         float my_score = neg_inf;
         int j = 0;
         if constexpr (PAIRED_KEYS) {

@@ -534,7 +534,7 @@ fn slice_b_binds_its_engram_layer_from_its_header() {
     assert_eq!(*offsets, counts(&directory, "ple.head_offsets"));
     assert_eq!((sizes.len(), offsets[0]), (24, 0));
     assert_eq!(
-        token_map.as_ref().unwrap().iter().map(|id| u64::from(*id)).collect::<Vec<_>>(),
+        token_map.as_ref().unwrap().ids().map(u64::from).collect::<Vec<_>>(),
         map
     );
     assert_eq!(hash.hashed_vocabulary(decoder.vocabulary), distinct as u64);

@@ -114,6 +114,12 @@ impl WatchdogBudget {
 
     #[cfg(target_os = "linux")]
     fn detect_linux_for_device(info: &DeviceInfo) -> Self {
+        // WSL2 `/dev/dxg` Vulkan devices expose a Windows host adapter LUID
+        // and execute under Windows WDDM VidSch (default 2.0 s TDR) even
+        // though Linux has no `/sys/class/drm/*/status` display connector.
+        if info.device_type != crate::DeviceType::Cpu && info.luid.is_some() {
+            return Self::from_watchdog_seconds(2.0);
+        }
         if is_intel_device(info.driver_id, info.vendor_id) {
             let (xe_raw, i915_raw) = linux_read_intel_drm_timeouts(info.pci);
             let xe_refs: Vec<&str> = xe_raw.iter().map(String::as_str).collect();

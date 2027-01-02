@@ -2051,8 +2051,8 @@ fn call_launches<'s, E>(
                 words: super::word_bytes(dispatch.words),
                 scalar_results: scalars,
                 grid: launch.groups,
-                block: launch.threads,
-                shared_bytes: launch.shared_bytes,
+                block: launch.threads.map(u64::from),
+                shared_bytes: u64::from(launch.shared_bytes),
             }),
         )?;
     }

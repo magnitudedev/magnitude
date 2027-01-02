@@ -357,11 +357,12 @@ impl HeadTransaction {
         proposals: Vec<SelectSpec>,
         form: DraftForm,
     ) -> Result<Self, String> {
+        let (tokens, features) = pairs.into_parts();
         Self::with_conditioning(
             request,
             phase,
-            pairs.tokens,
-            HeadFeatures::Host(pairs.features),
+            tokens,
+            HeadFeatures::Host(features),
             position,
             proposals,
             form,
@@ -482,10 +483,7 @@ impl AnchorRow {
     }
 
     fn into_pending(self) -> PendingRows {
-        PendingRows {
-            tokens: vec![self.token],
-            features: self.feature,
-        }
+        PendingRows::joined(None, vec![self.token], self.feature).expect("anchor has one row")
     }
 }
 
@@ -533,9 +531,9 @@ impl OwnHistoryTail {
     fn pending_len(&self) -> usize {
         match self {
             Self::Empty | Self::Entered(_) => 0,
-            Self::Unanchored(rows) | Self::Anchored(rows) => rows.tokens.len(),
+            Self::Unanchored(rows) | Self::Anchored(rows) => rows.len(),
             Self::AnchoredDevice { tokens, .. } => tokens.len(),
-            Self::Open { pending, .. } => pending.as_ref().map_or(0, |rows| rows.tokens.len()),
+            Self::Open { pending, .. } => pending.as_ref().map_or(0, PendingRows::len),
         }
     }
 
@@ -546,11 +544,11 @@ impl OwnHistoryTail {
     fn host_bytes(&self) -> usize {
         match self {
             Self::Empty | Self::AnchoredDevice { .. } | Self::Entered(_) => 0,
-            Self::Unanchored(rows) | Self::Anchored(rows) => rows.features.bytes().len(),
+            Self::Unanchored(rows) | Self::Anchored(rows) => rows.host_bytes(),
             Self::Open { pending, open } => {
                 pending
                     .as_ref()
-                    .map_or(0, |rows| rows.features.bytes().len())
+                    .map_or(0, PendingRows::host_bytes)
                     + open.host_bytes()
             }
         }
@@ -578,22 +576,10 @@ impl OwnHistoryTail {
                     return Ok(None);
                 };
                 let entered = max_rows.map_or(available, |max| available.min(max));
-                let kept_len = tokens.len() - entered;
                 let all = features
                     .read_rows_to_host(tokens.len())
                     .map_err(|error| error.to_string())?;
-                let to_enter = PendingRows {
-                    tokens: tokens[..entered].to_vec(),
-                    features: all.slice(0, entered).map_err(|error| error.to_string())?,
-                };
-                let kept = (kept_len > 0)
-                    .then(|| {
-                        Ok::<_, String>(PendingRows {
-                            tokens: tokens[entered..].to_vec(),
-                            features: all.slice(entered, kept_len).map_err(|error| error.to_string())?,
-                        })
-                    })
-                    .transpose()?;
+                let (to_enter, kept) = PendingRows::joined(None, tokens.clone(), all)?.split_prefix(entered)?;
                 return Ok(Some((to_enter, kept.map_or(Self::Empty, Self::Anchored))));
             }
             Self::Open {
@@ -601,29 +587,11 @@ impl OwnHistoryTail {
                 open,
             } => (rows, Kind::Open(open)),
         };
-        let Some(available) = rows.tokens.len().checked_sub(keep).filter(|&n| n > 0) else {
+        let Some(available) = rows.len().checked_sub(keep).filter(|&n| n > 0) else {
             return Ok(None);
         };
         let entered = max_rows.map_or(available, |max| available.min(max));
-        let kept_len = rows.tokens.len() - entered;
-        let to_enter = PendingRows {
-            tokens: rows.tokens[..entered].to_vec(),
-            features: rows
-                .features
-                .slice(0, entered)
-                .map_err(|error| error.to_string())?,
-        };
-        let kept = (kept_len > 0)
-            .then(|| {
-                Ok::<_, String>(PendingRows {
-                    tokens: rows.tokens[entered..].to_vec(),
-                    features: rows
-                        .features
-                        .slice(entered, kept_len)
-                        .map_err(|error| error.to_string())?,
-                })
-            })
-            .transpose()?;
+        let (to_enter, kept) = rows.clone().split_prefix(entered)?;
         let next_tail = match kind {
             Kind::Unanchored => kept.map_or(Self::Empty, Self::Unanchored),
             Kind::Anchored => kept.map_or(Self::Empty, Self::Anchored),
@@ -1106,7 +1074,7 @@ impl MethodState for DrafterState {
                 pending,
                 open: OpenFeature::Host(_),
             } => {
-                let pending_len = pending.as_ref().map_or(0, |rows| rows.tokens.len());
+                let pending_len = pending.as_ref().map_or(0, PendingRows::len);
                 if self.max_entry_rows.is_some_and(|cap| pending_len >= cap) {
                     let Some(split) = tail.split_flush(0, self.max_entry_rows)? else {
                         return Ok(MethodEffects::default());
@@ -1519,7 +1487,7 @@ impl MethodState for DrafterState {
             } => {
                 // Rounds that drafted nothing left their pairs pending: the drafter
                 // enters them now, then this round drafts from its anchor.
-                if rows.tokens.len() > draft_entry_bound {
+                if rows.len() > draft_entry_bound {
                     let phase = self
                         .priming_draft_from
                         .map_or(HeadPhase::Generation, |draft_from| HeadPhase::Priming { draft_from });
@@ -1688,9 +1656,7 @@ impl MethodState for DrafterState {
             } => {
                 match &*tail {
                     OwnHistoryTail::Anchored(rows)
-                        if rows
-                            .tokens
-                            .last()
+                        if rows.last()
                             .is_some_and(|anchor| *anchor != verification.inputs[0]) =>
                     {
                         return Err(format!(
@@ -1757,7 +1723,7 @@ impl MethodState for DrafterState {
                     DraftHistory::Own,
                     entry_bound,
                     *position,
-                    pending.as_ref().map_or(0, |pending| pending.tokens.len()),
+                    pending.as_ref().map_or(0, PendingRows::len),
                     false,
                 )
                 .observed(accepted)?;
@@ -1779,7 +1745,7 @@ impl MethodState for DrafterState {
                 } else {
                     let rows = Self::read(reader, features, 0, accepted)?;
                     let joined = PendingRows::joined(pending, tokens, rows)?;
-                    let joined_len = joined.tokens.len();
+                    let joined_len = joined.len();
                     *tail = OwnHistoryTail::Anchored(joined);
                     debug_assert_eq!(
                         round_state_of(DraftHistory::Own, entry_bound, *position, joined_len, false),
@@ -2005,5 +1971,36 @@ impl MethodState for DrafterState {
             }
             HistoryState::OwnHistory { tail, .. } => tail.host_bytes() as u64,
         }
+    }
+}
+
+#[test]
+fn deferred_head_flush_keeps_launch_boundaries_and_anchor() {
+    let chunks: [&[u8]; 3] = [&[1, 2, 3], &[4], &[5, 6]];
+    let mut pending = None;
+    for bytes in chunks {
+        let tokens = bytes.iter().map(|&v| TokenId(u32::from(v))).collect();
+        let features = FeatureRows::new(bytes.into(), bytes.len()).unwrap();
+        pending = Some(PendingRows::joined(pending, tokens, features).unwrap());
+    }
+    let source = OwnHistoryTail::Anchored(pending.unwrap());
+    for (keep, bound) in [(0, None), (1, None), (0, Some(2)), (1, Some(4))] {
+        let mut tail = source.clone();
+        let mut entered = 0;
+        while let Some((batch, next)) = tail.split_flush(keep, bound).unwrap() {
+            let count = (6 - keep - entered).min(bound.unwrap_or(6));
+            let (tokens, features) = batch.into_parts();
+            assert_eq!(tokens.len(), count);
+            for (i, token) in tokens.iter().enumerate() {
+                let value = (entered + i + 1) as u8;
+                assert_eq!((*token, features.bytes()[i]), (TokenId(u32::from(value)), value));
+            }
+            entered += count;
+            tail = next;
+            assert_eq!(tail.host_bytes(), 6 - entered);
+        }
+        assert_eq!(entered, 6 - keep);
+        assert_eq!(tail.pending_len(), keep);
+        assert_eq!(source.pending_len(), 6);
     }
 }

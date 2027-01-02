@@ -97,7 +97,8 @@ def copy(paths: list[str], tree: Path, destination: str, *, alike: str | None = 
     descriptor per file (`RSYNC_DESCRIPTORS`): here, and in a POSIX host's shell, it is allowed
     that many."""
     descriptors = len(paths) + RSYNC_DESCRIPTORS
-    options = (f"--copy-dest={alike}",) if alike is not None else ()
+    alike_path = alike if (alike is None or remote is None) else remote.rsync_path(alike)
+    options = (f"--copy-dest={alike_path}",) if alike_path is not None else ()
     if remote is not None and not (remote.local or remote.windows):
         options += (f"--rsync-path=ulimit -Sn {descriptors} 2>/dev/null; exec rsync",)
     target = destination if remote is None else remote.place(destination)

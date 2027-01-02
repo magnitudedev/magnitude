@@ -549,11 +549,9 @@ pub(super) enum YieldReason {
 /// bank-ceiling relief, capacity shortfalls, and pre-claim eviction guards.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BankReclaimNeed {
-    /// Reclaim the exact byte amount (capacity shortfall or bank hold-ceiling excess).
+    /// Reclaim the exact byte amount (capacity shortfall, bank hold-ceiling
+    /// excess, or what an upcoming claim would itself reclaim).
     Exact(u64),
-    /// Reclaim enough elastic bank bytes to clear an upcoming `addition`-byte device
-    /// claim against both `budget()` and `admission_reserve_ceiling()`.
-    ForClaim(u64),
     /// Reclaim the excess of `held()` above `cap()` when standing under OS
     /// `Cause::Pressure` (0 otherwise).
     PressureShortage,
@@ -1609,7 +1607,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             // ceiling with zero hard enforcement — dense resident models must
             // also reclaim `Spare`, yieldable optional `Drafter`, `GraphSlots`,
             // and `Prefix` when DWM/apps squeeze live DXGI headroom below
-            // `wddm_local_cache_reserve`.
+            // `wddm_local_resident_reserve`.
             if self.resources.ledgers().device().estimate().is_wddm_local() {
                 self.wants_idle_class_gap.set(false);
                 let _ = self.reclaim_over_bank_ceiling(bindings)?;
@@ -1745,21 +1743,35 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let compute_dev_pressure = |domain: &Self, reclaimed_so_far: u64| {
             let device = domain.resources.ledgers().device();
             let dev_est = device.estimate();
-            let dev_ceiling = dev_est.bank_hold_ceiling();
+            let dev_ceiling = if has_bank {
+                dev_est.bank_hold_ceiling()
+            } else {
+                dev_est.wddm_resident_budget()
+            };
             let dev_limit = dev_est.cap().map_or(dev_ceiling, |cap| dev_ceiling.min(cap));
             let wddm_live_excess = if dev_est.is_wddm_local() {
                 domain.domain.device().device_local_headroom().map_or(0, |live| {
-                    crate::memory::supply::wddm_local_cache_reserve(live.budget)
+                    let reserve = if has_bank {
+                        crate::memory::supply::wddm_local_cache_reserve(live.budget)
+                    } else {
+                        crate::memory::supply::wddm_local_resident_reserve(live.budget)
+                    };
+                    reserve
                         .saturating_sub(live.left)
                         .saturating_sub(reclaimed_so_far)
                 })
             } else {
                 0
             };
+            let reserve_excess = if has_bank {
+                dev_est.bank_reserve_excess()
+            } else {
+                dev_est.wddm_resident_reserve_excess()
+            };
             let dev_over = dev_est
                 .held_now()
                 .saturating_sub(dev_limit)
-                .max(dev_est.bank_reserve_excess())
+                .max(reserve_excess)
                 .max(wddm_live_excess);
             let (spare_yields, gs_yields, prefix_yields) = if has_bank {
                 (
@@ -3576,18 +3588,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     fn elastic_bank_reclaim_bytes(&self, need: BankReclaimNeed) -> u64 {
         match need {
             BankReclaimNeed::Exact(bytes) => bytes,
-            BankReclaimNeed::ForClaim(addition) => {
-                let est = self.resources.ledgers().device().estimate();
-                let over_budget = est
-                    .held_now()
-                    .saturating_add(addition)
-                    .saturating_sub(est.budget());
-                let over_reserve = est
-                    .physical_resident()
-                    .saturating_add(addition)
-                    .saturating_sub(est.admission_reserve_ceiling());
-                addition.max(over_budget).max(over_reserve)
-            }
             BankReclaimNeed::PressureShortage => {
                 let device = self.resources.ledgers().device();
                 match device.standing() {
@@ -4415,11 +4415,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return true;
         }
         let est = self.resources.ledgers().device().estimate();
-        if est.bank_reserve_excess() > 0 {
+        let has_bank = self.family.expert_bank().is_some();
+        let reserve_excess = if has_bank {
+            est.bank_reserve_excess()
+        } else if est.is_wddm_local() {
+            est.wddm_resident_reserve_excess()
+        } else {
+            est.bank_reserve_excess()
+        };
+        if reserve_excess > 0 {
             return false;
         }
-        let base_ceiling = if self.family.expert_bank().is_some() || est.is_wddm_local() {
+        let base_ceiling = if has_bank {
             est.bank_hold_ceiling()
+        } else if est.is_wddm_local() {
+            est.wddm_resident_budget()
         } else {
             est.budget()
         };

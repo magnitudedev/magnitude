@@ -127,9 +127,16 @@ class Remote:
         """The argv running a module of the deployed host package, e.g. `magnitude_rig.host.agent`."""
         return [self.python, self.package, module, *arguments]
 
+    def rsync_path(self, path: str) -> str:
+        """`path` as rsync on this host reads it (Cygwin/MSYS2 `/cygdrive/<drive>/...` on Windows)."""
+        if self.windows and len(path) >= 2 and path[1] == ":" and path[0].isalpha():
+            rest = path[2:].replace("\\", "/").lstrip("/")
+            return f"/cygdrive/{path[0].lower()}/{rest}"
+        return path
+
     def place(self, path: str) -> str:
         """`path` on the host as rsync names it."""
-        return path if self.local else f"{self.alias}:{path}"
+        return path if self.local else f"{self.alias}:{self.rsync_path(path)}"
 
     def path(self, *parts: str) -> str:
         return "/".join((self.root, *parts))
@@ -182,13 +189,14 @@ def _ssh(host, line: str, *, stdin: bytes | None = None, timeout: float = 60) ->
 
 
 def connect(config: HostConfig) -> Remote:
-    """Probe the host's OS (`uname`; failure means Windows) and deploy the host package."""
+    """Probe the host's OS (`uname`; failure or MSYS/MINGW/CYGWIN means Windows) and deploy the host package."""
     probe = _attempt(config, "uname -sm", None, 30)
-    if probe.returncode == 0:
-        system, machine = probe.stdout.decode().split()
+    parts = probe.stdout.decode().split() if probe.returncode == 0 else []
+    if len(parts) == 2 and not parts[0].startswith(("MSYS_NT", "MINGW", "CYGWIN_NT")):
+        system, machine = parts
         windows, python = False, "python3"
     else:
-        system, machine, windows, python = "Windows", "unknown", True, "python"
+        system, machine, windows, python = "Windows", parts[1] if len(parts) == 2 else "unknown", True, "python"
     bootstrap = _BOOTSTRAP.format(source=base64.b64encode(HOST_PACKAGE).decode())
     argv = [python, "-", config.root, config.models, json.dumps(dict(config.env))]
     line = windows_command(argv) if windows else shlex.join(argv)

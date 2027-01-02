@@ -168,6 +168,53 @@ mod m5_supply_derivation_tests {
             "WddmLocal ({wddm_safe}) must keep ~1 GiB reserve below DXGI.Budget without double-counting others"
         );
     }
+
+    #[test]
+    fn wddm_local_resident_reserve_is_monotone_continuous_and_bounded_by_cache_reserve() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(wddm_local_resident_reserve(5 * GIB), 384 * MIB);
+        assert_eq!(wddm_local_resident_reserve(6 * GIB), 384 * MIB);
+        assert_eq!(wddm_local_resident_reserve(7 * GIB), 448 * MIB);
+        assert_eq!(wddm_local_resident_reserve(8 * GIB), 512 * MIB);
+        assert_eq!(wddm_local_resident_reserve(16 * GIB), 512 * MIB);
+        assert_eq!(wddm_local_resident_reserve(24 * GIB), 512 * MIB);
+        assert_eq!(wddm_local_resident_reserve(1 * GIB), 256 * MIB);
+
+        let samples = [
+            0,
+            256 * MIB,
+            1536 * MIB - 1,
+            1536 * MIB,
+            1536 * MIB + 1,
+            5 * GIB,
+            6 * GIB - 1,
+            6 * GIB,
+            6 * GIB + 1,
+            7 * GIB,
+            8 * GIB - 1,
+            8 * GIB,
+            8 * GIB + 1,
+            16 * GIB,
+            24 * GIB,
+        ];
+        for &b in &samples {
+            assert!(
+                wddm_local_resident_reserve(b) <= wddm_local_cache_reserve(b),
+                "wddm_local_resident_reserve({b}) must never exceed wddm_local_cache_reserve({b})"
+            );
+        }
+        for pair in samples.windows(2) {
+            let (lo, hi) = (pair[0], pair[1]);
+            let r_lo = wddm_local_resident_reserve(lo);
+            let r_hi = wddm_local_resident_reserve(hi);
+            assert!(r_lo <= r_hi, "resident reserve must be non-decreasing across {lo} -> {hi}");
+            assert!(
+                lo - r_lo <= hi - r_hi,
+                "resident safe occupancy must be non-decreasing across {lo} -> {hi}"
+            );
+        }
+    }
 }
 
 /// Minimum elapsed time across consecutive thrashing spans (>= 2 spans) before
@@ -189,7 +236,7 @@ pub(crate) use super::headroom::windows_uma_bank_reserve;
 pub(crate) use super::headroom::{discrete_fixed_elastic_headroom, parse_linux_uma_reserve};
 pub(crate) use super::headroom::{
     remaining_pinned_os_reserve, scarcity_threshold, static_os_ram_usable,
-    unified_gpu_bank_reserve, wddm_local_cache_reserve,
+    unified_gpu_bank_reserve, wddm_local_cache_reserve, wddm_local_resident_reserve,
 };
 
 /// One store's figures at one sample: the ledger's one OS input

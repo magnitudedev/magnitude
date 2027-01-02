@@ -16,6 +16,7 @@ import {
   saveCollapsedFolders,
   saveLastFolder,
 } from "./folder"
+import { composingKey, renameKey } from "./keyboard"
 import { renameOf } from "./rename"
 import { ChatListSkeleton } from "./skeletons"
 
@@ -93,8 +94,9 @@ function Row({ session, hidden, current, reading, open }: { session: RecentChat;
           onChange={(event) => setEditing(event.target.value)}
           onBlur={() => save(editing)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") save(editing)
-            if (event.key === "Escape") setEditing(null)
+            const action = renameKey(event.key, event.nativeEvent.isComposing, event.keyCode)
+            if (action === "save") save(editing)
+            if (action === "cancel") setEditing(null)
           }}
         />
       ) : (
@@ -174,7 +176,7 @@ function ChatList({ page, navigate, onNavigate, covered }: { page: MainPage; cov
         <input autoFocus type="search" aria-label="Search recent chats" placeholder="Search chats" value={search}
           onChange={event => updateSearch(event.target.value)}
           onKeyDown={event => {
-            if (event.nativeEvent.isComposing) return
+            if (composingKey(event.nativeEvent.isComposing, event.keyCode)) return
             if (event.key === "Escape") {
               event.preventDefault()
               event.stopPropagation()

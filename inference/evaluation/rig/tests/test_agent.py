@@ -1758,3 +1758,22 @@ def test_uv_sync_frozen_tries_offline_first_and_falls_back_online_on_cache_miss(
         f"sync --offline --frozen --no-editable --project {tmp_path}",
         f"sync --frozen --no-editable --project {tmp_path}",
     ]
+
+
+def test_capabilities_detects_windows_vulkan_icds(tmp_path, monkeypatch):
+    """On Windows, `capabilities()` reads Khronos/DCH Vulkan ICDs so Windows Vulkan hosts
+    report `vulkan` without needing `VK_ICD_FILENAMES` or POSIX `/usr/share/vulkan/icd.d`."""
+    icd = tmp_path / "amd-vulkan64.json"
+    icd.write_text("{}")
+    (tmp_path / "rig").mkdir()
+    (tmp_path / "rig" / "ready.json").write_text("ready")
+    monkeypatch.setattr(agent.sys, "platform", "win32")
+    monkeypatch.setattr(agent.shutil, "which", lambda name: None)
+    monkeypatch.setattr(agent, "_windows_vulkan_icds", lambda: [str(icd)])
+
+    caps = agent.capabilities(str(tmp_path), {})
+    assert caps["ready"] is True
+    assert "vulkan" in caps["backends"]
+
+    monkeypatch.setattr(agent, "_windows_vulkan_icds", lambda: [str(tmp_path / "missing.json")])
+    assert "vulkan" not in agent.capabilities(str(tmp_path), {})["backends"]

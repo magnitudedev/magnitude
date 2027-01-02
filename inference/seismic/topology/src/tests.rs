@@ -1447,6 +1447,11 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
         discrete.is_wddm(),
         "discrete Windows Vulkan GPU with DXGI-matched adapter LUID must report is_wddm()"
     );
+    assert!(
+        discrete.uses_wddm_scheduler(),
+        "native Windows WDDM Vulkan GPU must report uses_wddm_scheduler()"
+    );
+    assert_eq!(discrete.wddm_mode(), crate::WddmMode::Native);
     let sw_vk = topo
         .executors()
         .iter()
@@ -1456,6 +1461,11 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
         !sw_vk.is_wddm(),
         "software CPU Vulkan executor must never report is_wddm()"
     );
+    assert!(
+        !sw_vk.uses_wddm_scheduler(),
+        "software CPU Vulkan executor must never report uses_wddm_scheduler()"
+    );
+    assert_eq!(sw_vk.wddm_mode(), crate::WddmMode::None);
 
     let strix_win = crate::fixtures::recorded::strix_halo_windows();
     let integrated_win = strix_win
@@ -1467,6 +1477,8 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
         integrated_win.is_wddm(),
         "integrated Windows Vulkan GPU with DXGI-matched adapter LUID must report is_wddm()"
     );
+    assert!(integrated_win.uses_wddm_scheduler());
+    assert_eq!(integrated_win.wddm_mode(), crate::WddmMode::Native);
 
     let linux_rtx = crate::fixtures::recorded::rtx3090();
     let linux_vk = linux_rtx
@@ -1478,13 +1490,22 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
         !linux_vk.is_wddm(),
         "Linux Vulkan GPU without adapter LUID must report is_wddm() == false"
     );
+    assert!(
+        !linux_vk.uses_wddm_scheduler(),
+        "Linux Vulkan GPU without adapter LUID must report uses_wddm_scheduler() == false"
+    );
+    assert_eq!(linux_vk.wddm_mode(), crate::WddmMode::None);
 }
 
-/// Issue #986: On WSL2, NVIDIA's `libcuda.so` passthrough can return a
-/// non-zero Windows host LUID from `cuDeviceGetLuid` while Linux discovery
-/// leaves `Reports::adapters` empty (no Windows DXGI). Because WDDM requires
-/// a matched DXGI adapter in `Reports::adapters`, WSL2 CUDA must report
-/// `is_wddm() == false` and attach no `DxgiLocalBudget` `grant_source()`.
+/// Issue #986 + #1034: On WSL2 (`/dev/dxg`), NVIDIA's `libcuda.so` passthrough
+/// (and WSL2 Vulkan over `/dev/dxg`) returns a Windows host adapter LUID while
+/// Linux discovery leaves `Reports::adapters` empty (no Windows DXGI).
+/// Because Windows DXGI / VidMm memory accounting requires a matched DXGI
+/// adapter in `Reports::adapters`, WSL2 reports `is_wddm() == false` and
+/// attaches no `DxgiLocalBudget` `grant_source()` (#986). Because GPU
+/// submissions still execute under Windows WDDM VidSch, WSL2 reports
+/// `wddm_mode() == WddmMode::Paravirtual` and `uses_wddm_scheduler() == true`
+/// (#1034).
 #[test]
 fn wsl2_cuda_with_luid_and_no_dxgi_adapters_is_not_wddm() {
     let mut reports = rtx3090_host();
@@ -1498,6 +1519,9 @@ fn wsl2_cuda_with_luid_and_no_dxgi_adapters_is_not_wddm() {
         usable: Ok(17_066_360_832),
     };
     reports.cuda.push(cuda_report);
+    let mut vk_report = rtx3090_vulkan(uuid);
+    vk_report.memory.luid = Some(luid);
+    reports.vulkan.push(vk_report);
     assert!(
         reports.adapters.is_empty(),
         "Linux / WSL2 reports no Windows DXGI adapters"
@@ -1506,9 +1530,14 @@ fn wsl2_cuda_with_luid_and_no_dxgi_adapters_is_not_wddm() {
     let topo = topology(&reports);
     assert_consistent(&topo);
     let cuda = executor(&topo, BackendName::Cuda, &PhysicalIdentity::Uuid(uuid));
+    assert_eq!(cuda.wddm_mode(), crate::WddmMode::Paravirtual);
     assert!(
         !cuda.is_wddm(),
-        "WSL2 CUDA with LUID and empty DXGI adapters must not be classified as WDDM"
+        "WSL2 CUDA with LUID and empty DXGI adapters must not be classified as native DXGI WDDM (#986)"
+    );
+    assert!(
+        cuda.uses_wddm_scheduler(),
+        "WSL2 CUDA with Windows host LUID still executes under WDDM VidSch (#1034)"
     );
     let device_path = topo
         .access_path(cuda.paths(Contract::DeviceOnly)[0])
@@ -1521,6 +1550,22 @@ fn wsl2_cuda_with_luid_and_no_dxgi_adapters_is_not_wddm() {
     let grant = device_path.grant().expect("discrete CUDA path is granted");
     assert_eq!(grant.bytes.value, 17_066_360_832);
     assert_eq!(grant.bytes.by, ReportedBy::CudaUsableMemory);
+
+    let vk = executor(&topo, BackendName::Vulkan, &PhysicalIdentity::Uuid(uuid));
+    assert_eq!(vk.wddm_mode(), crate::WddmMode::Paravirtual);
+    assert!(
+        !vk.is_wddm(),
+        "WSL2 Vulkan with LUID and empty DXGI adapters must not be classified as native DXGI WDDM"
+    );
+    assert!(
+        vk.uses_wddm_scheduler(),
+        "WSL2 Vulkan with Windows host LUID still executes under WDDM VidSch"
+    );
+    assert_eq!(
+        vk.limits().allocations().target_pool_objects,
+        0,
+        "WSL2 Vulkan with no matched DXGI adapter keeps target_pool_objects == 0"
+    );
 }
 
 /// Unified Vulkan devices retain the physical sum of their heaps on static

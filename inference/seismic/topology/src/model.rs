@@ -453,6 +453,44 @@ struct Placed {
     paths: Vec<AccessPathId>,
 }
 
+/// How (if at all) an executor is governed by Windows WDDM.
+///
+/// Native Windows WDDM and WSL2 (`/dev/dxg`) share the Windows WDDM VidSch
+/// GPU scheduler (which serializes async copy/side queues behind parked
+/// compute streams), whereas only native Windows WDDM participates in Windows
+/// DXGI / VidMm memory accounting (`WddmLocal` reserve, DXGI local/non-local
+/// budgets, multi-adapter shared host aperture accounting, `dxgmms2.sys` BDA
+/// object packing, and Windows virtual commit headroom).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WddmMode {
+    /// Not running under WDDM (native Linux, macOS, Windows TCC, CPU/software).
+    #[default]
+    None,
+    /// Paravirtualized WDDM (WSL2 `/dev/dxg`): the backend reports a Windows
+    /// host adapter LUID (`cuDeviceGetLuid` / `deviceLUIDValid`), so GPU
+    /// submissions run under Windows WDDM VidSch, while Linux has no Windows
+    /// DXGI adapters or DXGI/VidMm memory accounting (#986, #1034).
+    Paravirtual,
+    /// Native Windows WDDM: adapter LUID matches a Windows DXGI adapter in
+    /// `Reports::adapters`. Subject to both WDDM VidSch scheduling and
+    /// Windows DXGI / VidMm memory management.
+    Native,
+}
+
+impl WddmMode {
+    /// Whether this executor participates in native Windows DXGI / VidMm
+    /// memory management.
+    pub const fn is_native(self) -> bool {
+        matches!(self, Self::Native)
+    }
+
+    /// Whether this executor's GPU submissions are scheduled by Windows WDDM
+    /// VidSch (both native Windows WDDM and WSL2 `/dev/dxg`).
+    pub const fn is_vidsch(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// One backend's handle on a physical device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Executor {
@@ -472,10 +510,12 @@ pub struct Executor {
     /// / fill DMA beside compute (CUDA: always true; Vulkan: true when
     /// `DeviceInfo::side_family.is_some()`; Metal / CPU: false).
     has_side_queue: bool,
-    /// Whether this executor runs under Windows WDDM (`CudaReport::luid.is_some()`
-    /// on CUDA or non-CPU `VulkanMemory::luid.is_some()` on Vulkan; false on
-    /// Linux, macOS, Windows TCC, and CPU/software executors).
-    wddm: bool,
+    /// How (if at all) this executor is governed by Windows WDDM: `Native`
+    /// when a non-CPU GPU's adapter LUID matches a Windows DXGI adapter in
+    /// `Reports::adapters`, `Paravirtual` when it reports a WDDM adapter LUID
+    /// without a matched DXGI adapter (WSL2 `/dev/dxg`), and `None` on native
+    /// Linux, macOS, Windows TCC, and CPU/software executors.
+    wddm: WddmMode,
     /// Hardware properties queried from the backend API for contract evaluation
     /// (shared memory, threadgroup size, subgroup width, compute units).
     properties: Option<seismic_lang::device::DeviceProperties>,
@@ -546,12 +586,28 @@ impl Executor {
     pub fn fills_beside_compute(&self) -> bool {
         self.backend().fills_beside_compute() && self.has_side_queue
     }
-    /// Whether this executor runs under Windows WDDM: a non-CPU GPU whose
-    /// backend reports an adapter LUID matched to a Windows DXGI adapter in
-    /// `Reports::adapters` (always false on Linux including WSL2, macOS,
-    /// Windows TCC, and CPU).
-    pub fn is_wddm(&self) -> bool {
+    /// How (if at all) this executor is governed by Windows WDDM.
+    pub fn wddm_mode(&self) -> WddmMode {
         self.wddm
+    }
+    /// Whether this executor participates in native Windows DXGI / VidMm WDDM
+    /// memory management: a non-CPU GPU whose backend reports an adapter LUID
+    /// matched to a Windows DXGI adapter in `Reports::adapters` (always false
+    /// on Linux including WSL2, macOS, Windows TCC, and CPU).
+    ///
+    /// Use [`Self::uses_wddm_scheduler`] — NOT `is_wddm()` — for WDDM VidSch
+    /// scheduling hazards (such as `decode_dma` side-queue starvation behind a
+    /// parked compute stream), which apply on WSL2 `/dev/dxg` as well as
+    /// native Windows WDDM (#1034).
+    pub fn is_wddm(&self) -> bool {
+        self.wddm.is_native()
+    }
+    /// Whether this executor's GPU submissions are scheduled by Windows WDDM
+    /// VidSch: true on BOTH native Windows WDDM (`WddmMode::Native`) and WSL2
+    /// `/dev/dxg` (`WddmMode::Paravirtual`); false on native Linux, macOS,
+    /// Windows TCC, and CPU/software executors.
+    pub fn uses_wddm_scheduler(&self) -> bool {
+        self.wddm.is_vidsch()
     }
     /// Hardware properties queried from the backend API, when reported.
     pub fn properties(&self) -> Option<seismic_lang::device::DeviceProperties> {
@@ -1253,9 +1309,10 @@ pub(crate) struct ExecutorReport {
     pub(crate) prefers_direct_prefill: bool,
     /// Distinct side queue for async transfers / fill DMA beside compute.
     pub(crate) has_side_queue: bool,
-    /// Windows WDDM display driver model (`CudaReport::luid.is_some()` on CUDA
-    /// or non-CPU `VulkanMemory::luid.is_some()` on Vulkan).
-    pub(crate) wddm: bool,
+    /// Windows WDDM governance mode (`Native` on Windows with matched DXGI
+    /// adapter, `Paravirtual` on WSL2 `/dev/dxg` with LUID but no DXGI
+    /// adapter, `None` on native Linux, macOS, Windows TCC, and CPU).
+    pub(crate) wddm: WddmMode,
     /// Hardware properties queried from the backend API, when reported.
     pub(crate) properties: Option<seismic_lang::device::DeviceProperties>,
 }

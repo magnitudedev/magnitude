@@ -131,6 +131,24 @@ class RemoteCommandTests(unittest.TestCase):
             self.assertIn("agent.zip", host_file)
             self.assertIn(str(src_dir), store_file)
 
+    def test_connect_treats_msys_uname_as_windows(self):
+        """A Windows host with MSYS2/Git/Cygwin `uname` on PATH still connects as Windows."""
+        from unittest import mock
+        from magnitude_rig.connection import connect
+        from magnitude_rig.hosts import HostConfig
+
+        config = HostConfig("win-host", "C:/root", "C:/models")
+        probe = subprocess.CompletedProcess([], 0, b"MSYS_NT-10.0-26300 x86_64\n", b"")
+        reply = '{"root":"C:/root","models":"C:/models","package":"C:/root/a.zip","env":{},"backends":["cpu","vulkan"],"ready":true}\n'
+        with mock.patch("magnitude_rig.connection._attempt", return_value=probe), \
+             mock.patch("magnitude_rig.connection._ssh", return_value=reply) as ssh_mock:
+            remote = connect(config)
+        self.assertTrue(remote.windows)
+        self.assertEqual(remote.system, "Windows")
+        self.assertEqual(remote.machine, "x86_64")
+        self.assertEqual(remote.python, "python")
+        self.assertTrue(ssh_mock.call_args.args[1].startswith("powershell.exe -NoProfile -NonInteractive -EncodedCommand "))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -133,14 +133,18 @@ pub struct MemoryBudget {
     /// process, allowing [`Self::own_host_credit`] to overlap with
     /// `HostProcessBytes::programs`.
     programs_prepared: bool,
-    /// Whether `place_whole_resident`, `load_confirm` (for non-banked plans),
-    /// and `place_whole_streamable` may fall back to startup-only resident
-    /// admission when live headroom sits below structural capacity: true only
-    /// on OS-reclaimable unified RAM (macOS Metal `WiredUnified` and CPU-only
-    /// `Host`), false on discrete GPUs (`host.is_some()`) and driver-grant-capped
-    /// unwired unified APUs (Linux `amdgpu` TTM / Windows WDDM `UnwiredUnified`),
-    /// where admitting non-elastic `WholeForm::Resident` above live headroom
-    /// exhausts kernel TTM/WDDM pages rather than reclaiming OS page cache (#612).
+    /// Whether `place_whole_resident` and `load_confirm` (for non-banked plans)
+    /// may fall back to startup-only resident admission when live headroom sits
+    /// below structural capacity and the full workload fits structural capacity:
+    /// true on OS-reclaimable unified RAM (macOS Metal `WiredUnified`, CPU-only
+    /// `Host`) and single-device discrete GPUs (`Fixed` and `WddmLocal`), where
+    /// dense models' elastic KV history and lazy optional components grow on
+    /// demand under device-ledger admission (and on `WddmLocal`, `fit_startup`
+    /// already enforces `DXGI.Budget - wddm_local_resident_reserve` so startup
+    /// never spills into Shared GPU Memory, #1031, #1054). False on
+    /// driver-grant-capped unwired unified APUs (Linux `amdgpu` TTM / Windows
+    /// WDDM `UnwiredUnified`, #612), multi-GPU sharded meshes, and
+    /// [`Self::for_streamable_resident`].
     allows_startup_fallback: bool,
     /// OS active reclaim band (`HostSample::reclaim_band`, `0` on discrete VRAM
     /// and synthetic fixed budgets) used by [`Self::for_streamable_resident`] to
@@ -288,7 +292,7 @@ impl MemoryBudget {
         } else {
             None
         };
-        let allows_startup_fallback = host.is_none() && !at.device.is_unwired_unified_host();
+        let allows_startup_fallback = !at.device.is_unwired_unified_host();
         let reclaim_band = at.device.reclaim_band();
         let max_allocation_bytes = executor.limits().max_allocation.bytes();
         Self {
@@ -332,7 +336,7 @@ impl MemoryBudget {
             bank_device_available: None,
             own_host_credit: 0,
             programs_prepared: false,
-            allows_startup_fallback: host.is_none(),
+            allows_startup_fallback: true,
             reclaim_band: 0,
             max_allocation_bytes: device,
         }
@@ -901,7 +905,7 @@ impl MemoryBudget {
         let bank_device_available = (device_headroom.elastic_bank_budget
             < device_headroom.resident_budget)
             .then_some(device_headroom.elastic_bank_budget.min(device_available));
-        let allows_startup_fallback = host.is_none() && !device_policy.is_unwired_unified();
+        let allows_startup_fallback = !device_policy.is_unwired_unified();
         let reclaim_band = device_policy.reclaim_band();
         let max_allocation_bytes = device_headroom.max_allocation_bytes;
         Ok(Self {
@@ -1586,6 +1590,7 @@ impl MeshBudget {
                 "mesh budget requires at least one device".into(),
             ));
         }
+        let single = devices.len() == 1;
         let bank_device_available = vec![None; devices.len()];
         let reclaim_band = vec![0; devices.len()];
         let max_allocation_bytes = devices.clone();
@@ -1611,7 +1616,7 @@ impl MeshBudget {
             bank_device_available,
             own_host_credit: 0,
             programs_prepared: false,
-            allows_startup_fallback: host.is_none(),
+            allows_startup_fallback: single,
             reclaim_band,
             max_allocation_bytes,
         })
@@ -1838,29 +1843,34 @@ mod elastic_bank_budget_tests {
         );
 
         let live_low = MemoryBudget::live_status(&topology, cuda, &low_status).expect("live low budget");
-        let expected_low_safe =
+        let expected_low_resident =
+            low_startup_dxgi - crate::memory::supply::wddm_local_resident_reserve(low_startup_dxgi);
+        let expected_low_bank =
             low_startup_dxgi - crate::memory::supply::wddm_local_cache_reserve(low_startup_dxgi);
         assert_eq!(live_low.device.capacity, 16 * GIB);
-        assert_eq!(live_low.device.available, expected_low_safe);
+        assert_eq!(live_low.device.available, expected_low_resident);
         assert!(live_low.live_below_capacity());
         assert_eq!(
             live_low.for_elastic_bank().device.available,
-            expected_low_safe,
+            expected_low_bank,
         );
 
         // Live DXGI recovery above a low startup dip is observed immediately
         // without freezing discovery-time dips (#382), while preserving
-        // `wddm_local_cache_reserve` on both resident and elastic budgets.
+        // `wddm_local_resident_reserve` on resident admission and
+        // `wddm_local_cache_reserve` on elastic banks.
         let status = status_with(dxgi_budget);
         let live = MemoryBudget::live_status(&topology, cuda, &status).expect("live recovered budget");
-        let expected_live_safe =
+        let expected_live_resident =
+            dxgi_budget - crate::memory::supply::wddm_local_resident_reserve(dxgi_budget);
+        let expected_live_bank =
             dxgi_budget - crate::memory::supply::wddm_local_cache_reserve(dxgi_budget);
-        assert_eq!(live.device.available, expected_live_safe, "live budget recovers above startup dip");
+        assert_eq!(live.device.available, expected_live_resident, "live budget recovers above startup dip");
         assert_eq!(live.device.capacity, 16 * GIB);
         assert!(live.live_below_capacity());
         assert_eq!(
             live.for_elastic_bank().device.available,
-            expected_live_safe,
+            expected_live_bank,
             "elastic bank live budget applies WddmLocal reserve to live DXGI budget"
         );
 
@@ -2153,7 +2163,9 @@ mod elastic_bank_budget_tests {
         let wddm_scope = Ledgers::new();
         let wddm_sample = Sample::scripted(wddm_scope.changes(), split_host);
         let dxgi_budget = 14_720 * MIB;
-        let expected_wddm_safe = dxgi_budget - wddm_local_cache_reserve(dxgi_budget);
+        let expected_wddm_resident =
+            dxgi_budget - crate::memory::supply::wddm_local_resident_reserve(dxgi_budget);
+        let expected_wddm_bank = dxgi_budget - wddm_local_cache_reserve(dxgi_budget);
         let (wddm_ledgers, wddm_reading) = DeviceLedgers::discrete_in(&wddm_scope, shape()).read_granted(
             &wddm_sample,
             DeviceGrant::Own {
@@ -2165,16 +2177,16 @@ mod elastic_bank_budget_tests {
         );
         assert_eq!(
             wddm_ledgers.device().estimate().bank_budget(),
-            expected_wddm_safe
+            expected_wddm_bank
         );
         assert_eq!(
             wddm_ledgers.device().estimate().wddm_resident_room(),
-            expected_wddm_safe
+            expected_wddm_resident
         );
         let wddm_live_ledger =
             MemoryBudget::live_ledger(&rtx, rtx_cuda, &wddm_reading, &wddm_ledgers, 0);
-        assert_eq!(wddm_live_ledger.device.available, expected_wddm_safe);
-        assert_eq!(wddm_live_ledger.for_elastic_bank().device.available, expected_wddm_safe);
+        assert_eq!(wddm_live_ledger.device.available, expected_wddm_resident);
+        assert_eq!(wddm_live_ledger.for_elastic_bank().device.available, expected_wddm_bank);
     }
 
     #[test]
@@ -3565,7 +3577,11 @@ mod elastic_bank_budget_tests {
             .expect("WSL2 CUDA executor");
         assert!(
             !wsl2_cuda.is_wddm(),
-            "WSL2 CUDA with LUID and no DXGI adapters must not be classified as WDDM"
+            "WSL2 CUDA with LUID and no DXGI adapters must not be classified as native DXGI WDDM (#986)"
+        );
+        assert!(
+            wsl2_cuda.uses_wddm_scheduler(),
+            "WSL2 CUDA with LUID still runs under Windows WDDM VidSch (#1034)"
         );
         assert_eq!(
             crate::memory::headroom::DiscreteCacheReservePolicy::for_discrete_executor(wsl2_cuda),
@@ -3683,6 +3699,7 @@ mod elastic_bank_budget_tests {
             .find(|e| e.backend() == BackendName::Cuda)
             .expect("Win11 WDDM CUDA executor");
         assert!(cuda_5060ti.is_wddm());
+        assert!(cuda_5060ti.uses_wddm_scheduler());
         assert_eq!(
             crate::memory::headroom::DiscreteCacheReservePolicy::for_discrete_executor(cuda_5060ti),
             crate::memory::headroom::DiscreteCacheReservePolicy::WddmLocal,
@@ -3712,7 +3729,7 @@ mod elastic_bank_budget_tests {
         let live_depressed =
             MemoryBudget::live_status(&topo_5060ti, cuda_5060ti, &depressed_status).unwrap();
         let expected_depressed_safe = rtx5060ti_depressed_dxgi
-            - crate::memory::supply::wddm_local_cache_reserve(rtx5060ti_depressed_dxgi);
+            - crate::memory::supply::wddm_local_resident_reserve(rtx5060ti_depressed_dxgi);
         assert_eq!(live_depressed.device.capacity, rtx5060ti_vram);
         assert_eq!(live_depressed.device.available, expected_depressed_safe);
         assert!(live_depressed.live_below_capacity());
@@ -3721,14 +3738,14 @@ mod elastic_bank_budget_tests {
             "depressed live DXGI budget must block 15.4 GB workload"
         );
 
-        // Immediate recovery when DXGI returns to idle (#382), while unifying
-        // `wddm_local_cache_reserve` onto live resident admission so 15.4 GB
-        // (leaving only 300 MB below 15.7 GB DXGI.Budget) does not spill into
-        // Shared GPU Memory, whereas 14.2 GB fits cleanly.
+        // Immediate recovery when DXGI returns to idle (#382), while enforcing
+        // `wddm_local_resident_reserve` (512 MiB) on live resident admission so
+        // 15.4 GB (leaving only 300 MB below 15.7 GB DXGI.Budget) does not spill
+        // into Shared GPU Memory, whereas 14.2 GB fits cleanly.
         let idle_status = status_for(cuda_5060ti, 64 * GIB, rtx5060ti_idle_dxgi, 32 * GIB, None);
         let live_idle = MemoryBudget::live_status(&topo_5060ti, cuda_5060ti, &idle_status).unwrap();
         let expected_idle_safe = rtx5060ti_idle_dxgi
-            - crate::memory::supply::wddm_local_cache_reserve(rtx5060ti_idle_dxgi);
+            - crate::memory::supply::wddm_local_resident_reserve(rtx5060ti_idle_dxgi);
         assert_eq!(live_idle.device.capacity, rtx5060ti_vram);
         assert_eq!(live_idle.device.available, expected_idle_safe);
         assert!(live_idle.live_below_capacity());
@@ -3738,14 +3755,14 @@ mod elastic_bank_budget_tests {
         };
         assert!(
             live_idle.fit_demands(workload_14_2g).short.is_none(),
-            "idle live DXGI safe budget (~14.63 GB) must admit 14.2 GB workload immediately after dip recovers"
+            "idle live DXGI safe budget (~15.16 GB) must admit 14.2 GB workload immediately after dip recovers"
         );
         assert!(
             live_idle.fit_demands(workload_15_4g).short.is_some(),
-            "idle live DXGI safe budget (~14.63 GB) must block 15.4 GB workload to preserve 1 GiB WDDM VidMm reserve"
+            "idle live DXGI safe budget (~15.16 GB) must block 15.4 GB workload to preserve 512 MiB WDDM VidMm reserve"
         );
 
-        // `--vram-reserve` shifts static linearly and live with unified WDDM reserve.
+        // `--vram-reserve` shifts static linearly and live with WDDM resident reserve.
         for reserve in [512 * MIB, 3 * GIB] {
             let res_status = status_for(
                 cuda_5060ti,
@@ -3763,7 +3780,7 @@ mod elastic_bank_budget_tests {
             assert_eq!(res_live.device.capacity, rtx5060ti_vram - reserve);
             assert_eq!(
                 res_live.device.available,
-                shifted_idle - crate::memory::supply::wddm_local_cache_reserve(shifted_idle)
+                shifted_idle - crate::memory::supply::wddm_local_resident_reserve(shifted_idle)
             );
         }
 
@@ -3783,7 +3800,7 @@ mod elastic_bank_budget_tests {
         let v710_vram: u64 = 9_126_805_504;
         let v710_live_budget: u64 = 8_060_000_000;
         let v710_live_safe: u64 =
-            v710_live_budget - crate::memory::supply::wddm_local_cache_reserve(v710_live_budget);
+            v710_live_budget - crate::memory::supply::wddm_local_resident_reserve(v710_live_budget);
         let v710_demand_bytes: u64 = 8_083_705_280;
         let topo_v710 = build_wddm(v710_vram, 32 * GIB, 16 * GIB);
         let vk_v710 = topo_v710
@@ -3792,6 +3809,7 @@ mod elastic_bank_budget_tests {
             .find(|e| e.backend() == BackendName::Vulkan)
             .expect("w11-v710 Vulkan executor");
         assert!(vk_v710.is_wddm());
+        assert!(vk_v710.uses_wddm_scheduler());
         let v710_status = status_for(vk_v710, 32 * GIB, v710_live_budget, 16 * GIB, None);
         let stable_v710 = MemoryBudget::stable(&topo_v710, vk_v710, &v710_status).unwrap();
         assert_eq!(stable_v710.device.capacity, v710_vram);
@@ -3836,6 +3854,7 @@ mod elastic_bank_budget_tests {
             .find(|e| e.backend() == BackendName::Cuda)
             .expect("12 GiB Linux CUDA executor");
         assert!(!cuda.is_wddm());
+        assert!(!cuda.uses_wddm_scheduler());
         let dev_path = cuda.paths(Contract::DeviceOnly)[0];
 
         let now = std::time::Instant::now();
