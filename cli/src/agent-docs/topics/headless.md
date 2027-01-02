@@ -42,7 +42,7 @@ already includes the CLI.
 magnitude serve
 ```
 
-`magnitude serve` runs the Magnitude service in the foreground until Ctrl+C. It serves the inference
+`magnitude serve` runs the Magnitude service in the foreground until Ctrl+C, or until another terminal runs `magnitude serve stop`. It serves the inference
 API and the Magnitude app on `http://127.0.0.1:10100`, so by default only this computer can reach it:
 
 - OpenAI-compatible: `http://127.0.0.1:10100/inference/v1`

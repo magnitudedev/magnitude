@@ -177,3 +177,5 @@ export const runServe = () => Effect.runPromise(Effect.scoped(Effect.gen(functio
   process.stderr.write(`${error.message}\n`)
   process.exitCode = 1
 }))))
+
+export const runServeStop = () => import("./serve-stop").then(({ runServeStop }) => runServeStop())
