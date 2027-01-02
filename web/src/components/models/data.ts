@@ -153,7 +153,7 @@ const transferStage = { queued: "Queued", resolving: "Preparing", checking_space
  */
 export const transferLabel = (progress: ModelTransferProgress): { readonly text: string; readonly fraction: number | null } =>
   progress.stage === "downloading" && progress.totalBytes > 0
-    ? { text: `Downloading ${Math.round(progress.completedBytes / progress.totalBytes * 100)}%`, fraction: progress.completedBytes / progress.totalBytes }
+    ? { text: `Downloading ${Math.floor(progress.completedBytes * 100 / progress.totalBytes)}%`, fraction: progress.completedBytes / progress.totalBytes }
     : { text: `${transferStage[progress.stage]}…`, fraction: null }
 
 export const transferOf = (model: LocalModel) => {
