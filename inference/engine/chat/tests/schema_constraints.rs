@@ -409,152 +409,172 @@ fn strings_are_always_valid_json() {
     }
 }
 
+#[inline(never)]
+fn assert_composition_exact(
+    output: &mut JsonOutput,
+    schema: Value,
+    accepted: &[&str],
+    rejected: &[&str],
+) {
+    let prepared = output.prepare(schema.clone());
+    assert!(
+        relaxations(&prepared).is_empty(),
+        "{schema}: {:?}",
+        relaxations(&prepared)
+    );
+    for text in accepted {
+        assert!(output.accepts(&prepared, text), "{schema} rejects {text}");
+    }
+    for text in rejected {
+        assert!(!output.accepts(&prepared, text), "{schema} admits {text}");
+    }
+}
+
 #[test]
 fn compositions_lower_exactly() {
     let mut output = JsonOutput::new();
-    let cases = [
-        // allOf of a referenced base and an extension merges both.
-        (
-            json!({
-                "$defs": {"base": {"type": "object", "properties": {"id": {"type": "integer", "minimum": 1}}, "required": ["id"]}},
-                "allOf": [{"$ref": "#/$defs/base"}, {"properties": {"name": {"type": "string"}}, "required": ["name"]}]
-            }),
-            vec![r#"{"id": 1, "name": "a"}"#],
-            vec![
-                r#"{"id": 0, "name": "a"}"#,
-                r#"{"id": 1}"#,
-                r#"{"name": "a"}"#,
-            ],
-        ),
-        // Siblings of anyOf apply to every alternative.
-        (
-            json!({"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
-                   "anyOf": [{"required": ["a"]}, {"required": ["b"]}]}),
-            vec![r#"{"a": "x"}"#, r#"{"b": "y"}"#, r#"{"a": "x", "b": "y"}"#],
-            vec![r#"{}"#, r#"{"c": 1}"#],
-        ),
-        // A type array applies each type's keywords to its own values.
-        (
-            json!({"type": ["integer", "null"], "minimum": 3}),
-            vec!["3", "null"],
-            vec!["2", "\"3\""],
-        ),
-        // An enum takes only the values of its schema's type.
-        (
-            json!({"type": "string", "enum": ["a", 1, "b"]}),
-            vec!["\"a\"", "\"b\""],
-            vec!["1"],
-        ),
-        // Disjoint oneOf alternatives are exact.
-        (
-            json!({"oneOf": [
-                {"type": "object", "properties": {"kind": {"const": "a"}, "x": {"type": "integer"}}, "required": ["kind"]},
-                {"type": "object", "properties": {"kind": {"const": "b"}, "y": {"type": "string"}}, "required": ["kind"]}
-            ]}),
-            vec![r#"{"kind": "a", "x": 1}"#, r#"{"kind": "b", "y": "z"}"#],
-            vec![r#"{"kind": "a", "y": "z"}"#, r#"{"kind": "c"}"#],
-        ),
-        // A false subschema forbids its property.
-        (
-            json!({"type": "object", "properties": {"a": {"type": "integer"}, "b": false}}),
-            vec![r#"{"a": 1}"#, r#"{}"#],
-            vec![r#"{"b": 1}"#],
-        ),
-        // An object listing properties stays closed when none can appear.
-        (
-            json!({"type": "object", "properties": {"b": false}}),
-            vec![r#"{}"#],
-            vec![r#"{"b": 1}"#, r#"{"c": 1}"#],
-        ),
-        // An object listing no properties is open.
-        (
-            json!({"required": ["a"]}),
-            vec![r#"{"a": 1, "z": 2}"#],
-            vec![r#"{"z": 2}"#],
-        ),
-        // Draft 4 spells exclusive bounds as booleans.
-        (
-            json!({"$schema": "http://json-schema.org/draft-04/schema#", "type": "integer", "minimum": 0, "exclusiveMinimum": true}),
-            vec!["1"],
-            vec!["0"],
-        ),
-        // Tuples.
-        (
-            json!({"type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}], "items": false}),
-            vec![r#"[1, "a"]"#],
-            vec![r#"["a", 1]"#, r#"[1, "a", 2]"#],
-        ),
-        // Recursive references.
-        (
-            json!({"$defs": {"node": {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#/$defs/node"}}}}},
-                   "$ref": "#/$defs/node"}),
-            vec![r#"{"children": [{"children": []}, {}]}"#],
-            vec![r#"{"children": [1]}"#],
-        ),
-        // References whose names differ only outside ASCII keep their own definitions,
-        // also when these refer to each other.
-        (
-            json!({"$defs": {
-                       "天气": {"type": "object", "properties": {"sky": {"enum": ["sun", "rain"]}, "in": {"$ref": "#/$defs/城市"}}, "required": ["sky"]},
-                       "城市": {"type": "object", "properties": {"name": {"type": "string"}, "now": {"$ref": "#/$defs/天气"}}, "required": ["name"]}},
-                   "$ref": "#/$defs/天气"}),
-            vec![
-                r#"{"sky": "sun"}"#,
-                r#"{"sky": "sun", "in": {"name": "x", "now": {"sky": "rain"}}}"#,
-            ],
-            vec![
-                r#"{"name": "x"}"#,
-                r#"{"sky": "sun", "in": {"sky": "rain"}}"#,
-                r#"{"sky": "sun", "in": {"name": "x", "now": {"name": "y"}}}"#,
-            ],
-        ),
-        // Definitions that refer to each other alike and differ only in what they lead to.
-        (
-            json!({"$defs": {
-                       "A": {"type": "object", "properties": {"next": {"$ref": "#/$defs/B"}}},
-                       "B": {"type": "object", "properties": {"next": {"$ref": "#/$defs/A"}, "end": {"$ref": "#/$defs/One"}}},
-                       "C": {"type": "object", "properties": {"next": {"$ref": "#/$defs/D"}}},
-                       "D": {"type": "object", "properties": {"next": {"$ref": "#/$defs/C"}, "end": {"$ref": "#/$defs/Two"}}},
-                       "One": {"const": 1},
-                       "Two": {"const": 2}},
-                   "type": "object", "properties": {"a": {"$ref": "#/$defs/A"}, "c": {"$ref": "#/$defs/C"}}}),
-            vec![
-                r#"{"a": {"next": {"end": 1}}, "c": {"next": {"end": 2}}}"#,
-                r#"{"a": {"next": {"next": {"next": {"end": 1}}}}, "c": {"next": {"next": {"next": {"end": 2}}}}}"#,
-            ],
-            vec![
-                r#"{"a": {"next": {"end": 2}}}"#,
-                r#"{"c": {"next": {"end": 1}}}"#,
-                r#"{"c": {"next": {"next": {"next": {"end": 1}}}}}"#,
-            ],
-        ),
-        // Integer multiples within bounds are listed.
-        (
-            json!({"type": "integer", "minimum": 0, "maximum": 20, "multipleOf": 5}),
-            vec!["0", "15"],
-            vec!["3", "25"],
-        ),
-        // An anyOf containing an unconstrained `{}` absorbs siblings (`ANY ∪ X = ANY`, #996).
-        (
-            json!({"anyOf": [{}, {"type": "null"}]}),
-            vec!["null", "true", "42", "\"hi\"", "[1, null]", "{\"a\": {\"b\": [false]}}"],
-            vec!["undefined", "{bad}"],
-        ),
-    ];
-    for (schema, accepted, rejected) in cases {
-        let prepared = output.prepare(schema.clone());
-        assert!(
-            relaxations(&prepared).is_empty(),
-            "{schema}: {:?}",
-            relaxations(&prepared)
-        );
-        for text in accepted {
-            assert!(output.accepts(&prepared, text), "{schema} rejects {text}");
-        }
-        for text in rejected {
-            assert!(!output.accepts(&prepared, text), "{schema} admits {text}");
-        }
-    }
+    // allOf of a referenced base and an extension merges both.
+    assert_composition_exact(
+        &mut output,
+        json!({
+            "$defs": {"base": {"type": "object", "properties": {"id": {"type": "integer", "minimum": 1}}, "required": ["id"]}},
+            "allOf": [{"$ref": "#/$defs/base"}, {"properties": {"name": {"type": "string"}}, "required": ["name"]}]
+        }),
+        &[r#"{"id": 1, "name": "a"}"#],
+        &[
+            r#"{"id": 0, "name": "a"}"#,
+            r#"{"id": 1}"#,
+            r#"{"name": "a"}"#,
+        ],
+    );
+    // Siblings of anyOf apply to every alternative.
+    assert_composition_exact(
+        &mut output,
+        json!({"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+               "anyOf": [{"required": ["a"]}, {"required": ["b"]}]}),
+        &[r#"{"a": "x"}"#, r#"{"b": "y"}"#, r#"{"a": "x", "b": "y"}"#],
+        &[r#"{}"#, r#"{"c": 1}"#],
+    );
+    // A type array applies each type's keywords to its own values.
+    assert_composition_exact(
+        &mut output,
+        json!({"type": ["integer", "null"], "minimum": 3}),
+        &["3", "null"],
+        &["2", "\"3\""],
+    );
+    // An enum takes only the values of its schema's type.
+    assert_composition_exact(
+        &mut output,
+        json!({"type": "string", "enum": ["a", 1, "b"]}),
+        &["\"a\"", "\"b\""],
+        &["1"],
+    );
+    // Disjoint oneOf alternatives are exact.
+    assert_composition_exact(
+        &mut output,
+        json!({"oneOf": [
+            {"type": "object", "properties": {"kind": {"const": "a"}, "x": {"type": "integer"}}, "required": ["kind"]},
+            {"type": "object", "properties": {"kind": {"const": "b"}, "y": {"type": "string"}}, "required": ["kind"]}
+        ]}),
+        &[r#"{"kind": "a", "x": 1}"#, r#"{"kind": "b", "y": "z"}"#],
+        &[r#"{"kind": "a", "y": "z"}"#, r#"{"kind": "c"}"#],
+    );
+    // A false subschema forbids its property.
+    assert_composition_exact(
+        &mut output,
+        json!({"type": "object", "properties": {"a": {"type": "integer"}, "b": false}}),
+        &[r#"{"a": 1}"#, r#"{}"#],
+        &[r#"{"b": 1}"#],
+    );
+    // An object listing properties stays closed when none can appear.
+    assert_composition_exact(
+        &mut output,
+        json!({"type": "object", "properties": {"b": false}}),
+        &[r#"{}"#],
+        &[r#"{"b": 1}"#, r#"{"c": 1}"#],
+    );
+    // An object listing no properties is open.
+    assert_composition_exact(
+        &mut output,
+        json!({"required": ["a"]}),
+        &[r#"{"a": 1, "z": 2}"#],
+        &[r#"{"z": 2}"#],
+    );
+    // Draft 4 spells exclusive bounds as booleans.
+    assert_composition_exact(
+        &mut output,
+        json!({"$schema": "http://json-schema.org/draft-04/schema#", "type": "integer", "minimum": 0, "exclusiveMinimum": true}),
+        &["1"],
+        &["0"],
+    );
+    // Tuples.
+    assert_composition_exact(
+        &mut output,
+        json!({"type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}], "items": false}),
+        &[r#"[1, "a"]"#],
+        &[r#"["a", 1]"#, r#"[1, "a", 2]"#],
+    );
+    // Recursive references.
+    assert_composition_exact(
+        &mut output,
+        json!({"$defs": {"node": {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#/$defs/node"}}}}},
+               "$ref": "#/$defs/node"}),
+        &[r#"{"children": [{"children": []}, {}]}"#],
+        &[r#"{"children": [1]}"#],
+    );
+    // References whose names differ only outside ASCII keep their own definitions,
+    // also when these refer to each other.
+    assert_composition_exact(
+        &mut output,
+        json!({"$defs": {
+                   "天气": {"type": "object", "properties": {"sky": {"enum": ["sun", "rain"]}, "in": {"$ref": "#/$defs/城市"}}, "required": ["sky"]},
+                   "城市": {"type": "object", "properties": {"name": {"type": "string"}, "now": {"$ref": "#/$defs/天气"}}, "required": ["name"]}},
+               "$ref": "#/$defs/天气"}),
+        &[
+            r#"{"sky": "sun"}"#,
+            r#"{"sky": "sun", "in": {"name": "x", "now": {"sky": "rain"}}}"#,
+        ],
+        &[
+            r#"{"name": "x"}"#,
+            r#"{"sky": "sun", "in": {"sky": "rain"}}"#,
+            r#"{"sky": "sun", "in": {"name": "x", "now": {"name": "y"}}}"#,
+        ],
+    );
+    // Definitions that refer to each other alike and differ only in what they lead to.
+    assert_composition_exact(
+        &mut output,
+        json!({"$defs": {
+                   "A": {"type": "object", "properties": {"next": {"$ref": "#/$defs/B"}}},
+                   "B": {"type": "object", "properties": {"next": {"$ref": "#/$defs/A"}, "end": {"$ref": "#/$defs/One"}}},
+                   "C": {"type": "object", "properties": {"next": {"$ref": "#/$defs/D"}}},
+                   "D": {"type": "object", "properties": {"next": {"$ref": "#/$defs/C"}, "end": {"$ref": "#/$defs/Two"}}},
+                   "One": {"const": 1},
+                   "Two": {"const": 2}},
+               "type": "object", "properties": {"a": {"$ref": "#/$defs/A"}, "c": {"$ref": "#/$defs/C"}}}),
+        &[
+            r#"{"a": {"next": {"end": 1}}, "c": {"next": {"end": 2}}}"#,
+            r#"{"a": {"next": {"next": {"next": {"end": 1}}}}, "c": {"next": {"next": {"next": {"end": 2}}}}}"#,
+        ],
+        &[
+            r#"{"a": {"next": {"end": 2}}}"#,
+            r#"{"c": {"next": {"end": 1}}}"#,
+            r#"{"c": {"next": {"next": {"next": {"end": 1}}}}}"#,
+        ],
+    );
+    // Integer multiples within bounds are listed.
+    assert_composition_exact(
+        &mut output,
+        json!({"type": "integer", "minimum": 0, "maximum": 20, "multipleOf": 5}),
+        &["0", "15"],
+        &["3", "25"],
+    );
+    // An anyOf containing an unconstrained `{}` absorbs siblings (`ANY ∪ X = ANY`, #996).
+    assert_composition_exact(
+        &mut output,
+        json!({"anyOf": [{}, {"type": "null"}]}),
+        &["null", "true", "42", "\"hi\"", "[1, null]", "{\"a\": {\"b\": [false]}}"],
+        &["undefined", "{bad}"],
+    );
 }
 
 #[test]

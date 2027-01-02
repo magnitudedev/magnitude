@@ -30,11 +30,15 @@ const config = {
     [added]: { temperature: 0.7, repetitionPenalty: 1.15 },
     [local]: { topK: 40, presencePenalty: 0.5 },
   },
+  vision: {
+    [added]: false,
+    [local]: true,
+  },
 }
 
 describe('custom models configuration', () => {
   it('materializes an empty configuration', () => {
-    expect(EMPTY_CUSTOM_MODELS_CONFIG).toEqual({ locations: {}, paths: [], added: {}, hidden: [], drafters: {}, contexts: {}, sampling: {} })
+    expect(EMPTY_CUSTOM_MODELS_CONFIG).toEqual({ locations: {}, paths: [], added: {}, hidden: [], drafters: {}, contexts: {}, sampling: {}, vision: {} })
   })
 
   it('decodes the plain strings users write into choices and round-trips them', () => {
@@ -87,6 +91,11 @@ describe('custom models configuration', () => {
         '': { temperature: 0.5 },
         'hf:owner/repo/bad.gguf': { repetitionPenalty: 0 },
       },
+      vision: {
+        [added]: false,
+        [local]: 'off',
+        '': true,
+      },
     }), String)
     expect(decoded).toEqual({
       locations: { ollama: false },
@@ -110,6 +119,9 @@ describe('custom models configuration', () => {
           presencePenalty: Option.none(),
           frequencyPenalty: Option.none(),
         },
+      },
+      vision: {
+        [added]: false,
       },
     })
   })
