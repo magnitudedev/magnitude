@@ -8264,3 +8264,362 @@ fn issue_793_resident_draft_cost_reprobe_yield_restore_and_slow_drafter_backoff(
         );
     }
 }
+
+/// Blocker #3 Defect A (resident `plain_look` after `round >= 64`):
+/// A single `plain_look` faster than `before * 0.95` after `>= 64` rounds must
+/// NEVER unprove `TargetTimingKey::pure(1)` to `len = 2` or trigger
+/// `TargetCosts::record_plain` to rescale warm wide verify/draft widths down.
+#[test]
+fn plain_look_after_64_rounds_never_unproves_plain_or_rescales_warm_wide_widths() {
+    let settled_us = |us: u64| Some(LaunchDuration::settled(Duration::from_micros(us)));
+    let tokens: Vec<TokenId> = (1..=15).map(TokenId).collect();
+    let load = Arc::new(DraftLoad::default());
+    let ctx = 2048usize;
+    {
+        let mut state = load.lock();
+        let drafts = state
+            .draft_costs
+            .entry((DraftRegimeId(None), ctx, 1))
+            .or_default();
+        for (g, ms) in [(1usize, 2.0), (3, 4.0), (7, 6.0), (15, 10.0)] {
+            let s = ms / 1000.0;
+            drafts.insert(g, super::Durations::settled(&[(1, s), (2, s), (3, s)]));
+        }
+        let target = state
+            .target_costs
+            .entry((TargetRegimeId(None), ctx, 1))
+            .or_default();
+        target.insert_pure(
+            1,
+            super::Durations::settled(&[(1, 0.025), (2, 0.025), (3, 0.025)]),
+        );
+        target.insert_pure(
+            2,
+            super::Durations::settled(&[(1, 0.038), (2, 0.038), (3, 0.038)]),
+        );
+        target.insert_pure(
+            4,
+            super::Durations::settled(&[(65, 0.044), (66, 0.044), (67, 0.044)]),
+        );
+        target.insert_pure(
+            8,
+            super::Durations::settled(&[(1, 0.092), (2, 0.092), (3, 0.092)]),
+        );
+        target.insert_pure(
+            16,
+            super::Durations::settled(&[(1, 0.170), (2, 0.170), (3, 0.170)]),
+        );
+        state.rounds = 70;
+        // Arm `plain_seconds` so the next `generate` takes a `plain_look`.
+        state.plain_seconds = 1.0;
+    }
+
+    let mut ctrl = DraftController::new(15, Arc::clone(&load));
+    // Seed realistic acceptance so `g = 3` (`V(4) = 44 ms`) is strictly fastest.
+    for _ in 0..8 {
+        ctrl.drafted(15, &tokens, None);
+        ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(99)]);
+    }
+
+    // Trigger `plain_look` after >= 64 rounds since `pure(1)` was last measured.
+    let g_look = ctrl.generate(15, 1500, true);
+    assert_eq!(g_look, 0, "armed plain_seconds must schedule a plain_look");
+    // Single 8% faster plain sample (23.0 ms < 25.0 ms * 0.95).
+    ctrl.timed(TimedLaunch::Target, settled_us(23_000), 1, 1);
+    ctrl.committed(&[TokenId(99)]);
+
+    {
+        let state = load.lock();
+        let target = &state.target_costs[&(TargetRegimeId(None), ctx, 1)];
+        let plain = target.pure_verify(1).expect("plain bucket");
+        assert!(
+            plain.proven(),
+            "plain_look after 64 rounds must NOT unprove pure(1) (len={})",
+            plain.len
+        );
+        assert!(
+            (plain.cost() - 0.025).abs() < 1e-6,
+            "single 8% faster plain_look must keep 3-sample median at 25 ms (got {:.4}s)",
+            plain.cost()
+        );
+        let v8 = target.pure_verify(8).expect("V(8) bucket");
+        assert!(
+            (v8.cost() - 0.092).abs() < 1e-6,
+            "warm V(8) must NOT be rescaled down by a single plain_look (got {:.4}s)",
+            v8.cost()
+        );
+        let v16 = target.pure_verify(16).expect("V(16) bucket");
+        assert!(
+            (v16.cost() - 0.170).abs() < 1e-6,
+            "warm V(16) must NOT be rescaled down by a single plain_look (got {:.4}s)",
+            v16.cost()
+        );
+        let d7 = &state.draft_costs[&(DraftRegimeId(None), ctx, 1)][&7];
+        assert!(
+            (d7.cost() - 0.006).abs() < 1e-6,
+            "warm D(7) must NOT be rescaled down by a single plain_look (got {:.4}s)",
+            d7.cost()
+        );
+    }
+
+    // Next round must NOT hijack into `plain_unsettled` and must stay at `g = 3`.
+    let g_next = ctrl.generate(15, 1502, true);
+    assert_eq!(
+        g_next, 3,
+        "after non-unproving plain_look, controller must stay at optimal g = 3 (got {g_next})"
+    );
+}
+
+/// Blocker #3 Defect A (active-drafting `look` after `round >= 64`):
+/// When `fastest > 0` (`g = 3` winning) and an active-drafting `look` probes a
+/// wider width (`g = 7`, `V(8)`) after `>= 64` rounds, a single faster sample
+/// must NEVER wipe the 3-sample proven `V(8)` or `D(7)` median down to `len = 1`
+/// or `len = 2`.
+#[test]
+fn active_drafting_look_after_64_rounds_never_wipes_proven_wide_width_median() {
+    let settled_us = |us: u64| Some(LaunchDuration::settled(Duration::from_micros(us)));
+    let tokens: Vec<TokenId> = (1..=7).map(TokenId).collect();
+    let load = Arc::new(DraftLoad::default());
+    let ctx = 2048usize;
+    {
+        let mut state = load.lock();
+        let drafts = state
+            .draft_costs
+            .entry((DraftRegimeId(None), ctx, 1))
+            .or_default();
+        drafts.insert(1, super::Durations::settled(&[(65, 0.002), (66, 0.002), (67, 0.002)]));
+        drafts.insert(3, super::Durations::settled(&[(65, 0.005), (66, 0.005), (67, 0.005)]));
+        drafts.insert(7, super::Durations::settled(&[(1, 0.025), (2, 0.025), (3, 0.025)]));
+        let target = state
+            .target_costs
+            .entry((TargetRegimeId(None), ctx, 1))
+            .or_default();
+        target.insert_pure(
+            1,
+            super::Durations::settled(&[(65, 0.032), (66, 0.032), (67, 0.032)]),
+        );
+        target.insert_pure(
+            2,
+            super::Durations::settled(&[(65, 0.038), (66, 0.038), (67, 0.038)]),
+        );
+        target.insert_pure(
+            4,
+            super::Durations::settled(&[(65, 0.044), (66, 0.044), (67, 0.044)]),
+        );
+        target.insert_pure(
+            8,
+            super::Durations::settled(&[(1, 0.060), (2, 0.060), (3, 0.060)]),
+        );
+        state.rounds = 70;
+        // Arm `look_seconds` so the active-drafting controller takes a wide look to `g = 7`.
+        state.look_seconds = 10.0;
+    }
+
+    let mut ctrl = DraftController::new(7, Arc::clone(&load));
+    // Seed acceptance ~5.5 tokens at g = 7 (100% through depth 4, 50% at depth 5, 0% deeper):
+    // - `g = 3`: 4.0 / (5 + 44 ms) = 81.6 tok/s (strictly fastest -> `fastest == 3 > 0`).
+    // - `g = 7`: 5.5 / (25 + 60 ms) = 64.7 tok/s (`all_right = 8.0 / 85 ms = 94.1 > 81.6`, valid look).
+    // - Once `D(7) = 25 ms` is paid, `verify(7)` seals `v = 7` (`5.5 / 85 ms = 64.7 > 4.0 / 69 ms = 58.0`).
+    for i in 0..8 {
+        ctrl.drafted(7, &tokens, None);
+        if i % 2 == 0 {
+            ctrl.committed(&[
+                TokenId(1),
+                TokenId(2),
+                TokenId(3),
+                TokenId(4),
+                TokenId(5),
+                TokenId(99),
+            ]);
+        } else {
+            ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(99)]);
+        }
+    }
+
+    let g_look = ctrl.generate(7, 1500, true);
+    assert_eq!(g_look, 7, "armed look_seconds while fastest=3 must probe g = 7");
+    assert!(ctrl.choice().look);
+    // Single lucky faster sample on BOTH D(7) (20 ms < 25 ms * 0.95) and V(8) (48 ms < 60 ms * 0.95,
+    // which is also -4σ against zero-variance 60 ms if `corroborated_warmup` were erroneously set).
+    ctrl.timed(TimedLaunch::Draft, settled_us(20_000), 1, 7);
+    ctrl.drafted(7, &tokens, None);
+    let v = ctrl.verify(7);
+    assert_eq!(v, 7, "active-drafting look at g = 7 must seal v = 7 (rows = 8)");
+    ctrl.timed(TimedLaunch::Target, settled_us(48_000), 1, 8);
+    ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(99)]);
+
+    {
+        let state = load.lock();
+        let target = &state.target_costs[&(TargetRegimeId(None), ctx, 1)];
+        let v8 = target.pure_verify(8).expect("V(8) bucket");
+        assert!(
+            v8.proven(),
+            "active-drafting look after 64 rounds must NOT wipe proven V(8) (len={})",
+            v8.len
+        );
+        assert!(
+            (v8.cost() - 0.060).abs() < 1e-6,
+            "proven V(8) median must stay 60 ms after single noisy look sample (got {:.4}s)",
+            v8.cost()
+        );
+        let d7 = &state.draft_costs[&(DraftRegimeId(None), ctx, 1)][&7];
+        assert!(
+            d7.proven(),
+            "active-drafting look after 64 rounds must NOT wipe proven D(7) (len={})",
+            d7.len
+        );
+        assert!(
+            (d7.cost() - 0.025).abs() < 1e-6,
+            "proven D(7) median must stay 25 ms after single noisy look sample (got {:.4}s)",
+            d7.cost()
+        );
+    }
+
+    let g_next = ctrl.generate(7, 1505, true);
+    assert_eq!(
+        g_next, 3,
+        "controller must stay at optimal g = 3 after noisy wide look (got {g_next})"
+    );
+}
+
+/// Blocker #3 Defect B (PLD + MoE starvation of resident narrow widths):
+/// 1. Periodic PLD verify rounds at `v = 6..7` (`rows = 7..8`) every 12 rounds
+///    must NOT reset `last_neural_verify_round` or starve Phase 2 neural
+///    re-probing of `V(2)` / `V(4)`.
+/// 2. Already-backed-off slow `V(8)` (`stale_probes = 3`) must NOT back off
+///    un-backed-off `V(2)` / `V(4)`.
+/// 3. Phase 2 must probe narrowest widths (`g = 1` / `g = 3`) first instead of
+///    expensive `g = 7`, recovering active neural drafting cleanly.
+#[test]
+fn pld_rounds_at_v7_never_starve_resident_neural_reprobe_of_v2_or_v4() {
+    let settled_us = |us: u64| Some(LaunchDuration::settled(Duration::from_micros(us)));
+    let tokens: Vec<TokenId> = (1..=7).map(TokenId).collect();
+    let pld_tokens: Vec<TokenId> = (101..=107).map(TokenId).collect();
+    let load = Arc::new(DraftLoad::default());
+    let ctx = 4096usize;
+    {
+        let mut state = load.lock();
+        let drafts = state
+            .draft_costs
+            .entry((DraftRegimeId(None), ctx, 1))
+            .or_default();
+        for (g, ms) in [(1usize, 2.0), (3, 4.0), (7, 6.0)] {
+            let s = ms / 1000.0;
+            drafts.insert(g, super::Durations::settled(&[(1, s), (2, s), (3, s)]));
+        }
+        let target = state
+            .target_costs
+            .entry((TargetRegimeId(None), ctx, 1))
+            .or_default();
+        // Plain decode = 23.6 ms (42.4 tok/s).
+        target.insert_pure(
+            1,
+            super::Durations::settled(&[(4, 0.0236), (5, 0.0236), (6, 0.0236)]),
+        );
+        // Warm-up poisoned V(2) = 55 ms and V(4) = 85 ms (both lose to plain),
+        // while V(8) is genuinely slow at 92 ms with `stale_probes = 3` (maxed backoff).
+        target.insert_pure(
+            2,
+            super::Durations::settled(&[(1, 0.055), (2, 0.055), (3, 0.055)]),
+        );
+        target.insert_pure(
+            4,
+            super::Durations::settled(&[(1, 0.085), (2, 0.085), (3, 0.085)]),
+        );
+        let mut slow_v8 = super::Durations::settled(&[(1, 0.092), (2, 0.092), (3, 0.092)]);
+        slow_v8.stale_probes = 3;
+        target.insert_pure(8, slow_v8);
+        state.rounds = 6;
+        state.last_neural_verify_round = 3;
+    }
+
+    let mut ctrl = DraftController::new(7, Arc::clone(&load));
+    // Seed realistic Qwen4 + DFlash2 acceptance (~2.75 tokens at g = 3):
+    // steady-state V(4) = 44 ms -> ~57 tok/s >> 42.4 tok/s plain, while
+    // steady-state V(2) = 38 ms (`1.75 / 40 ms = 43.8 tok/s` > plain) and
+    // steady-state V(8) = 92 ms (`3.1 / 98 ms = 31.6 tok/s` < plain).
+    for i in 0..8 {
+        ctrl.drafted(7, &tokens, None);
+        if i % 4 == 0 {
+            ctrl.committed(&[TokenId(99)]);
+        } else {
+            ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(99)]);
+        }
+    }
+
+    let mut pld_rounds = 0usize;
+    let mut first_neural_reprobe = None;
+    let mut neural_rounds_late = 0usize;
+    for step in 0..100usize {
+        // Every 12 steps a 7-token PLD match hits and verifies at v = 6..7 (rows = 7..8).
+        let pld_len = if step % 12 == 5 { 7 } else { 0 };
+        match ctrl.generate_with_pld(7, 3800 + step, true, pld_len) {
+            super::DraftDecision::Plain => {
+                ctrl.timed(TimedLaunch::Target, settled_us(23_600), 1, 1);
+                ctrl.committed(&[TokenId(99)]);
+            }
+            super::DraftDecision::Pld { verified, .. } => {
+                pld_rounds += 1;
+                ctrl.drafted_pld(&pld_tokens[..verified.min(pld_tokens.len())]);
+                ctrl.timed(TimedLaunch::Target, settled_us(92_000), 1, verified + 1);
+                ctrl.committed(&[
+                    TokenId(101),
+                    TokenId(102),
+                    TokenId(103),
+                    TokenId(104),
+                    TokenId(105),
+                    TokenId(106),
+                    TokenId(99),
+                ]);
+            }
+            super::DraftDecision::Neural(g) => {
+                if first_neural_reprobe.is_none() {
+                    first_neural_reprobe = Some((step, g));
+                }
+                if step >= 75 {
+                    neural_rounds_late += 1;
+                }
+                let draft_us = match g {
+                    1 => 2_000,
+                    3 => 4_000,
+                    _ => 6_000,
+                };
+                ctrl.timed(TimedLaunch::Draft, settled_us(draft_us), 1, g);
+                ctrl.drafted(g, &tokens[..g], None);
+                let v = ctrl.verify(7);
+                let verify_us = match v + 1 {
+                    2 => 42_000,
+                    4 => 44_000,
+                    _ => 92_000,
+                };
+                ctrl.timed(TimedLaunch::Target, settled_us(verify_us), 1, v + 1);
+                if step % 4 == 0 {
+                    ctrl.committed(&[TokenId(99)]);
+                } else {
+                    let mut c = tokens[..v.min(3)].to_vec();
+                    c.push(TokenId(99));
+                    ctrl.committed(&c);
+                }
+            }
+        }
+    }
+
+    assert!(
+        pld_rounds >= 3,
+        "test must exercise periodic PLD rounds at v = 6..7 (got {pld_rounds})"
+    );
+    let (reprobe_step, reprobe_g) = first_neural_reprobe
+        .expect("PLD rounds and slow V(8) backoff must NOT starve neural re-probing");
+    assert!(
+        (55..=68).contains(&reprobe_step),
+        "Phase 2 neural re-probe must fire around round 64 despite periodic PLD rounds (got step {reprobe_step})"
+    );
+    assert!(
+        reprobe_g <= 3,
+        "Phase 2 must probe narrowest g = 1 or g = 3 before expensive g = 7 (got g = {reprobe_g})"
+    );
+    assert!(
+        neural_rounds_late >= 18,
+        "once narrow warm verify is observed, controller must recover active neural drafting (got {neural_rounds_late}/25)"
+    );
+}
