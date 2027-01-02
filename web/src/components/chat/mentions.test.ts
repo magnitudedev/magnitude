@@ -6,6 +6,14 @@ const skill = { occurrenceId: "s", attachment: { type: "mention_skill" as const,
 const file = { occurrenceId: "f", attachment: { type: "mention_file" as const, path: "notes.md" } }
 
 describe("inline mentions", () => {
+  it("keeps the second chip when deleting the first of two identical file mentions", () => {
+    const first = insertMention("", 0, 0, file)
+    const second = insertMention(first.text, first.caret, first.caret, { ...file, occurrenceId: "second" })
+    const hit = mentionAtCaret(second.text, [first.mention, second.mention], 0, "Delete")!
+    const remaining = shiftMentions(second.text, second.text.slice(hit.to), [first.mention, second.mention], hit.from)
+    expect(remaining).toEqual([{ ...second.mention, placement: first.mention.placement }])
+  })
+
   it("writes a skill as $name in place, followed by a space, with the caret after it", () => {
     const inserted = insertMention("look at $hou please", 8, 12, skill)
     expect(inserted.text).toBe("look at $house-style please")
