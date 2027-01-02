@@ -1,6 +1,19 @@
 import { describe, expect, it } from "vitest"
 import { displayFolderPath, folderKey, groupSessionsByFolder, recentFoldersOf, sameFolder } from "./folder"
 
+describe("folder separators", () => {
+  it.each(["linux", "darwin"])("keeps literal backslashes in %s folder names", (platform) => {
+    const paths = ["/home/sam/a\\b", "/home/sam/a/b", "/home/sam/a\\", "/home/sam/a"]
+    const groups = groupSessionsByFolder(paths.map((cwd) => ({ cwd })), "/home/sam", platform)
+    expect(groups.map((group) => group.label)).toEqual(["a\\b", "b", "a\\", "a"])
+    expect(displayFolderPath(paths[0]!, "/home/sam", platform)).toBe("~/a\\b")
+  })
+
+  it("still groups mixed Windows separators together", () => {
+    expect(sameFolder("C:\\Work\\app", "C:/Work/app/", undefined, "win32")).toBe(true)
+  })
+})
+
 describe("folder path case sensitivity", () => {
   it("preserves case-distinct folders on Linux", () => {
     expect(sameFolder("/home/sam/Work", "/home/sam/work", "/home/sam", "linux")).toBe(false)
