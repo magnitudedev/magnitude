@@ -159,7 +159,7 @@ export const residencyFailureReason = (model: LocalModel): Option.Option<string>
 }
 
 export const percent = (completed: number, total: number): string =>
-  `${total === 0 ? 0 : Math.round((completed / total) * 100)}%`
+  `${total === 0 ? 0 : Math.floor((completed * 100) / total)}%`
 
 /** The Hugging Face repository a model's files come from: its Explore quant, added origin, or `hf:` ID. */
 export const modelRepository = (model: LocalModel): Option.Option<string> => {
